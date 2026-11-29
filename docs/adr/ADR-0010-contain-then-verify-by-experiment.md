@@ -352,6 +352,31 @@ branch they sat in:
 | `test_generation.birth_max_suspect_tests` | `25` | More suspects than this and the gate stands down, clamped [1, 500]. |
 | `test_generation.property_based_tests` | `false` | Was `true` in the shipped config, against [[ADR-0003]]. |
 
+### Addendum to Step 3: the acceptance birth check
+
+Step 3 gave UNIT tests a birth gate. Acceptance tests — the ones that gate
+story completion — had none: the generator writes one JSON blob and never
+runs it. `harness/acceptance_birth.py` is the narrow version, run by
+`acceptance_node` right after the first run of freshly generated scenarios.
+
+An acceptance test failing at birth is NOT presumed wrong (it is anchored on
+the spec; the code may be behind). A failure is a *birth defect* only on
+evidence in the failure itself: the classifier's `test-bug`; a `client.seed`
+rejection (its message names the schema that really exists); a call to a
+method the harness's own client lacks; or a 401/403 expected from the
+authenticated client without `client.anonymous()`. Each is regenerated once
+with the failure recorded as scenario feedback, then the suite is re-run.
+Every ordinary assertion mismatch stays with repair.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `acceptance.birth_check_rounds` | `1` | Regeneration rounds per pass, clamped [0, 3]. `0` disables. |
+| `acceptance.birth_check_max_criteria` | `12` | Defective scenarios one round regenerates, clamped [1, 200]; the rest are logged as skipped. |
+
+Cost: one generation dispatch per affected story plus one sandbox run per
+round, only on passes that contain a defect. Report: the
+`acceptance_birth_check` event and the `[acceptance] birth check:` log line.
+
 ### Config (Step 4)
 
 | Key | Default | Meaning |

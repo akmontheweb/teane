@@ -468,6 +468,8 @@
         "integration_dir": "tests/acceptance",
         "max_repair_rounds_per_batch": 2,
         "scenario_gen_concurrency": 4,
+        "birth_check_rounds": 1,
+        "birth_check_max_criteria": 12,
         "db_path_env": ""
     },
     "decomposition": {

@@ -28,6 +28,7 @@ import logging
 import os
 from typing import Any, Optional
 
+from harness import acceptance_birth as abirth
 from harness import acceptance_gen as ag
 from harness import acceptance_run as ar
 from harness import story_state
@@ -233,6 +234,81 @@ async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at run
     )
     logger.info("[acceptance] batch %s: %s", batch_id, ar.summarize(result))
 
+    # --- 3b. birth check -------------------------------------------------------
+    # These scenarios were written by a model that could not run them and have
+    # just met the app for the first time. A failure the failure itself proves
+    # is the TEST's — a broken import, a seed the schema rejects, a method the
+    # client does not have, a 401 expected from an authenticated client — is
+    # regenerated once with that evidence, then the suite is re-run. Ordinary
+    # assertion mismatches are left to repair. See harness/acceptance_birth.py.
+    _written_box = [written]
+    _budget_box = [budget]
+
+    def _rerun_suite(new_runnable):
+        _w = _write_integration_suite(
+            workspace, integ_dir_rel, new_runnable, cfg, seed=seed_dict,
+            db_override=db_override, clock_override=clock_override,
+            auth=auth_contract,
+        )
+        if not _w:
+            return None
+        _written_box[0] = _w
+        return ar.run_acceptance(
+            new_runnable, _w, workspace, runner=runner, story_keys=story_keys,
+            already_passed=already_passed, unverifiable=_unverifiable,
+        )
+
+    async def _regenerate_defects(defects):
+        _repl, _budget_box[0] = await _regenerate_birth_defects(
+            workspace, defects, cfg, gateway=gateway, budget=_budget_box[0],
+            db_isolated=db_override is not None,
+            clock_available=clock_override is not None,
+            auth=auth_contract,
+            suite_dir=os.path.join(workspace, integ_dir_rel),
+        )
+        return _repl
+
+    if gateway is not None:
+        _birth = await abirth.run_birth_check(
+            result, runnable, auth=auth_contract,
+            rounds=abirth.clamp_birth_rounds(
+                cfg.get("birth_check_rounds", abirth.DEFAULT_BIRTH_ROUNDS)),
+            max_criteria=abirth.clamp_birth_max_criteria(
+                cfg.get("birth_check_max_criteria",
+                        abirth.DEFAULT_BIRTH_MAX_CRITERIA)),
+            regenerate=_regenerate_defects, rerun=_rerun_suite,
+        )
+        if _birth.defects:
+            result, runnable, written = (
+                _birth.result, _birth.runnable, _written_box[0])
+            budget = _budget_box[0]
+            logger.warning(
+                "[acceptance] birth check: %d scenario(s) failed as broken "
+                "TESTS (%s); regenerated %d, %d no longer fail that way%s. "
+                "Now: %s",
+                len(_birth.defects),
+                ", ".join(sorted({d.kind for d in _birth.defects})),
+                len(_birth.regenerated), len(_birth.recovered),
+                (f"; {len(_birth.skipped)} left alone over "
+                 "acceptance.birth_check_max_criteria"
+                 if _birth.skipped else ""),
+                ar.summarize(result),
+            )
+            try:
+                from harness.observability import emit_event
+                emit_event(
+                    "acceptance_birth_check",
+                    defects=[
+                        {"ac": d.ac_key, "kind": d.kind,
+                         "evidence": d.evidence[:160]}
+                        for d in _birth.defects
+                    ],
+                    regenerated=_birth.regenerated,
+                    recovered=_birth.recovered, skipped=_birth.skipped,
+                )
+            except Exception:  # noqa: BLE001 — telemetry must not block
+                pass
+
     # --- 4. record outcomes ----------------------------------------------------
     _record_outcomes(workspace, app_name, result, integ_dir_rel, runnable,
                      deferred_before=deferred_before)
@@ -283,6 +359,80 @@ async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at run
 # ---------------------------------------------------------------------------
 # Generation
 # ---------------------------------------------------------------------------
+
+
+async def _regenerate_birth_defects(
+    workspace: str,
+    defects: list[abirth.BirthDefect],
+    cfg: dict[str, Any],
+    *,
+    gateway: Any,
+    budget: float,
+    db_isolated: bool,
+    clock_available: bool,
+    auth: Optional[ag.AuthContract],
+    suite_dir: str,
+) -> tuple[dict[str, ag.AcceptanceScenario], float]:
+    """Regenerate the criteria whose scenarios failed provably as tests.
+
+    The evidence is recorded as scenario feedback BEFORE the context is
+    gathered, so the generator sees why the earlier attempt was ruled wrong
+    (and so does every later generation of that criterion). One dispatch per
+    story, bounded by ``acceptance.scenario_gen_concurrency`` exactly like the
+    first generation. Returns replacements by criterion key and the budget
+    left; a criterion the generator now calls ui-only or not-runtime, or
+    returns nothing for, is simply absent and keeps its original scenario.
+    """
+    wanted = {d.ac_key for d in defects}
+    for d in defects:
+        ag.record_scenario_feedback(suite_dir, d.ac_key, d.feedback)
+    by_story: dict[str, set[str]] = {}
+    for d in defects:
+        by_story.setdefault(d.ac_key.rsplit(".AC", 1)[0], set()).add(d.ac_key)
+
+    jobs: list[ag.StoryAcceptanceContext] = []
+    for story, keys in sorted(by_story.items()):
+        ctx = ag.gather_story_acceptance_context(
+            workspace, story, stack={"backend": "fastapi"}, suite_dir=suite_dir,
+        )
+        if ctx is None:
+            continue
+        ctx.acceptance_criteria = [
+            a for a in ctx.acceptance_criteria if a.get("ac_key") in keys
+        ]
+        if ctx.acceptance_criteria:
+            jobs.append(ctx)
+
+    conc = max(1, int(
+        cfg.get("scenario_gen_concurrency", _DEFAULT_SCENARIO_GEN_CONCURRENCY)
+    ))
+    sem = asyncio.Semaphore(conc)
+
+    async def _one(ctx: ag.StoryAcceptanceContext) -> Any:
+        async with sem:
+            return await ag.generate_acceptance_scenarios(
+                ctx, gateway=gateway, budget_remaining_usd=budget, config=cfg,
+                db_isolated=db_isolated, clock_available=clock_available,
+                auth=auth,
+            )
+
+    results = await asyncio.gather(
+        *(_one(c) for c in jobs), return_exceptions=True,
+    )
+    replacements: dict[str, ag.AcceptanceScenario] = {}
+    spent = 0.0
+    for ctx, res in zip(jobs, results):
+        if isinstance(res, BaseException):
+            logger.warning(
+                "[acceptance] birth-check regeneration failed for %s: %s",
+                ctx.story_key, res,
+            )
+            continue
+        spent += max(0.0, budget - float(res.budget_remaining_usd))
+        for sc in res.scenarios:
+            if sc.altitude == ag.ALTITUDE_INTEGRATION and sc.verifies in wanted:
+                replacements[sc.verifies] = sc
+    return replacements, max(0.0, budget - spent)
 
 
 def _remember_clock(state: dict, clock: dict[str, Any]) -> None:

@@ -2263,6 +2263,7 @@ def _build_test_gen_prompt(
     max_per_file_chars: int = 6000,
     *,
     agile: bool = True,
+    characterization: bool = False,
 ) -> str:
     """Build the user-prompt body listing modified source files and asking
     for tests.
@@ -2270,6 +2271,10 @@ def _build_test_gen_prompt(
     ``agile`` is retained for signature compatibility only — RULE 5 is
     now the flow-independent ``@tests`` code-linkage marker; see
     :func:`_build_format_reminder`.
+
+    ``characterization`` (ADR-0010 step 3) tells the author the code has
+    already passed acceptance and the tests describe it — see
+    :mod:`harness.unit_birth`.
     """
     lines: list[str] = [
         f"Generate unit tests for the following source files (stack: {primary_stack}).",
@@ -2277,6 +2282,9 @@ def _build_test_gen_prompt(
         "already loaded in the system prompt.",
         "",
     ]
+    if characterization:
+        from harness.unit_birth import CHARACTERIZATION_PROMPT
+        lines += [CHARACTERIZATION_PROMPT, ""]
     # The specification's cross-cutting rules, adjacent and binding. They are
     # technically already present — the whole spec sits in messages[0] — but
     # buried in ~100k characters, and a rule nobody reads is a rule nobody
@@ -3214,8 +3222,13 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
             "(continuing with LLM-only): %s", _ct_exc,
         )
 
+    # ADR-0010 step 3: in a batch whose acceptance tests have already run,
+    # the unit tier describes the code rather than second-guessing it.
+    from harness import unit_birth as _unit_birth
+    _characterization = _unit_birth.active(state)
     user_prompt = _build_test_gen_prompt(
         workspace_path, source_files, primary,
+        characterization=_characterization,
     )
     if _contract_covered:
         user_prompt += (
@@ -3678,6 +3691,14 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
     # --- Spec-consistency self-check (the dominant failure mode) ---
     # Extracted so it can be driven directly with fakes; see
     # _run_spec_consistency_gate for why it exists at all.
+    #
+    # Skipped for a characterization tier. This gate exists because a false
+    # expectation could not be fixed once the build was red — no production
+    # change satisfies it and repair may not edit tests. The birth gate
+    # below removes that premise: the tests are run at once and a failing
+    # one never reaches repair. Leaving the review on would also work
+    # against the tier, "correcting" a test toward the specification and
+    # away from the code it is meant to describe.
     _sc_out = await _run_spec_consistency_gate(
         gateway=gateway,
         state=state,
@@ -3688,7 +3709,10 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
         allowed_paths=allowed_paths,
         budget=budget,
         token_tracker=token_tracker,
-        cfg=cfg,
+        cfg=(
+            {**cfg, "spec_consistency_review": False}
+            if _characterization else cfg
+        ),
     )
     generated_tests = _sc_out["generated_tests"]
     budget = _sc_out["budget"]
@@ -3854,6 +3878,9 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
     # build_result here lets the existing pass/fail logic below handle the
     # improved result unchanged — if regeneration turns the suite green, the
     # passed branch fires automatically.
+    # Files the triage gate rewrote this call. The birth gate below does not
+    # hand the same file back to its author a second time.
+    _triage_rewrote: tuple[str, ...] = ()
     if bool(cfg.get("pre_repair_triage", False)) and build_result.exit_code != 0:
         _gate = await _run_pre_repair_triage_gate(
             state=state,
@@ -3868,12 +3895,67 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
         )
         if _gate is not None:
             build_result, token_tracker, new_budget, _gate_modified, _gate_summary = _gate
+            _triage_rewrote = tuple(_gate_modified)
             new_modified = list(new_modified)
             for _m in _gate_modified:
                 if _m not in new_modified:
                     new_modified.append(_m)
             logger.info(
                 "[test_generation_node:triage-gate] outcome: %s", _gate_summary,
+            )
+
+    # ADR-0010 step 3 — blame at birth. The tests just written describe code
+    # that has already passed acceptance, so one that fails is the suspect:
+    # back to its author once, then set aside. Only a failure that shows the
+    # application crashing is left for repair. Python only: the rule needs
+    # per-function outcomes and a per-function quarantine.
+    _birth_summary: Optional[dict[str, Any]] = None
+    if (
+        _characterization
+        and primary == "python"
+        and build_result.exit_code != 0
+    ):
+        from harness.graph import _is_test_artifact
+        from harness.test_regeneration import test_regeneration_node
+
+        async def _rerun() -> Any:
+            return await executor.run(test_cmd)
+
+        try:
+            _birth = await _unit_birth.birth_gate(
+                state=state,
+                build_result=build_result,
+                run_tests=_rerun,
+                workspace=workspace_path,
+                born_files=list(generated_tests),
+                authorable_files=[
+                    _t for _t in generated_tests if _t not in contract_files
+                ],
+                loop_counter=loop_counter,
+                token_tracker=token_tracker,
+                budget=new_budget,
+                settings=_unit_birth.BirthSettings.from_config(cfg),
+                is_test_path=_is_test_artifact,
+                regenerate=test_regeneration_node,
+                already_regenerated=_triage_rewrote,
+            )
+        except Exception:  # noqa: BLE001 — the gate must not sink the build
+            logger.warning(
+                "[test_generation_node:birth] gate raised; failures take "
+                "the legacy path.", exc_info=True,
+            )
+            _birth = None
+        if _birth is not None:
+            build_result = _birth.build_result
+            token_tracker = _birth.token_tracker
+            new_budget = _birth.budget
+            _birth_summary = _birth.summary
+            new_modified = list(new_modified)
+            for _m in _birth.modified:
+                if _m not in new_modified:
+                    new_modified.append(_m)
+            logger.info(
+                "[test_generation_node:birth] outcome: %s", _birth_summary,
             )
 
     if build_result.exit_code == 0:
@@ -3891,6 +3973,8 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
             "test_command": test_cmd,
             "tests_marker_files": len(marker_sources_by_file),
         }
+        if _birth_summary is not None:
+            tg_status["birth"] = _birth_summary
         return {
             "messages": messages,
             "modified_files": new_modified,
@@ -3979,6 +4063,7 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
                 "tests_generated": len(generated_tests),
                 "test_command": test_cmd,
                 "test_failures": len(raw_diags),
+                **({"birth": _birth_summary} if _birth_summary else {}),
             },
         },
     }

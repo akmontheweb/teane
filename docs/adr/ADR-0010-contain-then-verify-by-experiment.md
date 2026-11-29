@@ -1,6 +1,6 @@
 # ADR-0010: Contain Failure, Then Verify by Experiment — Rethinking the In-Build Test Loop
 
-**Status:** Accepted in direction. **Steps 1 (park-and-continue) and 2 (`run_tests`) shipped, default on, neither yet validated live.** Step 2 was built ahead of Step 1's live result at the maintainer's direction, so the first live run exercises both. Steps 3–4 are proposed — see Action Items.
+**Status:** Accepted in direction. **Steps 1 (park-and-continue), 2 (`run_tests`) and 3 (characterization unit tier) shipped, default on, none yet validated live.** Steps 2 and 3 were built ahead of Step 1's live result at the maintainer's direction, so the first live run exercises all three and cannot attribute a change in story count to one of them. Step 4 is proposed — see Action Items.
 **Date:** 2026-11-28
 **Deciders:** Teane harness maintainers
 **Related:** [[ADR-0001]] (test-author regeneration), [[ADR-0003]] (deterministic test tiers), [[ADR-0005]] (shift-left test quality), [[ADR-0006]] (in-build acceptance — Step 1 extends its `_park_over_cap` containment to the level where runs actually die). Builds on `hitl_menu_loop` (`cli.py`), `acceptance_gen.quarantine_function`, `story_state.record_acceptance_deferral` / `record_defect`.
@@ -173,13 +173,50 @@ One execution tool in repair's existing in-round tool loop
   that carries edits is taken as the answer, so the budget never costs the
   model its work.
 
-### Step 3 — Make the unit tier characterization tests (proposed)
+### Step 3 — Make the unit tier characterization tests (shipped)
 
-A unit test is anchored on the code. Generate the unit tier against code that
-is already acceptance-green, and require each test to pass at birth. One that
-does not is the suspect and goes back to its author, unless the failure shows
-the application crashing. Turn the property tier off, as [[ADR-0003]] says it
-should be until its false-positive rate is measured.
+A unit test is anchored on the code. `harness/unit_birth.py` makes the tier
+behave that way, in batch-mode builds with `acceptance.enabled`.
+
+- **Order.** `test_generation_node` is still reached straight after patching,
+  and now defers: nothing generated, no iteration charged. The batch compiles
+  and runs its acceptance tests. When acceptance has nothing more to ask of
+  repair — passed, or parked what it could not pass — the router sends the
+  batch to generate its unit tier, which then rejoins the chain at lintgate →
+  compile. Acceptance is not re-run on that second pass if the tier was born
+  green and no repair has run since; re-running would regenerate every
+  unverified scenario and could restart a repair loop on a criterion Step 1
+  had just parked.
+- **Blame at birth.** A freshly generated unit test that fails is the suspect.
+  Its file goes back to its author once, through the [[ADR-0001]]
+  regeneration node (already anchored on the code contract), with the failing
+  node ids and the actual result. What still fails is quarantined with the
+  `teane-quarantine` marker and a `defects` row. None of it reaches repair.
+- **Unless it exposed a crash.** A programming error raised from a
+  *production* frame (`NameError`, `UnboundLocalError`, `AttributeError`,
+  `TypeError`, `ImportError`, `ModuleNotFoundError`, `SyntaxError`,
+  `IndentationError`, `RecursionError`, `NotImplementedError`), or a 5xx in
+  the assertion, is the code's fault whatever the test expected, and goes to
+  repair as before. The list is narrow on purpose: `ValueError`, `KeyError`
+  and HTTP errors are things code raises deliberately. The same exception
+  raised in the *test's* frame is the test's fault.
+- **The author is told.** The generation prompt says the code has passed
+  acceptance and expected values are to be read off the source.
+  `spec_consistency_review` is skipped in this mode: it exists because a false
+  expectation could not be fixed once the build was red, which is no longer
+  true, and it would pull tests toward the specification and away from the
+  code they describe.
+- **Property tier off.** `test_generation.property_based_tests` is `false` in
+  the shipped config again. [[ADR-0003]] required that until its
+  false-positive rate was measured; it never was, and the config had drifted.
+- **Bounds.** `birth_max_regen_files` files per birth get the second chance.
+  More than `birth_max_suspect_tests` suspects at one birth is treated as a
+  broken generation or environment, and the gate stands down.
+- **Not covered.** Outside batch mode, or without an acceptance tier, nothing
+  changes: there is no independent oracle ahead of the unit tests. The birth
+  rule is Python-only; a JavaScript unit tier is deferred the same way but its
+  failures still go to repair. A test from an *earlier* batch that fails now
+  is a regression, not a birth, and is left alone.
 
 ### Step 4 — One agent per story, with authority over test and code (proposed)
 
@@ -207,6 +244,15 @@ held-out gate. Then delete the escape ladder this makes redundant.
 | `repair.run_tests_max_output_chars` | `6000` | Failure output returned to the model, clamped [500, 40000]. |
 | `repair.run_tests_trial_edits` | `true` | Allow the trial form. `false` leaves observation only. |
 | `repair.run_tests_accept_passing_trial` | `true` | A passing trial ends the loop with its edits. `false` makes the model re-emit them. |
+
+### Config (Step 3)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `test_generation.characterization_unit_tier` | `true` | Generate the unit tier after acceptance and apply the birth rule. `false` restores the previous order and blame rule exactly. |
+| `test_generation.birth_max_regen_files` | `3` | Test files handed back to the author per birth, clamped [0, 50]. `0` quarantines without a second chance. |
+| `test_generation.birth_max_suspect_tests` | `25` | More suspects than this and the gate stands down, clamped [1, 500]. |
+| `test_generation.property_based_tests` | `false` | Was `true` in the shipped config, against [[ADR-0003]]. |
 
 ## Options Considered
 
@@ -292,6 +338,20 @@ to nine failing tests. It should be revisited with data.
   selection can accept a fix that breaks something it did not name; the full
   build still runs afterwards and catches it one cycle later.
 
+**From Step 3:**
+- Repair stops receiving unit tests that were wrong when written, which
+  [[ADR-0005]] measured as 77% of its calls.
+- A characterization test pins what the code does, including a defect
+  acceptance did not catch, and it is tamper-guarded afterwards. When that
+  defect is later found, the test resists the fix. Step 4 is the answer; until
+  then Step 1 bounds the cost.
+- The unit tier no longer checks the code against the specification at all.
+  That job is acceptance's, and `teane test`'s. A criterion with no runnable
+  acceptance scenario is now verified by nothing in-build.
+- The first compile of a batch runs without that batch's unit tests, so a
+  crash that only a unit test would reach is found one stage later.
+- A quarantined unit test still does not clear itself (action item 5).
+
 **Not covered by Step 1:**
 - JavaScript tests. Only pytest node ids are parked; a failing vitest suite
   still terminates the run.
@@ -322,6 +382,13 @@ to nine failing tests. It should be revisited with data.
    - [ ] If the model rarely calls it, the reminder is the lever, not the cap.
    - [ ] If it burns runs on malformed selectors, tighten the schema examples.
    - [ ] JavaScript test runs are not covered.
-7. [ ] **Step 3** — characterization unit tier; property tier off.
+7. [x] **Step 3** — characterization unit tier; property tier off. From the
+   live run, read `unit_birth_gate` events: suspects per birth, how many the
+   one rewrite fixed, how many were quarantined, how many crashes went to
+   repair, and whether the share of repair rounds whose blocker is a unit
+   test falls.
+   - [ ] If most suspects survive the rewrite, the author prompt is the lever.
+   - [ ] If `stood_down` fires, look at the birth before raising the bound.
+   - [ ] JavaScript birth rule (needs per-test outcomes from vitest/jest).
 8. [ ] **Step 4** — single-agent authority with a test-edit review; then
    remove the ladder machinery it replaces.

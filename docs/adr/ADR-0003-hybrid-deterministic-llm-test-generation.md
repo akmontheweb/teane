@@ -238,6 +238,9 @@ persuasion (RULE 6/7) and detection (the contradiction gate) are replaced by
        originally-sketched nested `contract_tests.property_based` — fits the
        one-level nested-key infra and the dashboard renderability contract.)
    [ ] Tier-3 false-positive telemetry before considering default-on.
+   [x] 2026-11-28 — the shipped `config/config.json` had drifted to
+       `property_based_tests: true` with that telemetry never taken. Set back
+       to `false` under [[ADR-0010]] step 3.
 6. [ ] **Measure** — use the ADR-0002/incident telemetry `test_share` before
        and after to confirm the contract-derivable incident class drops.
 7. [ ] **TS stack** — zod schema + TS route contracts (Tiers 1–2 for TS).

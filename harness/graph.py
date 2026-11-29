@@ -4172,6 +4172,84 @@ def _repair_tools_for_state(state: "AgentState") -> list[dict[str, Any]]:
     return tools
 
 
+def _characterized_test_generation(node: Any) -> Any:
+    """Wrap ``test_generation_node`` for the characterization unit tier
+    (ADR-0010 step 3, :mod:`harness.unit_birth`).
+
+    Asked for before the batch's acceptance tests have run, the tier is
+    deferred: nothing is generated and nothing is charged. Asked for
+    afterwards, the node runs and EVERY return it makes — an early skip and
+    an empty dict included — is stamped as this batch's unit tier. The
+    stamp lives here rather than in the node because the router sends a
+    batch back while its tier is pending, and the node has some twenty
+    return paths; one that forgot the stamp would loop for ever.
+
+    Inert outside batch mode or with ``acceptance.enabled`` false.
+    """
+    from harness import unit_birth
+
+    async def _node(state: "AgentState") -> dict[str, Any]:
+        if unit_birth.should_defer(state):  # type: ignore[arg-type]
+            return unit_birth.deferral(state)  # type: ignore[arg-type]
+        out = await node(state)
+        if unit_birth.active(state):  # type: ignore[arg-type]
+            return unit_birth.mark_done(state, out or {})  # type: ignore[arg-type]
+        return out
+
+    return _node
+
+
+def _acceptance_before_unit_tier(node: Any) -> Any:
+    """Wrap ``acceptance_node`` so the unit tier knows acceptance has had
+    its say for the batch, and so acceptance is not re-run for nothing.
+
+    The unit tier rejoins the verification chain at lintgate and reaches
+    this node a second time. If it was born green and no repair has run
+    since, only test files have changed and the verdict of a moment ago
+    stands: the node passes through. Re-running would regenerate every
+    still-unverified scenario and could start a second repair loop on a
+    criterion that was just parked.
+    """
+    from harness import unit_birth
+    from harness.acceptance_node import _passthrough
+
+    async def _node(state: "AgentState") -> dict[str, Any]:
+        if unit_birth.acceptance_still_stands(state):  # type: ignore[arg-type]
+            out = _passthrough(
+                state,  # type: ignore[arg-type]
+                reason=(
+                    "the unit tier was just born green against the code "
+                    "this batch's acceptance already judged"
+                ),
+            )
+            return unit_birth.stamp_acceptance(state, out, ran=False)  # type: ignore[arg-type]
+        out = await node(state)
+        if not unit_birth.active(state):  # type: ignore[arg-type]
+            return out
+        return unit_birth.stamp_acceptance(state, out or {}, ran=True)  # type: ignore[arg-type]
+
+    return _node
+
+
+def _route_after_acceptance_then_unit_tier(route: Any) -> Any:
+    """Send a batch that still owes its unit tier to generate it, at the
+    point acceptance would otherwise hand over to code review."""
+    from harness import unit_birth
+
+    def _route(state: "AgentState") -> str:
+        dest = route(state)
+        if dest == "code_review_node" and unit_birth.pending(state):  # type: ignore[arg-type]
+            logger.info(
+                "[router] acceptance has nothing more for repair — "
+                "generating this batch's unit tier against the code it "
+                "left behind."
+            )
+            return "test_generation_node"
+        return dest
+
+    return _route
+
+
 def _experiment_settings() -> Any:
     """The ``repair.run_tests_*`` settings off the live gateway config.
 
@@ -31677,7 +31755,10 @@ def build_graph() -> Any:
         test_generation_node as _test_generation_node,
         route_after_test_generation as _route_after_test_generation,
     )
-    graph.add_node("test_generation_node", _test_generation_node)  # type: ignore[type-var]
+    graph.add_node(
+        "test_generation_node",
+        _characterized_test_generation(_test_generation_node),  # type: ignore[arg-type]
+    )
 
     # ADR-0001: test-author regeneration for declared-unsatisfiable tests.
     # Sits off route_after_compiler's unsatisfiable branch; re-verifies via
@@ -31771,7 +31852,10 @@ def build_graph() -> Any:
     graph.add_node("decomposition_quality_review_node", _decomposition_quality_review_node)  # type: ignore[type-var]
     # ADR-0006 acceptance_node: runs per-batch integration ACs between a green
     # compile and code review. Pass-through no-op unless acceptance.enabled.
-    graph.add_node("acceptance_node", _acceptance_node)  # type: ignore[type-var]
+    graph.add_node(
+        "acceptance_node",
+        _acceptance_before_unit_tier(_acceptance_node),  # type: ignore[arg-type]
+    )
     graph.add_node("batch_planner_node", _batch_planner_node)  # type: ignore[type-var]
     graph.add_node("story_loop_node", _story_loop_node)  # type: ignore[type-var]
     # Phase F removed ``story_test_first_node``. Its xfail-stub
@@ -32339,12 +32423,19 @@ def build_graph() -> Any:
     # cap) route to repair to fix the production code; otherwise proceed to code
     # review. When acceptance.enabled is false the node no-ops and this returns
     # "code_review_node", preserving the exact pre-ADR-0006 compiler→review edge.
+    #
+    # ADR-0010 step 3: a batch that deferred its unit tier generates it here,
+    # once acceptance has nothing more to ask of repair. The unit tests then
+    # describe the code acceptance left behind. They rejoin the chain at
+    # lintgate → compile, and the second pass through this edge goes on to
+    # code review.
     graph.add_conditional_edges(
         "acceptance_node",
-        _route_after_acceptance,
+        _route_after_acceptance_then_unit_tier(_route_after_acceptance),
         {
             "repair_node": "repair_node",
             "code_review_node": "code_review_node",
+            "test_generation_node": "test_generation_node",
         },
     )
 

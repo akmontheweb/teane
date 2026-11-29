@@ -1,25 +1,18 @@
-"""Co-located test-file protection (harness/graph.py::_is_test_artifact).
+"""Which files count as tests (harness/graph.py::_is_test_artifact).
 
-The patching test-filters and the repair-loop tamper guard used the dir-based
-_is_test_path, which missed co-located tests (Button.test.tsx, foo_test.py next
-to the source — the norm in React/TS). They now use the union _is_test_artifact
-(_is_test_path OR _is_test_file), so both patching and repair protect
-co-located tests. These tests lock that in and guard against production files
-being misclassified.
+The dir-based _is_test_path misses co-located tests (Button.test.tsx,
+foo_test.py next to the source — the norm in React/TS). Everything that asks
+"is this a test file?" uses the union _is_test_artifact (_is_test_path OR
+_is_test_file): the patching phase's test filter, and the review that every
+repair edit to a test goes through (ADR-0010 step 4). These tests lock the
+predicate in and guard against production files being misclassified.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from harness.graph import _is_test_artifact, _is_test_path, _reject_test_patch_blocks
-from harness.patcher import OperationType
-
-
-class _Block:
-    def __init__(self, file, operation):
-        self.file = file
-        self.operation = operation
+from harness.graph import _is_test_artifact, _is_test_path
 
 
 class TestPredicate:
@@ -46,15 +39,3 @@ class TestPredicate:
     ])
     def test_production_not_flagged(self, path):
         assert _is_test_artifact(path) is False
-
-
-class TestGuardCatchesColocated:
-    def test_repair_guard_rejects_colocated_test_edit(self):
-        kept, rejections = _reject_test_patch_blocks([
-            _Block("src/components/Button.test.tsx", OperationType.DELETE_BLOCK),
-            _Block("src/app/service.py", OperationType.REPLACE_BLOCK),
-        ])
-        assert [b.file for b in kept] == ["src/app/service.py"]
-        assert len(rejections) == 1
-        assert rejections[0].file == "src/components/Button.test.tsx"
-        assert "[test-protected]" in (rejections[0].error or "")

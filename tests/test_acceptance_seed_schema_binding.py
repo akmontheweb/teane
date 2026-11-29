@@ -215,34 +215,7 @@ class TestPythonSideDefaultsAreReportedAsSuch:
 class TestUnauthorableTestBlockerIsTerminal:
     """A blocker only a human can edit must not spend auto-resumes."""
 
-    def test_trigger_is_specific_and_names_the_file(self):
-        from harness.graph import _infer_hitl_trigger
 
-        state = {
-            "node_state": {
-                "test_regen_unsupported": "tests/acceptance/conftest.py",
-            },
-            "exit_code": 1,
-            "budget_remaining_usd": 9.0,
-        }
-        assert _infer_hitl_trigger(state, max_repair=3) == (
-            "unauthorable_test_blocker:tests/acceptance/conftest.py"
-        )
-
-    def test_it_outranks_persistent_build_failure(self):
-        # Both hold at once — exit_code != 0 is what got us here. The
-        # generic label sent lumina 01a164b2 round the loop four times.
-        from harness.graph import _infer_hitl_trigger
-
-        state = {
-            "node_state": {"test_regen_unsupported": "tests/acceptance/x.py"},
-            "exit_code": 1,
-            "budget_remaining_usd": 9.0,
-            "loop_counter": {"total_repairs": 0},
-        }
-        assert _infer_hitl_trigger(state, max_repair=3).startswith(
-            "unauthorable_test_blocker"
-        )
 
     def test_without_the_flag_nothing_changes(self):
         from harness.graph import _infer_hitl_trigger
@@ -252,19 +225,6 @@ class TestUnauthorableTestBlockerIsTerminal:
             "persistent_build_failure"
         )
 
-    def test_the_stuck_sibling_is_covered_too(self):
-        """``test_regen_stuck`` (node routed in with no test to write) is
-        the same dead end: resuming re-runs the identical no-op."""
-        from harness.graph import _infer_hitl_trigger
-
-        state = {
-            "node_state": {"test_regen_stuck": True},
-            "exit_code": 1,
-            "budget_remaining_usd": 9.0,
-        }
-        assert _infer_hitl_trigger(state, max_repair=3) == (
-            "unauthorable_test_blocker"
-        )
 
     def test_stuck_false_does_not_trigger_it(self):
         """The node writes the key even when it is NOT stuck, so a falsy
@@ -280,39 +240,8 @@ class TestUnauthorableTestBlockerIsTerminal:
             "persistent_build_failure"
         )
 
-    def test_exit_code_is_infrastructure_failure(self):
-        from harness.cli import (
-            EXIT_INFRASTRUCTURE_FAILURE,
-            _resolve_cli_exit_code,
-        )
 
-        assert _resolve_cli_exit_code(
-            graph_exit_code=1,
-            final_state={
-                "node_state": {
-                    "unauthorable_test_blocker": "tests/acceptance/conftest.py",
-                },
-            },
-        ) == EXIT_INFRASTRUCTURE_FAILURE
 
-    def test_post_mortem_advice_exists_and_keeps_the_path(self):
-        from harness.post_mortem import _TRIGGER_ADVICE
-
-        advice = _TRIGGER_ADVICE["unauthorable_test_blocker"]
-        assert "no node may author" in advice
-        assert "Auto-resume cannot help" in advice
-
-    def test_resume_clears_the_flags(self):
-        """An operator who fixed the file and resumed must not be
-        terminated again on the stale refusal."""
-        import inspect
-
-        import harness.cli as cli
-
-        src = inspect.getsource(cli)
-        # Both keys appear in the resume-time cleanup tuple.
-        assert '"test_regen_unsupported",' in src
-        assert '"unauthorable_test_blocker",' in src
 
 
 class TestDateDeterminismGuidance:

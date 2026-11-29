@@ -255,10 +255,12 @@ class TestFix3ProductionPointers:
         assert "Default to patching the production code" in rendered
         # lumina 01a079dc — the banner's only exit used to be "decide the
         # test is right". A repair LLM that correctly concludes the test is
-        # wrong must be pointed at UNSATISFIABLE_TEST rather than left to
-        # invent a production-side change that makes a wrong test pass.
-        assert "UNSATISFIABLE_TEST" in rendered
-        assert "auto-rejected" in rendered
+        # wrong must be told what it may do about it — correct the test,
+        # under review (ADR-0010 step 4) — rather than left to invent a
+        # production-side change that makes a wrong test pass.
+        assert "correct the TEST" in rendered
+        assert "reviewed independently" in rendered
+        assert "UNSATISFIABLE_TEST" not in rendered
         assert "regression that ships" in rendered
 
     def test_format_returns_empty_when_no_test_failures(self, tmp_path):

@@ -375,9 +375,7 @@ _READ_FILE_PATTERN = re.compile(
 #
 # Worse than the wasted rounds: a round landing zero patches because its
 # read request was ignored is indistinguishable, to every downstream
-# counter, from a model that refuses to act. On the same run it drove the
-# UNSATISFIABLE_TEST offer floor to conclude a test was unsatisfiable when
-# the model had only been asking to look at a file.
+# counter, from a model that refuses to act.
 #
 # Normalising to the canonical DSL is preferred over teaching every
 # consumer a second grammar: one rewrite here and parse_read_blocks, the
@@ -707,12 +705,11 @@ _PARSE_MISS_MARKERS: tuple[str, ...] = (
 _CONTROL_MARKERS: frozenset[str] = frozenset({
     "READ_FILE",
     "PROMOTE_DEFERRED",
-    # The native tool names for the same two control channels. A model told
-    # to CALL a tool sometimes writes its name as text instead, and telling
-    # it "nothing was applied, re-emit as a patch block" would be advising
-    # it to rewrite a declaration as an edit.
+    # The native tool name for the same control channel. A model told to
+    # CALL a tool sometimes writes its name as text instead, and telling it
+    # "nothing was applied, re-emit as a patch block" would be advising it
+    # to rewrite a signal as an edit.
     "PROMOTE_DEFERRED_DIAGNOSTICS",
-    "DECLARE_UNSATISFIABLE_TEST",
 })
 
 # Any ``<<<WORD>>>`` opener at all. An UNKNOWN marker used to make
@@ -4399,6 +4396,11 @@ def _classify_patch_failure(error: str) -> str:
     if not error:
         return "unknown"
     e = error.lower()
+    # First, and by its prefix: a refusal carries the reviewer's free-text
+    # reason, which can contain any of the phrases matched below
+    # ("permission", "outside workspace", "matched ... times in").
+    if e.lstrip().startswith("[test-edit-refused]"):
+        return "test edit refused"
     if "file not found" in e and "use create_file" in e:
         return "file missing"
     if "search block not found" in e:
@@ -4419,8 +4421,6 @@ def _classify_patch_failure(error: str) -> str:
         return "duplicate op in batch"
     if "multi-line replace_block on structural files" in e:
         return "structural file multiline"
-    if "[test-protected]" in e:
-        return "test file protected"
     return "error"
 
 

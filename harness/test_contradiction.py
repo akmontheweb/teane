@@ -1,39 +1,37 @@
-"""Machine-checkable detection of *unsatisfiable* generated tests.
+"""Machine-checkable contradictions in generated tests.
 
-This is the deterministic ("code rung") bottom of the autonomy ladder in
-ADR-0001: before the repair loop's ``UNSATISFIABLE_TEST`` escape is allowed
-to halt for a human, we first try to *prove* the test is defective without
-any model judgement. Two classes are provable purely from the AST:
+Deterministic, AST-only checks used at GENERATION time, before a build ever
+sees the tests:
 
-1. **Internal contradiction** — the same call expression (identical callable
-   + identical arguments) is asserted to BOTH raise (inside ``pytest.raises``)
-   and succeed (as a bare expression / assignment) across the file. Since the
-   call is deterministic for identical input, no production-code change can
-   satisfy both assertions simultaneously. This is the lumina
-   ``test_contact_models.py`` case: ``ContactUpdate(first_name=None)`` is
-   required to raise by ``test_all_none_raises`` and to succeed by
-   ``test_none_fields_allowed``.
+* :func:`find_contradictions_across` — the same call expression (identical
+  callable + identical arguments) asserted to BOTH raise (inside
+  ``pytest.raises``) and succeed, across the files of one batch. Since the
+  call is deterministic for identical input, no production code can satisfy
+  both. ``test_generation_node``'s contradiction gate (ADR-0002) re-prompts
+  the author when it finds one.
+* :func:`immutable_patch_reason` — a ``patch()`` target that cannot be
+  patched at all (an attribute of an immutable C type), so the test cannot
+  run. The acceptance generator rejects such a scenario before it is written.
+* :func:`is_raises_call` — shared with the deterministic contract-test tier.
 
-2. **Unparseable** — the test file does not parse at all, so no production
-   change can make it collect.
-
-Detection is deliberately CONSERVATIVE: it only reports a contradiction when
+Detection is deliberately CONSERVATIVE: a contradiction is reported only when
 the *exact* same normalized call expression carries both classifications.
-Differing arguments (``X(a)`` vs ``X(b)``) are never flagged, because a
-production change could legitimately make one raise and the other not. A
-false negative (missing a subtler contradiction) just falls through to the
-next rung of the ladder; a false positive would wrongly regenerate a valid
-test, so we bias hard against it.
+Differing arguments (``X(a)`` vs ``X(b)``) are never flagged, because code
+could legitimately make one raise and the other not.
 
-Pure module — no harness imports, no I/O beyond an optional file read. Fully
-unit-testable in isolation.
+This module used to carry a second role: the "code rung" of ADR-0001's
+autonomy ladder, proving a test unsatisfiable so the repair loop could hand
+it to a separate test author. That ladder was removed in ADR-0010 step 4 —
+repair corrects a wrong test itself, under review — and the proof functions
+went with it.
+
+Pure module — no harness imports, no I/O beyond an optional file read.
 """
 
 from __future__ import annotations
 
 import ast
 import copy
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Optional
@@ -43,8 +41,6 @@ __all__ = [
     "find_contradictions",
     "find_contradictions_across",
     "is_raises_call",
-    "unparseable_reason",
-    "machine_unsatisfiable_reason",
 ]
 
 # Calls whose *names* are assertion/harness plumbing, never the "subject under
@@ -657,16 +653,6 @@ def find_contradictions_across(
     return out
 
 
-def unparseable_reason(source: str, *, filename: str = "") -> Optional[str]:
-    """If ``source`` doesn't parse as Python, a one-line reason; else None."""
-    try:
-        ast.parse(source)
-        return None
-    except SyntaxError as exc:
-        loc = f"{filename}:{exc.lineno}" if filename else f"line {exc.lineno}"
-        return f"test file does not parse ({loc}: {exc.msg})"
-
-
 #: Immutable built-in types. CPython refuses ``setattr`` on these
 #: unconditionally — ``TypeError: cannot set '<attr>' attribute of immutable
 #: type`` — so ``unittest.mock.patch`` against one of their attributes cannot
@@ -799,136 +785,3 @@ def immutable_patch_reason(
     return None
 
 
-def proven_unsatisfiable_tests(
-    source: str, *, filename: str = "",
-) -> frozenset[str]:
-    """Test function names a PROOF names as mutually contradictory.
-
-    The companion to :func:`machine_unsatisfiable_reason`, which returns only
-    a human-readable string. Downstream needs the NAMES: once an AST proof
-    says these functions cannot all hold, deleting them is the correct fix
-    rather than coverage vandalism, and the anti-reward-hack gate in
-    ``test_regeneration`` must be told which removals were sanctioned.
-
-    lumina 01a17704 is why this exists. The router proved
-    ``test_birthday_service.py`` unsatisfiable, regeneration produced the
-    corrected suite, and ``coverage_nonregression_ok`` threw it away for
-    dropping 18 test functions to 16 — its tolerance is one, because the only
-    shape :func:`find_contradictions` can prove is a contradictory PAIR. Both
-    regeneration attempts went that way and the run died with the proof
-    sitting unused in the log.
-
-    Empty when nothing is provable, so a caller can never mistake "no proof"
-    for "delete freely".
-    """
-    if filename and not filename.endswith(".py"):
-        return frozenset()
-    names: set[str] = set()
-    for c in find_contradictions(source, filename=filename):
-        if c.expect_raise_test:
-            names.add(c.expect_raise_test)
-        if c.expect_success_test:
-            names.add(c.expect_success_test)
-    return frozenset(names)
-
-
-def _same_test_path(a: str, b: str) -> bool:
-    """Exact path identity, normalised. Deliberately NOT basename-matched:
-    this repo has a recurring split-test-tree problem (``server/tests/`` and
-    ``tests/`` holding files of the same name), and sanctioning a deletion in
-    the wrong one of those would be the worst possible failure of the gate
-    this feeds.
-    """
-    return bool(a) and bool(b) and os.path.normpath(a) == os.path.normpath(b)
-
-
-def proven_unsatisfiable_tests_across(
-    files: Mapping[str, str], *, target: str,
-) -> frozenset[str]:
-    """Test functions IN ``target`` that a CROSS-FILE proof names.
-
-    The companion :func:`proven_unsatisfiable_tests` proves contradictions
-    only WITHIN one file, and that is the whole problem: the dominant shape
-    in the lumina runs is a pair split across two files -- ASM-007's
-    directory order asserted backwards beside a sibling demanding the
-    opposite sort -- so the proof set came back EMPTY for precisely the case
-    that killed the runs. ``coverage_nonregression_ok`` then held the rewrite
-    to its one-function tolerance and vetoed the fix the ladder exists to
-    produce, which is how a provably-impossible unit test became impossible
-    to REMOVE.
-
-    Only ``target``'s own side of each pair is named, because regeneration
-    rewrites that one file. That is sound without deciding which side is
-    wrong: the proof says at most one side can hold, so dropping the target's
-    side is always a legitimate resolution of the pair. Which side *should*
-    go is the spec's call, and ``spec_outranks_the_code`` makes it.
-
-    Empty when nothing is provable, so a caller can never read "no proof" as
-    "delete freely".
-    """
-    if target and not target.endswith(".py"):
-        return frozenset()
-    names: set[str] = set()
-    for c in find_contradictions_across(files):
-        for fname, fn in (
-            (c.expect_raise_file, c.expect_raise_test),
-            (c.expect_success_file, c.expect_success_test),
-        ):
-            if fn and _same_test_path(fname, target):
-                names.add(fn)
-    return frozenset(names)
-
-
-def machine_unsatisfiable_reason_across(
-    files: Mapping[str, str], *, target: str,
-) -> Optional[str]:
-    """Tier-A classifier for a contradiction ``target`` is HALF of.
-
-    :func:`machine_unsatisfiable_reason` reads one file, so a cross-file pair
-    is invisible to it and the router could only reach regeneration for one
-    via the judge's behavioural ``oscillation_contradiction`` proof -- which
-    requires repair to have oscillated first, i.e. after the cost has already
-    been paid. This proves the same thing from the AST, before any of that.
-
-    Returns the pair's description, or None when nothing involving ``target``
-    is provable. A pair wholly inside ``target`` is reported too (the
-    single-file classifier reaches the same verdict first and more cheaply;
-    this is for when the caller has only the batch map to hand).
-    """
-    if target and not target.endswith(".py"):
-        return None
-    for c in find_contradictions_across(files):
-        if _same_test_path(c.expect_raise_file, target) or _same_test_path(
-            c.expect_success_file, target
-        ):
-            return c.describe()
-    return None
-
-
-def machine_unsatisfiable_reason(
-    source: str, *, filename: str = "",
-) -> Optional[str]:
-    """Tier-A classifier: a human-readable reason if ``source`` is *provably*
-    unsatisfiable (unparseable, or internally contradictory), else None.
-
-    This is the deterministic rung the router consults before honouring a
-    model-declared ``UNSATISFIABLE_TEST`` — a None result means "not provable
-    here; fall through to the next rung / HITL", never "the test is fine".
-    """
-    # Python test files only — a non-.py path (jest/vitest) isn't handled by
-    # this AST detector; fall through rather than guess.
-    if filename and not filename.endswith(".py"):
-        return None
-    unparse = unparseable_reason(source, filename=filename)
-    if unparse is not None:
-        return unparse
-    # "Cannot RUN" before "cannot PASS": a test that dies at patch setup never
-    # reaches an assertion, so there is nothing for the contradiction detector
-    # to read and nothing for repair to fix. See immutable_patch_reason.
-    unrunnable = immutable_patch_reason(source, filename=filename)
-    if unrunnable is not None:
-        return unrunnable
-    contradictions = find_contradictions(source, filename=filename)
-    if contradictions:
-        return contradictions[0].describe()
-    return None

@@ -83,7 +83,9 @@ class TestCapsTheRunaway:
         r = _Resp(content=PROSE, finish_reason="length")
         _cap_runaway_deliberation(r, head_chars=4000, node_label="t")
         assert "output token cap" in r.content
-        assert "UNSATISFIABLE_TEST" in r.content
+        assert "commit to ONE concrete edit" in r.content
+        # ...which may be to the test, if the test is what is wrong.
+        assert "that one edit is to the test" in r.content
 
     def test_is_idempotent(self) -> None:
         """A second pass must not re-cap an already-capped response."""

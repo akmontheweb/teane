@@ -63,7 +63,9 @@ class TestFiresOnRealFixation:
         )
         assert "DIFFERENT file" in out
         assert "READ_FILE" in out
-        assert "UNSATISFIABLE_TEST" in out
+        # The third exit: the model has authority over the test as well.
+        assert "correct the test" in out
+        assert "UNSATISFIABLE_TEST" not in out
 
     def test_layer5_assertion_alone_is_enough(self) -> None:
         """Layer 5 can flag a file before the per-file counter crosses 2."""

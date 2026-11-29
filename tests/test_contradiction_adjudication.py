@@ -78,7 +78,6 @@ SPEC = {
 S003 = "tests/acceptance/test_story_003_acceptance.py"
 SN04 = "tests/acceptance/test_story_nfr_004_acceptance.py"
 FP_A = "AssertionError::AssertionError: {'*':'*'}"
-FP_B = "AssertionError::AssertionError: {'*':31,'*':'*'}"
 
 
 @pytest.fixture
@@ -149,42 +148,6 @@ class TestTheSidesAreNamed:
             "recommendation": "", "wrong_test": f"{S003}::test_large",
         }))
         assert v["wrong_test"] == S003
-
-
-class TestTheRulingIsActedOn:
-    def _state(self, ws):
-        return {"workspace_path": ws, "compiler_errors": _errors()}
-
-    def test_a_ruling_on_a_proved_side_is_declared(self, ws):
-        lc, _ = _proved(ws)
-        verdict = {"verdict": "DISTRACTION", "real_blocker": "seeds a Given via POST",
-                   "recommendation": "", "wrong_test": S003}
-        path, reason = g._adjudicated_wrong_test(verdict, lc, self._state(ws))
-        assert path == S003 and "seeds a Given via POST" in reason
-
-    def test_a_file_outside_the_proof_is_ignored(self, ws):
-        lc, _ = _proved(ws)
-        verdict = {"verdict": "DISTRACTION", "real_blocker": "x",
-                   "recommendation": "", "wrong_test": "tests/acceptance/other.py"}
-        assert g._adjudicated_wrong_test(verdict, lc, self._state(ws)) is None
-
-    def test_no_proof_no_ruling(self, ws):
-        verdict = {"verdict": "DISTRACTION", "real_blocker": "x",
-                   "recommendation": "", "wrong_test": S003}
-        assert g._adjudicated_wrong_test(verdict, {}, self._state(ws)) is None
-
-    def test_the_router_treats_the_proof_as_machine_proof(self, ws):
-        state = {
-            "workspace_path": ws, "compiler_errors": _errors(),
-            "loop_counter": {},
-            "node_state": {"unsatisfiable_test": S003,
-                           "unsatisfiable_test_proof": "oscillation_contradiction"},
-            "test_regeneration_config": {"enabled": True, "tier_b_auto": False,
-                                         "max_attempts_per_test": 2},
-        }
-        assert g.route_after_unsatisfiable(state, S003) == "test_regeneration_node"
-        state["node_state"].pop("unsatisfiable_test_proof")
-        assert g.route_after_unsatisfiable(state, S003) == "human_intervention_node"
 
 
 class TestSplice:

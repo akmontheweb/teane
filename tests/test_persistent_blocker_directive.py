@@ -322,12 +322,11 @@ class TestFixGTestAssertionMode:
             "error_code": "AssertionError",
             "message": "assert len(result) >= 1",
         }]
-        files, promoted, guarded = _effective_judge_named_files(
+        files, promoted = _effective_judge_named_files(
             verdict, errs, errs, str(tmp_path),
         )
         assert files == ["backend/services/edgar.py"]
         assert promoted == "backend/services/edgar.py"
-        assert guarded == []
 
     def test_seeder_falls_back_when_impl_missing_on_disk(self, tmp_path):
         from harness.graph import _effective_judge_named_files
@@ -342,16 +341,15 @@ class TestFixGTestAssertionMode:
             "error_code": "AssertionError",
             "message": "assert len(result) >= 1",
         }]
-        files, promoted, guarded = _effective_judge_named_files(
+        files, promoted = _effective_judge_named_files(
             verdict, errs, errs, str(tmp_path),
         )
-        # No swap, and the test file is tamper-guarded (an assertion
-        # failure, not a parse error) — it must move to ``guarded``
-        # rather than become a MUST-MODIFY mandate the repair guard
-        # would veto (lumina 019f7109).
+        # No swap, and nothing mandated. Repair may edit the test (under
+        # review), but the judge has not said the test is wrong, and a
+        # MUST-MODIFY mandate on it would steer the round toward rewriting
+        # the test. The default stays production code.
         assert files == []
         assert promoted is None
-        assert guarded == ["tests/unit/backend/test_edgar.py"]
 
     def test_seeder_uses_tests_marker_when_impl_file_hallucinated(self, tmp_path):
         # lumina 019fa046: the judge named a non-existent impl path
@@ -380,16 +378,15 @@ class TestFixGTestAssertionMode:
             "error_code": "AssertionError",
             "message": "assert [c.id for c in results] == [3, 2, 1]",
         }]
-        files, promoted, guarded = _effective_judge_named_files(
+        files, promoted = _effective_judge_named_files(
             verdict, errs, errs, str(tmp_path),
         )
         assert files == ["server/app/repositories/contacts_repository.py"]
         assert promoted == "server/app/repositories/contacts_repository.py"
-        assert guarded == []
 
     def test_seeder_marker_fallback_used_when_impl_file_omitted(self, tmp_path):
         # Even with no impl_file at all, a test-assertion round steers to the
-        # marker's impl rather than mandating (and then guarding) the test.
+        # marker's impl rather than mandating the test.
         from harness.graph import _effective_judge_named_files
         (tmp_path / "server" / "app").mkdir(parents=True)
         (tmp_path / "server" / "app" / "svc.py").write_text("x = 1\n")
@@ -402,12 +399,11 @@ class TestFixGTestAssertionMode:
             "file": "server/tests/test_svc.py", "line": 3,
             "error_code": "AssertionError", "message": "assert 1 == 2",
         }]
-        files, promoted, guarded = _effective_judge_named_files(
+        files, promoted = _effective_judge_named_files(
             verdict, errs, errs, str(tmp_path),
         )
         assert files == ["server/app/svc.py"]
         assert promoted == "server/app/svc.py"
-        assert guarded == []
 
     def test_seeder_refuses_to_promote_test_path_as_impl(self, tmp_path):
         from harness.graph import _effective_judge_named_files
@@ -425,12 +421,11 @@ class TestFixGTestAssertionMode:
             "error_code": "AssertionError",
             "message": "assert len(result) >= 1",
         }]
-        files, promoted, guarded = _effective_judge_named_files(
+        files, promoted = _effective_judge_named_files(
             verdict, errs, errs, str(tmp_path),
         )
         assert promoted is None
         assert files == []
-        assert guarded == ["tests/unit/backend/test_edgar.py"]
 
     def test_seeder_unchanged_for_compile_errors(self, tmp_path):
         """Non-test-assertion rounds must be byte-identical to the old
@@ -450,12 +445,11 @@ class TestFixGTestAssertionMode:
             "error_code": "ImportError",
             "message": "cannot import name X",
         }]
-        files, promoted, guarded = _effective_judge_named_files(
+        files, promoted = _effective_judge_named_files(
             verdict, errs, errs, str(tmp_path),
         )
         assert promoted is None
         assert files == ["backend/services/parser.py"]
-        assert guarded == []
 
     def test_seeder_rejects_absolute_and_traversal_paths(self, tmp_path):
         from harness.graph import _effective_judge_named_files
@@ -469,7 +463,7 @@ class TestFixGTestAssertionMode:
                 "recommendation": "Fix.",
                 "impl_file": bad,
             }
-            files, promoted, _guarded = _effective_judge_named_files(
+            files, promoted = _effective_judge_named_files(
                 verdict, errs, errs, str(tmp_path),
             )
             assert promoted is None, f"Should reject {bad}"
@@ -577,166 +571,10 @@ class TestImplFileResolution:
             "error_code": "AssertionError",
             "message": "assert 'memory' == 'wal'",
         }]
-        files, promoted, guarded = _effective_judge_named_files(
+        files, promoted = _effective_judge_named_files(
             verdict, errs, errs, str(tmp_path),
         )
         assert files == ["server/app/db.py"]
         assert promoted == "server/app/db.py"
-        assert guarded == []
 
 
-class TestGuardAwareSeeder:
-    """Guard-parity filtering in _effective_judge_named_files — the
-    MUST-MODIFY list must never mandate a file the repair tamper guard
-    will refuse to let the LLM patch (lumina 019f7109 rounds 12-13)."""
-
-    def test_parse_broken_test_stays_mandatable(self, tmp_path):
-        # The carve-out case (lumina 019f7054): a test file whose current
-        # diagnostic is a SyntaxError MAY be repaired, so it must stay in
-        # the mandate list.
-        from harness.graph import _effective_judge_named_files
-        verdict = {
-            "real_blocker": "SyntaxError at tests/test_db.py:3",
-            "recommendation": "Fix the comment syntax.",
-        }
-        errs = [{
-            "file": "tests/test_db.py",
-            "line": 3,
-            "error_code": "SyntaxError",
-            "message": "invalid syntax",
-        }]
-        files, promoted, guarded = _effective_judge_named_files(
-            verdict, errs, errs, str(tmp_path),
-        )
-        assert files == ["tests/test_db.py"]
-        assert promoted is None
-        assert guarded == []
-
-    def test_non_assertion_round_also_filters_guarded_tests(self, tmp_path):
-        # An AssertionError anchored in a healthy test file: the guard vetoes
-        # repair edits to it in ANY round type, so the filter must apply
-        # outside test-assertion mode too.
-        #
-        # (This case used an ImportError until 2026-09-14. Carve-out 3 in
-        # ``_syntax_broken_test_files`` now makes a collection-phase
-        # ImportError on a test module EDITABLE — a module that cannot be
-        # imported has no live assertions to weaken — so that input is no
-        # longer guarded and no longer filtered. See the companion test
-        # below. AssertionError keeps the original intent: a file whose
-        # assertions ARE live stays protected.)
-        from harness.graph import _effective_judge_named_files
-        verdict = {
-            "real_blocker": "AssertionError at tests/test_api.py:2",
-            "recommendation": "Fix the production code under test.",
-        }
-        errs = [{
-            "file": "tests/test_api.py",
-            "line": 2,
-            "error_code": "AssertionError",
-            "message": "assert 0 == 2",
-        }]
-        files, promoted, guarded = _effective_judge_named_files(
-            verdict, errs, errs, str(tmp_path),
-        )
-        assert files == []
-        assert promoted is None
-        assert guarded == ["tests/test_api.py"]
-
-    def test_unimportable_test_file_is_not_filtered(self, tmp_path):
-        """Carve-out 3's consequence for the seeder: once the repair loop
-        CAN fix a file, naming it is useful rather than pointless.
-
-        lumina-verify-20260914-1151 generated a test module using
-        ``@pytest.fixture`` with no ``import pytest``. Filtering it out of
-        the judge's named files would steer repair away from the only edit
-        that resolves the build.
-        """
-        from harness.graph import _effective_judge_named_files
-        verdict = {
-            "real_blocker": "ImportError at tests/test_api.py:2",
-            "recommendation": "Add the missing import.",
-        }
-        errs = [{
-            "file": "tests/test_api.py",
-            "line": 2,
-            "error_code": "ImportError",
-            "message": "cannot import name 'create_app'",
-        }]
-        files, _promoted, _guarded = _effective_judge_named_files(
-            verdict, errs, errs, str(tmp_path),
-        )
-        assert files == ["tests/test_api.py"]
-
-    def test_mixed_files_keep_production_drop_guarded_test(self, tmp_path):
-        # Judge names a production file in the recommendation AND the
-        # test anchor: production stays mandatable, test moves to guarded.
-        from harness.graph import _effective_judge_named_files
-        (tmp_path / "server").mkdir()
-        (tmp_path / "server" / "main.py").write_text("# app\n")
-        verdict = {
-            "real_blocker": "AssertionError at tests/test_main.py:9",
-            "recommendation": (
-                "Edit server/main.py to include the search router."
-            ),
-        }
-        errs = [{
-            "file": "tests/test_main.py",
-            "line": 9,
-            "error_code": "AssertionError",
-            "message": "assert 404 == 200",
-        }]
-        files, promoted, guarded = _effective_judge_named_files(
-            verdict, errs, errs, str(tmp_path),
-        )
-        assert files == ["server/main.py"]
-        assert guarded == ["tests/test_main.py"]
-
-
-class TestUnsatisfiableTestDeclaration:
-    """_parse_unsatisfiable_test_declaration — the declared-dead-end
-    marker offered by the defective-test banner directive."""
-
-    def test_em_dash_form(self):
-        from harness.graph import _parse_unsatisfiable_test_declaration
-        out = _parse_unsatisfiable_test_declaration(
-            "UNSATISFIABLE_TEST: tests/test_db.py — SQLite cannot use WAL "
-            "on an in-memory connection"
-        )
-        assert out == (
-            "tests/test_db.py",
-            "SQLite cannot use WAL on an in-memory connection",
-        )
-
-    def test_hyphen_and_colon_forms(self):
-        from harness.graph import _parse_unsatisfiable_test_declaration
-        assert _parse_unsatisfiable_test_declaration(
-            "UNSATISFIABLE_TEST: tests/a.py - impossible expectation"
-        ) == ("tests/a.py", "impossible expectation")
-        assert _parse_unsatisfiable_test_declaration(
-            "UNSATISFIABLE_TEST: tests/a.py: impossible expectation"
-        ) == ("tests/a.py", "impossible expectation")
-
-    def test_reason_optional(self):
-        from harness.graph import _parse_unsatisfiable_test_declaration
-        assert _parse_unsatisfiable_test_declaration(
-            "UNSATISFIABLE_TEST: tests/a.py"
-        ) == ("tests/a.py", "")
-
-    def test_embedded_in_prose_and_first_wins(self):
-        from harness.graph import _parse_unsatisfiable_test_declaration
-        text = (
-            "Some analysis first.\n"
-            "UNSATISFIABLE_TEST: tests/first.py — reason one\n"
-            "UNSATISFIABLE_TEST: tests/second.py — reason two\n"
-        )
-        assert _parse_unsatisfiable_test_declaration(text) == (
-            "tests/first.py", "reason one",
-        )
-
-    def test_absent_returns_none(self):
-        from harness.graph import _parse_unsatisfiable_test_declaration
-        assert _parse_unsatisfiable_test_declaration("") is None
-        assert _parse_unsatisfiable_test_declaration("no marker here") is None
-        assert _parse_unsatisfiable_test_declaration(
-            "UNSATISFIABLE_TEST:"
-        ) is None

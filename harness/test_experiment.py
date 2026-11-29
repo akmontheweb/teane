@@ -58,11 +58,9 @@ DEFAULT_MAX_OUTPUT_CHARS = 6000
 DEFAULT_TRIAL_EDITS = True
 DEFAULT_ACCEPT_PASSING_TRIAL = True
 
-#: ``loop_counter`` keys. Counters, plus the latest test-edit trial per test
-#: file — bounded by the number of test files, so it needs no cap of its own.
+#: ``loop_counter`` keys. Counters only.
 LC_RUNS = "test_experiments_run"
 LC_TRIALS_ACCEPTED = "test_experiment_trials_accepted"
-LC_TEST_EDIT_TRIALS = "test_edit_trials"
 
 VERDICT_PASSED = "passed"
 VERDICT_FAILED = "failed"
@@ -84,10 +82,10 @@ RUN_TESTS_SCHEMA: dict[str, Any] = {
         "rolled back. If every selected test passes, the harness keeps "
         "those edits as your answer for this iteration and you are done. "
         "If any test fails, nothing was changed — read the output and try "
-        "a different fix. A trial may edit a protected test file to show "
-        "what the test should have asserted, but test edits are never "
-        "kept. The number of runs per iteration is limited; each result "
-        "tells you how many are left."
+        "a different fix. A trial may include an edit to a test; a test "
+        "edit is reviewed independently before it is kept, whether or not "
+        "the trial passed. The number of runs per iteration is limited; "
+        "each result tells you how many are left."
     ),
     "input_schema": {
         "type": "object",
@@ -673,18 +671,18 @@ class Experiment:
     @property
     def acceptable(self) -> bool:
         """A trial whose edits may stand as the round's answer: every edit
-        applied, every selected test passed, and no test file was edited.
+        applied and every selected test passed.
 
-        A trial that edits a test proves something about the test. It
-        cannot be a fix, because the tamper guard would strip the test
-        edit from the real patch and the remainder was never run alone.
+        A trial may include an edit to a test (ADR-0010 step 4). Passing
+        does not approve that edit: the edits go on to repair's normal
+        apply, where each test edit is reviewed on its own merits. A test
+        rewritten to pass is exactly what that review exists to refuse.
         """
         return (
             self.is_trial
             and self.all_passed
             and bool(self.trial_files)
             and not self.apply_errors
-            and not self.trial_test_files
         )
 
     def summary(self) -> dict[str, Any]:
@@ -783,22 +781,18 @@ def _render(
             lines.append(
                 "Every selected test passed with these edits. They are "
                 "kept as your answer for this iteration."
+                + (
+                    " The edit(s) to "
+                    + ", ".join(exp.trial_test_files)
+                    + " still go through the test-edit review."
+                    if exp.trial_test_files else ""
+                )
             )
         elif exp.acceptable:
             lines.append(
                 "Every selected test passed with these edits. They were "
                 "rolled back: emit the SAME edits again, WITHOUT "
                 "run_tests, to commit them."
-            )
-        elif exp.all_passed and exp.trial_test_files:
-            lines.append(
-                "The trial edited test file(s) "
-                + ", ".join(exp.trial_test_files)
-                + ". Test edits are never kept, and everything was rolled "
-                "back. If this run shows the test's expectation is wrong "
-                "rather than the code, report it with "
-                "`declare_unsatisfiable_test` when the harness offers that "
-                "for the file. Otherwise fix the production code."
             )
         else:
             lines.append(
@@ -982,63 +976,14 @@ def prior_runs_note(log: list[Experiment]) -> str:
 
 
 def record(loop_counter: dict[str, Any], log: list[Experiment]) -> None:
-    """Fold a round's experiments into ``loop_counter``.
-
-    Keeps counters, and for each test file the latest trial that edited it:
-    whether the selected tests passed with the test changed and production
-    left alone. That is the experiment that bears on whether a test is
-    wrong, so it is the one a later declaration can cite.
-    """
+    """Count a round's experiments in ``loop_counter``."""
     ran = [e for e in log if not e.error]
     if not ran:
         return
     loop_counter[LC_RUNS] = int(loop_counter.get(LC_RUNS, 0) or 0) + len(ran)
-    trials = loop_counter.get(LC_TEST_EDIT_TRIALS)
-    if not isinstance(trials, dict):
-        trials = {}
-    for e in ran:
-        if not e.trial_test_files:
-            continue
-        production = [f for f in e.trial_files
-                      if f not in e.trial_test_files]
-        for test_file in e.trial_test_files:
-            trials[test_file] = {
-                "passed": e.all_passed,
-                "production_unchanged": not production,
-                "nodeids": e.passed[:20] if e.all_passed else e.failed[:20],
-            }
-    if trials:
-        loop_counter[LC_TEST_EDIT_TRIALS] = trials
 
 
 def note_accepted(loop_counter: dict[str, Any]) -> None:
     loop_counter[LC_TRIALS_ACCEPTED] = int(
         loop_counter.get(LC_TRIALS_ACCEPTED, 0) or 0
     ) + 1
-
-
-def declaration_evidence(
-    loop_counter: dict[str, Any], test_file: str,
-) -> str:
-    """One sentence of experimental backing for a declaration about
-    ``test_file``, or ``""``.
-
-    Only one experiment qualifies: the test was edited, production was not,
-    and the selected tests then passed. It shows the code is coherent with
-    a different expectation. It does not by itself show which expectation
-    the specification wants — that stays the regenerator's question.
-    """
-    trials = loop_counter.get(LC_TEST_EDIT_TRIALS)
-    if not isinstance(trials, dict):
-        return ""
-    entry = trials.get(test_file)
-    if not isinstance(entry, dict):
-        return ""
-    if not (entry.get("passed") and entry.get("production_unchanged")):
-        return ""
-    nodeids = [str(n) for n in (entry.get("nodeids") or [])][:5]
-    named = f" ({', '.join(nodeids)})" if nodeids else ""
-    return (
-        "experiment: with only the test edited and production code "
-        f"unchanged, the selected tests passed{named}"
-    )

@@ -57,7 +57,8 @@
     },
     "repair": {
         "structured_diagnostic_payload": false,
-        "sticky_production_fault_evidence": true,
+        "test_edit_max_files_per_round": 3,
+        "test_edit_max_diff_chars": 12000,
         "guarded_test_window_head_lines": 40,
         "guarded_test_window_radius": 25,
         "run_tests_tool": true,
@@ -77,7 +78,6 @@
         "max_consecutive_distraction_rounds": 3,
         "max_consecutive_patcher_blocked_rounds": 3,
         "max_consecutive_low_signal_rounds": 5,
-        "max_unsat_offers_before_forcing": 3,
         "max_related_evidence_files": 6,
         "preflight_section_char_cap": 48000,
         "total_hard_cap_multiplier": 4,
@@ -451,9 +451,6 @@
         "unexecutable_call_review": true
     },
     "test_regeneration": {
-        "enabled": true,
-        "max_attempts_per_test": 2,
-        "tier_b_auto": true,
         "require_code_linkage": true,
         "coverage_nonregression": true
     },

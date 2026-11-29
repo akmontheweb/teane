@@ -429,10 +429,8 @@ def park_blocker(
 
     On success ``state`` is mutated: the park is appended to
     ``loop_counter["parked_blockers"]``, the parked functions join
-    ``loop_counter["parked_test_nodeids"]``, the touched test files join
-    ``modified_files``, and the flags that mark a test as un-authorable are
-    cleared so they do not condemn the NEXT blocker on its first escalation.
-    The caller resumes the graph. On None the caller terminates exactly as it
+    ``loop_counter["parked_test_nodeids"]`` and the touched test files join
+    ``modified_files``. The caller resumes the graph. On None the caller terminates exactly as it
     did before this module existed.
 
     No auto-resume counter is touched. The class budget is refunded by the
@@ -524,11 +522,6 @@ def park_blocker(
         for rel in outcome.files:
             if rel not in modified:
                 modified.append(rel)
-
-    node_state = state.get("node_state")
-    if isinstance(node_state, dict):
-        for flag in ("test_regen_unsupported", "test_regen_stuck"):
-            node_state.pop(flag, None)
 
     _record(state, outcome, trigger=trigger, cap_reason=cap_reason)
 

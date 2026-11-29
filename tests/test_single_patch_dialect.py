@@ -594,41 +594,8 @@ class TestLifecycleOpsRespectTheExistingGuards:
         assert "ok/a.py" not in modified, "stale source left in modified_files"
         assert "ok/b.py" in modified
 
-    def test_repair_cannot_author_a_test_by_moving_one_in(self):
-        """Repair may not write test files. The guard only ever inspected
-        the SOURCE, so moving a non-test file to a test path would have
-        authored one through a path it never looked at."""
-        from harness.graph import _reject_test_patch_blocks
 
-        kept, rejected = _reject_test_patch_blocks([
-            self._mv("src/helper.py", "server/tests/test_sneaky.py"),
-        ])
-        assert kept == []
-        assert len(rejected) == 1
-        assert "test file" in (rejected[0].error or "")
 
-    def test_repair_cannot_delete_a_protected_test(self):
-        """Deleting a failing test is the purest form of the reward hack
-        the guard exists to stop."""
-        from harness.graph import _reject_test_patch_blocks
-
-        kept, rejected = _reject_test_patch_blocks([
-            self._rm("server/tests/test_failing.py"),
-        ])
-        assert kept == []
-        assert len(rejected) == 1
-
-    def test_ordinary_lifecycle_changes_are_still_allowed(self):
-        """The guards must not become a blanket ban — deleting an obsolete
-        module and renaming a source file are the point of these tools."""
-        from harness.graph import _reject_test_patch_blocks
-
-        kept, rejected = _reject_test_patch_blocks([
-            self._mv("src/a.py", "src/b.py"),
-            self._rm("src/obsolete.py"),
-        ])
-        assert len(kept) == 2
-        assert rejected == []
 
 
 class TestImportPruningRule:

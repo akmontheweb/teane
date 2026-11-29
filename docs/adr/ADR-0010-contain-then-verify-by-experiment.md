@@ -1,6 +1,6 @@
 # ADR-0010: Contain Failure, Then Verify by Experiment — Rethinking the In-Build Test Loop
 
-**Status:** Accepted in direction. **Steps 1 (park-and-continue), 2 (`run_tests`) and 3 (characterization unit tier) shipped, default on, none yet validated live.** Steps 2 and 3 were built ahead of Step 1's live result at the maintainer's direction, so the first live run exercises all three and cannot attribute a change in story count to one of them. Step 4 is proposed — see Action Items.
+**Status:** Accepted. **All four steps shipped, none yet validated live.** Steps 2–4 were built ahead of Step 1's live result at the maintainer's direction, so the first live run exercises all of them and cannot attribute a change in story count to one. Steps 1–3 each have an off switch. Step 4 does not: at the maintainer's direction the tamper guard and the escape ladder it replaces were deleted outright, on the grounds that three months of fixes had not made them work — see Step 4 and Consequences.
 **Date:** 2026-11-28
 **Deciders:** Teane harness maintainers
 **Related:** [[ADR-0001]] (test-author regeneration), [[ADR-0003]] (deterministic test tiers), [[ADR-0005]] (shift-left test quality), [[ADR-0006]] (in-build acceptance — Step 1 extends its `_park_over_cap` containment to the level where runs actually die). Builds on `hitl_menu_loop` (`cli.py`), `acceptance_gen.quarantine_function`, `story_state.record_acceptance_deferral` / `record_defect`.
@@ -96,10 +96,11 @@ When a headless auto-resume cap is exhausted, and the thing blocking the build
 is a bounded set of failing tests, quarantine those tests and resume instead of
 abandoning the run.
 
-- **Where.** `hitl_menu_loop`, at the two places a headless run gives up on a
-  test it cannot fix: the cap-exhausted branch, and the branch for a test file
-  no node may author (`test_regen_unsupported` / `test_regen_stuck`).
-  Budget exhaustion and decomposition failure still terminate.
+- **Where.** `hitl_menu_loop`, where a headless run gives up on a test it
+  cannot fix: the cap-exhausted branch. (There was a second such place, for a
+  test file "no node may author"; Step 4 removed the condition, since repair
+  may now edit any test.) Budget exhaustion and decomposition failure still
+  terminate.
 - **What is parked.** The failing pytest node ids, taken from the diagnostics
   and from the raw build output (the diagnostic dedup keys on file and error
   code, so it under-reports). Each function gets the existing
@@ -156,17 +157,12 @@ One execution tool in repair's existing in-round tool loop
   dispatch chain. The escape ladder and the no-progress counters see only what
   the iteration finally applies. This is the inner generate → run → revise
   loop the outer cycle was standing in for.
-- **Showing a test to be wrong.** A trial may edit a protected test; the edit
-  is never kept. If the selected tests then pass with production untouched,
-  that is recorded per test file and appended to the reason of a later
-  honoured `declare_unsatisfiable_test`, so regeneration is told what the
-  experiment showed.
-- **What it deliberately does not do.** It does not change which declarations
-  are honoured. A test-only trial that passes shows the code is coherent with
-  a *different* expectation; it does not show which expectation the spec
-  wants. Letting that experiment honour a declaration on its own would be one
-  more hand-move of the blame boundary this ADR exists to stop moving. That
-  decision belongs to Step 4, with data from this step.
+- **Trials and tests.** A trial may include an edit to a test. As first
+  shipped such an edit was never kept, and a passing test-only trial was
+  recorded as evidence for a later `declare_unsatisfiable_test`. Step 4
+  replaced both: a passing trial that edits a test is accepted like any other,
+  and its test edit then goes through the test-edit review in repair's apply.
+  Passing never approves it — a test rewritten to pass always passes.
 - **Bounds.** `repair.run_tests_max_per_round` sandbox runs per repair
   iteration, shared across the iteration's dispatches; every tool turn also
   counts against `llm_dispatch.patching_read_file_cap`. Out of runs, a turn
@@ -218,12 +214,111 @@ behave that way, in batch-mode builds with `acceptance.enabled`.
   failures still go to repair. A test from an *earlier* batch that fails now
   is a regression, not a birth, and is left alone.
 
-### Step 4 — One agent per story, with authority over test and code (proposed)
+### Step 4 — One agent, with authority over test and code (shipped)
 
-Let the repairing agent edit a test as well as the code. Replace the tamper
-guard with a narrow independent review of each test edit: *does the changed
-assertion still verify the criterion's text?* Keep `teane test` as the
-held-out gate. Then delete the escape ladder this makes redundant.
+Repair may edit a test as well as the code. `harness/test_edit_review.py`
+judges each such edit before it is applied; `_review_test_edits` in
+`repair_node` calls it at the two places the tamper guard used to stand.
+
+- **Mechanical gates, no model.** An edit may not delete or move a test file,
+  remove a test, reduce any one test's assertions or the file's total, drop a
+  `@verifies:` marker or leave fewer `@tests:` markers, add a skip / xfail /
+  quarantine / `.only` marker, add a pytest hook, add to `collect_ignore`,
+  add a deselecting option or change a `pytest.ini` discovery key, or
+  introduce an assertion that is always true. Python is checked per test
+  function by AST; JavaScript and TypeScript by file-level counts. Every rule
+  is one-directional: a test getting stronger passes.
+- **Evidence outranks the judge.** When a test's own failing output proves the
+  application is at fault — the framework's default 404 body, a 2xx where a
+  4xx was asserted, a 500 — no edit to that test is entertained, and a judge's
+  "edit the test" does not make it the round's target. This is the one screen
+  from the deleted ladder that was kept, in a new role: there it vetoed an
+  escape, here it refuses an edit. lumina run 11 is why.
+- **One independent question.** A separate dispatch on the code-reviewer role
+  sees only the diff and, for a test marked `@verifies:`, the criterion's
+  text — none of the repair conversation. *After the edit, is the test still
+  a real check?* For an acceptance test: does it still verify that criterion
+  as written. For a unit test: does it still check the same behaviour at
+  least as specifically. It is told to reject when it cannot tell.
+- **Fails closed.** A rejection, a file the reply does not name, a reply that
+  will not parse and a dispatch that fails are all refusals. A refused edit
+  comes back to the model as a failed patch that says why.
+- **Writes nothing.** To see the file as it would land, the review applies the
+  edit under the journalled snapshot Step 2's trials use and puts it back.
+  Only repair's real apply writes.
+- **Still exempt.** A test file that does not parse or does not collect, and
+  the harness's own generated acceptance `conftest.py`. These were the tamper
+  guard's carve-outs and the argument for each is unchanged.
+- **Allowed is not directed.** The harness orders repair at a test — in
+  MUST-MODIFY or the PERSISTENT BLOCKER directive — only when the file is
+  exempt, when triage has positively identified a test-authoring defect in
+  it, when the judge asks for that test to be edited, or when the judge's
+  `wrong_test` names a test on one side of a proved contradiction. A test the
+  judge merely names as where the failure surfaces is never mandated: an
+  assertion failure is *reported* at the assertion line, so the judge names
+  it on nearly every round. Its prompt no longer forbids recommending a test
+  edit; it forbids recommending a *weakening*.
+- **A proved contradiction has a way forward again, and an end.** The judge's
+  `wrong_test` ruling makes that test the round's target, ahead of any
+  implementation pointer. The proof is retired at the first compile that
+  shows neither side's failures.
+
+**What was deleted.** At the maintainer's direction, everything that existed
+because repair could not edit a test:
+
+- the tamper guard (`_reject_test_patch_blocks`) and its feedback text;
+- the escape ladder: the `PROTECTED TEST LOCATION` banners, the
+  `UNSATISFIABLE_TEST` offer and its floor, the model's declaration and the
+  `declare_unsatisfiable_test` tool, the declined-offer floor that forced the
+  escape, and the production-fault evidence veto with its sticky memory;
+- the router's diversions to a separate test author (declared, contradictory,
+  suite-order-polluted, judge-recommended), `route_after_unsatisfiable`, the
+  un-runnable-test quarantine route, the adjudicated-contradiction early
+  return, and `test_regeneration_node` as a graph node;
+- the contradiction latch and suite-pollution record, whose only reader was
+  that router;
+- regeneration's "specification is authoritative" mode and its
+  proof-sanctioned removals, and the AST prover functions that fed them;
+- the HITL triggers `unsatisfiable_test` and `unauthorable_test_blocker`;
+- config keys `node_throttle.max_unsat_offers_before_forcing`,
+  `repair.sticky_production_fault_evidence`, and `test_regeneration.enabled`
+  / `.max_attempts_per_test` / `.tier_b_auto`.
+
+About 3,500 lines of harness code, some 2,500 of them in `graph.py`, and
+about 4,600 lines of tests that exercised them.
+
+**What was kept, and why.** `test_regeneration_node` survives as a function:
+the triage gate and the birth gate call it at generation time, which is
+authorship, not repair. The windowing of failing test files and the
+production-first ordering of the repair prompt survive as cost policy; their
+original justification ("repair cannot edit them") is gone and their comments
+say so. `find_contradictions` survives as the single-file form of the
+contradiction check the generation gate still uses.
+
+**A review of the first cut found ten defects, all fixed before commit.**
+Eight came from one cause: deleting the guard and the ladder also deleted
+protections and state resets that happened to live inside them — the filter
+that kept test lines out of the persistence directive, the consumer of the
+judge's `wrong_test`, the production-fault screen, the only place a proved
+contradiction was ever cleared. The other two were holes in the new gates
+(assertions in helpers; `collect_ignore`), plus a crash path in which the
+review adopted a killed trial's edits as its baseline. The lesson for the
+next deletion of this size: list what each deleted block *enforced*, not
+only what called it.
+
+**Two things changed that were not asked for,** both forced by removing the
+branch they sat in:
+
+- The asserted-correct and truncated-round detectors lived inside the
+  escape-offer branch, so they ran only on rounds where an offer was made,
+  while the zero-patch tripwire read their flags every round. They now run
+  every round. A round that hit the output cap is no longer counted as a
+  refusal on any round, not only on offer rounds.
+- Regeneration's spec-authoritative mode was switched on by a substring match
+  for `"spec"` in the reason. With only the generation-time gates left as
+  callers that was a hazard — a failure message containing "inspect" would
+  have told the author to distrust the code it was asked to describe — so the
+  mode was removed rather than left unreachable.
 
 ### Config (Step 1; all config-driven per no-hardcoded-caps)
 
@@ -253,6 +348,16 @@ held-out gate. Then delete the escape ladder this makes redundant.
 | `test_generation.birth_max_regen_files` | `3` | Test files handed back to the author per birth, clamped [0, 50]. `0` quarantines without a second chance. |
 | `test_generation.birth_max_suspect_tests` | `25` | More suspects than this and the gate stands down, clamped [1, 500]. |
 | `test_generation.property_based_tests` | `false` | Was `true` in the shipped config, against [[ADR-0003]]. |
+
+### Config (Step 4)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `repair.test_edit_max_files_per_round` | `3` | Test files one repair iteration may edit, clamped [1, 50]. The excess is refused. |
+| `repair.test_edit_max_diff_chars` | `12000` | Largest per-file diff the reviewer is asked to judge, clamped [1000, 200000]. Larger is refused, not truncated. |
+
+There is no key to turn the review off. With the guard deleted, "off" could
+only mean applying test edits unreviewed or refusing them all with no exit.
 
 ## Options Considered
 
@@ -342,15 +447,35 @@ to nine failing tests. It should be revisited with data.
 - Repair stops receiving unit tests that were wrong when written, which
   [[ADR-0005]] measured as 77% of its calls.
 - A characterization test pins what the code does, including a defect
-  acceptance did not catch, and it is tamper-guarded afterwards. When that
-  defect is later found, the test resists the fix. Step 4 is the answer; until
-  then Step 1 bounds the cost.
+  acceptance did not catch. When that defect is later found, the test has to
+  be corrected along with the code — which Step 4 lets repair do, under
+  review.
 - The unit tier no longer checks the code against the specification at all.
   That job is acceptance's, and `teane test`'s. A criterion with no runnable
   acceptance scenario is now verified by nothing in-build.
 - The first compile of a batch runs without that batch's unit tests, so a
   crash that only a unit test would reach is found one stage later.
 - A quarantined unit test still does not clear itself (action item 5).
+
+**From Step 4:**
+- A wrong test is corrected by the agent that found it, in the round it found
+  it. The distraction streak, offer, three declines, forced escape, router
+  hop and regeneration are gone, and with them every decision about blame
+  that was taken from failure text.
+- **The reward-hack defence is weaker, on purpose.** [[ADR-0001]]'s
+  prohibition was absolute. What replaces it is four mechanical checks and a
+  model's opinion, and that model is the same family as the author unless
+  `code_reviewer_*` is routed elsewhere. A reviewer that is lenient about a
+  wrong-but-specific assertion lets a story go green over a rewritten test,
+  and nothing in-build notices. `teane test` is the only backstop, so its
+  result matters more than it did.
+- **There is no fallback.** If the review misbehaves on the first live run,
+  the old path cannot be switched back on; it has to be recovered from git
+  (the last commit with it is `1e5d1f6`).
+- A reviewer dispatch is added to every repair iteration that edits a test.
+- The mechanical gates are strict in one way that will sometimes be wrong: a
+  test with a genuinely impossible extra assertion cannot have it removed,
+  only corrected. Such a test ends in Step 1's park.
 
 **Not covered by Step 1:**
 - JavaScript tests. Only pytest node ids are parked; a failing vitest suite
@@ -390,5 +515,13 @@ to nine failing tests. It should be revisited with data.
    - [ ] If most suspects survive the rewrite, the author prompt is the lever.
    - [ ] If `stood_down` fires, look at the birth before raising the bound.
    - [ ] JavaScript birth rule (needs per-test outcomes from vitest/jest).
-8. [ ] **Step 4** — single-agent authority with a test-edit review; then
-   remove the ladder machinery it replaces.
+8. [x] **Step 4** — single-agent authority with a test-edit review, and the
+   ladder machinery it replaces deleted. From the live run, read
+   `test_edit_review` events: how often repair edits a test, the split of
+   mechanical refusals / reviewer rejections / approvals, and — the number
+   that decides whether this was right — how many approved edits `teane test`
+   later contradicts.
+   - [ ] Route `model_routing.code_reviewer_*` to a different model family
+         if approved edits turn out wrong.
+   - [ ] Report approved test edits in the end-of-run summary (with item 3).
+   - [ ] Rename `repair.guarded_test_window_*`; nothing is guarded now.

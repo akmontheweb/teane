@@ -184,10 +184,14 @@ class TestTestAssertionGuardrails:
         assert "A DIFFERENCE IN LIST ORDER OR RETURNED VALUES IS NOT" in prompt
         assert "[1,2,3] vs [3,2,1]" in prompt
 
-    def test_never_recommend_editing_a_test(self) -> None:
+    def test_a_wrong_test_may_be_named_but_never_weakened(self) -> None:
+        # ADR-0010 step 4: repair may edit a test, under review. The judge
+        # is told so — and told the one thing it must still never ask for.
         prompt = _build_repair_reflection_prompt(**self._test_assertion_kwargs())
-        assert "repair loop CANNOT modify test files" in prompt
-        assert "do not direct a test edit" in prompt
+        assert "repair loop MAY edit a test file" in prompt
+        assert "reviewed independently" in prompt
+        assert "NEVER recommend weakening or deleting a test" in prompt
+        assert "CANNOT modify test files" not in prompt
 
     def test_guardrails_absent_for_source_assertion(self) -> None:
         # Top error in a non-test file → hint block (and its guardrails)

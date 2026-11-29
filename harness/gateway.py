@@ -2902,23 +2902,6 @@ class GatewayConfig:
     # repair LLM isn't touching the real blocker N rounds in a row,
     # the router escalates to HITL. Clamped to [1, 10] at config load.
     max_consecutive_distraction_rounds: int = 3
-    # How many times the repair loop will OFFER the UNSATISFIABLE_TEST
-    # escape on the same guarded test file before taking it itself.
-    #
-    # The escape is model-declared: the harness prints the offer and the
-    # model must emit an ``UNSATISFIABLE_TEST: <path>`` line for anything
-    # to happen. On lumina-fresh-20260911-1107 the harness offered it 15
-    # times and was correct every time — the test posts future-dated births
-    # that the model's own validator rejects, so no production change can
-    # make it pass — and the model declined all 15 while patching
-    # main.py, deps.py and config.py in turn. The detector holding the
-    # correct diagnosis could only suggest; the reflection judge, wrong 13
-    # times, could compel via the MUST-MODIFY promotion. This floor gives
-    # the correct subsystem a way to act.
-    #
-    # Matches ``max_consecutive_distraction_rounds`` by default: the same
-    # number of wasted rounds that trips the distraction breaker.
-    max_unsat_offers_before_forcing: int = 3
     # How many RELATED FILES the repair reflection prompt may name as
     # grounded-but-undiagnosed (``graph._related_files_evidence``).
     #
@@ -3201,18 +3184,19 @@ class GatewayConfig:
     # cost. Off by setting repair_structured_diagnostic_payload=false in
     # config to fall back to markdown-only.
     repair_structured_diagnostic_payload: bool = True
-    # How much of a TAMPER-GUARDED test file the repair prompt embeds.
+    # How much of a FAILING test file the repair prompt embeds.
     #
-    # Repair may not edit a guarded test, so the only thing it needs from one
+    # The default fix is in production code, so what repair needs from a
+    # failing test (it reads the whole file when it means to edit it)
     # is the failing assertion and enough context to read it — not the file.
     # lumina 01a21929 embedded 236 lines of ``test_birthday_contract.py``
     # (11,509 chars) and 3,248 more of its property sibling on EVERY round,
     # on the billed path, because the judge kept naming the failing line and
     # a judge-named file is promoted to a full read. That promotion was
     # written for production files the LLM must compose a REPLACE_BLOCK
-    # against; for a file it cannot touch it is pure cost. Across 314 repair
-    # dispatches the guarded-test bodies were ~18k chars of a ~45k billed
-    # message, while repair asked for a guarded test only 16 times in 197
+    # against; for a file it rarely needs to touch it is mostly cost. Across 314
+    # repair dispatches the test bodies were ~18k chars of a ~45k billed
+    # message, while repair asked for one of those tests only 16 times in 197
     # READ_FILE pulls — it wants the production code, not these.
     #
     # ``head_lines`` keeps the top of the file (imports, module docstring,
@@ -3222,27 +3206,18 @@ class GatewayConfig:
     # the ordinary preflight truncation. Clamped [0, 500] and [0, 500].
     repair_guarded_test_window_head_lines: int = 40
     repair_guarded_test_window_radius: int = 25
-    # Remember per-file production-fault evidence for as long as the file
-    # keeps failing, instead of recomputing it from scratch every round
-    # (lumina run 01a21db1, 2026-11-27).
+    # ADR-0010 step 4 — repair may edit a test, under review
+    # (harness/test_edit_review.py). Two bounds on that review:
     #
-    # ``_code_gap_evidence`` reads only the CURRENT round's diagnostics, so
-    # the proof that the application is at fault for a given test file
-    # evaporates whenever that round's diagnostic text happens to be less
-    # legible -- and ``_production_fault_evidence_map`` recomputes on every
-    # offer AND at force time. All three of run 01a21db1's declines on
-    # ``test_story_001_acceptance.py`` fell inside one such gap: vetoed at
-    # 21:48 on ``{"detail":"Not Found"}``, offered three times while the
-    # failing assertion was a bare ``AssertionError`` that matched no
-    # fingerprint, FORCED at 21:58, then vetoed again at 22:00 once
-    # ``assert 2xx == 4xx`` matched. Same test, same root cause, proof on
-    # both sides of the gap.
-    #
-    # Retirement is by the file passing -- evidence about a file that is no
-    # longer failing is moot -- which also handles batch transitions without
-    # a separate reset. Set repair.sticky_production_fault_evidence=false to
-    # restore strict per-round recomputation.
-    repair_sticky_production_fault_evidence: bool = True
+    #   repair_test_edit_max_files_per_round  test files one repair
+    #                                         iteration may edit, [1, 50];
+    #                                         the excess is refused
+    #   repair_test_edit_max_diff_chars       largest per-file diff the
+    #                                         reviewer is asked to judge,
+    #                                         [1000, 200000]; a larger edit
+    #                                         is refused, not truncated
+    repair_test_edit_max_files_per_round: int = 3
+    repair_test_edit_max_diff_chars: int = 12000
     # ADR-0010 step 2 — the ``run_tests`` tool in repair's in-round tool
     # loop. Until it existed the model could edit and read and nothing
     # else: a patch was a guess the next full outer cycle checked, and run
@@ -5976,9 +5951,6 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
                 node_throttle.get("max_consecutive_patcher_blocked_rounds", 3)
             )
         ),
-        max_unsat_offers_before_forcing=_clamp_distraction_rounds(
-            node_throttle.get("max_unsat_offers_before_forcing", 3)
-        ),
         max_related_evidence_files=_clamp_positive_int(
             node_throttle.get("max_related_evidence_files", 6),
             name="node_throttle.max_related_evidence_files",
@@ -6301,10 +6273,19 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             name="repair.guarded_test_window_radius",
             default=25, floor=0, ceiling=500,
         ),
-        repair_sticky_production_fault_evidence=bool(
+        repair_test_edit_max_files_per_round=_clamp_positive_int(
             (config_dict.get("repair", {}) or {}).get(
-                "sticky_production_fault_evidence", True,
-            )
+                "test_edit_max_files_per_round", 3,
+            ),
+            name="repair.test_edit_max_files_per_round",
+            default=3, floor=1, ceiling=50,
+        ),
+        repair_test_edit_max_diff_chars=_clamp_positive_int(
+            (config_dict.get("repair", {}) or {}).get(
+                "test_edit_max_diff_chars", 12000,
+            ),
+            name="repair.test_edit_max_diff_chars",
+            default=12000, floor=1000, ceiling=200000,
         ),
         repair_run_tests_tool=bool(
             (config_dict.get("repair", {}) or {}).get("run_tests_tool", True)

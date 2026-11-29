@@ -408,15 +408,6 @@ class TestParkingABlocker:
         self._park(st)
         assert "acceptance_repair" not in st["loop_counter"]
 
-    def test_the_unauthorable_flags_are_cleared(self, ws):
-        # Left set, they would condemn the NEXT blocker on its first trip.
-        st = _state(ws, _diag(RATE))
-        st["node_state"].update({
-            "test_regen_unsupported": T001, "test_regen_stuck": True,
-        })
-        self._park(st)
-        assert "test_regen_unsupported" not in st["node_state"]
-        assert "test_regen_stuck" not in st["node_state"]
 
     def test_a_refused_park_changes_nothing(self, ws):
         st = _state(ws)  # nothing failing
@@ -560,10 +551,12 @@ class TestTheBoundsAreConfigDriven:
 class TestTheHitlLoopParksBeforeItTerminates:
     SRC = (REPO_ROOT / "harness" / "cli.py").read_text()
 
-    def test_both_terminations_try_to_park_first(self):
-        # The cap-exhausted branch and the un-authorable-test branch are the
-        # two places a headless run gives up on a test it cannot fix.
-        assert self.SRC.count("_park_blocker_at_cap(") == 3  # def + 2 calls
+    def test_the_cap_termination_tries_to_park_first(self):
+        # The cap-exhausted branch is where a headless run gives up on a
+        # test it cannot fix. There used to be a second such place — a test
+        # "no node may author" — which ADR-0010 step 4 removed: repair may
+        # now edit any test, under review.
+        assert self.SRC.count("_park_blocker_at_cap(") == 2  # def + 1 call
 
     def test_the_park_precedes_the_cap_termination(self):
         park = self.SRC.index("_parked = _park_blocker_at_cap(")
@@ -690,25 +683,3 @@ class TestASpentCapNoLongerEndsTheRun:
         assert result["node_state"].get("hitl_abandon") is True
         assert "teane-quarantine" not in (ws / T001).read_text()
 
-    def test_a_test_no_node_may_author_is_parked_not_fatal(
-        self, ws, monkeypatch,
-    ):
-        # lumina 01a164b2 ended on this branch: repair cannot edit the test,
-        # regeneration declined it, so the run terminated. Nothing in the
-        # graph can fix it — which is exactly what parking is for.
-        from harness import cli
-
-        _force_headless(monkeypatch)
-        st = _capped_state(ws, _diag(RATE), test_regen_unsupported=T001)
-        st["loop_counter"]["hitl_auto_resumes_taken"] = 0  # no cap spent
-        result = cli.hitl_menu_loop(st)
-        ns = result["node_state"]
-        assert not ns.get("hitl_abandon")
-        assert "test_regen_unsupported" not in ns
-        assert not ns.get("unauthorable_test_blocker")
-        assert "teane-quarantine" in (ws / T001).read_text()
-        # Resumed BY the park on this trip — not by falling through to an
-        # ordinary auto-resume on a later pass of the menu loop, which
-        # would be charged as one.
-        assert ns.get("hitl_resolved") is True
-        assert result["loop_counter"]["hitl_auto_resumes_taken"] == 0

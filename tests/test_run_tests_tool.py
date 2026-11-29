@@ -15,7 +15,8 @@ The properties these tests hold:
   (every edit applied, every selected test passed, no test file edited);
 * the run budget is per repair iteration, and running out of it never costs
   the model its edits;
-* nothing here widens which ``declare_unsatisfiable_test`` is honoured.
+* a passing trial never approves a test edit: that is the review's call
+  (``tests/test_test_edit_review.py``).
 """
 
 from __future__ import annotations
@@ -583,10 +584,14 @@ class TestATrial:
         assert not exp.acceptable
 
     @pytest.mark.asyncio
-    async def test_a_trial_may_edit_a_test_but_that_is_never_an_answer(
+    async def test_a_passing_trial_that_edits_a_test_is_not_thereby_approved(
         self, ws,
     ):
-        # "Prove the test wrong by experiment": allowed, recorded, undone.
+        # ADR-0010 step 4: repair may edit a test. A trial that does so and
+        # passes may stand as the round's answer — but passing proves only
+        # that the edited test passes, which a test rewritten to pass
+        # always does. The edit still has to get through the review, and
+        # the model is told so.
         test_edit = _edit(
             "tests/test_calc.py", "assert add(2, 3) == 5",
             "assert add(2, 3) == -1",
@@ -597,10 +602,20 @@ class TestATrial:
             blocks=_blocks(test_edit),
         )
         assert exp.trial_test_files == ["tests/test_calc.py"]
-        assert exp.all_passed and not exp.acceptable
-        assert "Test edits are never kept" in exp.text
-        assert "declare_unsatisfiable_test" in exp.text
+        assert exp.all_passed and exp.acceptable
+        assert "still go through the test-edit review" in exp.text
+        assert "tests/test_calc.py" in exp.text
+        # Rolled back like any trial: the real apply is the caller's.
         assert "assert add(2, 3) == 5" in _read(ws, "tests/test_calc.py")
+
+    @pytest.mark.asyncio
+    async def test_a_production_only_trial_says_nothing_about_review(self, ws):
+        exp = await _experiment(
+            ws, _run_call("tests/test_calc.py::test_add"),
+            runner=_runner([tx.TestRun(0, PASS_OUT)]),
+            blocks=_blocks(_edit(*FIX)),
+        )
+        assert exp.acceptable and "test-edit review" not in exp.text
 
     @pytest.mark.asyncio
     async def test_trials_can_be_switched_off(self, ws):
@@ -955,21 +970,23 @@ class TestTheLoop:
         assert "return a + b" in response.content
 
     @pytest.mark.asyncio
-    async def test_a_passing_trial_on_a_test_file_does_not_end_the_loop(
+    async def test_a_passing_trial_on_a_test_file_goes_on_to_the_real_apply(
         self, ws, loop,
     ):
+        # The loop hands the edit to repair's apply exactly as it would a
+        # production edit. Whether it LANDS is decided there, by the
+        # test-edit review — not here, and not by the trial having passed.
         loop["set_runs"](tx.TestRun(0, PASS_OUT))
         test_edit = _edit("tests/test_calc.py", "assert add(2, 3) == 5",
                           "assert add(2, 3) == -1")
-        gw = _Gateway(
-            _resp(test_edit, _run_call("tests/test_calc.py")),
-            _resp(_edit(*FIX, cid="e2")),
-        )
+        gw = _Gateway(_resp(test_edit, _run_call("tests/test_calc.py")))
         log: list = []
         response, _ = await loop["drive"](gw, log=log)
 
-        assert len(gw.sent) == 2 and not log[0].accepted
-        assert "== -1" not in response.content     # the test edit is gone
+        assert len(gw.sent) == 1 and log[0].accepted
+        assert "== -1" in response.content
+        assert "tests/test_calc.py" in response.content
+        # Nothing landed: the workspace still has the original test.
         assert "assert add(2, 3) == 5" in _read(ws, "tests/test_calc.py")
 
     @pytest.mark.asyncio
@@ -1155,60 +1172,18 @@ class TestTheRecord:
         tx.record(lc, [self._trial(files=["app/calc.py"], test_files=[])])
         tx.record(lc, [self._trial(files=["app/calc.py"], test_files=[])])
         assert lc[tx.LC_RUNS] == 2
-        assert tx.LC_TEST_EDIT_TRIALS not in lc
+        assert set(lc) == {tx.LC_RUNS}
 
     def test_a_call_that_never_ran_is_not_counted(self):
         lc: dict = {}
         tx.record(lc, [tx.Experiment(error="bad selector")])
         assert lc == {}
 
-    def test_a_test_only_trial_that_passes_is_evidence(self):
-        lc: dict = {}
-        tx.record(lc, [self._trial(
-            files=["tests/test_calc.py"], test_files=["tests/test_calc.py"])])
-        ev = tx.declaration_evidence(lc, "tests/test_calc.py")
-        assert "only the test edited" in ev
-        assert "tests/test_calc.py::test_add" in ev
 
-    def test_a_trial_that_also_changed_production_is_not(self):
-        # It shows a test edit AND a code edit pass together — which says
-        # nothing about the test alone.
-        lc: dict = {}
-        tx.record(lc, [self._trial(
-            files=["tests/test_calc.py", "app/calc.py"],
-            test_files=["tests/test_calc.py"])])
-        assert tx.declaration_evidence(lc, "tests/test_calc.py") == ""
 
-    def test_a_failing_test_edit_trial_is_not(self):
-        lc: dict = {}
-        tx.record(lc, [self._trial(
-            files=["tests/test_calc.py"], test_files=["tests/test_calc.py"],
-            passed=False)])
-        assert tx.declaration_evidence(lc, "tests/test_calc.py") == ""
 
-    def test_evidence_is_per_file(self):
-        lc: dict = {}
-        tx.record(lc, [self._trial(
-            files=["tests/test_calc.py"], test_files=["tests/test_calc.py"])])
-        assert tx.declaration_evidence(lc, "tests/test_other.py") == ""
 
-    def test_a_later_failing_trial_retracts_earlier_evidence(self):
-        lc: dict = {}
-        tx.record(lc, [self._trial(
-            files=["tests/test_calc.py"], test_files=["tests/test_calc.py"])])
-        tx.record(lc, [self._trial(
-            files=["tests/test_calc.py"], test_files=["tests/test_calc.py"],
-            passed=False)])
-        assert tx.declaration_evidence(lc, "tests/test_calc.py") == ""
 
-    def test_evidence_informs_a_declaration_without_widening_it(self):
-        # The honouring condition is the one it always was.
-        src = (ROOT / "harness" / "graph.py").read_text()
-        assert (
-            "if _unsat_path_norm in _unsat_offer_files and not "
-            "_any_real_patch:"
-        ) in src
-        assert "experiment_backed=bool(_unsat_experiment)" in src
 
     def test_the_summary_is_json_safe(self):
         exp = self._trial(files=["app/calc.py"], test_files=[])

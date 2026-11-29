@@ -537,37 +537,6 @@ class TestNoopRoundsAreBounded:
         assert stuck_at == 3
 
 
-class TestRouterHonoursTheStuckFlag:
-
-    def test_stuck_flag_routes_to_hitl(self):
-        from harness.graph import route_after_unsatisfiable
-        state = {
-            "node_state": {"test_regen_stuck": True},
-            "loop_counter": {},
-            "workspace_path": "/tmp/nonexistent",
-            "test_regeneration_config": {"enabled": True, "tier_b_auto": True},
-        }
-        assert route_after_unsatisfiable(
-            state, "tests/test_errors.py",
-        ) == "human_intervention_node"
-
-    def test_without_the_flag_the_ladder_is_unchanged(self, tmp_path):
-        """The guard must not short-circuit a healthy regeneration route."""
-        from harness.graph import route_after_unsatisfiable
-        rel = "tests/test_errors.py"
-        (tmp_path / "tests").mkdir()
-        (tmp_path / "tests" / "test_errors.py").write_text(
-            "def test_x():\n    assert True\n"
-        )
-        state = {
-            "node_state": {},
-            "loop_counter": {},
-            "workspace_path": str(tmp_path),
-            "test_regeneration_config": {"enabled": True, "tier_b_auto": True},
-        }
-        assert route_after_unsatisfiable(state, rel) == "test_regeneration_node"
-
-
 class TestZeroBlockRegenerationIsRefundedOnce:
     """The attempt is consumed at dispatch time, before anything is
     written. With `max_attempts_per_test` at 1, a regeneration that emits
@@ -1031,45 +1000,7 @@ class TestAcceptanceSuiteIsRefusedBeforeDispatch:
             with open(os.path.join(ws, rel)) as fh:
                 assert fh.read() == self._ACCEPTANCE
 
-    @pytest.mark.asyncio
-    async def test_the_refusal_is_terminal_for_that_file(self, monkeypatch):
-        """Re-asking cannot change the answer, so the ladder escalates now
-        instead of bouncing through the compiler for each attempt left."""
-        from harness.graph import route_after_unsatisfiable
-        import harness.graph as g
-        rel = "tests/acceptance/test_story_001_acceptance.py"
-        with tempfile.TemporaryDirectory() as ws:
-            state = self._state_with(ws, rel)
-            state["test_regeneration_config"]["max_attempts_per_test"] = 3
-            monkeypatch.setattr(
-                g, "get_gateway", lambda: _QueueGateway(contents=[""]))
-            out = await regeneration_node(state)
 
-            nxt = dict(state)
-            nxt["node_state"] = out["node_state"]
-            nxt["loop_counter"] = out["loop_counter"]
-            assert route_after_unsatisfiable(nxt, rel) == (
-                "human_intervention_node")
-
-    @pytest.mark.asyncio
-    async def test_an_unrelated_file_is_unaffected(self, monkeypatch):
-        from harness.graph import route_after_unsatisfiable
-        import harness.graph as g
-        rel = "tests/acceptance/test_story_001_acceptance.py"
-        with tempfile.TemporaryDirectory() as ws:
-            state = self._state_with(ws, rel)
-            state["test_regeneration_config"]["max_attempts_per_test"] = 3
-            monkeypatch.setattr(
-                g, "get_gateway", lambda: _QueueGateway(contents=[""]))
-            out = await regeneration_node(state)
-
-            other = "tests/t.py"
-            _regen_setup(ws, other)
-            nxt = dict(state)
-            nxt["node_state"] = out["node_state"]
-            nxt["loop_counter"] = {}
-            assert route_after_unsatisfiable(nxt, other) == (
-                "test_regeneration_node")
 
     @pytest.mark.asyncio
     async def test_a_unit_test_with_linkage_still_runs(self, monkeypatch):

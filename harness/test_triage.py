@@ -75,8 +75,8 @@ def _field(diag: Any, name: str) -> Any:
 
 
 def _is_test_artifact(path: str) -> bool:
-    """Canonical test-file predicate — the SAME union the repair-loop tamper
-    guard uses, so "the failing frame is in a file repair may not edit" and
+    """Canonical test-file predicate — the SAME union the review of
+    repair's test edits uses, so "the failing frame is in a test file" and
     "this is a candidate test-bug" are the one decision. Imported lazily to
     avoid a circular import with ``harness.graph``."""
     if not path:

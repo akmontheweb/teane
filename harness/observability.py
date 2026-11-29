@@ -233,21 +233,23 @@ def process_uptime_s() -> float:
 def classify_incident_cause(trigger: str) -> str:
     """Bucket a HITL/long-loop trigger into a stable cause category.
 
-    Categories (grep targets): ``test_unsatisfiable``, ``test_generation``,
-    ``test_traceability``, ``patching_zero_patch``, ``patching_stuck_target``,
+    Categories (grep targets): ``test_unsatisfiable`` (historical),
+    ``test_generation``, ``test_traceability``, ``patching_zero_patch``, ``patching_stuck_target``,
     ``patching_allowlist``, ``repair_distraction``, ``no_progress``,
     ``budget_exhausted``, ``spec_decomposition``, ``security``,
     ``env_infra``, ``build_failure``, ``llm_behavior``, ``other``.
 
     Note the proximate trigger is not always the root cause — a
     ``patching_zero_patch`` loop is frequently a *test* problem underneath
-    (repair stuck on a test it may not edit). The incident event carries a
+    (repair stuck on a test). The incident event carries a
     separate ``on_test_file`` flag to disambiguate those; this function only
     classifies the trigger surface.
     """
     tl = (trigger or "").strip().lower()
     if not tl:
         return "other"
+    # No longer emitted (ADR-0010 step 4 removed the escape ladder), but
+    # incident logs from earlier runs carry it and are still summarised.
     if tl.startswith("unsatisfiable_test"):
         return "test_unsatisfiable"
     if tl.startswith("llm_behavior:test_generation") or "test_generation" in tl:

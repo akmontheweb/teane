@@ -951,12 +951,6 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # Bug B (2026-07-04) — consecutive-low-signal-verdict circuit
         # breaker for the repair loop.
         "max_consecutive_low_signal_rounds",
-        # How many times the repair loop offers the UNSATISFIABLE_TEST
-        # escape on the same guarded test file before taking it itself.
-        # The escape is model-declared, so without a floor a model that
-        # never writes the line declines it forever (lumina-fresh-
-        # 20260911-1107: 15 correct offers, 15 declines, build lost).
-        "max_unsat_offers_before_forcing",
         # How many grounded-but-undiagnosed files the repair reflection
         # prompt may list as RELATED FILES. The judge may name only the
         # diagnosed files plus these, so it bounds how far from the
@@ -1074,7 +1068,6 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "unexecutable_call_review",
     }),
     "test_regeneration": frozenset({
-        "enabled", "max_attempts_per_test", "tier_b_auto",
         "require_code_linkage", "coverage_nonregression",
         # Cap on consecutive no-op entries (routed in with no test named)
         # before the router escalates instead of looping.
@@ -1435,15 +1428,15 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
     # Repair-node tuning read by the gateway factory.
     "repair": frozenset({
         "structured_diagnostic_payload",
-        # How much of a tamper-guarded test file the repair prompt embeds.
-        # Repair may not edit one, so it needs the failing assertion, not
+        # How much of a failing test file the repair prompt embeds. The
+        # default fix is in production code, so it needs the failing assertion, not
         # the body (lumina 01a21929: 18k chars of unedit-able test text on
         # the billed path every round).
         "guarded_test_window_head_lines",
         "guarded_test_window_radius",
-        # Remember per-file production-fault evidence while the file keeps
-        # failing, instead of recomputing it every round (lumina 01a21db1).
-        "sticky_production_fault_evidence",
+        # ADR-0010 step 4: bounds on the review of repair's test edits.
+        "test_edit_max_files_per_round",
+        "test_edit_max_diff_chars",
         # ADR-0010 step 2: the run_tests tool in repair's in-round loop.
         "run_tests_tool",
         "run_tests_max_per_round",
@@ -1524,7 +1517,6 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "node_throttle.max_consecutive_distraction_rounds": (int,),
     "node_throttle.max_consecutive_patcher_blocked_rounds": (int,),
     "node_throttle.max_consecutive_low_signal_rounds": (int,),
-    "node_throttle.max_unsat_offers_before_forcing": (int,),
     "node_throttle.max_related_evidence_files": (int,),
     "node_throttle.preflight_section_char_cap": (int,),
     "node_throttle.total_hard_cap_multiplier": (int,),
@@ -1600,7 +1592,8 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     # tripped the validator — the switch GatewayConfig advertises was
     # unusable in practice.
     "repair.structured_diagnostic_payload": (bool,),
-    "repair.sticky_production_fault_evidence": (bool,),
+    "repair.test_edit_max_files_per_round": (int,),
+    "repair.test_edit_max_diff_chars": (int,),
     "repair.run_tests_tool": (bool,),
     "repair.run_tests_max_per_round": (int,),
     "repair.run_tests_max_selectors": (int,),
@@ -1610,12 +1603,9 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "repair.run_tests_accept_passing_trial": (bool,),
     "repair.guarded_test_window_head_lines": (int,),
     "repair.guarded_test_window_radius": (int,),
-    # ADR-0001 test-author regeneration for unsatisfiable tests.
+    # ADR-0001 test-author regeneration (generation-time gates only).
     "llm_dispatch.deliberation_head_chars": (int,),
-    "test_regeneration.enabled": (bool,),
-    "test_regeneration.max_attempts_per_test": (int,),
     "test_regeneration.max_noop_rounds": (int,),
-    "test_regeneration.tier_b_auto": (bool,),
     "test_regeneration.require_code_linkage": (bool,),
     "test_regeneration.coverage_nonregression": (bool,),
     # ADR-0006 build-time acceptance verification (Phase 0: generators).
@@ -4262,48 +4252,6 @@ def _build_outside_harness_actions(
                 "produce, or `[m]` pause for manual edits."
             )
 
-    # ---- unsatisfiable_test:<path> -----------------------------------
-    # The repair LLM — on the harness's explicit invitation, after the
-    # judge named ONLY tamper-guarded test files — declared that no
-    # production-code change can ever satisfy a generated test's
-    # assertion (e.g. asserting SQLite WAL journal mode on an in-memory
-    # connection). Repair is forbidden from editing tests, so the loop
-    # cannot make progress until a human resolves the test itself.
-    elif trigger.startswith("unsatisfiable_test"):
-        _unsat_path = ""
-        if ":" in trigger:
-            _unsat_path = trigger.split(":", 1)[1].strip()
-        _unsat_path = _unsat_path or str(
-            node_state.get("unsatisfiable_test", "")
-        )
-        _unsat_reason = str(
-            node_state.get("unsatisfiable_test_reason", "") or ""
-        ).strip()
-        _reason_suffix = f" Reason given: {_unsat_reason}" if _unsat_reason else ""
-        actions.append(
-            f"The repair LLM declared the generated test "
-            f"`{_unsat_path or '<unknown>'}` unsatisfiable — its "
-            f"assertion cannot pass under ANY production-code change, "
-            f"and the repair loop is (correctly) not allowed to edit "
-            f"test files.{_reason_suffix}"
-        )
-        actions.append(
-            "Fix the test by hand: `[m]` pause, edit the assertion so it "
-            "tests the intended behaviour in a satisfiable way (the "
-            "declared reason usually points at the exact defect), then "
-            "`[r]` Resume."
-        )
-        actions.append(
-            "Or delete the defective test function/file if the coverage "
-            "is redundant, then `[r]` Resume. Do NOT weaken unrelated "
-            "assertions — only the declared expectation is at issue."
-        )
-        actions.append(
-            "If the declaration looks WRONG (a production fix does "
-            "exist), `[e]` inject a hint naming the production file and "
-            "change to make — the next repair round will see it."
-        )
-
     # ---- env_misconfig:<symbol> --------------------------------------
     # Highest-precision trigger — we know exactly what's missing.
     elif trigger.startswith("env_misconfig"):
@@ -4641,34 +4589,6 @@ def _build_outside_harness_actions(
         actions.append(
             "After raising the timeout, enabling the cache, or fixing "
             "network reachability, `[r]` Resume."
-        )
-
-    # ---- unauthorable_test_blocker:<file> ----------------------------
-    # The only remedy names a test file no node in the graph may write.
-    # `[r]` Resume without editing it re-runs the identical build and
-    # returns straight here, so say what to change.
-    elif trigger.startswith("unauthorable_test_blocker"):
-        blocked = ""
-        if ":" in trigger:
-            blocked = trigger.split(":", 1)[1].strip()
-        ref = f"`{blocked}`" if blocked else "the blocking test file"
-        actions.append(
-            f"The failure's only remedy is an edit to {ref}, and no node "
-            "may write it: repair_node is forbidden to edit test files, "
-            "and the regeneration node authors unit tests only — an "
-            "acceptance suite belongs to acceptance_node. `[r]` Resume on "
-            "its own re-runs the identical build and comes straight back "
-            "here without a repair turn, so edit the file first."
-        )
-        actions.append(
-            "Open it and read the failure: if the test asserts something "
-            "the specification does not require, fix the test; if it is "
-            "right and the app is wrong, note which production file should "
-            "change and use `[e]` Inject hint to point repair at it."
-        )
-        actions.append(
-            "Once the file is correct, `[m]` Pause for manual edits → Enter, "
-            "or `[r]` Resume if you edited it outside this session."
         )
 
     # ---- repair_loop_limit / persistent_build_failure ----------------
@@ -5039,72 +4959,6 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                     trigger,
                 )
                 node_state["budget_terminated"] = True
-                state["node_state"] = node_state
-            elif (node_state.get("test_regen_unsupported")
-                  or node_state.get("test_regen_stuck")):
-                # The remedy is an edit to a test file that NO node in the
-                # graph may make: repair_node is forbidden to edit tests,
-                # and test_regeneration_node has either declined this exact
-                # path as one it cannot author (``test_regen_unsupported``)
-                # or no-opped repeatedly because it was routed in without a
-                # test to write (``test_regen_stuck``). Both answers are
-                # properties of the state, not of the round, so resuming
-                # re-runs the same build, re-derives the same refusal and
-                # lands back here without a single repair turn. lumina
-                # 01a164b2 burned auto-resumes 2..5 that way in 22 seconds
-                # — ~4s per empty cycle — until the per-class cap stopped
-                # it. Nothing can change between cycles in headless mode,
-                # because the fix is a human editing that file. Terminate
-                # honestly instead of spending the allowance.
-                _blocked_file = str(
-                    node_state.get("test_regen_unsupported") or ""
-                )
-                # ADR-0010 Step 1 — "a test no node may author" is exactly
-                # the case parking exists for: nothing in the graph can fix
-                # it, so carry it as a recorded expected failure instead of
-                # ending the run. A successful park clears both flags, so
-                # they cannot condemn the next blocker on its first trip.
-                _parked_unauthorable = _park_blocker_at_cap(
-                    state, trigger=trigger,
-                    cap_reason=(
-                        "un-authorable test "
-                        f"{_blocked_file or '(regeneration stuck)'}"
-                    ),
-                    hitl_config=(
-                        (state.get("harness_config") or {}).get("hitl") or {}
-                    ),
-                )
-                choice = "r" if _parked_unauthorable is not None else "q"
-                auto_resumed_this_round = _parked_unauthorable is not None
-                if _parked_unauthorable is not None:
-                    # Parked: the build resumes, so the blocker marker that
-                    # makes the [q] path terminate must NOT be set below.
-                    _blocked_file = ""
-                elif _blocked_file:
-                    logger.warning(
-                        "[HITL] %s is a test file no node may author (repair "
-                        "cannot edit tests; the regeneration node declined "
-                        "it) — terminating instead of auto-resuming. "
-                        "Resuming would re-run the identical build and "
-                        "return here with no repair turn in between. Fix "
-                        "that file, then `teane resume --session-id %s`.",
-                        _blocked_file,
-                        str(state.get("session_id") or "<id>"),
-                    )
-                else:
-                    logger.warning(
-                        "[HITL] the test-regeneration node has no test it "
-                        "can author for this failure — terminating instead "
-                        "of auto-resuming, which would re-run the identical "
-                        "no-op. Inject a hint naming the file to change, or "
-                        "fix it directly, then `teane resume --session-id "
-                        "%s`.",
-                        str(state.get("session_id") or "<id>"),
-                    )
-                if _parked_unauthorable is None:
-                    node_state["unauthorable_test_blocker"] = (
-                        _blocked_file or "unknown"
-                    )
                 state["node_state"] = node_state
             else:
                 # Per-session cap on consecutive headless auto-resumes.
@@ -5528,16 +5382,7 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                         # enabled the cache, so the next round must be
                         # allowed to actually run the build and find out.
                         "build_env_timeout",
-                        # Cleared together: the operator resuming means
-                        # they have edited the blocking test (or decided
-                        # it is fine). Leaving either set would terminate
-                        # the resumed run on the stale refusal before the
-                        # graph re-derives it from the new file.
-                        "test_regen_unsupported",
-                        "unauthorable_test_blocker",
                         "llm_silent",
-                        "unsatisfiable_test",
-                        "unsatisfiable_test_reason",
                     ):
                         _ns.pop(_k, None)
                     state["node_state"] = _ns
@@ -9267,14 +9112,7 @@ def _resolve_cli_exit_code(
         # condition, not a code failure — same "something outside the
         # harness must change" semantics as the flags around it.
         "build_env_timeout",
-        # A blocking test file no node may author: only a human can edit
-        # it, so the run cannot go clean without intervention.
-        "unauthorable_test_blocker",
         "llm_silent",
-        # A declared-unsatisfiable generated test left unresolved shares
-        # the same semantics: a human must fix the test before another
-        # run can go clean.
-        "unsatisfiable_test",
     )
     if any(node_state.get(f) for f in infra_flags):
         return EXIT_INFRASTRUCTURE_FAILURE

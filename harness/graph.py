@@ -26,7 +26,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Iterable, Literal, Optional, cast
+from typing import Any, Callable, Iterable, Literal, Optional, cast
 
 from typing_extensions import TypedDict
 
@@ -3551,14 +3551,13 @@ def _resolve_repair_emission_rounds(state: "AgentState") -> int:
 #: Failure reasons a re-dispatch CANNOT fix, because they are properties of
 #: the round's policy rather than of the patch the model wrote. Retrying on
 #: these burns a call to be told the same thing: the allowlist is fixed for
-#: the round, a protected test needs an UNSATISFIABLE_TEST declaration
-#: instead of another patch, and an operator diff rejection is an operator
-#: decision. Everything else — a search that did not match, a no-op, a
-#: rolled-back validation failure, read-before-edit, an unparsed emission —
-#: is exactly what another attempt fixes.
+#: the round, and an operator diff rejection is an operator decision.
+#: Everything else — a search that did not match, a no-op, a rolled-back
+#: validation failure, read-before-edit, an unparsed emission, a test edit
+#: the review refused (the refusal says what to change) — is exactly what
+#: another attempt fixes.
 _REPAIR_POLICY_FAILURE_MARKERS: tuple[str, ...] = (
     "not in skill allowlist",
-    "[test-protected]",
     "is outside this round's allowed paths",
     "rejected by operator",
     "path traversal rejected",
@@ -4141,31 +4140,17 @@ def _patch_tools_for_state(state: "AgentState") -> list[dict[str, Any]]:
 
 
 def _repair_tools_for_state(state: "AgentState") -> list[dict[str, Any]]:
-    """:func:`_patch_tools_for_state` plus repair's declared-dead-end escape.
+    """:func:`_patch_tools_for_state` plus the tools only repair needs:
+    ``promote_deferred_diagnostics`` (a model-to-harness signal that prose
+    cannot carry once ``tool_choice="required"`` compels a call) and, when
+    it can run, ``run_tests``.
 
-    ``declare_unsatisfiable_test`` is rung 2 of the escape ladder, which was
-    reachable ONLY as a prose line until now — and prose is what
-    ``tool_choice="required"`` forbids, so compelling a tool call and
-    accepting a prose declaration were mutually exclusive. Nine repair
-    rounds on lumina took that exit in prose with zero tool calls (session
-    01a19a9c), so the collision was live rather than theoretical.
-
-    Offered on EVERY repair round, not only the rounds the banner makes the
-    offer. Two reasons, and the first is the load-bearing one: honouring is
-    already gated downstream — the declared path must appear in
-    ``_unsat_offer_files`` and no real patch may have landed — so an
-    unoffered call escalates nothing, exactly as an unoffered prose line
-    escalates nothing. The second is that a tools array that changed shape
-    between rounds would move the cached prefix every time the offer
-    flipped.
-
-    Patching deliberately does NOT get it: there is no protected-test
-    blocker to escape from in prod generation, and an escape offered where
-    it cannot apply is a way to skip work.
+    The same array every round: a tools array that changed shape between
+    rounds would move the cached prefix each time.
     """
-    from harness.tool_schemas import REPAIR_ESCAPE_TOOLS
+    from harness.tool_schemas import REPAIR_SIGNAL_TOOLS
 
-    tools = _patch_tools_for_state(state) + list(REPAIR_ESCAPE_TOOLS)
+    tools = _patch_tools_for_state(state) + list(REPAIR_SIGNAL_TOOLS)
     if _run_tests_offered(state):
         from harness.test_experiment import RUN_TESTS_TOOLS
         tools += list(RUN_TESTS_TOOLS)
@@ -4250,6 +4235,230 @@ def _route_after_acceptance_then_unit_tier(route: Any) -> Any:
     return _route
 
 
+async def _review_test_edits(
+    blocks: list[Any],
+    *,
+    exempt: frozenset[str],
+    workspace: str,
+    loop_counter: dict[str, Any],
+    budget: float,
+    token_tracker: Any,
+    gateway: Any,
+    diagnostics: Optional[list[Any]] = None,
+    reviewed_files: Optional[set[str]] = None,
+) -> tuple[list[Any], list[Any], float, Any]:
+    """Decide which of repair's edits to test files may be applied
+    (ADR-0010 step 4). Returns ``(kept_blocks, refusals, budget,
+    token_tracker)``.
+
+    Repair has authority over a test as well as the code. What used to be a
+    prohibition is a check: each edit to a test file is judged by
+    :mod:`harness.test_edit_review` — mechanical gates, then one independent
+    reviewer dispatch — and applied only if it passes. A refusal comes back
+    as a failed ``PatchResult`` whose text tells the model why.
+
+    ``exempt`` are test files that need no review, because nothing in them
+    is currently being evaluated: a file that does not parse or does not
+    collect (see :func:`_syntax_broken_test_files`). The harness's own
+    generated ``conftest.py`` is exempt for the same reason it always was —
+    it holds fixtures only.
+
+    To know what a file would look like AFTER the edit, the edit is applied
+    in place under a journalled snapshot and put back, exactly as a
+    ``run_tests`` trial is. Nothing is left on disk by the review; the real
+    apply happens later, in the caller, and only for what was approved.
+
+    ``diagnostics`` are this round's failures. When a test's own failing
+    output proves the application is at fault, no edit to that test is
+    entertained (see ``test_edit_review.production_fault_reason``).
+
+    ``reviewed_files`` is the caller's set for the whole repair iteration,
+    so the first pass and the in-turn retry share one file allowance.
+
+    Fails closed: if the review cannot run, the test edits are refused and
+    every other block is still returned for applying.
+    """
+    import copy
+
+    from harness import test_edit_review as _ter
+    from harness.patcher import OperationType, PatchResult, apply_patch_blocks
+    from harness.test_experiment import (
+        TrialWorkspace, recover_interrupted_trial,
+    )
+
+    def _target(block: Any) -> str:
+        """The test file this block writes to and that needs review."""
+        for raw in (
+            str(getattr(block, "dest", "") or ""),
+            str(getattr(block, "file", "") or ""),
+        ):
+            if not raw or not _is_test_artifact(raw):
+                continue
+            norm = _normalize_ws_path(raw, workspace)
+            if norm in exempt:
+                continue
+            if workspace and _is_harness_generated_fixture(raw, workspace):
+                continue
+            return norm
+        return ""
+
+    targets = [_target(b) for b in blocks]
+    if not any(targets):
+        return list(blocks), [], budget, token_tracker
+
+    refusals: list[Any] = []
+    refused_idx: set[int] = set()
+    by_file: dict[str, list[int]] = {}
+    for i, (block, target) in enumerate(zip(blocks, targets)):
+        if not target:
+            continue
+        op = getattr(block, "operation", None)
+        if op in (OperationType.DELETE_FILE, OperationType.MOVE_FILE):
+            verdict = _ter.Verdict(
+                target, False,
+                "it deletes or moves a test file. A test may be corrected "
+                "in place, not removed", _ter.STAGE_MECHANICAL,
+            )
+            refusals.append(PatchResult(
+                success=False, file=str(getattr(block, "file", "") or ""),
+                operation=op, error=_ter.refusal_message(verdict),
+            ))
+            refused_idx.add(i)
+            _ter.record(loop_counter, _ter.ReviewResult(verdicts=[verdict]))
+            continue
+        by_file.setdefault(target, []).append(i)
+
+    def _read(rel: str) -> Optional[str]:
+        abs_path = os.path.join(workspace, rel)
+        if not os.path.isfile(abs_path):
+            return None
+        try:
+            with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        except OSError:
+            return None
+
+    try:
+        # A process killed inside an earlier trial leaves that trial's
+        # edits on disk and their prior bytes in the journal. Put them back
+        # BEFORE reading anything: the snapshot below would otherwise take
+        # the edited file as the baseline, overwrite the journal, see
+        # "no change", and wave an unreviewed edit through for good.
+        recover_interrupted_trial(workspace)
+        edits: list[Any] = []
+        for rel, idxs in by_file.items():
+            before = _read(rel)
+            with TrialWorkspace(workspace, [rel]):
+                await apply_patch_blocks(
+                    [copy.deepcopy(blocks[i]) for i in idxs], workspace,
+                )
+                after = _read(rel)
+            edits.append(_ter.FileEdit(
+                file=rel, before=before, after=after,
+                production_fault=_ter.production_fault_reason(
+                    diagnostics, rel,
+                ),
+            ))
+
+        async def _dispatch(messages: list[dict[str, Any]]) -> str:
+            nonlocal budget, token_tracker
+            from harness.gateway import NodeRole
+            if gateway is None:
+                raise RuntimeError("no gateway")
+            # A reviewer model when one is configured; otherwise the repair
+            # model in a fresh context. Independent of the conversation
+            # either way — which is the property the review relies on.
+            role = NodeRole.CODE_REVIEWER
+            try:
+                if not gateway.select_model(NodeRole.CODE_REVIEWER):
+                    role = NodeRole.REPAIR
+            except Exception:  # noqa: BLE001 — keep the reviewer role
+                pass
+            response, budget = await gateway.dispatch(
+                messages=messages, role=role, budget_remaining_usd=budget,
+                cache_family="code_reviewer:test_edit_review",
+            )
+            try:
+                token_tracker = gateway.aggregate_tokens(
+                    token_tracker, response.usage, role=role,
+                )
+            except Exception:  # noqa: BLE001 — accounting must not block
+                pass
+            return str(getattr(response, "content", "") or "")
+
+        _conn: list[Any] = []
+
+        def _criterion_text(key: str) -> str:
+            from harness import story_state
+            if not _conn:
+                _conn.append(story_state.open_story_db(workspace_path=workspace))
+            ac = story_state.get_ac_by_key(
+                _conn[0], story_state.app_name_for_workspace(workspace), key,
+            )
+            return str((ac or {}).get("text") or "")
+
+        try:
+            result = await _ter.judge(
+                edits, dispatch=_dispatch, criterion_text=_criterion_text,
+                settings=_ter.ReviewSettings.from_gateway_config(
+                    getattr(gateway, "config", None)
+                ),
+                reviewed_files=reviewed_files,
+            )
+        finally:
+            for c in _conn:
+                try:
+                    c.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        verdicts = result.by_file()
+    except Exception as exc:  # noqa: BLE001 — fail closed
+        logger.warning(
+            "[repair_node:test-review] review failed (%s); refusing this "
+            "iteration's test edits.", exc, exc_info=True,
+        )
+        verdicts = {
+            rel: _ter.Verdict(
+                rel, False,
+                "the review could not run, and an unreviewed test edit is "
+                "not applied", _ter.STAGE_UNREVIEWABLE,
+            )
+            for rel in by_file
+        }
+        result = _ter.ReviewResult(verdicts=list(verdicts.values()))
+    _ter.record(loop_counter, result)
+
+    for rel, idxs in by_file.items():
+        verdict = verdicts.get(rel)
+        if verdict is None:
+            verdict = _ter.Verdict(
+                rel, False, "no verdict was reached",
+                _ter.STAGE_UNREVIEWABLE,
+            )
+        if verdict.approved:
+            if verdict.reason != "no change":
+                logger.warning(
+                    "[repair_node:test-review] APPROVED repair's edit to "
+                    "test file %s — %s", rel, verdict.reason,
+                )
+            continue
+        logger.warning(
+            "[repair_node:test-review] REFUSED repair's edit to test file "
+            "%s (%s) — %s", rel, verdict.stage, verdict.reason,
+        )
+        for i in idxs:
+            refusals.append(PatchResult(
+                success=False,
+                file=str(getattr(blocks[i], "file", "") or ""),
+                operation=getattr(blocks[i], "operation", None),
+                error=_ter.refusal_message(verdict),
+            ))
+            refused_idx.add(i)
+
+    kept = [b for i, b in enumerate(blocks) if i not in refused_idx]
+    return kept, refusals, budget, token_tracker
+
+
 def _experiment_settings() -> Any:
     """The ``repair.run_tests_*`` settings off the live gateway config.
 
@@ -4323,9 +4532,9 @@ def _experiment_applier(workspace: str) -> Any:
     the real apply uses, so an edit the patcher would refuse is refused in
     the trial too and the model hears about it before it commits.
 
-    Deliberately NOT under the tamper guard: a trial may edit a protected
-    test, because showing what a test should have asserted is one of the
-    two things the experiment is for. Nothing a trial writes survives it.
+    A trial may edit a test as freely as production code. Nothing a trial
+    writes survives it; an edit only lands through repair's real apply,
+    where a test edit is reviewed (see :func:`_review_test_edits`).
     """
 
     async def _apply(blocks: list[Any]) -> list[Any]:
@@ -4338,6 +4547,19 @@ def _experiment_applier(workspace: str) -> Any:
         return results
 
     return _apply
+
+
+#: Repair's authority over tests, and its limit (ADR-0010 step 4). In both
+#: reminders, native and DSL, because the review does not depend on how the
+#: edit was emitted.
+_TEST_EDIT_REMINDER = """
+You may correct a TEST when the test is what is wrong — a wrong expected
+value, a wrong call, broken setup. Every edit to a test file is reviewed
+independently before it is applied, and refused if it removes a test,
+removes an assertion, adds a skip or xfail, or leaves the test a weaker
+check. Default to fixing production code; change a test only when you can
+say what is wrong with it.
+"""
 
 
 #: Appended to repair's native-mode reminder when ``run_tests`` is offered.
@@ -4658,7 +4880,7 @@ async def _dispatch_tools_as_dsl(
     two zero_patch_loop HITLs). Each was patched in tool_dialects as a new
     dialect; the contradiction kept producing the next one.
 
-    Repair's pipeline — READ_FILE cycle, pre-patch screen, tamper guard,
+    Repair's pipeline — READ_FILE cycle, pre-patch screen, test-edit review,
     stored history — is built on the DSL, so this does not rebuild it. Read-
     only retrieval calls (grep/glob/list_dir/…) are resolved here, against a
     private copy of ``messages``, because the DSL has no form for them.
@@ -7733,7 +7955,7 @@ def _is_test_path(path: str) -> bool:
 
 def _is_test_artifact(path: str) -> bool:
     """Union of the two test predicates, used by the patching test-filters
-    and the repair-loop tamper guard.
+    and by the review every repair edit to a test goes through.
 
     :func:`_is_test_path` is directory-based (anything under ``tests/`` /
     ``test/`` / ``__tests__/`` or ``conftest.py`` / ``pytest.ini``). It misses
@@ -7911,9 +8133,13 @@ def _diagnostic_is_collection_scoped(d: dict[str, Any]) -> bool:
 def _syntax_broken_test_files(
     compiler_errors: list[dict[str, Any]], workspace_path: str,
 ) -> frozenset[str]:
-    """Test paths the repair loop may edit despite the tamper guard.
+    """Test paths the repair loop may edit WITHOUT review.
 
-    Three carve-outs, all feeding :func:`_reject_test_patch_blocks`:
+    Repair may edit any test, and every such edit is reviewed
+    (:func:`_review_test_edits`) — except the files named here, where
+    nothing is currently being evaluated and so nothing can be weakened.
+    These began as carve-outs from the tamper guard that the review
+    replaced; the argument for each is unchanged. Three of them:
 
     1. **Parse errors** (per-file). Any test-artifact path whose CURRENT
        diagnostic is a ``SyntaxError`` / ``IndentationError`` / ``TabError``.
@@ -8043,323 +8269,6 @@ def _is_harness_generated_fixture(path: str, workspace_path: str) -> bool:
     if GENERATED_CONFTEST_MARKER not in text:
         return False
     return not re.search(r"^\s*(async\s+)?def\s+test_", text, re.MULTILINE)
-
-
-def _reject_test_patch_blocks(
-    blocks: list[Any],
-    *,
-    allow_parse_broken: frozenset[str] = frozenset(),
-    workspace_path: str = "",
-) -> tuple[list[Any], list[Any]]:
-    """Repair-loop reward-hacking guard.
-
-    Counterpart to :func:`_filter_test_patch_blocks` (which protects the
-    patching node). Splits ``blocks`` into ``(production_blocks,
-    test_rejections)``: any block whose target is a test path is refused and
-    turned into a ``PatchResult(success=False)`` carrying the
-    ``[test-protected]`` sentinel, so :func:`compose_patch_feedback` renders
-    the "fix the implementation, not the test" directive on the LLM's next
-    round.
-
-    Rationale: the repair loop runs on a RED build. Editing, deleting, or
-    weakening a failing test to turn it green is reward-hacking, not a fix —
-    a failing build must be resolved in the production code under test. Test
-    files are owned by the test-generation phase, never the solve loop. Uses
-    the same :func:`_is_test_artifact` predicate as the patching-node filter
-    (dir-based + co-located basenames) so both nodes agree on what "a test
-    file" is.
-
-    Carve-out 1: ``allow_parse_broken`` (from
-    :func:`_syntax_broken_test_files`) lists test files whose CURRENT
-    diagnostic is a parse error. A file that cannot parse cannot run any
-    assertion, so there is nothing to weaken — and pytest collection
-    failure on one test-infra file blocks the entire suite, turning a
-    one-line repair into a guaranteed HITL when rejected here.
-
-    Carve-out 2: the harness's own generated acceptance ``conftest.py`` (see
-    :func:`_is_harness_generated_fixture`). It holds fixtures only — no
-    assertions exist in it to weaken — and a defect in it (a missing per-test
-    database reset, say) is unfixable from production code, so refusing the
-    edit guarantees a zero-patch HITL.
-    """
-    from harness.patcher import PatchResult
-
-    kept: list[Any] = []
-    rejections: list[Any] = []
-    for block in blocks:
-        file_path = getattr(block, "file", "") or ""
-        # A MOVE_FILE writes to its destination, so the destination is
-        # subject to the same protection as the source. Checking only
-        # ``file`` would let this node author a test file it is forbidden
-        # to write — move a non-test file to ``tests/test_x.py`` and the
-        # guard, which only ever saw a non-test source, waves it through.
-        _dest = str(getattr(block, "dest", "") or "")
-        if _dest and _is_test_artifact(_dest) and not (
-            workspace_path
-            and _is_harness_generated_fixture(_dest, workspace_path)
-        ):
-            rejections.append(
-                PatchResult(
-                    success=False,
-                    file=file_path,
-                    operation=getattr(block, "operation", None),
-                    error=(
-                        f"move destination `{_dest}` is a test file. This "
-                        f"node may not author or replace tests — a move "
-                        f"into a test path is authoring one. Fix the "
-                        f"production code instead, or declare the test "
-                        f"unsatisfiable if it cannot be satisfied."
-                    ),
-                )
-            )
-            continue
-        if (
-            allow_parse_broken
-            and _normalize_ws_path(file_path, workspace_path)
-            in allow_parse_broken
-        ):
-            kept.append(block)
-            continue
-        if workspace_path and _is_harness_generated_fixture(file_path, workspace_path):
-            logger.info(
-                "[repair_node:test-guard] Fixture carve-out: allowing edit to "
-                "harness-generated %s (fixtures only, no assertions).",
-                file_path,
-            )
-            kept.append(block)
-            continue
-        if _is_test_artifact(file_path):
-            rejections.append(
-                PatchResult(
-                    success=False,
-                    file=file_path,
-                    operation=getattr(block, "operation", ""),
-                    error=(
-                        "[test-protected] Editing test files is not permitted "
-                        "during the repair loop. A failing build must be fixed "
-                        "in the production code under test — do not modify, "
-                        "delete, or weaken the test to make it pass. If the "
-                        "test encodes a genuinely incorrect expectation, leave "
-                        "it unchanged for human review rather than editing it."
-                    ),
-                )
-            )
-            continue
-        kept.append(block)
-    return kept, rejections
-
-
-def _should_offer_unsatisfiable_escape(
-    *,
-    has_guarded_blocker: bool,
-    has_mandatable_target: bool,
-    distraction_streak: int,
-    distraction_threshold: int = 2,
-    low_signal_streak: int = 0,
-    triage_test_bug: bool = False,
-    production_fault_evidence: str = "",
-) -> bool:
-    """Decide whether the defective-test banner should offer the
-    ``UNSATISFIABLE_TEST`` escape this round.
-
-    ``production_fault_evidence`` vetoes every trigger below. It is the
-    harness's own proof (:func:`_code_gap_evidence`) that the failure is
-    something the APPLICATION did. Offering the escape then invites the one
-    wrong answer, and the declined-offer floor turns the model's correct
-    refusals into that answer on its behalf: lumina 01a1de20 (run 16)
-    declined four times, rightly, and the harness declared the test
-    unsatisfiable anyway until the class cap ended the run at 0/16.
-
-    The escape is offered when the failing assertion sits in a tamper-guarded
-    test file (``has_guarded_blocker``) AND either:
-
-      * nothing mandatable remains — no production target the LLM could be
-        told to fix instead (the original lumina 019f7109 condition), OR
-      * the reflection judge has returned DISTRACTION for
-        ``distraction_threshold``+ rounds. A persistent distraction streak
-        on a protected-test blocker proves the nominally-"mandatable" prod
-        targets are NOT the fix: the loop keeps naming *some* prod file and
-        poking it without progress. Without this second clause,
-        ``has_mandatable_target`` stays True forever, the escape never fires,
-        and repair thrashes to budget exhaustion — lumina 019fd37d spent 13
-        rounds (escalating cheap→reasoning model each cycle) on a test that
-        called a FastAPI ``get_db(request)`` dependency as a no-arg context
-        manager, a misuse no production change could satisfy without breaking
-        the dependency contract, and which the tamper guard forbade fixing.
-
-    Keyed on the CONSECUTIVE-distraction counter the reflection loop already
-    maintains; a plain repair-round count would fire on legitimately-hard
-    prod work too.
-
-    Two further triggers, both from lumina 01a079dc:
-
-      * ``low_signal_streak`` — the distraction counter is DELIBERATELY held
-        at 0 while the judge returns the "insufficient data" sentinel (see
-        the ``consecutive_low_signal_rounds`` handling in repair_node), so a
-        judge that cannot localize anything pins ``distraction_streak`` at 0
-        forever and this gate can never trip on it. That run spent five
-        rounds at ``consecutive_low_signal_rounds`` 1→5 with a guarded-test
-        blocker and the escape was never offered. A low-signal streak on a
-        protected-test blocker is the same evidence as a distraction streak:
-        the loop is not converging and the prod targets are not the fix.
-
-      * ``triage_test_bug`` — ``harness.test_triage`` matched a
-        high-confidence test-AUTHORING fingerprint on a guarded test file.
-        That is a positive identification, not an inference from a streak,
-        so it fires immediately rather than waiting for the loop to burn
-        ``distraction_threshold`` rounds proving it.
-    """
-    if not has_guarded_blocker:
-        return False
-    # Evidence outranks every streak and the triage fingerprint: a test can
-    # carry an authoring smell and still be failing because production is
-    # broken, but the application cannot produce a crash body or a
-    # double-wrapped envelope because of anything the test got wrong.
-    #
-    # Pass evidence for the CANDIDATE files only. The caller partitions the
-    # guarded set with :func:`_production_fault_evidence_map` and offers the
-    # escape over the evidence-free remainder; handing this gate one file's
-    # evidence on behalf of a whole mixed set is what made the escape
-    # unreachable for lumina 01a21929's genuinely unsatisfiable generated
-    # test. When every candidate carries evidence the caller passes it here
-    # and the veto stands, exactly as before.
-    if production_fault_evidence:
-        return False
-    if triage_test_bug:
-        return True
-    if not has_mandatable_target:
-        return True
-    if distraction_streak >= distraction_threshold:
-        return True
-    return low_signal_streak >= distraction_threshold
-
-
-def _guarded_test_lines_from_diagnostics(
-    compiler_errors: list[dict[str, Any]],
-    workspace_path: str,
-    carveout: frozenset[str],
-    *, limit: int = 5,
-) -> list[tuple[str, int]]:
-    """``(file, line)`` pairs from the failing set whose innermost frame is a
-    tamper-guarded test file.
-
-    The judge-driven path derives the same thing from
-    ``_verdict_named_file_lines(reflection_verdict, ...)``. That coupling is
-    what made the whole protected-test subsystem dark for the entire lumina
-    01a079dc run: a low-signal verdict names no files, so the enclosing
-    ``if`` never ran, so ``_guarded_display_parts`` was empty, so neither the
-    PROTECTED TEST LOCATION banner nor the UNSATISFIABLE_TEST escape was ever
-    offered — across five rounds in which the top failing diagnostic sat in a
-    guarded test file the whole time.
-
-    Which files are guarded is a fact about the FAILING SET, not about
-    whether the judge had a good round. Reading it from the diagnostics gives
-    the subsystem a floor that survives a starved judge.
-    """
-    out: list[tuple[str, int]] = []
-    seen: set[tuple[str, int]] = set()
-    for d in compiler_errors or []:
-        if not isinstance(d, dict):
-            continue
-        raw = str(d.get("file", "") or "")
-        if not raw:
-            continue
-        norm = _normalize_ws_path(raw, workspace_path)
-        if not _is_test_artifact(norm) or norm in carveout:
-            continue
-        try:
-            ln = int(d.get("line", 0) or 0)
-        except (TypeError, ValueError):
-            ln = 0
-        key = (norm, ln)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(key)
-        if len(out) >= limit:
-            break
-    return out
-
-
-def _triage_flags_guarded_test_bug(
-    compiler_errors: list[dict[str, Any]],
-    workspace_path: str,
-    carveout: frozenset[str],
-) -> bool:
-    """True when ``harness.test_triage`` matches a test-AUTHORING fingerprint
-    on a diagnostic located in a tamper-guarded test file.
-
-    ADR-0005's classifier previously reached only two consumers: the
-    pre-repair gate in ``test_generation_node`` (which sees only the
-    freshly-generated test run — on lumina 01a079dc that was the jest command,
-    so the python failures were never triaged at all) and pure telemetry in
-    repair_node. Its verdict never influenced the repair loop.
-
-    Wiring it here gives it a routing consequence without inventing a new
-    state transition: a positively-identified test bug in a guarded file
-    unlocks the UNSATISFIABLE_TEST escape that already exists and already
-    routes to ``test_regeneration_node``. Fail-safe — any classifier fault
-    returns False and the streak-based triggers still apply.
-    """
-    try:
-        from harness.test_triage import FailureClass, classify_diagnostic
-    except Exception:  # noqa: BLE001
-        return False
-    for d in compiler_errors or []:
-        if not isinstance(d, dict):
-            continue
-        raw = str(d.get("file", "") or "")
-        if not raw:
-            continue
-        norm = _normalize_ws_path(raw, workspace_path)
-        if not _is_test_artifact(norm) or norm in carveout:
-            continue
-        try:
-            if classify_diagnostic(d).fclass is FailureClass.TEST_BUG:
-                return True
-        except Exception:  # noqa: BLE001 — classifier must never break repair
-            continue
-    return False
-
-
-# Declared-dead-end marker for the repair loop (lumina 019f7109). Offered
-# by the defective-test banner directive ONLY when every judge-named
-# location is a tamper-guarded test file; honoured ONLY on rounds where
-# that offer was made and no real patch landed. Path first, then a free-
-# text reason after an em/en dash, hyphen, or colon separator.
-_UNSAT_TEST_DECL_RE = re.compile(
-    r"^[ \t]*UNSATISFIABLE_TEST:[ \t]*(?P<path>[^\s—–:-]\S*)"
-    r"(?:[ \t]*(?:—|–|-{1,2}|:)[ \t]*(?P<reason>\S.*?))?[ \t]*$",
-    re.MULTILINE,
-)
-
-
-def _unsat_escape_directive(native_tools: bool) -> str:
-    """How to TAKE the declared-dead-end escape, in the dialect this round
-    actually offers.
-
-    Both PROTECTED TEST LOCATION banners used to say "emit ZERO patch
-    blocks and exactly one line of the form: UNSATISFIABLE_TEST: …". Under
-    ``tool_choice="required"`` that instruction is unsatisfiable by
-    construction — the model is compelled to call a tool and simultaneously
-    told to answer in prose — so the banner would be asking for the one
-    thing the wire forbids. In native mode it names the tool instead.
-
-    The DSL wording is kept verbatim for the text path: a provider that
-    cannot call tools still reaches this banner, and that path was working.
-    """
-    if native_tools:
-        return (
-            "make NO patch calls at all this turn and call "
-            "`declare_unsatisfiable_test` instead, passing the "
-            "workspace-relative test path and one sentence saying why no "
-            "production change can satisfy it.\n"
-        )
-    return (
-        "emit ZERO patch blocks and exactly one line of the form:\n"
-        "UNSATISFIABLE_TEST: <workspace-relative test path> — <one "
-        "sentence: why no production change can satisfy it>\n"
-    )
 
 
 _EVIDENCE_IMPORT_RE = re.compile(
@@ -8519,6 +8428,54 @@ def _related_files_evidence(
     except Exception:  # noqa: BLE001 — evidence is best-effort, never fatal
         importers = []
     return imports, importers
+
+
+def _retire_stale_contradiction(
+    loop_counter: dict[str, Any],
+    compiler_errors: list[Any],
+    exit_code: int,
+) -> bool:
+    """Drop a proved contradiction that no longer describes the build.
+    Returns True when one was retired.
+
+    The proof is a claim about two specific sets of failures. Once a build
+    shows neither of them — it went green, or it is failing on something
+    else entirely — the claim describes nothing, and leaving it in place
+    puts a PROVED CONTRADICTION block naming passing tests in front of the
+    judge for the rest of the session, telling it not to name a file that
+    may now be exactly where the fix belongs.
+
+    While either side's failures are still present the proof stands: the
+    loop is still inside the conflict, whichever state the file is in.
+    """
+    proof = loop_counter.get("oscillation_contradiction")
+    if not isinstance(proof, dict):
+        return False
+    sides = {str(x) for x in (proof.get("only_a") or [])} | {
+        str(x) for x in (proof.get("only_b") or [])
+    }
+    live = (
+        set(_fingerprint_diagnostics(compiler_errors))
+        if exit_code != 0 else set()
+    )
+    if sides & live:
+        return False
+    loop_counter.pop("oscillation_contradiction", None)
+    logger.info(
+        "[compiler_node] The contradiction proved on %s no longer describes "
+        "this build (neither side's failures are present) — retiring it.",
+        proof.get("file"),
+    )
+    try:
+        from harness.observability import emit_event as _emit_ret
+        _emit_ret(
+            "oscillation_contradiction_retired",
+            file=str(proof.get("file") or ""),
+            build_green=exit_code == 0,
+        )
+    except Exception:  # noqa: BLE001 — telemetry must not block
+        pass
+    return True
 
 
 def _prove_oscillation_contradiction(
@@ -8709,152 +8666,6 @@ def _detect_state_reverts(
         if len(seen) > keep:
             del seen[:-keep]
     return reverted
-
-
-def _apply_unsat_offer_floor(
-    declined: dict[str, int],
-    offer_files: set[str],
-    *,
-    any_real_patch: bool,
-    already_declared: bool,
-    floor: int,
-    asserted_correct: bool = False,
-    verdict_says_distraction: bool = False,
-    production_fault_evidence: str = "",
-    production_fault_by_file: Optional[dict[str, str]] = None,
-) -> Optional[tuple[str, str]]:
-    """Count declined ``UNSATISFIABLE_TEST`` offers and, at the floor, take
-    the escape on the model's behalf.
-
-    Never against evidence. ``production_fault_evidence`` (from
-    :func:`_production_fault_evidence`) means the failure is something the
-    application did, so every decline was the model being RIGHT that the test
-    is sound. Forcing the escape then converts "repair has not fixed
-    production yet" into "the test is impossible" — lumina 01a1de20 (run 16)
-    died 0/16 of exactly that, the class cap charged six times on one correct
-    test. The counter is cleared rather than held at the floor so the
-    evidence going away later does not fire a stale, already-spent count.
-
-    The escape is MODEL-DECLARED: the harness prints the offer and the model
-    must emit an ``UNSATISFIABLE_TEST: <path>`` line for anything to happen.
-    A model that simply never writes the line declines it forever. On
-    lumina-fresh-20260911-1107 the harness offered it 15 times and was
-    correct every time — ``test_birthdays_api.py:36`` posts future-dated
-    births that the app's own ``validate_date_not_future`` rejects, so NO
-    production change could satisfy it — while the model worked through
-    main.py, deps.py and config.py and the build died on the HITL
-    auto-resume cap.
-
-    This invents no new state transition. It returns exactly what the
-    model's own declaration would have produced, so the caller routes
-    through the existing path to ``test_regeneration_node``.
-
-    ``declined`` is mutated in place (it lives in ``loop_counter``).
-
-    Only rounds that made no progress count toward the floor, and a round
-    that DID progress clears the counters. "Progress" is a real patch that
-    the reflection judge did not call DISTRACTION/REGRESSION — see
-    ``progressed_this_round``. The original test was ``any_real_patch``
-    alone, on the reasoning that production moving means the loop is
-    working; a distraction loop is precisely the case where production
-    moves and the loop is NOT working, so that test cleared the counter
-    every round and the floor was unreachable. On lumina 01a15308
-    (2026-10-19) the escape was offered 4 times across 2 files, the
-    declined map stayed ``{}`` throughout, and the run died on the HITL
-    auto-resume cap — the same ending this mechanism was written to
-    prevent. ``floor <= 0`` disables the mechanism.
-
-    ``asserted_correct`` marks a round in which the model re-emitted a
-    production file byte-for-byte after being told the patch changed
-    nothing (see Layer 5 in ``repair_node``). That is the same claim as the
-    escape itself, made without the keyword, so it counts double.
-    """
-    # A patch only clears the floor when it was PROGRESS. The reflection
-    # judge calling the round DISTRACTION/REGRESSION is the harness's own
-    # statement that the bytes that moved did not address the blocker, so
-    # letting those bytes reset the counter is what made this mechanism
-    # unreachable in a distraction loop (see the docstring).
-    progressed_this_round = any_real_patch and not verdict_says_distraction
-    if progressed_this_round:
-        for path in offer_files:
-            declined.pop(path, None)
-        return None
-    if already_declared:
-        # The model spoke for itself this round; nothing to force.
-        return None
-    if not offer_files:
-        return None
-    # Drop the files whose own failure proves production misbehaved, and
-    # clear their counts. Keeping the rest means one evidence-bearing file in
-    # a mixed set no longer shields a genuinely unsatisfiable sibling from
-    # the floor, which is the same per-file correction made at the offer
-    # sites (see :func:`_production_fault_evidence_map`).
-    if production_fault_by_file:
-        _evidenced = {
-            p for p in offer_files if production_fault_by_file.get(p)
-        }
-        for path in _evidenced:
-            declined.pop(path, None)
-        offer_files = {p for p in offer_files if p not in _evidenced}
-        if not offer_files:
-            return None
-    elif production_fault_evidence:
-        for path in offer_files:
-            declined.pop(path, None)
-        return None
-    # A silent decline and an asserted-correct round are not equal evidence.
-    # Saying nothing is ambiguous; re-emitting a production file byte-for-
-    # byte after being told the patch changed nothing is the model making
-    # the UNSATISFIABLE_TEST claim in everything but name -- "production is
-    # already right" and "no production change can satisfy this test" are
-    # the same proposition. Weighting it double lets an affirmative claim
-    # reach the floor in half the rounds without changing the floor's
-    # meaning or firing on a model that is merely quiet.
-    _weight = 2 if asserted_correct else 1
-    for path in sorted(offer_files):
-        declined[path] = int(declined.get(path, 0) or 0) + _weight
-    if floor <= 0:
-        return None
-    worst = max(offer_files, key=lambda f: int(declined.get(f, 0) or 0))
-    count = int(declined.get(worst, 0) or 0)
-    if count < floor:
-        return None
-    logger.warning(
-        "[repair_node] UNSATISFIABLE_TEST offer declined %d time(s) on %s "
-        "without addressing the blocker. Taking the escape on the model's "
-        "behalf — further production rounds cannot satisfy this assertion. "
-        "The router will regenerate the test if it is still failing, or log "
-        "the declaration as stale and continue the loop if it is not.",
-        count, worst,
-    )
-    declined.pop(worst, None)
-    return (
-        worst,
-        f"harness-declared after {count} declined UNSATISFIABLE_TEST "
-        "offer(s) with no round making progress on the blocker — the repair "
-        "loop cannot satisfy this test by changing production code",
-    )
-
-
-def _parse_unsatisfiable_test_declaration(
-    text: str,
-) -> Optional[tuple[str, str]]:
-    """First ``UNSATISFIABLE_TEST: <path> — <reason>`` line in ``text``,
-    as ``(path, reason)``; None when absent. Reason may be empty — the
-    path is the load-bearing part (it is validated against the banner's
-    offer set by the caller, so a hallucinated or production path can
-    never escalate).
-    """
-    if not text or "UNSATISFIABLE_TEST" not in text:
-        return None
-    m = _UNSAT_TEST_DECL_RE.search(text)
-    if not m:
-        return None
-    path = (m.group("path") or "").strip().strip("`'\"")
-    reason = (m.group("reason") or "").strip()
-    if not path:
-        return None
-    return path, reason
 
 
 def _filter_test_blocks_from_patch_response(
@@ -10102,7 +9913,7 @@ def _cap_runaway_deliberation(
     is where the signal was. Call 0064's FIRST paragraph reached the correct
     conclusion -- "the only way to make this pass without modifying the test
     is to make the API route use a fixed date. But that breaks production
-    behavior" -- which is precisely the UNSATISFIABLE_TEST case. What
+    behavior" -- which is precisely the case of a wrong test. What
     followed was 140,000 characters of the model talking itself out of it
     ("Wait -- actually...", "Hmm, let me think about this differently...").
     Keeping the head preserves that reasoning for the next round; dropping
@@ -10110,9 +9921,9 @@ def _cap_runaway_deliberation(
     """
     # Gated on finish_reason DELIBERATELY. I widened this to "any blockless
     # prose over the threshold" and test_normal_completion_untouched caught
-    # it: repair parses prose SIGNALS out of a normally-completed response —
-    # the UNSATISFIABLE_TEST declaration above all — and truncating at
-    # head_chars would cut a declaration that lands late. A response that
+    # it: repair parses prose SIGNALS out of a normally-completed response
+    # (a PROMOTE_DEFERRED block, for one) and truncating at head_chars
+    # would cut a signal that lands late. A response that
     # STOPPED said what it meant to say; only one the provider cut off is
     # unfinished by definition. All eight runaway rounds in lumina run 13
     # were finish=length, so the widening was speculation against a shape
@@ -10141,8 +9952,8 @@ def _cap_runaway_deliberation(
         f"{len(content):,} characters without completing a single patch or "
         "READ_FILE block, so it was truncated here. Nothing above could be "
         "applied. Do not re-derive it: commit to ONE concrete edit and emit "
-        "the block, or emit the UNSATISFIABLE_TEST line if no production "
-        "change can satisfy the failing test."
+        "the block. If the production code is right and the failing test is "
+        "what is wrong, that one edit is to the test."
     )
     logger.warning(
         "[%s] Capped runaway deliberation: %d chars of prose hit the output "
@@ -10219,9 +10030,9 @@ def _format_last_word_corrections(loop_counter: dict[str, Any]) -> str:
         "fixture, or the test helper named in the failing diagnostic.\n"
         "  2) READ_FILE the failing test's assertion, if you have not "
         "already, and patch what it actually exercises.\n"
-        "  3) If no production change can EVER satisfy the failing test, "
-        "emit zero patch blocks and exactly one UNSATISFIABLE_TEST line as "
-        "described above.\n"
+        "  3) If that code is right and the failing TEST is what is wrong, "
+        "correct the test. A test edit is reviewed before it is applied "
+        "and must leave the test at least as strong a check.\n"
         "Re-emitting the same content is not one of the options."
     )
 
@@ -11345,16 +11156,20 @@ def _order_preflight_by_patchability(
     workspace_path: str,
     carveout: "frozenset[str] | set[str]" = frozenset(),
 ) -> tuple[list[str], int]:
-    """``(reordered, n_unpatchable)`` — files repair MAY PATCH first, the
-    tamper-guarded test files it may not last.
+    """``(reordered, n_unpatchable)`` — production files first, failing
+    test files last.
+
+    Written when repair could not edit a test at all; it now can, under
+    review (ADR-0010 step 4), but the default fix is still in production
+    code and the model can ``READ_FILE`` a test it means to correct. The
+    ordering therefore stands as a cost policy, on the numbers below.
 
     Both the file-count cap in :func:`_collect_workspace_file_content` and
     the char cap in :func:`_format_preflight_file_content` evict from the
     TAIL, and the omission notice tells the LLM to ``READ_FILE`` whatever was
     withheld. So this order decides which dispatch the work lands in, not
-    whether it happens. A file the tamper guard forbids patching, placed
-    ahead of the production code under repair, buys a round trip for the one
-    file that cannot use it.
+    whether it happens. A failing test placed ahead of the production code
+    under repair buys a round trip for the file least likely to be the fix.
 
     lumina 01a21929 paid that 197 times. 294 of its 314 repair dumps
     overflowed the budget — roughly 18k of it on guarded test bodies — and
@@ -13028,523 +12843,17 @@ def _pytest_cmd_has_positional_args(build_cmd: str) -> bool:
     return False
 
 
-#: How many compile rounds of diagnostic shapes to keep for oscillation
-#: detection. Three is the minimum that can hold an A → B → A cycle.
-_DIAG_HISTORY_DEPTH = 4
-
-
-def _detect_contradictory_tests(
-    loop_counter: dict[str, Any], fingerprints: list[str],
-) -> bool:
-    """True when the loop is toggling between two diagnostic states.
-
-    An A → B → A cycle means the last patch un-did what the previous one
-    fixed: the two failures demand opposite things and no single edit can
-    satisfy both. That is a CONTRADICTION, not slow progress, and every
-    further repair round is guaranteed to swap the pair again.
-
-    lumina 969f8e1c: ``tests/acceptance/test_story_001_acceptance.py`` asserts
-    ``body['items']`` while ``server/tests/test_main.py`` asserts
-    ``"birthdays" in body``. Renaming the response key to satisfy one broke
-    the other, and repair cannot edit either file to resolve it. The existing
-    ``_nodeid_streak`` and ``recent_hypothesis_fingerprints`` trackers both
-    miss this: the failing nodeid CHANGES every round, which is exactly what
-    they read as progress.
-    """
-    current = tuple(sorted(fingerprints))
-    history = [tuple(h) for h in (loop_counter.get("_diag_fp_history") or [])]
-    history.append(current)
-    loop_counter["_diag_fp_history"] = [
-        list(h) for h in history[-_DIAG_HISTORY_DEPTH:]
-    ]
-    # Need A, B, A — and A must differ from B, or this is just a stall the
-    # zero-patch / no-progress guards already own.
-    if len(history) < 3 or not current:
-        return False
-    two_back, one_back = history[-3], history[-2]
-    return bool(current == two_back and current != one_back and one_back)
-
-
-def _update_contradiction_latch(
-    loop_counter: dict[str, Any],
-    node_state: dict[str, Any],
-    fingerprints: list[str],
-) -> bool:
-    """Set, hold or retire ``node_state["contradictory_tests"]`` for this round.
-
-    Returns True only on the round a pair is first detected.
-
-    The latch is a claim about ONE pair of diagnostic shapes, so it records
-    that pair and lives exactly as long as the loop is still inside it. A
-    round whose shape is A or B keeps it — regeneration that fails and lands
-    back on A is still the same conflict, and re-detecting it would cost two
-    more repair rounds. A round whose shape is anything else (the conflict
-    broke, or the build went green: pass ``[]``) retires it.
-
-    It used to be set once and never cleared (lumina-run9-20260921-1758
-    audit): a latch from round 3 would outrank every other router branch
-    for the rest of the run and attach itself to whatever unrelated test
-    happened to be failing by round 9.
-    """
-    pair = loop_counter.get("contradiction_pair") or []
-    if fingerprints and _detect_contradictory_tests(loop_counter, fingerprints):
-        history = loop_counter["_diag_fp_history"]
-        new_pair = [list(history[-1]), list(history[-2])]
-        loop_counter["contradiction_pair"] = new_pair
-        node_state["contradictory_tests"] = True
-        # The same A/B cycling on is the latch holding, not a new finding.
-        return sorted(new_pair) != sorted(list(p) for p in pair)
-    if sorted(fingerprints) not in [list(p) for p in pair]:
-        loop_counter.pop("contradiction_pair", None)
-        node_state.pop("contradictory_tests", None)
-    return False
-
-
-def _contradiction_flipping_fingerprints(loop_counter: dict[str, Any]) -> set[str]:
-    """Fingerprints present in exactly one side of the latched A/B pair.
-
-    Those are the two expectations in conflict: each round satisfies one and
-    breaks the other. Diagnostics common to both shapes are bystanders.
-    """
-    pair = loop_counter.get("contradiction_pair") or []
-    if len(pair) != 2:
-        return set()
-    return set(pair[0]) ^ set(pair[1])
-
-
-def _record_suite_order_pollution(
-    loop_counter: dict[str, Any], rel_file: str,
-) -> None:
-    """Note that ``rel_file`` passes alone but fails in the suite THIS round.
-
-    compiler_node clears the list at the start of every compile, so it only
-    ever names files the current build is failing. It used to accumulate
-    across the run while the router read ``[0]`` — the first file ever
-    flagged, long after it was fixed (lumina-run9-20260921-1758 audit).
-
-    The isolation hints attached to the diagnostics tell the reader to fix
-    OTHER test modules — install overrides inside a fixture, give each module
-    its own engine, drop a module-level singleton. Every one of those is an
-    edit to a test file, which ``_reject_test_patch_blocks`` refuses for the
-    repair node. Routing such a failure to repair therefore hands it a
-    highest-priority directive it is structurally forbidden to execute, and it
-    burns its budget on production code instead (lumina 969f8e1c: eight rounds
-    of cosmetic edits to ``_extract_record_id`` while the stated cause was
-    cross-module test state). Recording it here lets
-    :func:`route_after_compiler` send it to the node that CAN rewrite tests.
-    """
-    if not rel_file:
-        return
-    seen = list(loop_counter.get("suite_order_pollution_files") or [])
-    if rel_file not in seen:
-        seen.append(rel_file)
-        loop_counter["suite_order_pollution_files"] = seen
-
-
 #: Judge phrasings that mean "the fix is in a test file". The reflection judge
 #: routinely offers a test edit as its recommendation (lumina 969f8e1c:
 #: "…or update tests/acceptance/test_story_001_acceptance.py:162 to access
-#: body['birthdays']"), which repair cannot act on.
+#: body['birthdays']"). Repair may edit a test (ADR-0010 step 4), so a verdict
+#: phrased this way makes the test itself the target of the round.
 _TEST_EDIT_RECOMMENDATION_RE = re.compile(
     r"\b(?:update|edit|change|fix|modify|correct|rewrite|adjust)\b[^.]{0,80}?"
     r"\b(?:tests?/|[\w/]*tests?/[\w/]*|test_\w+\.py|\w+\.test\.[jt]sx?|"
     r"\w+_test\.py|conftest\.py)",
     re.IGNORECASE,
 )
-
-
-#: Failure signatures that PROVE the defect is in production code, so a
-#: recommendation to edit the test cannot be right. Each is a thing the
-#: application did — not a thing the test asserted — so no test edit can
-#: change the underlying fact.
-_CODE_GAP_EVIDENCE: tuple[tuple[Any, str], ...] = (
-    (
-        # Starlette/FastAPI's own 405/404 bodies. The framework emits these
-        # when NO handler is registered for the method/path, so the route
-        # does not exist. A test cannot be wrong about a route the
-        # application never defined. lumina run 11, STORY-008.AC-2:
-        # `AssertionError: {"detail":"Method Not Allowed"}` — PATCH was
-        # simply not implemented, and the judge called it a test defect.
-        re.compile(
-            r'"detail"\s*:\s*"(?:Method Not Allowed|Not Found)"',
-        ),
-        "the framework returned its own default body, so no handler is "
-        "registered for that method/path — the route does not exist yet",
-    ),
-    (
-        # The application SUCCEEDED where the criterion requires rejection.
-        # Editing the test to accept a 2xx would delete the requirement:
-        # lumina run 11, STORY-006.AC-3 asserted 404 for another owner's
-        # record and got 200 with the record, i.e. a data leak. Trading that
-        # test away to go green is the worst outcome the ladder can produce.
-        re.compile(r"\bassert\s+2\d{2}\s*==\s*[45]\d{2}\b"),
-        "the application returned success where the criterion requires "
-        "rejection — accepting that would delete the requirement, not fix it",
-    ),
-    (
-        re.compile(r"\bNotImplementedError\b"),
-        "the production path raised NotImplementedError — it is a stub",
-    ),
-    (
-        # The application's OWN error envelope nested under the framework's
-        # ``detail`` key. That shape only arises when a route raises
-        # ``HTTPException(detail=<envelope>)`` instead of letting the
-        # registered error handler build the response, so the envelope is
-        # wrapped twice. No test asked for that nesting — the test is reading
-        # the contract's shape and production is not producing it. lumina
-        # 01a1de20 (run 16): `KeyError: 'error'` on
-        # `{"detail":{"error":{"code":"INVALID_DAYS",...}}}`, and the
-        # harness declared the CORRECT test unsatisfiable six times.
-        re.compile(
-            r"""["']detail["']\s*:\s*\{\s*["']error["']\s*:""",
-        ),
-        "the application nested its own error envelope under the "
-        "framework's \"detail\" key — a route raised HTTPException with the "
-        "envelope as its detail instead of letting the registered error "
-        "handler build the response",
-    ),
-    (
-        # The application CRASHED and its catch-all turned the crash into a
-        # generic 500. Whatever the test sent, a server that answers with an
-        # unhandled-error body has a defect of its own; no edit to the test
-        # can make the crash not have happened. Same run: three of five
-        # failures were `{"code":"APP_ERROR","message":"Internal server
-        # error"}` from a route-level `except Exception`.
-        re.compile(
-            r"""["'](?:message|detail)["']\s*:\s*["']Internal server error["']"""
-            r"""|\bassert\s+500\s*==\s*[1-4]\d{2}\b""",
-            re.IGNORECASE,
-        ),
-        "the application crashed handling the request and answered with a "
-        "generic internal-server-error body — a production defect whatever "
-        "the test asserted",
-    ),
-    (
-        # The teane_diagnostics plugin saw production code catch an exception
-        # in a broad handler during this test (see
-        # ``_render_swallowed_exceptions`` in the plugin). That is a direct
-        # observation of the application failing, not an inference.
-        re.compile(r"exception swallowed by application code"),
-        "the test run observed application code catching an exception in a "
-        "broad `except` handler — the application failed and hid it",
-    ),
-)
-
-
-def _unrunnable_blocked_file(state: AgentState, test_file: str) -> str:
-    """Why ``test_file`` cannot EXECUTE, or ``""``.
-
-    The mirror of :func:`_code_gap_evidence`. That one refuses the
-    test-author diversion when the evidence says the defect is in production.
-    This one refuses the REPAIR fallback when the evidence says the failure is
-    in the test harness and repair cannot possibly help — a test that raises
-    at patch or fixture setup never reaches an application frame.
-
-    Two sources, both proof-grade:
-      * the AST, via :func:`test_contradiction.immutable_patch_reason` —
-        CPython refuses ``setattr`` on an immutable built-in type, so
-        ``patch('datetime.date.today')`` can never run on any interpreter;
-      * the failure text, for the same condition observed at runtime, which
-        covers a shape the AST check has not learned yet.
-    """
-    ws = str(state.get("workspace_path", "") or "")
-    _abs = test_file
-    if _abs and not os.path.isabs(_abs) and ws:
-        _abs = os.path.join(ws, test_file)
-    try:
-        with open(_abs, "r", encoding="utf-8") as fh:
-            _src = fh.read()
-    except OSError:
-        _src = ""
-    if _src:
-        try:
-            from harness.test_contradiction import immutable_patch_reason
-            _why = immutable_patch_reason(_src, filename=test_file)
-            if _why:
-                return _why
-        except Exception:  # noqa: BLE001 — never block routing on a prover
-            pass
-    target = _normalize_ws_path(test_file, ws)
-    for d in state.get("compiler_errors", []) or []:
-        if not isinstance(d, dict):
-            continue
-        f = _normalize_ws_path(str(d.get("file", "") or ""), ws)
-        if target and f and not (
-            f == target
-            or f.endswith(os.sep + target)
-            or target.endswith(os.sep + f)
-        ):
-            continue
-        blob = " ".join(str(d.get(k) or "") for k in (
-            "message", "semantic_context", "raw",
-        ))
-        if _IMMUTABLE_SETATTR_RE.search(blob):
-            return (
-                "the failure is a TypeError setting an attribute on an "
-                "immutable type, raised at patch setup before any "
-                "application code ran"
-            )
-    return ""
-
-
-#: ``TypeError: cannot set 'today' attribute of immutable type 'datetime.date'``
-#: — CPython's wording for the one thing no production change can fix.
-_IMMUTABLE_SETATTR_RE = re.compile(
-    r"cannot set '[^']*' attribute of immutable type|"
-    r"can't set attributes of built-in/extension type",
-)
-
-
-def _code_gap_evidence(state: AgentState, test_file: str) -> str:
-    """Why ``test_file``'s current failure is a PRODUCTION defect, or ``""``.
-
-    The escape ladder's other rungs are evidence-based: an AST contradiction,
-    a cross-file proof, an unparseable file. The judge's recommendation is the
-    one rung that is prose, matched by regex
-    (:func:`_verdict_demands_test_edit`) and grounded only by "is this file
-    still failing". That is a staleness check, not a correctness one — so a
-    confidently-worded verdict could divert a real code gap into the
-    test-author ladder, where the only tool available is rewriting a test
-    that was already right.
-
-    lumina run 11 died of exactly that. Both terminal blockers were
-    production defects the judge reported as test edits:
-
-      * ``STORY-008.AC-2`` — ``{"detail":"Method Not Allowed"}``: the PATCH
-        endpoint did not exist.
-      * ``STORY-006.AC-3`` — asserted 404 for another owner's record, got 200
-        and the record: an authorization hole. The handler's own docstring
-        promised owner scoping that the code never implemented.
-
-    Regeneration rewrote the tests, correctly, from their criteria — so they
-    kept demanding the right behaviour, kept failing, and charged
-    ``unsatisfiable_test`` until the class cap terminated the run at 4/16
-    with $7 of $10 unspent. Repair, the one component that could have closed
-    either gap, was being diverted away from them.
-
-    So: prose loses to evidence. When the failure carries a signature only
-    the application can be responsible for, the diversion is refused and the
-    round goes to repair instead.
-    """
-    ws = str(state.get("workspace_path", "") or "")
-    target = _normalize_ws_path(test_file, ws)
-    for d in state.get("compiler_errors", []) or []:
-        if not isinstance(d, dict):
-            continue
-        f = _normalize_ws_path(str(d.get("file", "") or ""), ws)
-        if target and f and not (
-            f == target
-            or f.endswith(os.sep + target)
-            or target.endswith(os.sep + f)
-        ):
-            continue
-        blob = " ".join(str(d.get(k) or "") for k in (
-            "message", "semantic_context", "raw",
-        ))
-        for rx, why in _CODE_GAP_EVIDENCE:
-            if rx.search(blob):
-                return why
-    return ""
-
-
-def _production_fault_evidence_map(
-    state: AgentState, test_files: Any,
-    *, sticky: Optional[dict[str, str]] = None,
-) -> dict[str, str]:
-    """``{test_file: why}`` for EVERY one of ``test_files`` whose current
-    failure carries :func:`_code_gap_evidence`. Files with no evidence are
-    absent from the result.
-
-    Evidence is a property of one file's failure, and a failing set routinely
-    mixes kinds. ``_production_fault_evidence`` collapses the set to its first
-    hit, which is the right answer for a single-file question (the judge's
-    contradiction ruling asks about one named file) and the wrong one for a
-    set: one evidence-bearing file vetoed the UNSATISFIABLE_TEST escape for
-    every OTHER guarded test in the same round.
-
-    lumina 01a21929 (run 20) is the cost of that collapse.
-    ``tests/acceptance/test_story_006_acceptance.py`` legitimately carried
-    evidence — the app answered 200 where the criterion requires 404, an
-    owner-scoping defect in ``api/birthdays.py``. In the same failing set sat
-    ``server/tests/contract/test_birthday_contract.py``, a harness-generated
-    file that really WAS unsatisfiable. The set-wide veto fired on the
-    acceptance test's evidence 20+ times and withheld the escape from the
-    contract test on every one of them, so the one correct diagnosis
-    available to the loop was never reachable. Callers that ask about a set
-    must use this function and decide per file.
-
-    ``sticky`` makes the answer remembered rather than recomputed. Pass the
-    dict that lives in ``loop_counter`` and evidence observed in ANY earlier
-    round keeps vetoing for as long as the file is still failing, even on a
-    round whose diagnostic text for that file matches no fingerprint.
-
-    Without it the veto flickers, and the declined-offer floor can force the
-    escape inside the flicker. lumina run 01a21db1,
-    ``tests/acceptance/test_story_001_acceptance.py``::
-
-        21:48:25  vetoed   {"detail":"Not Found"} — the route does not exist
-        21:53:35  offered  (no fingerprint matched this round)
-        21:56:16  offered
-        21:57:41  offered  → declined count reaches the floor
-        21:58:19  FORCED   "taking the escape on the model's behalf"
-        22:00:29  vetoed   assert 2xx == 4xx — success where the criterion
-                           requires rejection
-
-    One test, one root cause, proof on both sides of the gap. The failing
-    assertion in between was a bare ``AssertionError`` from a rate-limit
-    test — precisely the shape ``has_mandatable_target=True``'s comment
-    warns about: a test innermost frame while production is at fault.
-
-    Retirement is by the file no longer failing. Evidence about a passing
-    file is moot, and reading that from the current failing set means a
-    batch transition retires the previous batch's entries with no separate
-    reset hook.
-    """
-    ws = str(state.get("workspace_path", "") or "")
-    if sticky is not None:
-        _failing = {
-            _normalize_ws_path(str(d.get("file", "") or ""), ws)
-            for d in (state.get("compiler_errors") or [])
-            if isinstance(d, dict) and d.get("file")
-        }
-        for _stale in [
-            k for k in sticky
-            if _normalize_ws_path(str(k), ws) not in _failing
-        ]:
-            logger.info(
-                "[repair_node] Retiring remembered production-fault "
-                "evidence for %s — it is no longer in the failing set.",
-                _stale,
-            )
-            sticky.pop(_stale, None)
-    out: dict[str, str] = {}
-    for f in sorted({str(x) for x in (test_files or []) if x}):
-        try:
-            why = _code_gap_evidence(state, f)
-        except Exception:  # noqa: BLE001 — evidence must never break repair
-            why = ""
-        if why:
-            out[f] = why
-            if sticky is not None:
-                sticky[f] = why
-        elif sticky is not None and sticky.get(f):
-            out[f] = sticky[f]
-            logger.info(
-                "[repair_node] Production-fault evidence for %s carried "
-                "forward from an earlier round (%s). This round's "
-                "diagnostic matched no fingerprint, but the file is still "
-                "failing and the proof has not been retired.",
-                f, sticky[f][:120],
-            )
-    return out
-
-
-def _production_fault_evidence(
-    state: AgentState, test_files: Any,
-    *, sticky: Optional[dict[str, str]] = None,
-) -> tuple[str, str]:
-    """``(test_file, why)`` for the first of ``test_files`` whose current
-    failure carries :func:`_code_gap_evidence`, or ``("", "")``.
-
-    The gate every path that would blame a TEST consults first: the
-    UNSATISFIABLE_TEST offer, the declined-offer floor and the judge's
-    contradiction ruling. Prose and streaks are inferences; this is a thing
-    the application did, so it wins.
-
-    Single-file answer. A caller holding a SET wants
-    :func:`_production_fault_evidence_map` — see its docstring for why
-    collapsing a set to one hit is a defect, not a simplification.
-    """
-    _map = _production_fault_evidence_map(state, test_files, sticky=sticky)
-    for f in sorted(_map):
-        return f, _map[f]
-    return "", ""
-
-
-def _sticky_pf_evidence(
-    loop_counter: dict[str, Any],
-) -> Optional[dict[str, str]]:
-    """The remembered production-fault evidence map, or ``None`` when the
-    feature is switched off.
-
-    Returned dict is the live one inside ``loop_counter``, so
-    :func:`_production_fault_evidence_map` records and retires entries by
-    mutating it. ``None`` restores strict per-round recomputation, which is
-    the behaviour that let lumina run 01a21db1 force the escape inside an
-    evidence gap — see that function's docstring for the timeline.
-    """
-    try:
-        _enabled = bool(getattr(
-            getattr(get_gateway(), "config", None),
-            "repair_sticky_production_fault_evidence",
-            True,
-        ))
-    except Exception:  # noqa: BLE001 — a gateway fault must not break repair
-        _enabled = True
-    if not _enabled:
-        return None
-    raw = loop_counter.get("production_fault_evidence_sticky")
-    if not isinstance(raw, dict):
-        raw = {}
-        loop_counter["production_fault_evidence_sticky"] = raw
-        return raw
-    # A checkpoint round-trip can hand back anything; keep only str -> str
-    # and keep the SAME object so callers' mutations persist.
-    for k in [
-        k for k, v in raw.items()
-        if not isinstance(k, str) or not isinstance(v, str) or not v
-    ]:
-        raw.pop(k, None)
-    return cast("dict[str, str]", raw)
-
-
-def _production_fault_banner(
-    test_file: str, why: str, more: Optional[dict[str, str]] = None,
-) -> str:
-    """The repair directive that replaces the UNSATISFIABLE_TEST offer when
-    the failure evidence says production is at fault.
-
-    ``more`` carries any FURTHER evidence-bearing files in the same round so
-    one banner speaks for all of them. Without it a round with two such files
-    named only the first, leaving the second looking like fair game for a
-    blame the evidence already rules out.
-    """
-    extra = ""
-    _rest = {k: v for k, v in (more or {}).items() if k != test_file}
-    if _rest:
-        extra = (
-            " The same applies to "
-            + "; ".join(f"{f} ({w})" for f, w in sorted(_rest.items()))
-            + "."
-        )
-    return (
-        f"PRODUCTION DEFECT EVIDENCE — the failure at {test_file} shows that "
-        f"{why}. The test is asserting what the specification requires; the "
-        "defect is in production code, so fix the production code path that "
-        "produced this response. The UNSATISFIABLE_TEST escape is NOT "
-        "available for this failure: no edit to the test can change what the "
-        "application did."
-        + extra
-    )
-
-
-def _log_production_fault_veto(test_file: str, why: str, path: str) -> None:
-    """Record that ``path`` would have blamed ``test_file`` and evidence
-    stopped it. Logged and emitted so a run audit can count the vetoes."""
-    logger.warning(
-        "[repair_node] Not treating %s as unsatisfiable (%s): the failure "
-        "evidence says the defect is in PRODUCTION code — %s. Keeping the "
-        "round on production repair.",
-        test_file, path, why,
-    )
-    try:
-        from harness.observability import emit_event as _emit_pfv
-        _emit_pfv(
-            "unsatisfiable_test_vetoed_by_evidence",
-            file=test_file, path=path, evidence=why,
-        )
-    except Exception:  # noqa: BLE001 — telemetry must not block
-        pass
 
 
 def _verdict_demands_test_edit(verdict: Any) -> str:
@@ -13702,12 +13011,6 @@ async def _maybe_pytest_isolation_rerun(
     if not passed_alone:
         return
 
-    # Record the pollution for the ROUTER, not just the prompt. Every remedy
-    # this hint goes on to name is an edit to a TEST module, and repair_node
-    # is forbidden from editing tests — so routing this to repair guarantees
-    # wasted rounds. See ``_pollution_files`` / ``route_after_compiler``.
-    _record_suite_order_pollution(loop_counter, nodeid.split("::", 1)[0])
-
     hint = (
         "\n\n[HARNESS ISOLATION SIGNAL — HIGHEST PRIORITY]\n"
         f"Test `{nodeid}` PASSES when run alone (verified this round in "
@@ -13811,7 +13114,6 @@ async def _maybe_pytest_isolation_rerun_multi(
             )
         if not passed_alone:
             continue
-        _record_suite_order_pollution(loop_counter, rel_file)
         hint = (
             "\n\n[HARNESS ISOLATION SIGNAL — HIGHEST PRIORITY]\n"
             f"EVERY test in `{rel_file}` PASSES when the file runs alone "
@@ -14662,8 +13964,9 @@ def _build_repair_reflection_prompt(
                 "arranging a Given (\"the database contains N records\") "
                 "through an endpoint the other criterion constrains. When one "
                 "side's test is the wrong one, set ``wrong_test`` to that "
-                "test's file path (the part before ``::``); the harness will "
-                "regenerate that scenario from its criterion. Leave it empty "
+                "test's file path (the part before ``::``); the repair agent "
+                "will be pointed at that test to correct it, and its edit is "
+                "reviewed against the criterion. Leave it empty "
                 "only if both tests faithfully implement their criteria and "
                 "the SPECIFICATION itself conflicts.\n"
             )
@@ -14900,15 +14203,14 @@ def _build_repair_reflection_prompt(
             "one (missing ownership or permission scoping). Editing the "
             "test to accept the success would remove the only thing "
             "detecting it. Name the module that should enforce the rule.\n"
-            "  The repair loop CANNOT modify test files — they are "
-            "tamper-guarded and any edit to them is rejected. NEVER "
-            "phrase ``recommendation`` as editing, updating, changing, "
-            "weakening, or deleting a test or its assertions; such a "
-            "recommendation is unactionable and burns the round. If you "
-            "are genuinely certain the test encodes a wrong expectation, "
-            "say so for human review AND still name in ``impl_file`` the "
-            "implementation module the test exercises — do not direct a "
-            "test edit.\n\n"
+            "  The repair loop MAY edit a test file, and every such edit "
+            "is reviewed independently before it is applied. If you are "
+            "genuinely certain the test encodes a wrong expectation, omit "
+            "``impl_file`` and say in ``recommendation`` which test file "
+            "and line must change and what the correct expectation is. "
+            "NEVER recommend weakening or deleting a test or an assertion "
+            "to make a failure go away — that edit will be refused and the "
+            "round is spent.\n\n"
         )
     else:
         test_assertion_hint_block = ""
@@ -15363,7 +14665,7 @@ def _resolve_impl_file_in_workspace(
     ``tests/test_db.py``. The real module is ``server/app/db.py``, so Fix
     G's verbatim ``os.path.isfile`` check dropped the field silently and
     the MUST-MODIFY banner fell back to mandating the test file — which
-    the tamper guard then vetoed, a guaranteed zero-patch HITL. A
+    the tamper guard of the time vetoed, a guaranteed zero-patch HITL. A
     basename-right guess is the judge's common case (it is TOLD to infer
     from the test's name when imports aren't visible), so meet it halfway:
     accept the guess iff it matches exactly ONE on-disk file. Ambiguity
@@ -15444,32 +14746,165 @@ def _impl_from_tests_marker(
     return None
 
 
+def _judge_targeted_tests(
+    verdict: Any,
+    compiler_errors: list[dict[str, Any]],
+    workspace_path: str,
+    contradiction: Optional[dict[str, Any]] = None,
+) -> tuple[list[str], list[str]]:
+    """``(demanded, ruled)`` — the FAILING test files the judge has said must
+    themselves change, spelled as the diagnostics spell them.
+
+    Repair may edit any test, but it is only *directed* at one on the
+    judge's say-so, in one of two forms:
+
+    * ``demanded`` — the verdict's prose asks for a test to be edited
+      (:func:`_verdict_demands_test_edit`).
+    * ``ruled`` — a contradiction has been PROVED, and the judge's
+      ``wrong_test`` names a test on one of that proof's own sides. A
+      ``wrong_test`` with no proof behind it, or naming any other file, is
+      ignored rather than trusted.
+
+    Either way the failure evidence can overrule the judge. When the test's
+    own failing output proves the application is at fault — the framework's
+    default 404 body, a 2xx where a 4xx was asserted, a 500 — prose loses,
+    and the test is not made a target. lumina run 11 is why: the judge
+    recommended editing two correct tests, one of which was the only thing
+    detecting an authorization hole.
+    """
+    if not isinstance(verdict, dict):
+        return [], []
+    from harness.test_edit_review import _same_file, production_fault_reason
+
+    demanded_path = _normalize_ws_path(
+        _verdict_demands_test_edit(verdict), workspace_path,
+    ) if _verdict_demands_test_edit(verdict) else ""
+    ruled_path = ""
+    wrong = str(verdict.get("wrong_test") or "").strip()
+    if wrong and isinstance(contradiction, dict):
+        named = _normalize_ws_path(wrong.split("::", 1)[0], workspace_path)
+        on_a_side = {
+            _normalize_ws_path(str(t).split("::", 1)[0], workspace_path)
+            for side in (contradiction.get("sides") or [])
+            for t in (side.get("tests") or [])
+        }
+        if any(_same_file(named, s) for s in on_a_side):
+            ruled_path = named
+    if not demanded_path and not ruled_path:
+        return [], []
+
+    demanded: list[str] = []
+    ruled: list[str] = []
+    for d in compiler_errors or []:
+        if not isinstance(d, dict):
+            continue
+        raw = str(d.get("file", "") or "")
+        if not raw or not _is_test_artifact(raw):
+            continue
+        norm = _normalize_ws_path(raw, workspace_path)
+        is_ruled = bool(ruled_path) and _same_file(norm, ruled_path)
+        is_demanded = bool(demanded_path) and _same_file(norm, demanded_path)
+        if not (is_ruled or is_demanded) or raw in demanded or raw in ruled:
+            continue
+        why = production_fault_reason(compiler_errors, norm)
+        if why:
+            logger.warning(
+                "[repair_node] The judge says %s is what must change, but "
+                "its failing output shows the APPLICATION is at fault: %s. "
+                "Not making the test a target.", norm, why,
+            )
+            try:
+                from harness.observability import emit_event as _emit_veto
+                _emit_veto(
+                    "test_edit_target_vetoed", file=norm, evidence=why,
+                    ruled=is_ruled,
+                )
+            except Exception:  # noqa: BLE001 — telemetry must not block
+                pass
+            continue
+        (ruled if is_ruled else demanded).append(raw)
+    return demanded, ruled
+
+
+def _judge_file_filter(
+    verdict: Any,
+    compiler_errors: list[dict[str, Any]],
+    workspace_path: str,
+    contradiction: Optional[dict[str, Any]] = None,
+) -> tuple[Callable[[str], bool], list[str], list[str]]:
+    """``(may_mandate, demanded, ruled)`` for one round's verdict.
+
+    ``may_mandate(path)`` answers whether the harness may ORDER repair to
+    change ``path`` — in MUST-MODIFY, or in the PERSISTENT BLOCKER directive
+    that requires the patch to contain a specific line. Production files
+    always; a test file only when it is review-exempt (it does not parse or
+    collect, so the fix can only be in it), when the ADR-0005 triage
+    classifier has positively identified a test-AUTHORING defect in it (an
+    undefined name, a bad patch target — fingerprints no production change
+    can satisfy), or when the judge targeted it.
+
+    An assertion failure is REPORTED at the test's assertion line, so the
+    judge names that line on nearly every round. Without this filter the
+    persistence directive would order repair to rewrite the assertion that
+    is detecting the defect — session 52c16e16's failure, with a mandate
+    behind it. Being allowed to edit a test is not being told to.
+    """
+    from harness.test_edit_review import _same_file
+
+    exempt = _syntax_broken_test_files(compiler_errors, workspace_path)
+    demanded, ruled = _judge_targeted_tests(
+        verdict, compiler_errors, workspace_path, contradiction,
+    )
+    targeted = [
+        _normalize_ws_path(t, workspace_path) for t in demanded + ruled
+    ]
+    triaged: set[str] = set()
+    try:
+        from harness.test_triage import classify_diagnostic
+        for d in compiler_errors or []:
+            if not isinstance(d, dict):
+                continue
+            raw = str(d.get("file", "") or "")
+            if raw and _is_test_artifact(raw) and classify_diagnostic(d).is_test_bug:
+                triaged.add(_normalize_ws_path(raw, workspace_path))
+    except Exception:  # noqa: BLE001 — the classifier must not break a round
+        triaged = set()
+
+    def may_mandate(path: str) -> bool:
+        if not _is_test_artifact(path):
+            return True
+        norm = _normalize_ws_path(path, workspace_path)
+        return (
+            norm in exempt
+            or norm in triaged
+            or any(_same_file(norm, t) for t in targeted)
+        )
+
+    return may_mandate, demanded, ruled
+
+
 def _effective_judge_named_files(
     verdict: dict[str, str],
     compiler_errors: list[dict[str, Any]],
     top_persisted_diagnostics: list[dict[str, Any]],
     workspace_path: str,
-) -> tuple[list[str], Optional[str], list[str]]:
-    """Return ``(files, impl_file_promoted, guarded_tests_dropped)`` — the
-    effective "MUST MODIFY" list to use in the JUDGE'S VERDICT banner AND
-    in the judge-ignored gate.
+    *,
+    contradiction: Optional[dict[str, Any]] = None,
+) -> tuple[list[str], Optional[str]]:
+    """Return ``(files, impl_file_promoted)`` — the effective "MUST MODIFY"
+    list to use in the JUDGE'S VERDICT banner AND in the judge-ignored gate.
 
     On non-test-assertion rounds returns the standard
     ``_verdict_named_files`` output unchanged and ``impl_file_promoted=None``.
 
-    ``guarded_tests_dropped`` (lumina 019f7109): any file the judge named
-    that is a test artifact the repair tamper guard would refuse to let
-    the LLM patch (i.e. not covered by the parse-error carve-out) is
-    REMOVED from ``files`` and reported here instead. Mandating such a
-    file constructs an order the guard is guaranteed to veto — round 12/13
-    of that session told the model "MUST MODIFY tests/test_db.py:46" while
-    the guard rejected both of its (correct) attempts to do so, and the
-    judge-ignored gate then penalised it for complying with the guard.
-    Both banner and gate route through this helper, so dropping the file
-    here keeps the directive, the guard, and the gate telling the model
-    the same story. Callers use ``guarded_tests_dropped`` to emit the
-    defective-test directive (the UNSATISFIABLE_TEST escape) in place of
-    the impossible mandate.
+    Repair may edit a test (ADR-0010 step 4), but the harness only
+    MANDATES one when the judge has targeted it — by asking for the test to
+    be edited, or by ruling it the wrong side of a proved contradiction
+    (``contradiction``) — and the failure evidence does not say the
+    application is at fault. See :func:`_judge_file_filter`. Otherwise the
+    default on a test-assertion round is the implementation module (Fix G
+    below), and a test file the judge merely names as where the failure
+    SURFACES is never mandated.
 
     Fix G — when the top persistent diagnostic is a pytest assertion failure
     inside a test file AND the verdict carries an ``impl_file`` field that
@@ -15531,28 +14966,22 @@ def _effective_judge_named_files(
                 continue
             base_files = base_files + [rel]
 
-    def _drop_guarded_tests(files: list[str]) -> tuple[list[str], list[str]]:
-        """Split ``files`` into (mandatable, guarded-test) using the SAME
-        predicate + carve-out as the repair tamper guard, so the banner
-        never mandates what the guard will veto."""
-        if not files:
-            return files, []
-        allow = _syntax_broken_test_files(compiler_errors, workspace_path)
-        kept: list[str] = []
-        guarded: list[str] = []
-        for f in files:
-            if (
-                _is_test_artifact(f)
-                and _normalize_ws_path(f, workspace_path) not in allow
-            ):
-                guarded.append(f)
-            else:
-                kept.append(f)
-        return kept, guarded
+    _may_mandate, _demanded, _ruled = _judge_file_filter(
+        verdict, compiler_errors, workspace_path, contradiction,
+    )
+
+    def _with(tests: list[str]) -> list[str]:
+        out = [f for f in base_files if _may_mandate(f)]
+        return out + [t for t in tests if t not in out]
+
+    # A ruling on a PROVED contradiction outranks everything below: no
+    # production value satisfies both sides, which is what was proved, so
+    # the test the judge ruled wrong is the only thing that can change.
+    if _ruled:
+        return _with(_ruled), None
 
     if not _top_error_is_test_assertion(top_persisted_diagnostics):
-        kept, guarded = _drop_guarded_tests(base_files)
-        return kept, None, guarded
+        return _with([]), None
 
     # Test-assertion round: the fix belongs in the impl the test
     # exercises, not the test (which is only the assertion anchor).
@@ -15566,11 +14995,20 @@ def _effective_judge_named_files(
     ).strip()
     marker_impl = _impl_from_tests_marker(_failing_test, workspace_path)
 
-    def _giveup() -> tuple[list[str], Optional[str], list[str]]:
+    def _giveup() -> tuple[list[str], Optional[str]]:
+        # The judge was asked to omit ``impl_file`` and say so when it is
+        # confident the TEST is wrong. When it does, the test is the target
+        # and the marker's implementation pointer must not override it.
+        if _demanded:
+            return _with(_demanded), None
         if marker_impl:
-            return [marker_impl], marker_impl, []
-        kept, guarded = _drop_guarded_tests(base_files)
-        return kept, None, guarded
+            return [marker_impl], marker_impl
+        # No implementation to point at, and the judge has not said the
+        # test is wrong. Repair MAY edit the test, but a MUST-MODIFY mandate
+        # on it would steer every unanchored assertion failure toward
+        # rewriting the test — the default has to stay production code. So
+        # nothing is mandated.
+        return _with([]), None
 
     impl_file = str(verdict.get("impl_file", "") or "").strip()
     if not impl_file or not workspace_path:
@@ -15606,7 +15044,7 @@ def _effective_judge_named_files(
     # signal than a text-scanned reference, and mixing them re-invites
     # the "LLM rewrites the test to make the assertion pass" bug that
     # ``impl_file`` was introduced to fix (session 52c16e16-*).
-    return [impl_file], impl_file, []
+    return [impl_file], impl_file
 
 
 def _verdict_named_file_lines(
@@ -17456,8 +16894,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     # The emitters run once per batch, in test_generation_node. The repair
     # loop keeps mutating those models for the rest of the batch, so without
     # this sweep a generated assertion can outlive the model shape it was
-    # derived from — and because the file is tamper-guarded, repair cannot
-    # withdraw it and the judge reads it as ground truth. lumina 01a21929
+    # derived from — and the judge reads it as ground truth. lumina 01a21929
     # (run 20) died that way: see the sweep's own docstring.
     #
     # The build is the right caller because it is the single point every
@@ -17495,9 +16932,6 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
         recover_interrupted_trial(state.get("workspace_path", os.getcwd()))
     except Exception as exc:  # noqa: BLE001 — never block the build on this
         logger.warning("[compiler_node] trial recovery failed: %s", exc)
-    # Suite-order pollution is a per-build observation: this compile's
-    # isolation re-run repopulates it. See _record_suite_order_pollution.
-    loop_counter.pop("suite_order_pollution_files", None)
     # A compile marks the end of a diagnostics-gate cycle — reset the
     # per-cycle bound so the next patch round gets fresh gate rounds.
     loop_counter["diagnostics_rounds_since_compile"] = 0
@@ -18742,29 +18176,8 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     # detect which groups survived between two compile rounds. Cleared
     # to [] on success. Warnings are excluded — they don't drive the
     # repair loop, so survival of a warning is irrelevant.
-    # Oscillation check: does this round's diagnostic shape match the one from
-    # TWO rounds ago, with a different shape in between? That is a pair of
-    # mutually exclusive expectations, not progress. The latch holds while the
-    # loop stays inside that pair; a green build or any other shape retires it.
-    _fps_now = (
-        _fingerprint_diagnostics(compiler_errors) if exit_code != 0 else []
-    )
-    if _update_contradiction_latch(loop_counter, node_state, _fps_now):
-        logger.warning(
-            "[compiler_node] Diagnostics have returned to the shape from "
-            "two rounds ago with a different shape in between — the last "
-            "patch un-did the previous one. Two expectations are in "
-            "direct conflict and no single edit satisfies both; repair "
-            "cannot resolve this on its own.",
-        )
-        try:
-            from harness.observability import emit_event as _emit_contra
-            _emit_contra(
-                "contradictory_tests_detected",
-                fingerprints=_fps_now[:6],
-            )
-        except Exception:  # noqa: BLE001
-            pass
+
+    _retire_stale_contradiction(loop_counter, compiler_errors, exit_code)
 
     return_dict: dict[str, Any] = {
         "exit_code": exit_code,
@@ -19933,39 +19346,6 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
                         "budget_remaining_usd": new_budget,
                     }
 
-    # --- Adjudicated contradiction ---------------------------------------
-    # The judge has ruled which side of a PROVED contradiction is the wrong
-    # test. Another repair round cannot help: no production value satisfies
-    # both sides, which is what was proved. Declare the test unsatisfiable so
-    # the ladder regenerates it from its criterion. lumina-run24-20260929-2327
-    # had the proof and no way to act on it, and flipped the rate limiter
-    # between 30 and 250 until the auto-resume cap ended the run.
-    _adjudicated = _adjudicated_wrong_test(reflection_verdict, loop_counter, state)
-    if _adjudicated is not None:
-        _wt_path, _wt_reason = _adjudicated
-        loop_counter.pop("oscillation_contradiction", None)
-        logger.warning(
-            "[repair_node] Judge ruled %s the wrong side of a proved "
-            "contradiction — declaring it unsatisfiable for regeneration "
-            "instead of another repair round. %s", _wt_path, _wt_reason,
-        )
-        try:
-            from harness.observability import emit_event as _emit_adj
-            _emit_adj("contradiction_adjudicated", file=_wt_path,
-                      reason=_wt_reason[:300])
-        except Exception:  # noqa: BLE001 — telemetry must not block
-            pass
-        return {
-            "loop_counter": loop_counter,
-            "node_state": {
-                "current_node": "repair",
-                "repair_context": "contradiction adjudicated by the judge",
-                "unsatisfiable_test": _wt_path,
-                "unsatisfiable_test_reason": _wt_reason,
-                "unsatisfiable_test_proof": "oscillation_contradiction",
-            },
-        }
-
     # --- Deterministic autofix pass (R1+R2+R3+R4+R5+R6) ---
     # Try to resolve diagnostics with compiler-suggested fixes,
     # missing-import insertion, known-safe security autofixes, or
@@ -20317,13 +19697,14 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
             ) or []:
                 if isinstance(_f, str) and _f:
                     _persistent_files.add(_f)
-            # A tamper-guarded test gets a WINDOW, never a full read. The
-            # promotion above exists so the LLM can compose a REPLACE_BLOCK
-            # spanning the failing line; it may not patch a guarded test at
-            # all, so for those the promotion only buys tokens. And the
-            # judge names the guarded test on exactly the rounds where it IS
+            # A failing test gets a WINDOW, not a full read. The promotion
+            # above exists so the LLM can compose a REPLACE_BLOCK spanning
+            # the failing line, and the default fix is in production code,
+            # so for a test the whole body mostly buys tokens — and the
+            # judge names the failing test on exactly the rounds where it IS
             # the blocker, so the two rules collided every round of lumina
-            # 01a21929 and the expensive one won.
+            # 01a21929 and the expensive one won. Repair may edit a test
+            # (ADR-0010 step 4); when it means to, it reads the whole file.
             _errs_for_window = state.get("compiler_errors", []) or []
             _window_carveout = _syntax_broken_test_files(
                 _errs_for_window, workspace_path,
@@ -20347,7 +19728,7 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
                     _ln = 0
                 if _ln > 0:
                     _guarded_windows.setdefault(_norm_w, set()).add(_ln)
-            # A guarded test with no line to anchor on keeps the ordinary
+            # A failing test with no line to anchor on keeps the ordinary
             # truncation rather than an arbitrary window.
             _persistent_files -= set(_guarded_windows)
             _gw_cfg = get_gateway()
@@ -20362,26 +19743,25 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
                 ))
             if _guarded_windows:
                 logger.info(
-                    "[repair_node] Windowing %d tamper-guarded test file(s) "
-                    "to head+%d lines around the failing line(s) — repair "
-                    "cannot edit them, so the body is cost without purpose: "
-                    "%s",
+                    "[repair_node] Windowing %d failing test file(s) to "
+                    "head+%d lines around the failing line(s) — the default "
+                    "fix is in production code, and the whole file is one "
+                    "read away when the test is what must change: %s",
                     len(_guarded_windows), _w_radius,
                     ", ".join(
                         f"{f}:{sorted(ls)}"
                         for f, ls in sorted(_guarded_windows.items())
                     ),
                 )
-            # Spend the preflight budget on files repair MAY PATCH first.
+            # Spend the preflight budget on production code first.
             #
             # Both the file-count cap below and the char cap in
             # ``_format_preflight_file_content`` evict from the TAIL, and
             # the omission notice tells the LLM to READ_FILE whatever was
             # withheld. So the order of this list decides which dispatch the
-            # work lands in, not whether it happens. Putting a file the
-            # tamper guard forbids patching ahead of the production code
-            # under repair buys a round trip for the one file that cannot
-            # use it.
+            # work lands in, not whether it happens. Putting a failing
+            # test ahead of the production code under repair buys a round
+            # trip for the file least likely to be the fix.
             #
             # lumina 01a21929 paid that 197 times. 294 of 314 repair dumps
             # overflowed the budget — roughly 18k of it on guarded test
@@ -20393,7 +19773,7 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
             # deliberately most-recent-first, and session 01a079dc lost
             # ``main.py`` — the file the judge had just directed it to patch
             # — to a re-sort that disturbed exactly that order. This moves
-            # unpatchable files to the back and changes nothing else.
+            # failing test files to the back and changes nothing else.
             files_for_preflight, _n_unpatchable = (
                 _order_preflight_by_patchability(
                     files_for_preflight, workspace_path, _window_carveout,
@@ -20401,10 +19781,10 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
             )
             if _n_unpatchable:
                 logger.info(
-                    "[repair_node] Preflight ordered by patchability: %d "
-                    "file(s) repair may edit first, %d tamper-guarded "
-                    "test file(s) last so the budget evicts those rather "
-                    "than the code under repair.",
+                    "[repair_node] Preflight ordered: %d production "
+                    "file(s) first, %d failing test file(s) last so the "
+                    "budget evicts those rather than the code under "
+                    "repair.",
                     len(files_for_preflight) - _n_unpatchable,
                     _n_unpatchable,
                 )
@@ -21239,20 +20619,6 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
         # framer — that framer's system prompt does NOT match the main
         # repair bucket's prefix, so it belongs in its own drift bucket.
         _repair_cache_family = "repair:main"
-        # Defective-test escape offer (lumina 019f7109). Set by the banner
-        # below when every judge-named location lives in a tamper-guarded
-        # test file; consumed after the patch apply to honour an
-        # UNSATISFIABLE_TEST declaration. Reset every round so a stale
-        # offer can never validate a later round's declaration.
-        _offered_unsat_marker = False
-        _unsat_offer_files: set[str] = set()
-        # Whether the judge-driven path below reached a decision about a
-        # guarded-test blocker this round — either offering the escape or
-        # deliberately withholding it in favour of a prod target. The
-        # protected-test floor near the end of this node must not second-
-        # guess that decision; it exists only for the rounds where the judge
-        # path never ran at all.
-        _guarded_decision_made = False
         if (
             reflection_verdict is not None
             and reflection_verdict["verdict"] in {"DISTRACTION", "REGRESSION"}
@@ -21286,12 +20652,13 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
             )
         ):
             _compiler_errors_for_seed = state.get("compiler_errors", []) or []
-            judge_named_files, _impl_promoted, _guarded_tests_dropped = (
+            judge_named_files, _impl_promoted = (
                 _effective_judge_named_files(
                     reflection_verdict,
                     _compiler_errors_for_seed,
                     _compiler_errors_for_seed[:3],
                     _workspace_for_persist_check,
+                    contradiction=loop_counter.get("oscillation_contradiction"),
                 )
             )
             if _impl_promoted:
@@ -21366,36 +20733,24 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
             # each leaving line 126 untouched. Promote that fact to a
             # non-negotiable directive: patch MUST alter the exact line.
             #
-            # Guard-parity filter (lumina 019f7109): entries pointing at
-            # test files the tamper guard protects (not parse-broken) are
-            # split out BEFORE the persistence machinery. A MANDATORY
-            # "touch tests/test_db.py:46" directive is an order the guard
-            # is guaranteed to veto — the defective-test directive below
-            # replaces it for those locations.
-            _guard_carveout_for_banner = _syntax_broken_test_files(
-                state.get("compiler_errors", []) or [],
-                str(state.get("workspace_path", "") or ""),
-            )
-
-            def _is_guarded_test_for_banner(path: str) -> bool:
-                return (
-                    _is_test_artifact(path)
-                    and _normalize_ws_path(
-                        path, str(state.get("workspace_path", "") or ""),
-                    ) not in _guard_carveout_for_banner
-                )
-
-            _all_named_lines = _verdict_named_file_lines(
+            #
+            # Only locations the harness may ORDER repair to change. The
+            # judge names a failing test's assertion line on nearly every
+            # round — that is where the failure is reported, not where the
+            # fix is — so a test location enters this machinery only when
+            # the judge targeted that test (see _judge_file_filter).
+            _may_mandate, _, _ = _judge_file_filter(
                 reflection_verdict,
                 state.get("compiler_errors", []) or [],
+                str(state.get("workspace_path", "") or ""),
+                loop_counter.get("oscillation_contradiction"),
             )
-            _guarded_test_lines = [
-                (f, ln) for (f, ln) in _all_named_lines
-                if _is_guarded_test_for_banner(f)
-            ]
             _current_named_lines = [
-                (f, ln) for (f, ln) in _all_named_lines
-                if not _is_guarded_test_for_banner(f)
+                (f, ln) for (f, ln) in _verdict_named_file_lines(
+                    reflection_verdict,
+                    state.get("compiler_errors", []) or [],
+                )
+                if _may_mandate(f)
             ]
             _prev_named_lines_raw = list(
                 loop_counter.get("judge_named_file_lines_last_round") or []
@@ -21433,7 +20788,7 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
                 f for f in _verdict_referenced_files(
                     reflection_verdict, _workspace_for_banner,
                 )
-                if not _is_guarded_test_for_banner(f)
+                if _may_mandate(f)
             }
             _prev_named_files_only = set(
                 str(p) for p in (
@@ -21598,145 +20953,6 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
                 # so a NEW blocker on a stale-streak file doesn't inherit
                 # a bogus count.
                 loop_counter.pop("persistent_blocker_streak_per_file", None)
-            # Defective-test directive (lumina 019f7109). The judge's named
-            # locations that live inside tamper-guarded test files were
-            # withheld from MUST-MODIFY / PERSISTENT BLOCKER above — a
-            # mandate on them is an order the guard is guaranteed to veto
-            # (rounds 12-13 of that session: the model twice emitted the
-            # correct test fix, the guard rejected both, zero-patch HITL).
-            # Surface the protected location honestly, and when NOTHING
-            # mandatable remains, offer the declared dead-end so the
-            # harness can escalate in one round instead of two.
-            _guarded_display_parts = [
-                f"{f}:{ln}" for f, ln in _guarded_test_lines[:5]
-            ]
-            _guarded_line_files = {f for f, _ in _guarded_test_lines}
-            _guarded_display_parts += [
-                f for f in _guarded_tests_dropped[:5]
-                if f not in _guarded_line_files
-            ]
-            if _guarded_display_parts:
-                _guarded_decision_made = True
-                _guarded_display = ", ".join(_guarded_display_parts)
-                _has_mandatable_target = bool(
-                    judge_named_files or _persistent_lines
-                    or _persistent_files_only
-                )
-                _distraction_streak = int(
-                    loop_counter.get("consecutive_distraction_rounds", 0) or 0
-                )
-                # Per file, not per round. ``_pf_map`` holds the guarded
-                # files whose own failure proves the application misbehaved;
-                # ``_pf_clean`` is the remainder, and only the remainder can
-                # be declared unsatisfiable. A mixed set used to veto the
-                # escape wholesale — see
-                # :func:`_production_fault_evidence_map`.
-                _guarded_all = _guarded_line_files | set(
-                    _guarded_tests_dropped
-                )
-                _pf_map = _production_fault_evidence_map(
-                    state, _guarded_all,
-                    sticky=_sticky_pf_evidence(loop_counter),
-                )
-                _pf_clean = {f for f in _guarded_all if f not in _pf_map}
-                _pf_file, _pf_why = ("", "")
-                for _f in sorted(_pf_map):
-                    _pf_file, _pf_why = _f, _pf_map[_f]
-                    break
-                # A protected-test blocker that survives repeated DISTRACTION
-                # verdicts means the prod targets aren't the fix — offer the
-                # UNSATISFIABLE_TEST escape instead of another futile prod
-                # round (lumina 019fd37d). See
-                # :func:`_should_offer_unsatisfiable_escape`.
-                _offer_unsat = _should_offer_unsatisfiable_escape(
-                    has_guarded_blocker=True,
-                    has_mandatable_target=_has_mandatable_target,
-                    distraction_streak=_distraction_streak,
-                    low_signal_streak=int(
-                        loop_counter.get(
-                            "consecutive_low_signal_rounds", 0,
-                        ) or 0
-                    ),
-                    triage_test_bug=_triage_flags_guarded_test_bug(
-                        state.get("compiler_errors", []) or [],
-                        _workspace_for_banner,
-                        _guard_carveout_for_banner,
-                    ),
-                    # Only when NO guarded file is evidence-free does the
-                    # veto still speak for the round.
-                    production_fault_evidence="" if _pf_clean else _pf_why,
-                )
-                if _pf_why:
-                    _log_production_fault_veto(_pf_file, _pf_why, "judge-driven")
-                    reflection_banner_lines.append(
-                        _production_fault_banner(_pf_file, _pf_why, _pf_map)
-                    )
-                if _has_mandatable_target and _offer_unsat:
-                    logger.warning(
-                        "[repair_node] Protected-test blocker at %s survived "
-                        "%d consecutive DISTRACTION round(s); offering "
-                        "UNSATISFIABLE_TEST escape instead of another prod "
-                        "distraction round.",
-                        _guarded_display, _distraction_streak,
-                    )
-                # Production-fault evidence takes the no-offer branch even
-                # when no mandatable target remains: the ``else`` below is
-                # the offer, and "nothing mandatable" must not reopen it.
-                if (
-                    (_has_mandatable_target or _pf_why)
-                    and not (_offer_unsat and _pf_clean)
-                ):
-                    reflection_banner_lines.append(
-                        "PROTECTED TEST LOCATION — the failing assertion "
-                        f"lives at {_guarded_display}, which is a test "
-                        "file the repair loop may NOT modify (patches to "
-                        "it are auto-rejected). Fix the production "
-                        "code "
-                        + ("named above " if _has_mandatable_target else "")
-                        + "so the assertion passes as "
-                        "written; do not emit any patch targeting the "
-                        "test file."
-                    )
-                else:
-                    _offered_unsat_marker = True
-                    # The offer covers the evidence-free files ONLY. A file
-                    # whose own failure proves production misbehaved keeps
-                    # its banner above and stays out of the offer set, so
-                    # neither the model nor the declined-offer floor can
-                    # declare it unsatisfiable.
-                    _unsat_offer_files = {
-                        _normalize_ws_path(f, _workspace_for_banner)
-                        for f in (_pf_clean or _guarded_all)
-                    }
-                    _clean_display_parts = [
-                        f"{f}:{ln}" for f, ln in _guarded_test_lines[:5]
-                        if not _pf_clean or f in _pf_clean
-                    ]
-                    _clean_display_parts += [
-                        f for f in _guarded_tests_dropped[:5]
-                        if f not in _guarded_line_files
-                        and (not _pf_clean or f in _pf_clean)
-                    ]
-                    _guarded_display = (
-                        ", ".join(_clean_display_parts) or _guarded_display
-                    )
-                    reflection_banner_lines.append(
-                        "PROTECTED TEST LOCATION — the failing assertion "
-                        f"lives at {_guarded_display}, inside a test file "
-                        "the repair loop may NOT modify. Patches targeting "
-                        "it WILL be auto-rejected; do not emit any. First "
-                        "re-examine whether ANY production-code change can "
-                        "make the assertion pass as written, and if so, "
-                        "patch the production code. If — and only if — no "
-                        "production-code change can EVER satisfy the "
-                        "assertion (it encodes an impossible expectation, "
-                        "e.g. asserting SQLite WAL journal mode on an "
-                        "in-memory connection), "
-                        + _unsat_escape_directive(_repair_use_tools)
-                        + "The harness will stop the repair loop and hand "
-                        "the defective test to a human instead of burning "
-                        "further rounds."
-                    )
             # Verdict word last: this is the noisiest single field across
             # rounds and belongs after everything the cache can plausibly
             # match.
@@ -21986,153 +21202,6 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
             except Exception:  # noqa: BLE001
                 pass
 
-        # Protected-test floor (lumina 01a079dc). Everything above is gated
-        # on a judge verdict that is DISTRACTION/REGRESSION, carries a
-        # real_blocker, is NOT low-signal, and grounds in the failing set. A
-        # judge stuck on the "insufficient data" sentinel satisfies none of
-        # that, so the entire protected-test subsystem — the PROTECTED TEST
-        # LOCATION banner and the UNSATISFIABLE_TEST escape — stays dark
-        # exactly when the loop is least able to help itself. That run spent
-        # five rounds with the top failing diagnostic inside a guarded test
-        # file and was never once told the file was guarded, let alone
-        # offered the escape; the repair LLM inferred the prohibition from
-        # the prod-pointer banner, correctly concluded the tests were wrong,
-        # and shipped a production regression because it had nowhere to say
-        # so.
-        #
-        # This block is a floor, not a replacement: it runs only when the
-        # judge-driven path did not already make the offer, and it derives
-        # the guarded set from the diagnostics rather than from the verdict.
-        if not _offered_unsat_marker and not _guarded_decision_made:
-            _ws_floor = str(state.get("workspace_path", "") or "")
-            _errs_floor = state.get("compiler_errors", []) or []
-            _carveout_floor = _syntax_broken_test_files(_errs_floor, _ws_floor)
-            _floor_lines = _guarded_test_lines_from_diagnostics(
-                _errs_floor, _ws_floor, _carveout_floor,
-            )
-            if _floor_lines:
-                _floor_triage = _triage_flags_guarded_test_bug(
-                    _errs_floor, _ws_floor, _carveout_floor,
-                )
-                # Per file, as in the judge-driven path above.
-                _floor_all = {f for f, _ in _floor_lines}
-                _floor_pf_map = _production_fault_evidence_map(
-                    state, _floor_all,
-                    sticky=_sticky_pf_evidence(loop_counter),
-                )
-                _floor_pf_clean = {
-                    f for f in _floor_all if f not in _floor_pf_map
-                }
-                _floor_pf_file, _floor_pf_why = ("", "")
-                for _ff in sorted(_floor_pf_map):
-                    _floor_pf_file, _floor_pf_why = _ff, _floor_pf_map[_ff]
-                    break
-                if _floor_pf_why:
-                    _log_production_fault_veto(
-                        _floor_pf_file, _floor_pf_why, "protected-test floor",
-                    )
-                    messages.append(MessageDict(
-                        role="system",
-                        content=_production_fault_banner(
-                            _floor_pf_file, _floor_pf_why, _floor_pf_map,
-                        ),
-                    ))
-                _floor_offer = _should_offer_unsatisfiable_escape(
-                    production_fault_evidence=(
-                        "" if _floor_pf_clean else _floor_pf_why
-                    ),
-                    has_guarded_blocker=True,
-                    # Deliberately True. With the judge path dark we have no
-                    # verdict to tell us whether a prod target exists, and
-                    # assuming none would make the escape fire on the FIRST
-                    # round of any all-test failing set — which is the common
-                    # shape of an ordinary code gap, since a plain
-                    # ``assert x == y`` failure has a test innermost frame
-                    # even when production is entirely at fault (the
-                    # ADR-0005 docstring's lumina 019ff418 case: a database
-                    # fault cascading into ``assert 500 == 404`` across many
-                    # tests). Claiming True forces the offer to earn itself
-                    # through one of the evidence-bearing triggers below: a
-                    # distraction streak, a low-signal streak, or a positive
-                    # test-authoring fingerprint.
-                    has_mandatable_target=True,
-                    distraction_streak=int(
-                        loop_counter.get(
-                            "consecutive_distraction_rounds", 0,
-                        ) or 0
-                    ),
-                    low_signal_streak=int(
-                        loop_counter.get(
-                            "consecutive_low_signal_rounds", 0,
-                        ) or 0
-                    ),
-                    triage_test_bug=_floor_triage,
-                )
-                if _floor_offer and _floor_pf_clean:
-                    # Evidence-free files only — a file whose failure proves
-                    # the application misbehaved got its banner above and is
-                    # not on offer here.
-                    _floor_display = ", ".join(
-                        f"{f}:{ln}" if ln else f
-                        for f, ln in _floor_lines
-                        if f in _floor_pf_clean
-                    )
-                    _offered_unsat_marker = True
-                    _unsat_offer_files = set(_floor_pf_clean)
-                    logger.warning(
-                        "[repair_node] Protected-test floor: failing "
-                        "diagnostic(s) at %s live in tamper-guarded test "
-                        "file(s) and no judge-driven offer was made this "
-                        "round (triage_test_bug=%s). Offering the "
-                        "UNSATISFIABLE_TEST escape.",
-                        _floor_display, _floor_triage,
-                    )
-                    try:
-                        from harness.observability import emit_event as _emit_fl
-                        _emit_fl(
-                            "unsatisfiable_escape_floor_offered",
-                            files=sorted(_unsat_offer_files),
-                            triage_test_bug=_floor_triage,
-                            low_signal_streak=int(
-                                loop_counter.get(
-                                    "consecutive_low_signal_rounds", 0,
-                                ) or 0
-                            ),
-                            distraction_streak=int(
-                                loop_counter.get(
-                                    "consecutive_distraction_rounds", 0,
-                                ) or 0
-                            ),
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-                    messages.append(MessageDict(role="system", content=(
-                        "PROTECTED TEST LOCATION — the failing "
-                        f"diagnostic(s) at {_floor_display} live inside test "
-                        "file(s) the repair loop may NOT modify. Patches "
-                        "targeting them WILL be auto-rejected; do not emit "
-                        "any.\n"
-                        + (
-                            "The harness's test-triage classifier has "
-                            "positively identified a test-AUTHORING defect "
-                            "here — a mistake in the test's own code that no "
-                            "production change can satisfy.\n"
-                            if _floor_triage else ""
-                        )
-                        + "First re-examine whether ANY production-code "
-                        "change can make the assertion pass as written, and "
-                        "if so, patch the production code. If — and only if "
-                        "— no production-code change can EVER satisfy it "
-                        "(the test encodes an impossible or self-"
-                        "contradictory expectation, asserts on state it "
-                        "never set up, or counts artifacts it does not own), "
-                        + _unsat_escape_directive(_repair_use_tools)
-                        + "That declaration hands the test to regeneration. It "
-                        "is the ONLY sanctioned way to report a defective "
-                        "test — do not work around one by changing "
-                        "production behaviour the specification requires."
-                    )))
-
         # Append the repair prompt first
         messages.append(MessageDict(role="user", content=repair_prompt))
         # Then append the strict format reminder (same as patching_node).
@@ -22158,12 +21227,10 @@ tool syntax, as text.
 iteration, after which further reads are dropped and you must patch with
 what you have. Read only files you have not been shown.
 
-Everything you need to tell the harness is a tool, not text. To report a
-protected test no production change can satisfy, call
-`declare_unsatisfiable_test`; to override the diagnostic ranking, call
-`promote_deferred_diagnostics`. Nothing belongs in your message text — no
-declaration lines, no explanation, no plan.
-{_run_tests_reminder}
+Everything you need to tell the harness is a tool, not text. To override
+the diagnostic ranking, call `promote_deferred_diagnostics`. Nothing belongs
+in your message text — no explanation, no plan.
+{_TEST_EDIT_REMINDER}{_run_tests_reminder}
 Quality: Write modular, production-ready code with proper error handling, type hints, and docstrings. Handle edge cases.
 Make your fix NOW."""
         _REPAIR_FORMAT_REMINDER = _build_change_request_preamble(
@@ -22203,6 +21270,7 @@ patches with whatever context you have. So read only files you genuinely
 need to see and have not been shown; everything else, patch directly.
 
 Quality: Write modular, production-ready code with proper error handling, type hints, and docstrings. Handle edge cases.
+{_TEST_EDIT_REMINDER}
 Generate your fix patches NOW. Only the blocks above. No other text.""")
         # Give the round's blocking correction the last word. The repair
         # prompt already carries it, ~93% of the way through a ~240k-char
@@ -22626,7 +21694,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         # arguments every time; nothing consumed them.
         #
         # Everything downstream is unchanged: these blocks go through the
-        # tamper guard, the anti-drift screen, the allowlist and
+        # test-edit review, the anti-drift screen, the allowlist and
         # read-before-edit exactly as parsed ones do, because they ARE parsed
         # ones by the time the pipeline sees them.
         _rescued_dialects: list[str] = []
@@ -22678,49 +21746,32 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             logger.warning(
                 "[repair_node:parser] %s", _parse_miss_diag,
             )
-        # Test-tamper guard (reward-hacking defense) — parity with
-        # patching_node's phase-1 test filter, which the repair path
-        # historically lacked. The repair loop runs on a RED build; editing,
-        # deleting, or weakening a failing test to turn it green is reward-
-        # hacking, not a fix. Split test-targeting blocks out HERE — before
-        # the anti-drift screen and the apply — and surface them as
-        # rejections so the LLM is told to fix the production code instead.
-        # Carve-out: a test file whose current diagnostic is a PARSE
-        # error may be repaired — nothing can be weakened in a file that
-        # doesn't parse, and rejecting the fix turns a one-line repair
-        # into a guaranteed zero-patch HITL (lumina 019f7054, where the
-        # harness's own @tests autofix caused the SyntaxError).
-        _parse_broken_tests = _syntax_broken_test_files(
+        # Review of test edits (ADR-0010 step 4). Repair may edit a test as
+        # well as the code. Each edit to a test file is judged HERE — before
+        # the anti-drift screen and the apply — and a refused one becomes a
+        # failed result that tells the model why. A test file that does not
+        # parse or does not collect is exempt: nothing in it is being
+        # evaluated, so nothing in it can be weakened (lumina 019f7054,
+        # where the harness's own @tests autofix caused the SyntaxError).
+        _unreviewed_tests = _syntax_broken_test_files(
             raw_errors, workspace,
         )
-        if _parse_broken_tests:
-            logger.info(
-                "[repair_node:test-guard] Parse-error carve-out active "
-                "for: %s", ", ".join(sorted(_parse_broken_tests)),
-            )
-        _blocks_parsed, _test_tamper_rejections = _reject_test_patch_blocks(
+        # One allowance of test files for the whole iteration: the in-turn
+        # retry below reviews against the same set.
+        _test_files_reviewed: set[str] = set()
+        (
+            _blocks_parsed, _test_edit_refusals, new_budget, token_tracker,
+        ) = await _review_test_edits(
             _blocks_parsed,
-            allow_parse_broken=_parse_broken_tests,
-            workspace_path=workspace,
+            exempt=_unreviewed_tests,
+            workspace=workspace,
+            loop_counter=loop_counter,
+            budget=new_budget,
+            token_tracker=token_tracker,
+            gateway=gateway,
+            diagnostics=raw_errors,
+            reviewed_files=_test_files_reviewed,
         )
-        if _test_tamper_rejections:
-            _tt_files = sorted({r.file for r in _test_tamper_rejections})
-            logger.warning(
-                "[repair_node:test-guard] Refused %d repair edit(s) to "
-                "test file(s): %s",
-                len(_test_tamper_rejections), ", ".join(_tt_files),
-            )
-            try:
-                from harness.observability import log_failure as _log_failure
-                _log_failure(
-                    "test_tamper_blocked",
-                    node="repair",
-                    files=_tt_files,
-                    count=len(_test_tamper_rejections),
-                    repair_attempt=loop_counter.get("total_repairs"),
-                )
-            except Exception:  # noqa: BLE001
-                pass
         _blocks_kept, _screen_rejections = _pre_patch_screen(
             _blocks_parsed, loop_counter, files_seen_by_llm, workspace,
         )
@@ -22818,7 +21869,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             # from the same results list passed in, so the message's
             # headline numbers match its body.
             _inturn_all = (
-                list(_test_tamper_rejections) + list(_screen_rejections)
+                list(_test_edit_refusals) + list(_screen_rejections)
                 + list(patch_results)
             )
             _it_success = sum(1 for r in _inturn_all if r.success)
@@ -22892,19 +21943,26 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                     "patch either; letting the round close.", _inturn_round,
                 )
                 break
-            # Same arguments as the first pass, carve-out included: a
-            # parse-broken test the first pass was allowed to repair must
-            # not become untouchable just because this is the retry.
-            _retry_blocks, _retry_tamper = _reject_test_patch_blocks(
+            # Same review as the first pass, same exemptions: a test
+            # edit is judged the same way whichever attempt carries it.
+            (
+                _retry_blocks, _retry_refusals, new_budget, token_tracker,
+            ) = await _review_test_edits(
                 _retry_blocks,
-                allow_parse_broken=_parse_broken_tests,
-                workspace_path=workspace,
+                exempt=_unreviewed_tests,
+                workspace=workspace,
+                loop_counter=loop_counter,
+                budget=new_budget,
+                token_tracker=token_tracker,
+                gateway=gateway,
+                diagnostics=raw_errors,
+                reviewed_files=_test_files_reviewed,
             )
             _retry_kept, _retry_screen = _pre_patch_screen(
                 _retry_blocks, loop_counter, files_seen_by_llm, workspace,
             )
-            _test_tamper_rejections = (
-                list(_test_tamper_rejections) + list(_retry_tamper)
+            _test_edit_refusals = (
+                list(_test_edit_refusals) + list(_retry_refusals)
             )
             _screen_rejections = (
                 list(_screen_rejections) + list(_retry_screen)
@@ -22943,270 +22001,139 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         loop_counter["last_round_patches"] = _summarize_round_patches(
             patch_results,
         )
-        # UNSATISFIABLE_TEST declaration (lumina 019f7109). Honoured only
-        # when (a) this round's banner explicitly offered the escape (the
-        # judge named nothing but tamper-guarded test files), (b) the
-        # declared path is one of the offered files, and (c) no real patch
-        # landed this round — a model that both patches and declares is
-        # hedging, and the patches win. When honoured, the flag routes
-        # ``route_after_compiler`` straight to HITL with a precise trigger
-        # instead of burning two zero-patch rounds to reach the same place.
-        _unsat_declared: Optional[tuple[str, str]] = None
-        if _offered_unsat_marker:
-            _unsat_decl_raw = _parse_unsatisfiable_test_declaration(
-                patch_payload,
-            )
-            # Hoisted: the declined-offer floor below needs this whether or
-            # not the model declared anything.
-            _any_real_patch = any(
-                getattr(r, "success", False)
-                and not getattr(r, "no_op", False)
-                for r in patch_results
-            )
-            if _unsat_decl_raw is not None:
-                _unsat_path_norm = _normalize_ws_path(
-                    _unsat_decl_raw[0], workspace,
-                )
-                # What the model's own test runs showed about this file,
-                # if anything. Carried with the reason so regeneration is
-                # told; it does NOT widen what is honoured — the offer set
-                # and the no-real-patch rule below are unchanged.
-                from harness.test_experiment import (
-                    declaration_evidence as _declaration_evidence,
-                )
-                _unsat_experiment = _declaration_evidence(
-                    loop_counter, _unsat_path_norm,
-                )
-                if _unsat_path_norm in _unsat_offer_files and not _any_real_patch:
-                    _unsat_declared = (
-                        _unsat_path_norm,
-                        "; ".join(
-                            p for p in (_unsat_decl_raw[1], _unsat_experiment)
-                            if p
-                        ),
-                    )
-                    logger.warning(
-                        "[repair_node] LLM declared unsatisfiable test "
-                        "%s (%s). Escalating to HITL via "
-                        "route_after_compiler.",
-                        _unsat_path_norm,
-                        _unsat_decl_raw[1] or "no reason given",
-                    )
+        # --- Layer 5: asserted-correct detection ------------------------
+        # A no-op patch is ambiguous ONCE: the model may have re-emitted a
+        # file's current content because its mental model was stale, which
+        # is reason (1) in the patcher's own rejection text. It is not
+        # ambiguous TWICE. That rejection tells the model in so many words
+        # not to emit the same content again; a model that emits it anyway,
+        # byte-for-byte, against a file that has not changed in between is
+        # not failing to act. It is asserting -- in the only vocabulary
+        # this harness accepts -- that the file is already correct.
+        #
+        # lumina-run7-20260915-1345 is the worked example. The model
+        # re-emitted an identical BodySizeLimitMiddleware five times (repair
+        # calls 0072/0075/0078/0081/0084, every response md5 8cea442d8d68)
+        # while the actual defect was in the TEST, which posts raw bytes to
+        # an endpoint that parses JSON. Each of those rounds scored
+        # real_success_count == 0 and drove zero_patch_loop to its 3/3 cap,
+        # killing the build on exactly the conflation Layer 4 exists to
+        # prevent: a round the harness could not hear is not a model that
+        # would not act. 18 no-op rejections landed that way across the run,
+        # 7 on this one file.
+        #
+        # So the repeat is FLAGGED rather than counted as silence, and the
+        # next round's blocking correction (built from
+        # ``asserted_correct_files``) says what follows from the model's own
+        # claim: if that code is right, the test is what to correct.
+        #
+        # This detection used to run only on rounds where the escape ladder
+        # had made an offer, because it lived inside that branch. The flags
+        # it sets are read by the zero-patch tripwire on EVERY round, so on
+        # the rounds in between they were stale. It now runs every round.
+        _asserted: list[str] = []
+        _noop_rejects = [
+            r for r in patch_results
+            if getattr(r, "no_op", False) and not getattr(r, "success", False)
+        ]
+        if _noop_rejects:
+            _assert_hist = loop_counter.setdefault("noop_assert_history", {})
+            if not isinstance(_assert_hist, dict):
+                _assert_hist = {}
+                loop_counter["noop_assert_history"] = _assert_hist
+            for _r in _noop_rejects:
+                _rel = str(getattr(_r, "file", "") or "")
+                if not _rel:
+                    continue
+                # Key on the file's CURRENT content. If the file changed
+                # between the two no-ops, the second one is a fresh stale
+                # mental model against different bytes, not a repeat of the
+                # same claim -- so the assertion resets rather than accrues.
+                _digest = _content_digest(workspace, _rel)
+                if not _digest:
+                    continue
+                if _assert_hist.get(_rel) == _digest:
+                    _asserted.append(_rel)
                 else:
-                    logger.info(
-                        "[repair_node] UNSATISFIABLE_TEST line ignored "
-                        "(path %r not in this round's offer set, or real "
-                        "patches landed alongside it).",
-                        _unsat_decl_raw[0],
-                    )
-                try:
-                    from harness.observability import emit_event as _emit_ud
-                    _emit_ud(
-                        "unsatisfiable_test_declared",
-                        file=_unsat_decl_raw[0],
-                        reason=_unsat_decl_raw[1],
-                        honoured=_unsat_declared is not None,
-                        experiment_backed=bool(_unsat_experiment),
-                        total_repairs=loop_counter.get("total_repairs", 0),
-                    )
-                except Exception:  # noqa: BLE001 — telemetry must not block
-                    pass
-            # --- Layer 5: asserted-correct detection ------------------------
-            # A no-op patch is ambiguous ONCE: the model may have re-emitted a
-            # file's current content because its mental model was stale, which
-            # is reason (1) in the patcher's own rejection text. It is not
-            # ambiguous TWICE. That rejection tells the model in so many words
-            # not to emit the same content again; a model that emits it anyway,
-            # byte-for-byte, against a file that has not changed in between is
-            # not failing to act. It is asserting -- in the only vocabulary
-            # this harness accepts -- that the file is already correct.
-            #
-            # lumina-run7-20260915-1345 is the worked example. The model
-            # re-emitted an identical BodySizeLimitMiddleware five times (repair
-            # calls 0072/0075/0078/0081/0084, every response md5 8cea442d8d68)
-            # while the actual defect was in the TEST, which posts raw bytes to
-            # an endpoint that parses JSON. Each of those rounds scored
-            # real_success_count == 0 and drove zero_patch_loop to its 3/3 cap,
-            # killing the build on exactly the conflation Layer 4 exists to
-            # prevent: a round the harness could not hear is not a model that
-            # would not act. 18 no-op rejections landed that way across the run,
-            # 7 on this one file.
-            #
-            # So the repeat is FLAGGED rather than counted as silence, and the
-            # named files become evidence for the UNSATISFIABLE_TEST ladder --
-            # which is where a "production code is already right" claim belongs.
-            _asserted: list[str] = []
-            _noop_rejects = [
-                r for r in patch_results
-                if getattr(r, "no_op", False) and not getattr(r, "success", False)
-            ]
-            if _noop_rejects:
-                _assert_hist = loop_counter.setdefault("noop_assert_history", {})
-                if not isinstance(_assert_hist, dict):
-                    _assert_hist = {}
-                    loop_counter["noop_assert_history"] = _assert_hist
-                for _r in _noop_rejects:
-                    _rel = str(getattr(_r, "file", "") or "")
-                    if not _rel:
-                        continue
-                    # Key on the file's CURRENT content. If the file changed
-                    # between the two no-ops, the second one is a fresh stale
-                    # mental model against different bytes, not a repeat of the
-                    # same claim -- so the assertion resets rather than accrues.
-                    _digest = _content_digest(workspace, _rel)
-                    if not _digest:
-                        continue
-                    if _assert_hist.get(_rel) == _digest:
-                        _asserted.append(_rel)
-                    else:
-                        _assert_hist[_rel] = _digest
-            if _asserted:
-                _asserted = sorted(set(_asserted))
-                loop_counter["asserted_correct_round"] = True
-                loop_counter["asserted_correct_files"] = _asserted
-                logger.warning(
-                    "[repair_node] ASSERTED-CORRECT round: the model re-emitted "
-                    "byte-identical content for %s after being told the patch "
-                    "changed nothing. Reading this as a claim that the file is "
-                    "already correct -- NOT as a zero-patch refusal -- and "
-                    "passing it to the unsatisfiable-test ladder as evidence "
-                    "the defect is elsewhere.",
-                    _asserted,
-                )
-                try:
-                    from harness.observability import emit_event as _emit_ac
-                    _emit_ac(
-                        "asserted_correct_round",
-                        files=_asserted,
-                        total_repairs=loop_counter.get("total_repairs", 0),
-                    )
-                except Exception:  # noqa: BLE001 — telemetry must not block
-                    pass
-            else:
-                loop_counter["asserted_correct_round"] = False
-
-            # --- Layer 6: truncated-round detection -------------------
-            # finish_reason == "length" means the model ran out of output
-            # budget, not that it declined to act. Those are opposite
-            # failures and only one of them is the model's fault.
-            #
-            # lumina-run7-20260915-1345, repair calls 0047 and 0064: each
-            # returned ~140,000 characters of deliberation ("Wait --
-            # actually... Hmm, let me think about this differently...")
-            # and hit the 32k cap mid-sentence without ever reaching a
-            # patch block. Call 0064 had in fact diagnosed the bug
-            # correctly in its FIRST paragraph -- "the only way to make
-            # this pass without modifying the test is to make the API
-            # route use a fixed date. But that breaks production
-            # behavior" -- and then spent the rest of the budget
-            # second-guessing it. Both rounds scored zero patches and
-            # counted toward zero_patch_loop exactly like a refusal.
-            #
-            # continue_on_length.repair is already true, so continuation
-            # ran and produced more prose; the cap is not the remedy and
-            # neither is HITL. Flag the round, keep the tripwire honest,
-            # and let the deliberation cap (separate fix) do the work.
-            _truncated_round = (
-                str(getattr(response, "finish_reason", "") or "") == "length"
-                and not patch_results
+                    _assert_hist[_rel] = _digest
+        if _asserted:
+            _asserted = sorted(set(_asserted))
+            loop_counter["asserted_correct_round"] = True
+            loop_counter["asserted_correct_files"] = _asserted
+            logger.warning(
+                "[repair_node] ASSERTED-CORRECT round: the model re-emitted "
+                "byte-identical content for %s after being told the patch "
+                "changed nothing. Reading this as a claim that the file is "
+                "already correct -- NOT as a zero-patch refusal. The next "
+                "round is told to correct the test or change something "
+                "else.",
+                _asserted,
             )
-            if _truncated_round:
-                loop_counter["truncated_round"] = True
-                logger.warning(
-                    "[repair_node] TRUNCATED round: the response hit the "
-                    "output token cap (finish_reason=length, %d chars) "
-                    "without completing a patch block. The round landed "
-                    "nothing because the budget ran out — NOT because the "
-                    "model refused. Not counting it as a zero-patch round.",
-                    len(str(getattr(response, "content", "") or "")),
+            try:
+                from harness.observability import emit_event as _emit_ac
+                _emit_ac(
+                    "asserted_correct_round",
+                    files=_asserted,
+                    total_repairs=loop_counter.get("total_repairs", 0),
                 )
-                try:
-                    from harness.observability import emit_event as _emit_tr
-                    _emit_tr(
-                        "truncated_repair_round",
-                        chars=len(str(getattr(response, "content", "") or "")),
-                        total_repairs=loop_counter.get("total_repairs", 0),
-                    )
-                except Exception:  # noqa: BLE001 — telemetry must not block
-                    pass
-            else:
-                loop_counter["truncated_round"] = False
+            except Exception:  # noqa: BLE001 — telemetry must not block
+                pass
+        else:
+            loop_counter["asserted_correct_round"] = False
 
-            # --- Declined-offer floor (lumina-fresh-20260911-1107) ---
-            # The escape is model-declared, so a model that simply never
-            # writes the line can decline it forever. On that session the
-            # harness offered it 15 times and was right every time — the
-            # test posts future-dated births its own validator rejects, so
-            # NO production change could make it pass — while the model
-            # patched main.py, deps.py and config.py in turn and the loop
-            # ran until the HITL auto-resume cap killed the build.
-            #
-            # Track declines per offered file and, at the floor, take the
-            # escape ourselves. This invents no new state transition: it
-            # sets exactly the flag the model's own declaration would have
-            # set, and routes through the same path to
-            # ``test_regeneration_node``.
-            #
-            # Only rounds that landed NO real patch count. A round that
-            # changed production code is progress, and progress resets the
-            # counter — the floor is for a loop that is genuinely stuck,
-            # not for a model taking a few rounds to find the fix.
-            _gw_floor = get_gateway()
-            # An unparsed round did not DECLINE the escape — the model was
-            # asking for something in a dialect the harness does not speak.
-            # Counting it as a refusal is how run 5 concluded a test was
-            # unsatisfiable when the model wanted to read a file.
-            # A truncated round joins the unparsed round here for the same
-            # reason: neither is the model passing on the escape. One was
-            # not understood, the other never finished being written.
-            _unparsed_this_round = bool(
-                loop_counter.get("unparsed_tool_round")
-            ) or bool(loop_counter.get("truncated_round"))
-            _forced_unsat = _apply_unsat_offer_floor(
-                loop_counter.setdefault("unsat_offers_declined_per_file", {}),
-                set() if _unparsed_this_round else _unsat_offer_files,
-                any_real_patch=_any_real_patch,
-                already_declared=_unsat_declared is not None,
-                production_fault_by_file=_production_fault_evidence_map(
-                    state, _unsat_offer_files,
-                    sticky=_sticky_pf_evidence(loop_counter),
-                ),
-                # The judge has already ruled on this round by here (the
-                # verdict block runs earlier in repair_node), so a round it
-                # called DISTRACTION/REGRESSION does not get to clear the
-                # declined-offer floor just because some bytes landed.
-                verdict_says_distraction=int(
-                    loop_counter.get("consecutive_distraction_rounds", 0) or 0
-                ) > 0,
-                asserted_correct=bool(
-                    loop_counter.get("asserted_correct_round")
-                ),
-                floor=(
-                    int(getattr(
-                        _gw_floor.config,
-                        "max_unsat_offers_before_forcing", 3,
-                    ))
-                    if _gw_floor is not None else 3
-                ),
+        # --- Layer 6: truncated-round detection -------------------
+        # finish_reason == "length" means the model ran out of output
+        # budget, not that it declined to act. Those are opposite
+        # failures and only one of them is the model's fault.
+        #
+        # lumina-run7-20260915-1345, repair calls 0047 and 0064: each
+        # returned ~140,000 characters of deliberation ("Wait --
+        # actually... Hmm, let me think about this differently...")
+        # and hit the 32k cap mid-sentence without ever reaching a
+        # patch block. Call 0064 had in fact diagnosed the bug
+        # correctly in its FIRST paragraph -- "the only way to make
+        # this pass without modifying the test is to make the API
+        # route use a fixed date. But that breaks production
+        # behavior" -- and then spent the rest of the budget
+        # second-guessing it. Both rounds scored zero patches and
+        # counted toward zero_patch_loop exactly like a refusal.
+        #
+        # continue_on_length.repair is already true, so continuation
+        # ran and produced more prose; the cap is not the remedy and
+        # neither is HITL. Flag the round, keep the tripwire honest,
+        # and let the deliberation cap (separate fix) do the work.
+        _truncated_round = (
+            str(getattr(response, "finish_reason", "") or "") == "length"
+            and not patch_results
+        )
+        if _truncated_round:
+            loop_counter["truncated_round"] = True
+            logger.warning(
+                "[repair_node] TRUNCATED round: the response hit the "
+                "output token cap (finish_reason=length, %d chars) "
+                "without completing a patch block. The round landed "
+                "nothing because the budget ran out — NOT because the "
+                "model refused. Not counting it as a zero-patch round.",
+                len(str(getattr(response, "content", "") or "")),
             )
-            if _forced_unsat is not None:
-                _unsat_declared = _forced_unsat
-                try:
-                    from harness.observability import emit_event as _emit_uf
-                    _emit_uf(
-                        "unsatisfiable_test_forced",
-                        file=_forced_unsat[0],
-                        total_repairs=loop_counter.get("total_repairs", 0),
-                    )
-                except Exception:  # noqa: BLE001 — telemetry must not block
-                    pass
+            try:
+                from harness.observability import emit_event as _emit_tr
+                _emit_tr(
+                    "truncated_repair_round",
+                    chars=len(str(getattr(response, "content", "") or "")),
+                    total_repairs=loop_counter.get("total_repairs", 0),
+                )
+            except Exception:  # noqa: BLE001 — telemetry must not block
+                pass
+        else:
+            loop_counter["truncated_round"] = False
+
         # --- Layer 4: unparsed-round detection -------------------------
         # A round that lands nothing because the harness did not UNDERSTAND
         # it must never be mistaken for a model that refuses to act. Every
-        # progress counter downstream — zero_patch_loop, the
-        # UNSATISFIABLE_TEST offer floor, no_progress_repairs — reads "zero
-        # patches" as refusal, and on lumina-run5-20260914-2120 that
-        # mistake made the floor declare a test unsatisfiable when the
+        # progress counter downstream — zero_patch_loop,
+        # no_progress_repairs — reads "zero patches" as refusal, and on
+        # lumina-run5-20260914-2120 that mistake condemned a test when the
         # model had only been asking to read a file in the wrong dialect.
         #
         # Enumerating dialects (Layer 2) shrinks how often this happens;
@@ -23342,15 +22269,16 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 if _forward_progress:
                     loop_counter["file_revert_streak"] = 0
                     loop_counter["file_revert_files"] = []
-        # Merge test-tamper rejections AND anti-drift screen rejections so
-        # the LLM sees both in the next round's status message alongside the
-        # patcher's own results. Order: tamper first (the strongest steer —
-        # "fix prod, not the test"), then the screen, then real results.
-        # These are prepended before success_count / fail_count are computed
-        # below, so a refused test edit correctly counts as a failed patch
-        # (never a silent no-op that could mask a stuck loop).
+        # Merge refused test edits AND anti-drift screen rejections so the
+        # LLM sees both in the next round's status message alongside the
+        # patcher's own results. Order: refused test edits first (each says
+        # why, which is what the model needs to correct it), then the
+        # screen, then real results. These are prepended before
+        # success_count / fail_count are computed below, so a refused test
+        # edit correctly counts as a failed patch (never a silent no-op
+        # that could mask a stuck loop).
         patch_results = (
-            list(_test_tamper_rejections)
+            list(_test_edit_refusals)
             + list(_screen_rejections)
             + list(patch_results)
         )
@@ -23614,11 +22542,12 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             and not _reflection_verdict_is_low_signal(reflection_verdict)
         ):
             _compiler_errors_for_gate = state.get("compiler_errors", []) or []
-            _judge_named_now, _, _ = _effective_judge_named_files(
+            _judge_named_now, _ = _effective_judge_named_files(
                 reflection_verdict,
                 _compiler_errors_for_gate,
                 _compiler_errors_for_gate[:3],
                 str(state.get("workspace_path", "") or ""),
+                contradiction=loop_counter.get("oscillation_contradiction"),
             )
             if _judge_named_now:
                 _touched_judge_files = _patches_touched_judge_files(
@@ -24022,21 +22951,6 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 # otherwise it clears any prior round's stamp so the
                 # mandate doesn't re-fire on unrelated subsequent rounds.
                 "stuck_rewrite_signal_paths": _stuck_rewrite_signal_paths_next,
-                # Declared-dead-end signal (lumina 019f7109), set-or-clear
-                # every round like stuck_rewrite_signal_paths so a stale
-                # declaration can never outlive the round that made it.
-                # route_after_compiler additionally re-validates the path
-                # against the CURRENT failing set before escalating.
-                "unsatisfiable_test": (
-                    _unsat_declared[0] if _unsat_declared else ""
-                ),
-                "unsatisfiable_test_reason": (
-                    _unsat_declared[1] if _unsat_declared else ""
-                ),
-                # Only the adjudicated-contradiction return sets this; clear
-                # it here so a stale proof never vouches for a later,
-                # unrelated declaration.
-                "unsatisfiable_test_proof": "",
             },
         }
     except RuntimeError as exc:
@@ -24145,27 +23059,9 @@ def _infer_hitl_trigger(state: AgentState, *, max_repair: int) -> str:
     # looking for a code defect that isn't there.
     if node_state.get("build_env_timeout"):
         return "build_env_timeout"
-    # The blocker is a test file NO node may author: repair_node is
-    # forbidden to edit tests, and test_regeneration_node declined it as
-    # not a unit test it can write (an acceptance suite belongs to
-    # acceptance_node). That is a property of the file, not of the round,
-    # so every retry re-derives it. Must precede ``persistent_build_failure``
-    # — labelling it that way sent lumina 01a164b2 through four auto-resumes
-    # in 22 seconds, each one re-running the same build and routing straight
-    # back here with no repair turn in between.
-    if node_state.get("test_regen_unsupported") or node_state.get("test_regen_stuck"):
-        _f = str(node_state.get("test_regen_unsupported") or "")
-        return f"unauthorable_test_blocker:{_f}" if _f else "unauthorable_test_blocker"
     if node_state.get("build_command_cd_missing"):
         d = node_state.get("build_command_cd_missing_dir", "")
         return f"build_command_cd_missing:{d}" if d else "build_command_cd_missing"
-    # Declared unsatisfiable test (lumina 019f7109) — must precede the
-    # zero-patch / repair-limit fallbacks: the whole point of the
-    # declaration is a precise label ("this specific generated test can
-    # never pass") instead of the generic "no patches landed" story.
-    if node_state.get("unsatisfiable_test"):
-        _unsat_f = str(node_state.get("unsatisfiable_test") or "")
-        return f"unsatisfiable_test:{_unsat_f}"
     if budget_remaining <= 0.0:
         return "budget_exhausted"
     if _np_tripped_inf(loop_counter):
@@ -24419,14 +23315,14 @@ async def human_intervention_node(state: AgentState) -> dict[str, Any]:
     # ``hitl_fired`` above lacks, so the "where does the pain go" analysis
     # runs on measured distribution instead of log archaeology. Adds
     # ``on_test_file`` to separate test-caused stalls (a repair loop stuck
-    # on a test it may not edit) from prod-code ones — the exact ambiguity
+    # on a test) from prod-code ones — the exact ambiguity
     # that muddied the manual bucketing.
     try:
         from harness.observability import emit_incident as _emit_incident
         _tt = state.get("token_tracker") or {}
         _usd = _tt.get("total_cost_usd") if isinstance(_tt, dict) else None
         # Best-effort test-file signal: the file named in the trigger
-        # (unsatisfiable_test:<f> / replace_block_stuck:<f>), else any
+        # (replace_block_stuck:<f>), else any
         # recently-modified file that looks like a test.
         _on_test: Optional[bool] = None
         try:
@@ -24977,48 +23873,6 @@ def _fingerprint_diagnostics(
     return sorted(out)
 
 
-def _adjudicated_wrong_test(
-    verdict: Optional[dict[str, str]],
-    loop_counter: dict[str, Any],
-    state: "AgentState",
-) -> Optional[tuple[str, str]]:
-    """``(test_path, reason)`` when the judge named the wrong side of a proof.
-
-    Acted on only when it can be checked: a contradiction is proved, the named
-    file is one of that proof's own failing tests, and it is still failing.
-    A judge naming any other file is ignored rather than trusted.
-    """
-    if not verdict or not verdict.get("wrong_test"):
-        return None
-    con = loop_counter.get("oscillation_contradiction")
-    if not isinstance(con, dict):
-        return None
-    ws = str(state.get("workspace_path", "") or "")
-    named = _normalize_ws_path(verdict["wrong_test"], ws)
-    on_a_side = {
-        _normalize_ws_path(t.split("::", 1)[0], ws)
-        for side in (con.get("sides") or [])
-        for t in (side.get("tests") or [])
-    }
-    if not named or named not in on_a_side or not _file_in_failing_set(state, named):
-        return None
-    # The judge picks a side; it does not get to pick the side the evidence
-    # rules out. Run 16's judge named test_story_001_acceptance.py "the wrong
-    # side" while its own blocker text said the API returned
-    # body['detail']['error'] — a double-wrapped envelope, i.e. production.
-    _pf_file, _pf_why = _production_fault_evidence(
-        state, {named}, sticky=_sticky_pf_evidence(loop_counter),
-    )
-    if _pf_why:
-        _log_production_fault_veto(_pf_file, _pf_why, "judge contradiction ruling")
-        return None
-    reason = (
-        "Proved contradiction with the other side's criterion; the judge "
-        "ruled this test wrong: " + str(verdict.get("real_blocker") or "")
-    ).strip()
-    return named, reason
-
-
 def _record_fingerprint_locations(
     loop_counter: dict[str, Any],
     errors: "list[DiagnosticObjectDict]",
@@ -25454,17 +24308,14 @@ def _format_production_symbols_under_test(
         "code, not the test**, unless the test's expectation itself "
         "contradicts the requirements. Repair loops burn iterations "
         "when the LLM decides the test is wrong and it isn't.\n"
-        "\nIf you do conclude the test itself is defective: test files are "
-        "tamper-guarded and any patch you emit against one is auto-rejected, "
-        "so do not try. Say so instead — when the harness offers the "
-        "`UNSATISFIABLE_TEST:` declaration in a PROTECTED TEST LOCATION "
-        "directive, that line is how you report it, and it routes the file "
-        "to regeneration. What you must NOT do is treat the guard as a "
-        "reason to invent a production-side change that makes a wrong test "
-        "pass: bending production behaviour the specification requires, in "
-        "order to satisfy a test you believe is wrong, is a regression that "
-        "ships. A correct diagnosis with no patch beats a patch you do not "
-        "believe in.\n"
+        "\nIf you do conclude the test itself is defective, correct the "
+        "TEST. An edit to a test file is reviewed independently before it "
+        "is applied, and is refused if it removes a test, removes an "
+        "assertion, adds a skip or xfail, or leaves the test a weaker check "
+        "than it was. What you must NOT do is invent a production-side "
+        "change that makes a wrong test pass: bending production behaviour "
+        "the specification requires, in order to satisfy a test you believe "
+        "is wrong, is a regression that ships.\n"
     )
     return header + "\n".join(sections) + "\n"
 
@@ -26036,319 +24887,7 @@ def route_after_diagnostics(state: AgentState) -> Literal["repair_node", "compil
     return _transition("repair_node")
 
 
-def _batch_test_sources(
-    state: AgentState, declared_file: str, declared_source: str,
-) -> dict[str, str]:
-    """The batch's Python test files, keyed by the path the state spells them.
-
-    Scoped to files this batch declared — ``generated_tests`` plus the test
-    files in ``modified_files`` — and NOT a workspace scan. A cross-file
-    contradiction is a contradiction between tests the same author emitted
-    together, so the batch's own set is both the right scope and naturally
-    bounded by the batch planner; walking the tree would make routing cost
-    grow with the workspace and would pair tests from unrelated stories.
-
-    ``declared_source`` is already in hand, so it is used rather than re-read.
-    Unreadable siblings are skipped: a prover missing one file reaches a
-    weaker conclusion, which is the safe direction.
-    """
-    workspace = str(state.get("workspace_path", "") or "")
-    out: dict[str, str] = {declared_file: declared_source}
-    _candidates: list[str] = []
-    for key in ("generated_tests", "modified_files"):
-        for rel in state.get(key) or []:
-            _rel = str(rel or "")
-            if _rel.endswith(".py") and os.path.basename(_rel).startswith(
-                "test_"
-            ):
-                _candidates.append(_rel)
-    for rel in _candidates:
-        if any(_norm_rel_path(rel) == _norm_rel_path(k) for k in out):
-            continue
-        _abs = rel if os.path.isabs(rel) else os.path.join(workspace, rel)
-        try:
-            with open(_abs, "r", encoding="utf-8") as fh:
-                out[rel] = fh.read()
-        except OSError:
-            continue
-    return out
-
-
-def _norm_rel_path(path: str) -> str:
-    return os.path.normpath(str(path or ""))
-
-
-def route_after_unsatisfiable(state: AgentState, declared_file: str) -> str:
-    """ADR-0001 autonomy ladder for a declared-unsatisfiable test.
-
-    Decides whether a repair-declared ``UNSATISFIABLE_TEST`` should be
-    autonomously regenerated (``test_regeneration_node``) or escalated to a
-    human (``human_intervention_node``). This is a *pure read* — the caller
-    owns the ``_transition`` telemetry; the attempt counter is incremented by
-    the regeneration node, never here.
-
-    Rungs, top (most autonomous) to bottom (last resort):
-      1. Code rung — the defect is machine-PROVABLE (contradictory pair /
-         unparseable, via ``harness.test_contradiction``). Regenerate.
-      2. Tier B — the model *declared* it unsatisfiable but we can't prove it.
-         Regenerate only when ``tier_b_auto`` is set; otherwise HITL.
-    Guards below either rung: regeneration disabled, or the per-test attempt
-    cap is exhausted → HITL (the human now gets a run that already tried).
-    """
-    cfg = state.get("test_regeneration_config", {}) or {}
-    if not cfg.get("enabled", False):
-        return "human_intervention_node"
-
-    # The regeneration node reported it was sent here with no test named,
-    # repeatedly. Routing back would re-run the identical no-op — the loop
-    # that cost lumina-verify-20260914-1151 813 cycles. Hand it to a human
-    # with the diagnostics already gathered.
-    if state.get("node_state", {}).get("test_regen_stuck"):
-        logger.warning(
-            "[router] test_regeneration_node no-opped repeatedly (routed in "
-            "without a named test) — routing to HITL instead of looping.",
-        )
-        return "human_intervention_node"
-
-    # The node refused this exact file as one it cannot author (no `# @tests:`
-    # linkage — an acceptance suite, owned by acceptance_node). That answer is
-    # a property of the file, not of the round, so further attempts would
-    # re-derive it. Keyed by path so an unrelated file is unaffected.
-    if str(
-        state.get("node_state", {}).get("test_regen_unsupported", "") or ""
-    ) == declared_file:
-        logger.warning(
-            "[router] %s is not a unit test the regeneration node can author "
-            "— routing to HITL instead of spending its remaining attempts.",
-            declared_file,
-        )
-        return "human_intervention_node"
-
-    workspace = str(state.get("workspace_path", "") or "")
-    attempts = (
-        (state.get("loop_counter", {}) or {})
-        .get("test_regen_attempts", {})
-        .get(declared_file, 0)
-    )
-    cap = int(cfg.get("max_attempts_per_test", 1))
-    if attempts >= cap:
-        logger.warning(
-            "[router] Test %s already regenerated %d/%d time(s) and is still "
-            "unsatisfiable — routing to HITL.", declared_file, attempts, cap,
-        )
-        return "human_intervention_node"
-
-    # Read the declared test file to classify the defect deterministically.
-    abs_path = declared_file
-    if not os.path.isabs(abs_path) and workspace:
-        abs_path = os.path.join(workspace, declared_file)
-    try:
-        with open(abs_path, "r", encoding="utf-8") as fh:
-            source = fh.read()
-    except OSError as exc:
-        logger.warning(
-            "[router] Could not read declared-unsatisfiable test %s (%s) — "
-            "routing to HITL.", abs_path, exc,
-        )
-        return "human_intervention_node"
-
-    from harness.test_contradiction import machine_unsatisfiable_reason
-    provable = machine_unsatisfiable_reason(source, filename=declared_file)
-
-    # The single-file prover above reads ONE file, so a contradiction the
-    # declared test is only HALF of is invisible to it — and that is the
-    # shape that dominated the lumina runs (ASM-007's directory order
-    # asserted backwards beside a sibling demanding the opposite sort).
-    # Until now such a pair could reach regeneration only via the judge's
-    # behavioural oscillation proof, i.e. after repair had already paid to
-    # oscillate, and it arrived with an EMPTY proof set — which left the
-    # coverage gate holding the rewrite to its one-function tolerance and
-    # vetoing the only fix available. Prove it from the AST instead, using
-    # the batch's own test files.
-    _sibling_sources = _batch_test_sources(state, declared_file, source)
-    _proof_tests: list[str] = []
-    try:
-        from harness.test_contradiction import (
-            machine_unsatisfiable_reason_across,
-            proven_unsatisfiable_tests,
-            proven_unsatisfiable_tests_across,
-        )
-        if provable is None and len(_sibling_sources) > 1:
-            _across = machine_unsatisfiable_reason_across(
-                _sibling_sources, target=declared_file,
-            )
-            if _across is not None:
-                provable = _across
-                logger.warning(
-                    "[router] %s is half of a PROVEN cross-file "
-                    "contradiction (%s) — the single-file check cannot see "
-                    "this shape.", declared_file, _across,
-                )
-        # Carry the PROOF forward, not just its prose. The coverage gate in
-        # test_regeneration must know which removals a proof sanctioned, or
-        # it vetoes the fix the ladder exists to produce (lumina 01a17704
-        # died that way with the proof sitting unused in the log). Union of
-        # both provers: the cross-file one names only this file's side of
-        # each pair, which is the side regeneration can rewrite.
-        _names = set(
-            proven_unsatisfiable_tests(source, filename=declared_file)
-        )
-        if len(_sibling_sources) > 1:
-            _names |= proven_unsatisfiable_tests_across(
-                _sibling_sources, target=declared_file,
-            )
-        _proof_tests = sorted(_names)
-    except Exception:  # noqa: BLE001 — never block routing on a prover fault
-        _proof_tests = []
-
-    # A contradiction proved behaviourally across files (repair_node's
-    # revert proof) and adjudicated by the judge is a machine proof too, of
-    # a kind the AST checks cannot see.
-    if provable is None and (
-        state.get("node_state", {}).get("unsatisfiable_test_proof")
-        == "oscillation_contradiction"
-    ):
-        provable = "proved cross-file contradiction, adjudicated by the judge"
-    if provable is not None:
-        if _proof_tests:
-            _ns_proof = state.setdefault("node_state", {})
-            _ns_proof["unsatisfiable_proof_tests"] = _proof_tests
-            logger.warning(
-                "[router] Test %s is PROVABLY unsatisfiable (%s) — routing "
-                "to test-author regeneration (attempt %d/%d). Proof names "
-                "%s; those removals are sanctioned.",
-                declared_file, provable, attempts + 1, cap, _proof_tests,
-            )
-        else:
-            # Say what is actually true. This used to report "Proof names no
-            # specific function; those removals are sanctioned", which reads
-            # as a sanction being granted when the opposite is the case —
-            # the coverage floor still applies in full, and that is the
-            # single most useful thing to know when the rewrite comes back
-            # rejected for dropping a function.
-            logger.warning(
-                "[router] Test %s is PROVABLY unsatisfiable (%s) — routing "
-                "to test-author regeneration (attempt %d/%d). The proof "
-                "names no function, so NO removal is sanctioned and the "
-                "coverage floor applies in full: a rewrite that drops more "
-                "than one test will be rejected.",
-                declared_file, provable, attempts + 1, cap,
-            )
-        return "test_regeneration_node"
-
-    if cfg.get("tier_b_auto", False):
-        logger.warning(
-            "[router] Test %s declared unsatisfiable (not machine-provable); "
-            "tier_b_auto enabled — routing to regeneration (attempt %d/%d).",
-            declared_file, attempts + 1, cap,
-        )
-        return "test_regeneration_node"
-
-    logger.warning(
-        "[router] Test %s declared unsatisfiable but not machine-provable and "
-        "tier_b_auto is off — routing to HITL.", declared_file,
-    )
-    return "human_intervention_node"
-
-
-def _test_regen_exhausted(state: AgentState, path: str) -> bool:
-    """True when ``path`` has spent its per-file regeneration attempts.
-
-    The router's escape branches ask the test-author ladder to take a file
-    the repair node may not edit. Once the cap is reached the ladder can only
-    answer HITL, so a caller that keeps diverting produces trips rather than
-    work (lumina-run19-20260925-1313).
-    """
-    cfg = state.get("test_regeneration_config", {}) or {}
-    if not cfg.get("enabled", False):
-        return False
-    _lc = state.get("loop_counter", {}) or {}
-    attempts = int(
-        (_lc.get("test_regen_attempts", {}) or {}).get(path, 0) or 0
-    )
-    _cap = int(cfg.get("max_attempts_per_test", 1))
-    if attempts < _cap:
-        return False
-    # One grace attempt when the file on disk is THIS NODE'S OWN last
-    # emission. An attempt spent before a defect existed cannot be a fair
-    # charge against fixing that defect — and regeneration introducing its
-    # own blocker is not hypothetical: lumina run 12's un-runnable
-    # `patch('datetime.date.today')` was written BY a regeneration, which then
-    # found its budget already gone. Bounded to once per file, like every
-    # other reprieve in this family, so a generator that keeps breaking its
-    # own output still converges.
-    _emitted = _lc.get("test_regen_last_emission") or {}
-    _granted = _lc.get("test_regen_own_output_grace") or {}
-    if (
-        isinstance(_emitted, dict) and isinstance(_granted, dict)
-        and _emitted.get(path) and not _granted.get(path)
-        and _own_emission_on_disk(state, path, str(_emitted.get(path)))
-    ):
-        _granted_mut = dict(_granted)
-        _granted_mut[path] = 1
-        _lc["test_regen_own_output_grace"] = _granted_mut
-        logger.warning(
-            "[router] %s is at its regeneration cap (%d/%d), but the file on "
-            "disk is this node's OWN last emission — granting one grace "
-            "attempt so the author can fix what it wrote. Once per file.",
-            path, attempts, _cap,
-        )
-        try:
-            from harness.observability import emit_event as _emit_grace
-            _emit_grace("test_regen_own_output_grace", file=path)
-        except Exception:  # noqa: BLE001 — telemetry must not block
-            pass
-        return False
-    return True
-
-
-def _own_emission_on_disk(
-    state: AgentState, path: str, expected_md5: str,
-) -> bool:
-    """True when ``path``'s bytes match the regeneration node's last emission."""
-    if not expected_md5:
-        return False
-    ws = str(state.get("workspace_path", "") or "")
-    _abs = path if os.path.isabs(path) else os.path.join(ws, path)
-    try:
-        with open(_abs, "r", encoding="utf-8") as fh:
-            body = fh.read()
-    except OSError:
-        return False
-    try:
-        from harness.test_regeneration import _content_md5
-        return _content_md5(body) == expected_md5
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _file_in_failing_set(state: AgentState, path: str) -> bool:
-    """True when some current ``compiler_errors`` entry is in ``path``.
-
-    The grounding check for any router decision that acts on a file named
-    by derived state (a declaration, a verdict): such state is a claim about
-    the round it was made in, and only the current failing set says whether
-    it still holds. Paths are compared workspace-normalised, tolerating a
-    prefix on either side (``tests/x.py`` vs ``server/tests/x.py``).
-    """
-    ws = str(state.get("workspace_path", "") or "")
-    target = _normalize_ws_path(path, ws)
-    if not target:
-        return False
-    for d in state.get("compiler_errors", []) or []:
-        if not isinstance(d, dict):
-            continue
-        f = _normalize_ws_path(str(d.get("file", "") or ""), ws)
-        if f and (
-            f == target
-            or f.endswith(os.sep + target)
-            or target.endswith(os.sep + f)
-        ):
-            return True
-    return False
-
-
-def route_after_compiler(state: AgentState) -> Literal["repair_node", "human_intervention_node", "security_scan_node", "test_generation_node", "test_regeneration_node"]:
+def route_after_compiler(state: AgentState) -> Literal["repair_node", "human_intervention_node", "security_scan_node", "test_generation_node"]:
     """
     Conditional edge router executed after compiler_node completes.
 
@@ -26395,7 +24934,7 @@ def route_after_compiler(state: AgentState) -> Literal["repair_node", "human_int
         if gw is not None else 3
     )
 
-    _Dest = Literal["repair_node", "human_intervention_node", "security_scan_node", "test_generation_node", "test_regeneration_node"]
+    _Dest = Literal["repair_node", "human_intervention_node", "security_scan_node", "test_generation_node"]
 
     def _transition(dest: _Dest) -> _Dest:
         try:
@@ -26494,217 +25033,6 @@ def route_after_compiler(state: AgentState) -> Literal["repair_node", "human_int
     if state.get("node_state", {}).get("llm_silent"):
         logger.warning("[router] LLM returned empty content. Routing to HITL immediately.")
         return _transition("human_intervention_node")
-
-    # Declared unsatisfiable test (lumina 019f7109). The repair LLM — on
-    # the banner's explicit invitation, validated against the offer set —
-    # declared that no production change can satisfy a tamper-guarded
-    # test. Repair cannot edit the test, so every further round is a
-    # guaranteed zero-patch round; escalate now. Re-validate against the
-    # CURRENT failing set first: if the operator (or a landed patch)
-    # already resolved the declared file's failure, the declaration is
-    # stale and the loop should keep going on whatever remains.
-    _unsat_declared_file = str(
-        state.get("node_state", {}).get("unsatisfiable_test", "") or ""
-    )
-    if _unsat_declared_file:
-        if _file_in_failing_set(state, _unsat_declared_file):
-            # ADR-0001: climb the autonomy ladder before halting for a human.
-            # Repair still cannot edit the test — but the test-AUTHOR phase
-            # can regenerate it from spec when the defect is provable.
-            _unsat_dest = route_after_unsatisfiable(state, _unsat_declared_file)
-            return _transition(_unsat_dest)  # type: ignore[arg-type]
-        logger.info(
-            "[router] Stale unsatisfiable-test declaration for %s (no "
-            "longer in the failing set) — continuing the loop.",
-            _unsat_declared_file,
-        )
-
-    # Same ladder, two more cases where repair is STRUCTURALLY unable to act.
-    # Both were previously routed to repair_node, which then burned its budget
-    # on production code because that is the only thing it may edit.
-    #
-    # (a) Suite-order pollution. The isolation signal's own remedies —
-    #     "install/remove overrides inside a fixture", "each module needs its
-    #     own engine" — are all TEST edits, refused by the tamper guard.
-    # (b) Contradictory expectations. Two tests demand opposite things, so
-    #     every patch that satisfies one breaks the other; the diagnostics
-    #     oscillate A → B → A forever.
-    #
-    # lumina 969f8e1c hit (a) for eight rounds on ``_extract_record_id`` and
-    # (b) on ``items`` vs ``birthdays``, and spent its whole distraction
-    # budget on both before terminating.
-    #
-    # Each case must name a test file the CURRENT build is failing. Derived
-    # state outlives the round that produced it, and routing on it without
-    # that check re-executes a directive that was already carried out
-    # (lumina-run9-20260921-1758: two zero-block regenerations of a test
-    # that had left the failing set, driven by a judge verdict from an
-    # earlier round). A case with no grounded target falls through to the
-    # next one instead of shadowing it.
-    _blocked_reason = ""
-    _blocked_file = ""
-    _lc_blocked = state.get("loop_counter", {}) or {}
-    if state.get("node_state", {}).get("contradictory_tests"):
-        # Regenerating either side resolves it. Target a test whose failure
-        # is one of the two flipping expectations — not merely the first
-        # failing test, which may be unrelated to the conflict.
-        _flipping = _contradiction_flipping_fingerprints(_lc_blocked)
-        for _d in state.get("compiler_errors", []) or []:
-            if not isinstance(_d, dict):
-                continue
-            _f = str(_d.get("file", "") or "")
-            if (_f and _is_test_artifact(_f)
-                    and _diagnostic_fingerprint(_d) in _flipping):
-                _blocked_reason = "contradictory test expectations"
-                _blocked_file = _f
-                break
-    if not _blocked_file and _lc_blocked.get("suite_order_pollution_files"):
-        # Rebuilt by every compile from this round's isolation re-run, so
-        # every entry is already a currently-failing file.
-        _blocked_reason = "suite-order pollution"
-        _blocked_file = str(_lc_blocked["suite_order_pollution_files"][0])
-    if not _blocked_file:
-        # last_reflection_verdict is deliberately NOT expired: the judge's
-        # anti-repetition check needs the stale value. Ground it here, at
-        # the one consumer that treats it as a routing authority.
-        _verdict_file = _verdict_demands_test_edit(
-            _lc_blocked.get("last_reflection_verdict")
-        )
-        _code_gap = (
-            _code_gap_evidence(state, _verdict_file) if _verdict_file else ""
-        )
-        if _code_gap:
-            # Prose loses to evidence. The judge is confident and wrong, and
-            # the ladder's only tool is rewriting a test that is already
-            # right — see _code_gap_evidence for the two run-11 blockers
-            # this describes. Fall through to repair, which can close the gap.
-            logger.warning(
-                "[router] The judge recommends editing %s, but the failure "
-                "evidence says the defect is in PRODUCTION code: %s. Not "
-                "diverting to the test-author ladder — a test edit cannot "
-                "change what the application did. Routing the round to "
-                "repair instead.",
-                _verdict_file, _code_gap,
-            )
-            try:
-                from harness.observability import emit_event as _emit_cg
-                _emit_cg(
-                    "router_test_edit_refused_code_gap",
-                    file=_verdict_file, evidence=_code_gap,
-                )
-            except Exception:  # noqa: BLE001 — telemetry must not block
-                pass
-        elif _verdict_file and _file_in_failing_set(state, _verdict_file):
-            _blocked_reason = "the judge's own recommendation is a test edit"
-            _blocked_file = _verdict_file
-        elif _verdict_file:
-            logger.info(
-                "[router] Judge's test-edit recommendation names %s, which "
-                "is no longer in the failing set — the recommendation is "
-                "stale; not diverting.",
-                _verdict_file,
-            )
-
-    # An exhausted ladder is not a routing option. Once the per-file
-    # regeneration cap is spent, route_after_unsatisfiable can only answer
-    # HITL — and in headless mode HITL auto-resumes, the compiler reproduces
-    # the same diagnostic, and this branch re-derives the same diversion.
-    # lumina-run19-20260925-1313 spent its last four HITL trips in 35 seconds
-    # that way: compiler -> router -> HITL -> resume -> compiler, with NO
-    # repair round, no patch and no LLM call in between. The test it was
-    # diverting for was correct — `route_paths` held only FastAPI's built-in
-    # docs routes, so the app genuinely had no router — and repair, the one
-    # component that could have fixed the production side, was never reached.
-    #
-    # So when the ladder is spent, stop diverting and let the normal flow
-    # run. Repair still cannot edit the test, but it CAN fix the production
-    # defect the test is reporting, and its own tripwires (zero_patch_loop,
-    # the distraction loop) bound it if it cannot.
-    if _blocked_file and _test_regen_exhausted(state, _blocked_file):
-        # ...unless the test cannot RUN. "Let repair fix the production side"
-        # assumes there IS a production side: a test that dies at patch setup
-        # never reaches an application frame, so repair is structurally
-        # powerless and every round it is handed re-declares the same thing.
-        # lumina run 12 looped exactly this way — six HITL charges in nine
-        # minutes on a byte-identical declaration — and the class cap killed a
-        # run holding 13 of 17 criteria verified with nothing attributable.
-        # Quarantine the test instead and let the batch carry on: the defect
-        # stays recorded, and the one thing that was never going to work stops
-        # being retried. See _unrunnable_blocked_file.
-        _unrunnable = _unrunnable_blocked_file(state, _blocked_file)
-        if _unrunnable:
-            logger.warning(
-                "[router] %s names %s, whose regeneration attempts are spent "
-                "— AND the test cannot execute: %s. Repair has no production "
-                "side to fix here, so quarantining the test instead of "
-                "looping. The batch continues; the defect stays recorded.",
-                _blocked_reason.capitalize() or "A blocked remedy",
-                _blocked_file, _unrunnable,
-            )
-            try:
-                from harness.observability import emit_event as _emit_unrun
-                _emit_unrun(
-                    "test_quarantine_unrunnable",
-                    file=_blocked_file, reason=_unrunnable,
-                )
-            except Exception:  # noqa: BLE001 — telemetry must not block
-                pass
-            _ns_q = state.setdefault("node_state", {})
-            _ns_q["quarantine_unrunnable"] = _blocked_file
-            _ns_q["quarantine_unrunnable_reason"] = _unrunnable
-            return "test_regeneration_node"
-        logger.warning(
-            "[router] %s names %s, whose regeneration attempts are spent — "
-            "not diverting again. The test-author ladder has nothing left to "
-            "offer, so the round goes to repair, which can still fix the "
-            "production side of the failure.",
-            _blocked_reason.capitalize() or "A blocked remedy", _blocked_file,
-        )
-        try:
-            from harness.observability import emit_event as _emit_spent
-            _emit_spent(
-                "test_ladder_exhausted_no_divert",
-                reason=_blocked_reason, file=_blocked_file,
-            )
-        except Exception:  # noqa: BLE001 — telemetry must not block
-            pass
-        _blocked_reason = ""
-        _blocked_file = ""
-
-    if _blocked_reason and _blocked_file:
-        logger.warning(
-            "[router] %s — the only remedy names a TEST file (%s), which "
-            "repair_node is forbidden to edit. Routing to the test-author "
-            "ladder instead of burning repair rounds on production code.",
-            _blocked_reason.capitalize(), _blocked_file,
-        )
-        try:
-            from harness.observability import emit_event as _emit_blocked
-            _emit_blocked(
-                "repair_blocked_needs_test_edit",
-                reason=_blocked_reason,
-                file=_blocked_file,
-            )
-        except Exception:  # noqa: BLE001
-            pass
-        _blocked_dest = route_after_unsatisfiable(state, _blocked_file)
-        if _blocked_dest == "test_regeneration_node":
-            # test_regeneration_node reads node_state["unsatisfiable_test"],
-            # which only repair_node sets — and only when the MODEL declared
-            # the dead end. This path reaches the same node from a router
-            # decision, so without seeding the key the node no-ops on
-            # arrival. It then never increments test_regen_attempts, the
-            # router's cap stays unreachable, and the graph ping-pongs
-            # router -> regeneration(no-op) -> compiler forever.
-            #
-            # lumina-verify-20260914-1151 ran 813 such cycles in ~68
-            # minutes. Budget is the usual backstop for a stuck graph and it
-            # never fired, because the loop makes no LLM calls at all —
-            # spend sat flat at $0.24 while the sandbox rebuilt 827 times.
-            _ns_blocked = state.setdefault("node_state", {})
-            _ns_blocked["unsatisfiable_test"] = _blocked_file
-            _ns_blocked["unsatisfiable_test_reason"] = _blocked_reason
-        return _transition(_blocked_dest)  # type: ignore[arg-type]
 
     # Pytest exit=5 (no tests collected) is not a build failure.
     #   * Source files exist → route to test_generation_node, which will
@@ -29911,9 +28239,9 @@ def _import_conventions_section(workspace_path: str) -> str:
     no import-convention context — so the model invented module paths:
     lumina session 019f7109's reviewer wrote four test files importing
     ``from app.`` while every existing test used ``from server.app.``,
-    which cost four flat repair rounds and a no-progress HITL (the
-    tamper guard rightly blocks repair from touching test files, so the
-    mistake was unfixable downstream). Real import lines from real test
+    which cost four flat repair rounds and a no-progress HITL (repair
+    could not touch test files at the time, so the mistake was unfixable
+    downstream). Real import lines from real test
     files are self-maintaining ground truth — no hardcoded prefix to
     drift out of date. Returns "" when the workspace has no test imports
     to sample (nothing to mislead the model with either way).
@@ -31760,14 +30088,6 @@ def build_graph() -> Any:
         _characterized_test_generation(_test_generation_node),  # type: ignore[arg-type]
     )
 
-    # ADR-0001: test-author regeneration for declared-unsatisfiable tests.
-    # Sits off route_after_compiler's unsatisfiable branch; re-verifies via
-    # compiler_node.
-    from harness.test_regeneration import (
-        test_regeneration_node as _test_regeneration_node,
-    )
-    graph.add_node("test_regeneration_node", _test_regeneration_node)  # type: ignore[type-var]
-
     # Register change-request ingest entry point and the one-shot
     # reverse-engineer architecture synthesis node that runs once on
     # first contact with a repo that lacks SPEC_ARCHITECTURE.md.
@@ -32414,8 +30734,6 @@ def build_graph() -> Any:
             # pytest exit=5 with source present → generate tests instead of
             # burning a repair iteration on a non-error.
             "test_generation_node": "test_generation_node",
-            # ADR-0001: provably-unsatisfiable test → regenerate from spec.
-            "test_regeneration_node": "test_regeneration_node",
         },
     )
 
@@ -32490,13 +30808,6 @@ def build_graph() -> Any:
     # minutes-scale compile; when clean (or capped) the gate falls through
     # to compiler_node unconditionally.
     graph.add_edge("repair_node", "diagnostics_node")
-
-    # ADR-0001: after regenerating a defective test, re-verify via the
-    # compiler. If the rewrite made the build clean → success; if it exposed a
-    # real production bug (a now-correct assertion fails) → route_after_compiler
-    # sends it to repair_node; if it's still unsatisfiable → the per-test
-    # attempt cap converges to HITL.
-    graph.add_edge("test_regeneration_node", "compiler_node")
 
     # =====================================================================
     # Deployment discovery pipeline (after security scan clean):
@@ -32756,21 +31067,10 @@ async def _reset_stale_gate_counters_on_resume(
     per_blocker_stale = bool(
         loop_counter.get("hitl_auto_resumes_per_blocker")
     )
-    # The per-test REGENERATION budget goes the same way, for the same reason.
-    # ``test_regen_attempts`` caps each test file at
-    # ``test_regeneration.max_attempts_per_test`` (2) rewrites, and nothing
-    # reset it across runs — so a file that spent both attempts was
-    # permanently out of them for every future resume, and the only way past
-    # it was a human editing the test by hand. lumina 01a15562 hit exactly
-    # that: `server/tests/test_birthday_service.py` sat at 2/2 with a
-    # `pytest.raises` placement bug no production change could satisfy, the
-    # ladder had nothing left to try, and resume 1 died on it in 93 seconds.
-    # Five more files were already at 2/2 behind it.
-    #
-    # An operator invoking resume IS the manual intervention the ladder was
-    # waiting for, which is the argument the gate-counter reset above already
-    # makes. Giving the test author a fresh budget per resume is what lets a
-    # long build finish without a hand-edit per defective test per cycle.
+    # The per-test REGENERATION counter goes the same way, for the same
+    # reason: ``test_regen_attempts`` is per-run bookkeeping of the test
+    # author's rewrites (its repeat detection keys on it), and an operator
+    # invoking resume starts that bookkeeping afresh.
     regen_attempts_stale = bool(loop_counter.get("test_regen_attempts"))
     if (
         not any(before.values())
@@ -33042,12 +31342,6 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
             # the stuck file, the ledger should not veto a future
             # recovery for the same path.
             new_lc["stuck_rewrite_recovery_attempted"] = []
-            # Remembered production-fault evidence is a claim about code the
-            # operator may have just rewritten by hand, so it is as stale as
-            # the miss counters above. Normal retirement (the file leaving
-            # the failing set) cannot catch this case: the file may still be
-            # failing, for a different reason.
-            new_lc["production_fault_evidence_sticky"] = {}
             values["loop_counter"] = new_lc
             logger.info(
                 "[run_graph] Resume rewind: auto-abandon path cleared "

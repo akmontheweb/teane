@@ -1,11 +1,17 @@
-"""Test-author regeneration for declared-unsatisfiable tests (ADR-0001).
+"""Test-author regeneration of one defective test file (ADR-0001).
 
-When the repair loop declares a test ``UNSATISFIABLE_TEST`` and the autonomy
-ladder (``route_after_unsatisfiable``) elects regeneration over HITL, this
-node rewrites the *one* defective test file as a comprehensive unit suite for
-the code module it maps to (1:1), **anchored on that module's contract** — the
-test-author phase, not the code-fixer — then hands control back to
-``compiler_node`` to re-verify.
+Rewrites the *one* named test file as a comprehensive unit suite for the code
+module it maps to (1:1), **anchored on that module's contract** — the
+test-author phase, not the code-fixer.
+
+Called as a function at generation time, by ``test_generation_node``'s two
+gates: the ADR-0005 triage gate and the ADR-0010 birth gate
+(``harness.unit_birth``). It is no longer a node in the graph. Until
+ADR-0010 step 4 the repair loop reached it through an escape ladder, because
+repair could not edit a test; repair now can, under review, and that ladder
+is gone. The file to rewrite and the reason still arrive in
+``node_state["unsatisfiable_test"]`` / ``["unsatisfiable_test_reason"]`` —
+the names are historical.
 
 Source of truth (teane's model: unit tests link to CODE, never to stories/ACs):
   1. the code module under test (found via the ``# @tests: <source>`` marker) —
@@ -118,94 +124,16 @@ def _is_assertion_call_name(name: str) -> bool:
     )
 
 
-def _assertion_sites_outside(source: str, skip: "frozenset[str]") -> int:
-    """Assertion sites in ``source``, ignoring functions named in ``skip``.
-
-    Removing a test that a proof showed false necessarily removes its
-    assertions, so the >50%-weakened floor must measure what the rewrite was
-    responsible for KEEPING — not what the proof licensed it to delete.
-    Without this the gate still vetoes a sanctioned removal, just via the
-    assertion check instead of the function check.
-    """
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return 0
-    skipped_spans: list[tuple[int, int]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and \
-                node.name in skip:
-            skipped_spans.append(
-                (node.lineno, node.end_lineno or node.lineno)
-            )
-
-    def _inside_skipped(lineno: int) -> bool:
-        return any(a <= lineno <= b for a, b in skipped_spans)
-
-    n = 0
-    for node in ast.walk(tree):
-        line = getattr(node, "lineno", None)
-        if line is None or _inside_skipped(line):
-            continue
-        if isinstance(node, ast.Assert):
-            n += 1
-        elif isinstance(node, ast.Call):
-            func = node.func
-            name = (
-                func.attr if isinstance(func, ast.Attribute)
-                else func.id if isinstance(func, ast.Name)
-                else ""
-            )
-            if _is_assertion_call_name(name):
-                n += 1
-    return n
-
-
-def _test_function_names(source: str) -> frozenset[str]:
-    """Top-level and method test function names in ``source``."""
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return frozenset()
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and \
-                node.name.startswith("test"):
-            names.add(node.name)
-    return frozenset(names)
-
-
 def coverage_nonregression_ok(
     old_source: str, new_source: str,
-    *, sanctioned_removals: "frozenset[str] | set[str] | None" = None,
 ) -> tuple[bool, str]:
     """Reject a regeneration that weakens coverage (the anti-reward-hack gate).
 
-    A legitimate contradiction fix keeps both test functions and adjusts their
-    assertions to be consistent, so we allow at most one test function to be
-    dropped (the redundant half of a contradictory pair) and require the
-    rewrite to keep the bulk of the assertion sites. A rewrite that guts the
-    file to pass — no assertions, or a collapse below half the original — is
-    rejected.
-
-    ``sanctioned_removals`` names test functions an AST PROOF has shown cannot
-    all hold (see ``test_contradiction.proven_unsatisfiable_tests``). Those are
-    discounted from the before-count, because deleting a function proven false
-    is the correct fix and not vandalism — this gate exists to stop the MODEL
-    trading coverage for a green build, and a proof is not the model's opinion.
-
-    Without that distinction the gate vetoes the very fix the ladder exists to
-    produce. lumina 01a17704: the router proved
-    ``test_birthday_service.py`` unsatisfiable, regeneration returned the
-    corrected suite, and this gate rejected it for "test-function count
-    dropped 18->16 (>1 removed)" — twice, which spent the file's whole
-    regeneration budget and killed the run with the proof unused. The
-    one-function tolerance encoded an assumption that falsity always arrives
-    as a contradictory PAIR, which is merely the only shape the prover can
-    currently see.
-
-    Everything not named by the proof is still held to the original floor, so
-    a genuine gutting is still refused.
+    A legitimate rewrite keeps the test functions and adjusts their
+    assertions, so we allow at most one test function to be dropped (the
+    redundant half of a contradictory pair) and require the rewrite to keep
+    the bulk of the assertion sites. A rewrite that guts the file to pass —
+    no assertions, or a collapse below half the original — is rejected.
     """
     if not new_source.strip():
         return False, "regenerated test is empty"
@@ -217,44 +145,13 @@ def coverage_nonregression_ok(
     of, nf = count_test_functions(old_source), count_test_functions(new_source)
     oa, na = count_assertion_sites(old_source), count_assertion_sites(new_source)
 
-    # Discount proof-named functions that the rewrite actually dropped: the
-    # proof sanctioned exactly those removals. A proof-named function the
-    # rewrite KEPT is not discounted, so keeping-and-correcting (the ideal
-    # fix) is unaffected.
-    _sanctioned = frozenset(sanctioned_removals or ())
-    _removed_by_proof = 0
-    _note = ""
-    if _sanctioned:
-        _still_present = _test_function_names(new_source)
-        _removed_by_proof = sum(
-            1 for name in _sanctioned if name not in _still_present
-        )
-        if _removed_by_proof:
-            _note = (
-                f", {_removed_by_proof} proof-sanctioned removal(s) discounted"
-            )
-
     if na == 0:
         return False, "regenerated test has no assertions (gutted)"
-    _floor = max(1, of - 1 - _removed_by_proof)
-    if nf < _floor:
-        return False, (
-            f"test-function count dropped {of}->{nf} (>1 removed{_note})"
-        )
-    # The assertion floor measures what the rewrite had to KEEP, so discount
-    # the assertions that lived inside proof-sanctioned removals.
-    _oa_effective = oa
-    if _removed_by_proof:
-        _dropped_names = frozenset(
-            n for n in _sanctioned if n not in _still_present
-        )
-        _oa_effective = _assertion_sites_outside(old_source, _dropped_names)
-    if _oa_effective and na * 2 < _oa_effective:
-        return False, (
-            f"assertion sites dropped {_oa_effective}->{na} (>50% weakened"
-            f"{_note})"
-        )
-    return True, f"functions {of}->{nf}, assertions {oa}->{na}{_note}"
+    if nf < max(1, of - 1):
+        return False, f"test-function count dropped {of}->{nf} (>1 removed)"
+    if oa and na * 2 < oa:
+        return False, f"assertion sites dropped {oa}->{na} (>50% weakened)"
+    return True, f"functions {of}->{nf}, assertions {oa}->{na}"
 
 
 def has_code_linkage(test_source: str) -> bool:
@@ -384,9 +281,9 @@ _REGEN_MAX_LINES = 400
 
 
 _REGEN_SYSTEM = (
-    "You are the TEST AUTHOR rewriting ONE defective unit-test file. The repair "
-    "loop proved it unsatisfiable — no production change can make it pass as "
-    "written. Your job is NOT to make a build green; it is to regenerate a "
+    "You are the TEST AUTHOR rewriting ONE defective unit-test file. It was "
+    "handed back because it cannot pass as written, for the reason given "
+    "below. Your job is NOT to make a build green; it is to regenerate a "
     "correct, COMPREHENSIVE unit-test suite for the ONE code module this file "
     "maps to (1:1), anchored on that module's CONTRACT.\n\n"
     "SOURCE OF TRUTH (in order):\n"
@@ -419,125 +316,11 @@ _REGEN_SYSTEM = (
     "5. Resolve contradictions by the code contract: if two tests demand "
     "opposite outcomes for the identical call, keep the one consistent with the "
     "code's contract and correct the other to match it.\n"
-    "6. If the corrected assertion then fails against the current production "
-    "code, that is EXPECTED — the repair loop will fix the production code."
+    "6. The rewritten file is run against the current code straight away. "
+    "Anchor every expected value on the code's contract; if a corrected "
+    "assertion then fails, that failure is a finding about the code and is "
+    "dealt with after you — do not bend the test to hide it."
 )
-
-
-#: Markers that a declaration blames the SPEC, not the code. Deliberately
-#: narrow: a false positive promotes the spec over the code contract for a
-#: plain code-gap test, which is the wrong anchor for the common case.
-_SPEC_CONFLICT_MARKERS = (
-    "srs", "spec", "specification", "asm-", "req-", "nfr-",
-    "acceptance criterion", "acceptance criteria", "mandates", "contract says",
-)
-
-
-def reason_cites_spec_conflict(reason: str) -> bool:
-    """True when an unsatisfiable declaration blames a SPEC rule.
-
-    Unit-test regeneration anchors on the CODE by design (the 1:1
-    ``# @tests:`` traceability model). That is right for a test that
-    disagrees with its module -- and exactly wrong for a test that
-    disagrees with the SRS, because the production code was written to
-    satisfy that test. Regenerating from such code reproduces the
-    falsehood with more confidence, since the code now encodes it and the
-    code is the stated source of truth.
-
-    Four of the six false tests observed across lumina runs 5-9 were unit
-    tests contradicting the SRS and every one was rebuilt from code:
-    ``test_api_birthdays.py:103`` asserting an unconditional 400 against
-    ASM-009's stored-profile fallback; ``test_quick_action_service.py:41``
-    demanding ``wa.me/+1555`` where the spec says no ``+``;
-    ``test_dashboard_service.py``'s inconsistent ``_relative_label`` rule;
-    ``test_birthday_service.py:135`` asserting 2 results in a 30-day window
-    holding 1. The two ACCEPTANCE cases were rebuilt from their criteria and
-    came back correct -- run 8's envelope test is the worked example.
-    """
-    low = (reason or "").lower()
-    return any(m in low for m in _SPEC_CONFLICT_MARKERS)
-
-
-#: Floor-synthesised reasons that are themselves proof-grade. The router mints
-#: "contradictory test expectations" only when ``node_state["contradictory_
-#: tests"]`` is set, i.e. the harness's own deterministic detector found the
-#: pair -- not a model opinion. It matters separately from ``proof_tests``
-#: because a CROSS-FILE contradiction (run 10's shape, and ASM-007's) cannot
-#: be proven within one file, so ``proven_unsatisfiable_tests`` returns empty
-#: for exactly the case that dominated the runs.
-#:
-#: "suite-order pollution" is deliberately NOT here: a test that passes or
-#: fails by suite order has an isolation defect, not a wrong expectation, and
-#: its module is still the right anchor. Nor is "the judge's own
-#: recommendation is a test edit", which carries no verdict of its own -- the
-#: judge's diagnosis is weighed on its own terms below.
-_PROVEN_CONTRADICTION_REASONS = ("contradictory test expectations",)
-
-
-def spec_outranks_the_code(
-    *,
-    reason: str,
-    judge_diagnosis: str = "",
-    proof_tests: Any = (),
-) -> tuple[bool, str]:
-    """Decide whether the SPEC, not the module, anchors this rewrite.
-
-    :func:`reason_cites_spec_conflict` alone was scoped to the wrong half of
-    reality. It needs a MODEL declaration whose prose blames a spec rule, and
-    lumina run 10 produced **zero** model declarations: the floor took every
-    escape after three declined offers, and the floor synthesises its reason
-    from a fixed set of three labels --
-
-        "contradictory test expectations"
-        "suite-order pollution"
-        "the judge's own recommendation is a test edit"
-
-    -- none of which cites a spec. So the predicate correctly returned False
-    every time and the rebuild stayed code-anchored. The floor path dominated
-    runs 5, 8, 9 and 10, which means the fix shipped in 9c4eec2 was dormant
-    in the only case that actually occurs.
-
-    Three triggers now, in order of strength:
-
-    1. **A PROOF.** An AST proof that two tests demand opposite outcomes for
-       the identical call is, on its own, grounds to demote the code. The
-       production module satisfies at most ONE side of a proven
-       contradiction, so it is not a neutral authority -- it was shaped by
-       whichever side it happens to satisfy, and rebuilding from it
-       reproduces that side with a 50/50 chance of being the false one. Only
-       the spec can say which side is right. This trigger needs no prose at
-       all, which is exactly why it reaches the floor path.
-    2. **The declaration**, as before.
-    3. **The judge's diagnosis.** Already computed for the prompt
-       (:func:`_judge_diagnosis`) and already in scope; the judge routinely
-       names the real defect in prose that cites the rule it violates. A
-       judge verdict naming a code gap -- run 10's "call
-       _effective_month_day with the required reference_year argument" --
-       contains no spec marker and correctly does not flip the anchor.
-
-    Demotion is bounded: the spec-authoritative prompt keeps the module in
-    context, so a spec that is silent on some internal helper's label still
-    leaves the code contract available. Returns ``(flip, why)`` so the log
-    line can say WHICH evidence moved it -- without that, a post-mortem
-    cannot tell a proof-driven rebuild from a prose-driven one.
-    """
-    if proof_tests:
-        return True, (
-            f"an AST proof named {len(tuple(proof_tests))} mutually "
-            "contradictory test(s), so the code satisfies at most one side"
-        )
-    _low = (reason or "").lower()
-    for _proven in _PROVEN_CONTRADICTION_REASONS:
-        if _proven in _low:
-            return True, (
-                f"the harness detected {_proven} — a contradiction the code "
-                "cannot arbitrate, since it satisfies at most one side"
-            )
-    if reason_cites_spec_conflict(reason):
-        return True, "the declaration blames a spec rule"
-    if reason_cites_spec_conflict(judge_diagnosis):
-        return True, "the repair judge's diagnosis blames a spec rule"
-    return False, ""
 
 
 def build_regeneration_messages(
@@ -552,33 +335,18 @@ def build_regeneration_messages(
     spec_tiebreaker: str = "",
     judge_diagnosis: str = "",
     prior_attempt_note: str = "",
-    spec_authoritative: bool = False,
 ) -> list[dict[str, str]]:
     """Assemble the regeneration prompt. Pure/testable.
 
-    Code-contract first by default: a unit test anchors on the module it
-    maps to 1:1. But when the declaration blames a SPEC rule
-    (:func:`reason_cites_spec_conflict`), the code has lost its authority --
-    it was written to satisfy the very test being replaced -- so the spec
-    leads instead, with precedence stated outright. Normal generation is
-    untouched; only the repair-of-a-proven-false-test path flips.
+    Code-contract first, always: a unit test anchors on the module it maps
+    to 1:1, and the specification is a tiebreaker. There used to be a mode
+    in which the specification led instead, for a test the repair loop had
+    proved false against code written to satisfy it. That path is gone with
+    the escape ladder (ADR-0010 step 4); the callers left are the
+    generation-time gates, where the code is the reference by definition.
     """
     symbols = ", ".join(module_symbols) if module_symbols else "(none detected)"
     parts: list[str] = []
-    if spec_authoritative and spec_tiebreaker.strip():
-        parts.append(
-            "## THE SPECIFICATION IS AUTHORITATIVE FOR THIS REWRITE\n"
-            "The repair loop declared this test unsatisfiable because it "
-            "contradicts the specification below — not because the code is "
-            "incomplete.\n\n"
-            "Where the code under test and this specification DISAGREE, the "
-            "specification wins and your test MUST follow the specification. "
-            "Do not derive the expected values from the code: that code was "
-            "written to satisfy the defective test you are replacing, so it "
-            "very likely encodes the same error. Repair will correct the code "
-            "to match once your test states the right expectation.\n\n"
-            f"### Specification (AUTHORITATIVE)\n{spec_tiebreaker[:12000]}\n"
-        )
     parts.append(
         f"## Regenerate the unit tests for module: {code_module_path}\n")
     parts += [
@@ -587,7 +355,7 @@ def build_regeneration_messages(
         f"### Defective test file: {test_rel_path}\n"
         f"(keep its `# @tests:` marker; rewrite its body)\n"
         f"```\n{test_source[:8000]}\n```\n",
-        f"### Why the repair loop declared it unsatisfiable\n{unsat_reason}\n",
+        f"### Why it was handed back\n{unsat_reason}\n",
         f"### Failing test output\n{failing_output[:3000]}\n",
     ]
     if judge_diagnosis.strip():
@@ -601,7 +369,7 @@ def build_regeneration_messages(
         parts.append(
             f"### Your previous attempt on this file\n{prior_attempt_note}\n"
         )
-    if spec_tiebreaker.strip() and not spec_authoritative:
+    if spec_tiebreaker.strip():
         parts.append(
             "### Specification (TIEBREAKER ONLY — do not cite in the test)\n"
             f"{spec_tiebreaker[:4000]}\n"
@@ -714,12 +482,9 @@ def _regen_request_repeated(
 ) -> bool:
     """True when this file's LAST regeneration ran on the same request.
 
-    The router mints its own regeneration request whenever repair is blocked
-    needing a test edit (graph.py: ``_ns_blocked["unsatisfiable_test"]``), so
-    a file that is still red comes back here even when the previous attempt
-    SUCCEEDED. Nothing about the request has changed, so the author produces
-    what it produced last time and the duplicate eats an attempt out of
-    ``max_attempts_per_test`` (2).
+    A file that is still red can come back here even when the previous
+    attempt SUCCEEDED. Nothing about the request has changed, so the author
+    produces what it produced last time and the duplicate is wasted.
 
     Both regeneration paths need this and both found it the hard way:
     lumina 01a17661 regenerated STORY-002.AC-4 twice from one declaration six
@@ -814,115 +579,6 @@ def _judge_diagnosis(state: dict[str, Any], rel: str) -> str:
     return "\n".join(parts)
 
 
-def _quarantine_unrunnable_test(
-    *, workspace: str, rel: str, reason: str,
-    state: dict[str, Any], loop_counter: dict[str, Any],
-) -> dict[str, Any]:
-    """xfail a test that cannot execute, so the batch stops retrying it.
-
-    lumina run 12 ended 0/16 because there was no such exit. Acceptance
-    regeneration emitted ``patch('datetime.date.today')`` — impossible against
-    an immutable C type — and once the file's two regeneration attempts were
-    spent the router's floor handed each round to repair "which can still fix
-    the production side". There was no production side: the TypeError fires at
-    patch setup, before any application frame. Repair re-declared the same
-    thing six times in nine minutes and the class cap terminated a run that
-    had 13 of 17 criteria verified and nothing attributable left.
-
-    Quarantining keeps the defect recorded (the marker carries the reason, and
-    the acceptance path's XPASS handling clears it if the test ever starts
-    passing) while removing the one thing that was never going to work from
-    the batch's critical path. Marks every failing function in the file, since
-    an un-runnable patch is usually shared by the module's fixtures.
-    """
-    from harness import acceptance_gen as ag
-
-    abs_path = rel if os.path.isabs(rel) else os.path.join(workspace, rel)
-    try:
-        with open(abs_path, "r", encoding="utf-8") as fh:
-            source = fh.read()
-    except OSError as exc:
-        logger.warning(
-            "[test_regeneration_node] cannot read %s to quarantine it (%s) — "
-            "returning to the compiler.", abs_path, exc,
-        )
-        return {
-            "loop_counter": loop_counter,
-            "node_state": {
-                "current_node": "test_regeneration",
-                "test_regeneration": {
-                    "status": "quarantine_read_failed", "file": rel,
-                },
-            },
-        }
-
-    _why = reason or "the test cannot execute (patch setup fails)"
-    _names = _failing_function_names(state, rel) or list(
-        ag.verifies_by_function(source)
-    )
-    _marked: list[str] = []
-    for _fn in _names:
-        _new = ag.quarantine_function(source, _fn, _why)
-        if _new:
-            source = _new
-            _marked.append(_fn)
-    if _marked:
-        try:
-            with open(abs_path, "w", encoding="utf-8") as fh:
-                fh.write(source)
-        except OSError as exc:
-            logger.warning(
-                "[test_regeneration_node] could not write the quarantine to "
-                "%s: %s", abs_path, exc,
-            )
-            _marked = []
-    logger.warning(
-        "[test_regeneration_node] QUARANTINED %d un-runnable test(s) in %s "
-        "(%s). No dispatch, no attempt charged — repair cannot fix a failure "
-        "that precedes production code, so the batch proceeds with this test "
-        "carried as an expected failure.",
-        len(_marked), rel, _why[:160],
-    )
-    try:
-        from harness.observability import emit_event as _emit_q
-        _emit_q(
-            "test_regen_quarantined_unrunnable",
-            file=rel, functions=_marked, reason=_why[:300],
-        )
-    except Exception:  # noqa: BLE001 — telemetry must not block
-        pass
-    return {
-        "loop_counter": loop_counter,
-        # unsatisfiable_test and the quarantine flags are intentionally
-        # omitted: node_state is replaced wholesale, so they clear and the
-        # recompile is judged on its own merits.
-        "node_state": {
-            "current_node": "test_regeneration",
-            "test_regeneration": {
-                "status": "quarantined_unrunnable",
-                "file": rel, "functions": _marked, "detail": _why[:300],
-            },
-        },
-    }
-
-
-def _failing_function_names(state: dict[str, Any], rel: str) -> list[str]:
-    """Test function names the current diagnostics blame inside ``rel``."""
-    out: list[str] = []
-    for d in state.get("compiler_errors", []) or []:
-        if not isinstance(d, dict):
-            continue
-        nodeid = str(d.get("pytest_nodeid", "") or "")
-        if not nodeid:
-            continue
-        if rel and os.path.basename(rel) not in nodeid:
-            continue
-        fn = nodeid.rsplit("::", 1)[-1].split("[", 1)[0].strip()
-        if fn and fn not in out:
-            out.append(fn)
-    return out
-
-
 async def test_regeneration_node(state: dict[str, Any]) -> dict[str, Any]:
     """LangGraph node: regenerate one declared-unsatisfiable unit-test file as
     a comprehensive suite for its 1:1-mapped code module, apply gates, write
@@ -930,28 +586,9 @@ async def test_regeneration_node(state: dict[str, Any]) -> dict[str, Any]:
     node_state = state.get("node_state", {}) or {}
     rel = str(node_state.get("unsatisfiable_test", "") or "")
     reason = str(node_state.get("unsatisfiable_test_reason", "") or "")
-    # Test functions an AST proof named as mutually contradictory; the
-    # coverage gate discounts exactly these removals. Empty unless the
-    # router proved it, so "no proof" never licenses a deletion.
-    proof_tests = frozenset(
-        str(x) for x in (node_state.get("unsatisfiable_proof_tests") or []) if x
-    )
     workspace = str(state.get("workspace_path", "") or "")
     loop_counter = dict(state.get("loop_counter", {}) or {})
     cfg = state.get("test_regeneration_config", {}) or {}
-
-    # The router found a test that cannot EXECUTE and whose regeneration
-    # attempts are spent. Quarantine it and return: no dispatch, no attempt
-    # charged, nothing to author. The router owns the decision (it is a pure
-    # read); this node owns the write, because it is the only test-author in
-    # the graph. See graph._unrunnable_blocked_file.
-    _q_file = str(node_state.get("quarantine_unrunnable", "") or "")
-    if _q_file:
-        return _quarantine_unrunnable_test(
-            workspace=workspace, rel=_q_file,
-            reason=str(node_state.get("quarantine_unrunnable_reason", "") or ""),
-            state=state, loop_counter=loop_counter,
-        )
 
     # Defensive: the router gates entry, but never trust that alone.
     if not rel:
@@ -1144,32 +781,7 @@ async def test_regeneration_node(state: dict[str, Any]) -> dict[str, Any]:
             spec_tiebreaker = m["content"]
             break
 
-    # A SPEC conflict flips the anchor: the code was written to satisfy the
-    # test being replaced, so rebuilding from it reproduces the error. The
-    # evidence may be the declaration, the judge's diagnosis, or an AST proof
-    # — see spec_outranks_the_code for why a proof alone is sufficient and
-    # why the prose-only predicate missed every run.
     _judge_dx = _judge_diagnosis(state, rel)
-    _spec_flip, _spec_why = spec_outranks_the_code(
-        reason=reason, judge_diagnosis=_judge_dx, proof_tests=proof_tests,
-    )
-    _spec_authoritative = bool(spec_tiebreaker.strip() and _spec_flip)
-    if _spec_flip and not spec_tiebreaker.strip():
-        logger.warning(
-            "[test_regeneration_node] %s: %s, but no specification is in "
-            "context — rebuilding from the code anyway. The rebuild can only "
-            "be as good as its anchor; this is the case to watch if the "
-            "rewrite comes back still wrong.",
-            rel, _spec_why,
-        )
-    if _spec_authoritative:
-        logger.warning(
-            "[test_regeneration_node] %s: %s, so "
-            "the SPECIFICATION leads this rewrite"
-            " and the code under test is demoted — it was written to satisfy "
-            "the test being replaced. Reason: %s",
-            rel, _spec_why, (reason or "")[:200],
-        )
 
     # Anti-repetition. repair_node has had a fixation trap since 04a9968 —
     # a byte-identical re-emission is the model CLAIMING the file is already
@@ -1221,7 +833,6 @@ async def test_regeneration_node(state: dict[str, Any]) -> dict[str, Any]:
         spec_tiebreaker=spec_tiebreaker,
         judge_diagnosis=_judge_dx,
         prior_attempt_note=prior_attempt_note,
-        spec_authoritative=_spec_authoritative,
     )
 
     budget = float(state.get("budget_remaining_usd", 2.00))
@@ -1396,10 +1007,7 @@ async def test_regeneration_node(state: dict[str, Any]) -> dict[str, Any]:
 
     # --- Gate: coverage non-regression (anti-reward-hack floor) ---
     if cfg.get("coverage_nonregression", True):
-        # FIX 2 — a proof sanctions the removals it names.
-        ok, detail = coverage_nonregression_ok(
-            old_source, written, sanctioned_removals=proof_tests,
-        )
+        ok, detail = coverage_nonregression_ok(old_source, written)
         if not ok:
             _rollback()
             _refund_attempt(

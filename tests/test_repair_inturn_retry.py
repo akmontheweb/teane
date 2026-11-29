@@ -89,11 +89,13 @@ class TestOnlyRetryWhatARetryCanFix:
             [_result(False, "server/x.py not in skill allowlist")]
         )
 
-    def test_test_protected_rejections_do_not_retry(self):
-        """A protected test needs an UNSATISFIABLE_TEST declaration, which
-        is a different action, not another patch."""
-        assert _repair_failures_are_policy_only(
-            [_result(False, "[test-protected] Editing test files is not")]
+    def test_a_refused_test_edit_does_retry(self):
+        """The refusal says what was wrong with the edit, and a better edit
+        — or a production fix instead — is exactly what another attempt can
+        produce. It is not a property of the round's policy."""
+        assert not _repair_failures_are_policy_only(
+            [_result(False, "[test-edit-refused] The edit to `tests/t.py` "
+                            "was not applied: it removes test(s): test_x")]
         )
 
     def test_off_scope_move_destination_does_not_retry(self):
@@ -226,14 +228,16 @@ class TestTheLoopIsWiredIntoRepair:
         block = self._retry_block()
         assert "patch_results = list(patch_results) + list(_retry_results)" in block
         assert "_blocks_kept = list(_blocks_kept) + list(_retry_kept)" in block
-        assert "_test_tamper_rejections = (" in block
+        assert "_test_edit_refusals = (" in block
         assert "_screen_rejections = (" in block
 
-    def test_it_reuses_the_first_pass_guard_arguments(self):
-        """Caught in review: omitting allow_parse_broken made a
-        parse-broken test the first pass was ALLOWED to repair untouchable
-        on the retry."""
-        assert "allow_parse_broken=_parse_broken_tests" in self._retry_block()
+    def test_it_reviews_test_edits_with_the_first_pass_exemptions(self):
+        """Caught in review of the guard this replaced: the retry must
+        treat a test edit exactly as the first pass did, exemptions for
+        parse-broken files included."""
+        block = self._retry_block()
+        assert "await _review_test_edits(" in block
+        assert "exempt=_unreviewed_tests" in block
 
     def test_it_tells_the_model_reads_are_not_resolved(self):
         """The retry strips READ_FILE without answering it, while the

@@ -9,8 +9,6 @@ these tests pin the conservative boundaries as hard as the positive cases.
 from harness.test_contradiction import (
     find_contradictions,
     find_contradictions_across,
-    machine_unsatisfiable_reason,
-    unparseable_reason,
 )
 
 
@@ -99,10 +97,6 @@ class TestPositiveDetection:
         )
         assert len(find_contradictions(src)) == 1
 
-    def test_reason_is_human_readable(self):
-        reason = machine_unsatisfiable_reason(LUMINA_PATTERN, filename="t.py")
-        assert reason is not None
-        assert "RAISE" in reason and "SUCCEED" in reason
 
 
 class TestConservativeBoundaries:
@@ -168,23 +162,6 @@ class TestConservativeBoundaries:
         )
         assert find_contradictions(src) == []
 
-    def test_monkeypatch_env_pair_not_flagged(self):
-        # The lumina 01a00e33 false positive: get_settings() reads os.environ,
-        # so "raises on bad PORT" and "succeeds on unset PORT" are complementary,
-        # not contradictory. The differing input lives in monkeypatch, not the
-        # call signature — must not be flagged.
-        src = (
-            "class TestGetSettings:\n"
-            "    def test_defaults_are_offline_safe(self, monkeypatch):\n"
-            "        monkeypatch.delenv('LUMINA_PORT', raising=False)\n"
-            "        settings = get_settings()\n"
-            "    def test_invalid_port_raises(self, monkeypatch):\n"
-            "        monkeypatch.setenv('LUMINA_PORT', 'not-a-number')\n"
-            "        with pytest.raises(ValueError, match='LUMINA_PORT'):\n"
-            "            get_settings()\n"
-        )
-        assert find_contradictions(src) == []
-        assert machine_unsatisfiable_reason(src, filename="test_config.py") is None
 
     def test_monkeypatch_fixture_param_alone_suppresses(self):
         # Even without an explicit mutator call in the raising test, declaring
@@ -240,26 +217,8 @@ class TestConservativeBoundaries:
         assert len(find_contradictions(src)) == 1
 
 
-class TestUnparseable:
-    def test_syntax_error_reported(self):
-        reason = unparseable_reason("def test(:\n    pass", filename="t.py")
-        assert reason is not None and "does not parse" in reason
-
-    def test_valid_source_not_reported(self):
-        assert unparseable_reason("def test_x():\n    pass") is None
-
-    def test_machine_reason_catches_syntax_error(self):
-        assert machine_unsatisfiable_reason("def t(:\n x", filename="t.py") is not None
-
-
 class TestClassifierGate:
-    def test_non_python_path_falls_through(self):
-        # The AST detector is Python-only; a .ts test must not be judged here.
-        assert machine_unsatisfiable_reason(LUMINA_PATTERN, filename="t.test.ts") is None
 
-    def test_clean_file_returns_none(self):
-        src = "def test_x():\n    assert 1 == 1\n"
-        assert machine_unsatisfiable_reason(src, filename="t.py") is None
 
     def test_functional_raises_form(self):
         # pytest.raises(Exc, callable, *args) functional form. The kwargs

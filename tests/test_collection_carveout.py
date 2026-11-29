@@ -24,16 +24,8 @@ import pytest
 from harness.graph import (
     _has_collection_error,
     _is_test_infra_file,
-    _reject_test_patch_blocks,
     _syntax_broken_test_files,
 )
-from harness.patcher import OperationType
-
-
-class _Block:
-    def __init__(self, file: str, operation=OperationType.REPLACE_BLOCK) -> None:
-        self.file = file
-        self.operation = operation
 
 
 def _mk_workspace(tmp_path) -> str:
@@ -96,25 +88,6 @@ def test_no_carveout_without_collection_error(tmp_path):
         [{"error_code": "AssertionError", "file": "tests/test_contacts.py"}], ws,
     )
     assert allowed == frozenset()
-
-
-def test_reject_permits_conftest_edit_under_collection_error(tmp_path):
-    ws = _mk_workspace(tmp_path)
-    errors = [{"error_code": "ImportPathMismatchError", "file": "conftest.py"}]
-    allowed = _syntax_broken_test_files(errors, ws)
-    blocks = [
-        _Block("server/app/routes.py"),      # production — always kept
-        _Block("tests/conftest.py"),          # infra — kept under carve-out
-        _Block("tests/test_contacts.py"),     # test case — still refused
-    ]
-    kept, rejections = _reject_test_patch_blocks(
-        blocks, allow_parse_broken=allowed, workspace_path=ws,
-    )
-    kept_files = {b.file for b in kept}
-    assert "server/app/routes.py" in kept_files
-    assert "tests/conftest.py" in kept_files
-    assert "tests/test_contacts.py" not in kept_files
-    assert [r.file for r in rejections] == ["tests/test_contacts.py"]
 
 
 # ---------------------------------------------------------------------------

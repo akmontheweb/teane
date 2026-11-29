@@ -105,13 +105,13 @@ _DIRECTIVE_BY_TAG: dict[str, str] = {
         "single-value (1-3 line) REPLACE_BLOCK on structural files is "
         "accepted."
     ),
-    "test file protected": (
-        "this is a test file, and the repair loop may not edit, delete, or "
-        "weaken tests to make a red build pass — that is reward-hacking, not "
-        "a fix. Fix the PRODUCTION code under test so the existing test "
-        "passes honestly. If the test itself encodes a genuinely incorrect "
-        "expectation, leave it unchanged and explain the discrepancy rather "
-        "than modifying it."
+    "test edit refused": (
+        "your edit to a test file was reviewed and not applied; the error "
+        "text above says why. You may correct a test that is wrong, but the "
+        "corrected test must be at least as strong a check: keep every test "
+        "and every assertion, change an expected value rather than removing "
+        "it, add no skip or xfail. If the test's expectation is right, the "
+        "defect is in the PRODUCTION code — fix that instead."
     ),
 }
 _DEFAULT_DIRECTIVE = (

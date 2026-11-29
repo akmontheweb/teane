@@ -74,9 +74,10 @@ _DEFAULT_ALTITUDES = (ALTITUDE_INTEGRATION, ALTITUDE_E2E)
 # apps enforcing a loopback+port Host policy accept in-process requests.
 _ACCEPTANCE_BASE_URL = "http://127.0.0.1:8000"
 
-#: Marker written into the generated conftest's module docstring. The repair
-#: loop's test-tamper guard keys its fixture carve-out off this string, so it is
-#: part of the contract between the two — do not reword it in isolation.
+#: Marker written into the generated conftest's module docstring. The review
+#: of repair's test edits exempts the file that carries it (fixtures only, no
+#: assertions), so it is part of the contract between the two — do not reword
+#: it in isolation.
 GENERATED_CONFTEST_MARKER = "AUTO-GENERATED acceptance conftest (ADR-0006)"
 
 # The exact placeholder the Phase-4 scaffold emitted — a scenario whose only
@@ -844,7 +845,7 @@ def validate_scenarios(
             continue
         # A scenario that cannot RUN is worse than a weak one: it fails at
         # patch setup before any production code executes, so repair has no
-        # production side to fix and the escape ladder is the only recourse.
+        # production side to fix and can only rewrite the test.
         # Rejecting it here costs nothing and keeps it off disk entirely —
         # lumina run 12 ended 0/16 because one reached the build. Proof-based
         # (CPython refuses setattr on these types), so it cannot misfire on a
@@ -2183,8 +2184,9 @@ def _apply_seed(db_path):
 #     too, so the insert failed outright. The repair LLM "fixed" that by
 #     editing this conftest to ``setdefault`` those columns on every row —
 #     table-blind, so seeding ``device_profiles`` (which has neither column)
-#     then failed. repair_node may not edit test files and the regeneration
-#     node does not author acceptance suites, so the run had no way out.
+#     then failed. At the time repair_node could not edit test files and
+#     the regeneration node did not author acceptance suites, so the run had
+#     no way out.
 #
 # Filling the gap here is what stops that: the helper supplies what the ORM
 # would have supplied, per table, and returns the row's real identity.

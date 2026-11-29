@@ -1,6 +1,6 @@
 # ADR-0001: Test-Author Regeneration Path for Unsatisfiable Tests
 
-**Status:** Proposed
+**Status:** Superseded in the repair loop by [[ADR-0010]] step 4 (2026-11-29). The escape ladder this ADR introduced — repair declares a test unsatisfiable, a router decides, a separate test author regenerates — was deleted: repair now corrects a wrong test itself, under an independent review of the edit. The regeneration function this ADR built survives for generation-time use only (the ADR-0005 triage gate and the ADR-0010 birth gate). What follows is kept as the record of the original decision.
 **Date:** 2026-07-18
 **Deciders:** Teane harness maintainers
 

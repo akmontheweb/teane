@@ -6964,11 +6964,8 @@ Generate your patches NOW. Only the blocks above. No other text."""
         # ``real_success_count`` gates this too so a batch of no-ops +
         # some allowlist rejections doesn't get spuriously classified as
         # a real success and reset the counter.
-        _non_success = len(patch_results) - success_count
-        all_rejected_by_allowlist = (
-            real_success_count == 0
-            and len(patch_results) > 0
-            and len(allowlist_rejections) == _non_success
+        all_rejected_by_allowlist = _round_all_rejected_by_allowlist(
+            patch_results, allowlist_rejections, real_success_count,
         )
         if all_rejected_by_allowlist:
             loop_counter["consecutive_all_allowlist_rejected_rounds"] = (
@@ -18276,6 +18273,36 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
 from harness.loop_counter_keys import STALL_TRIPWIRE_KEYS as _STALL_TRIPWIRE_KEYS  # noqa: E402 — re-export at former def site
 
 
+def _round_all_rejected_by_allowlist(
+    patch_results: list[Any],
+    allowlist_rejections: list[Any],
+    real_success_count: int,
+) -> bool:
+    """True when a round landed nothing BECAUSE the allowlist refused it.
+
+    That is a different failure from "the round landed nothing": the model is
+    aiming at paths outside the layout, so more rounds cannot help and the
+    operator is told to widen the allowlist. It must therefore need EVIDENCE
+    of an allowlist refusal, not merely an absence of other failures.
+
+    The check used to be ``len(allowlist_rejections) == non_success``. A round
+    whose every patch was a resume-safe no-op (``success=True``, ``no_op=True``)
+    has ``non_success == 0`` and no rejections, so ``0 == 0`` classed it as
+    all-rejected. lumina run 01a226da: 13 trips, every one after rounds of
+    ``patches=1 succeed=0 no_op=1 fail=0`` on files well inside the allowlist,
+    each charging the wrong class and telling the model its paths were outside
+    the layout when the truth was that it kept re-emitting an edit already on
+    disk. Those rounds belong to ``zero_patch_loop``, which counts them.
+
+    Every non-success must be an allowlist refusal — a round that also had an
+    ordinary patcher failure was not stopped by the allowlist alone.
+    """
+    if real_success_count != 0 or not patch_results or not allowlist_rejections:
+        return False
+    non_success = sum(1 for r in patch_results if not r.success)
+    return len(allowlist_rejections) == non_success
+
+
 def _reset_stall_tripwires_on_progress(loop_counter: dict[str, Any]) -> None:
     """Zero the router's stall tripwires in place because forward
     progress just happened.
@@ -22460,11 +22487,8 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         # the initial patching pass or in a downstream repair round.
         # `fail_count` here excludes no-ops (real_success_count subtracted
         # already), so equality with allowlist_rejections is exact.
-        _non_success = len(patch_results) - success_count
-        all_rejected_by_allowlist_repair = (
-            real_success_count == 0
-            and len(patch_results) > 0
-            and len(allowlist_rejections) == _non_success
+        all_rejected_by_allowlist_repair = _round_all_rejected_by_allowlist(
+            patch_results, allowlist_rejections, real_success_count,
         )
         if all_rejected_by_allowlist_repair:
             loop_counter["consecutive_all_allowlist_rejected_rounds"] = (

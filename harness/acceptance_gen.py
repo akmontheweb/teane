@@ -287,6 +287,7 @@ Hard requirements — a scenario with any of these is useless and will be reject
 {arrange_rule}
 {db_isolation_rule}
 {clock_rule}
+{auth_rule}
 - e2e bodies: use `page` and real selectors/roles + `await expect(...)`. Assume \
   the app is served at the configured base URL.
 - Do NOT mock internal modules (db, repositories, services). Exercise real \
@@ -343,6 +344,29 @@ _ARRANGE_API_RULE = """\
   unique/generated field values so the test is robust to any shared state. NEVER \
   assume pre-seeded rows exist."""
 
+#: How a scenario authenticates. The conftest owns the credential; a scenario
+#: that supplies its own either matches by luck or is rejected with 401 for
+#: the wrong reason, and repair then bends the app toward a token that exists
+#: nowhere (lumina run 01a226da).
+_AUTH_SLOT = "{auth_rule}"
+_AUTH_AVAILABLE_RULE = """\
+- The app authenticates requests and the `client` fixture ALREADY carries a \
+  valid credential in the `{auth_header}` header, so EVERY request it makes is \
+  authenticated. For a request that should be authenticated, send NOTHING \
+  extra: never build, read or hard-code a token, never write an \
+  `{auth_header}` header yourself, never touch `os.environ` for it. A literal \
+  such as `test-token` is NOT the credential and is rejected with 401.
+  * A criterion about a MISSING credential: use `client.anonymous()`, the \
+    same app with no credential — `client.anonymous().get(url)`.
+  * A criterion about an INVALID credential: pass a wrong value on that one \
+    request — `client.get(url, headers={"{auth_header}": "{auth_scheme}wrong"})`. \
+    A header you pass replaces the fixture's for that request only.
+  * Assert the status the criterion states (401 unless it says otherwise)."""
+_AUTH_ABSENT_RULE = """\
+- No credential mechanism was found in this app's source, so the `client` \
+  fixture sends none. Do not invent tokens, API keys or an Authorization \
+  header; send requests exactly as the criterion describes them."""
+
 #: Filled when the app exposes an injectable clock the conftest can pin.
 _CLOCK_SLOT = "{clock_rule}"
 _CLOCK_AVAILABLE_RULE = """\
@@ -375,8 +399,16 @@ _CLOCK_ABSENT_RULE = """\
   module-level reference is a normal attribute; the C type is not."""
 
 
-def build_system_prompt(*, db_isolated: bool, clock_available: bool = False) -> str:
+def build_system_prompt(
+    *, db_isolated: bool, clock_available: bool = False,
+    auth: Optional["AuthContract"] = None,
+) -> str:
     """Render the scenario-generation system prompt for this workspace.
+
+    ``auth`` is the credential the conftest provisions (None when the app has
+    none); like ``db_isolated`` it must reflect what the conftest ACTUALLY
+    provides, or scenarios are written against an authentication that is not
+    there.
 
     ``db_isolated`` must reflect what the conftest ACTUALLY provides (i.e.
     whether :func:`discover_db_override` found an override). Telling the model it
@@ -394,6 +426,11 @@ def build_system_prompt(*, db_isolated: bool, clock_available: bool = False) -> 
     ).replace(
         _CLOCK_SLOT,
         _CLOCK_AVAILABLE_RULE if clock_available else _CLOCK_ABSENT_RULE,
+    ).replace(
+        _AUTH_SLOT,
+        _AUTH_AVAILABLE_RULE.replace("{auth_header}", auth.header).replace(
+            "{auth_scheme}", auth.scheme,
+        ) if auth else _AUTH_ABSENT_RULE,
     )
 
 
@@ -543,6 +580,7 @@ async def generate_acceptance_scenarios(
     config: Optional[dict[str, Any]] = None,
     db_isolated: bool = False,
     clock_available: bool = False,
+    auth: Optional["AuthContract"] = None,
 ) -> AcceptanceGenResult:
     """Generate + validate dual-altitude scenarios for one story via the LLM.
 
@@ -561,7 +599,8 @@ async def generate_acceptance_scenarios(
 
     messages = [
         {"role": "system", "content": build_system_prompt(
-            db_isolated=db_isolated, clock_available=clock_available)},
+            db_isolated=db_isolated, clock_available=clock_available,
+            auth=auth)},
         {"role": "user", "content": build_user_prompt(ctx, max_scenarios=max_scenarios)},
     ]
 
@@ -571,10 +610,12 @@ async def generate_acceptance_scenarios(
             role=NodeRole.PLANNING,
             budget_remaining_usd=budget_remaining_usd,
             # The system prompt differs between the isolated and shared-DB
-            # contracts, so they must not share a cache prefix.
+            # contracts, and with and without a credential, so they must not
+            # share a cache prefix.
             cache_family=(
-                "acceptance:scenario_gen:isolated" if db_isolated
-                else "acceptance:scenario_gen:shared"
+                ("acceptance:scenario_gen:isolated" if db_isolated
+                 else "acceptance:scenario_gen:shared")
+                + (":auth" if auth else "")
             ),
         )
     except Exception as exc:  # noqa: BLE001 — model/transport failure must not raise
@@ -593,7 +634,7 @@ async def generate_acceptance_scenarios(
         )
 
     candidates = _parse_candidates(data, altitudes)
-    scenarios, dropped = validate_scenarios(candidates, ctx)
+    scenarios, dropped = validate_scenarios(candidates, ctx, auth=auth)
     return AcceptanceGenResult(
         story_key=ctx.story_key,
         scenarios=scenarios,
@@ -805,6 +846,7 @@ def _parse_candidates(
 
 def validate_scenarios(
     candidates: list[AcceptanceScenario], ctx: StoryAcceptanceContext,
+    *, auth: Optional["AuthContract"] = None,
 ) -> tuple[list[AcceptanceScenario], list[dict[str, str]]]:
     """Split candidates into (kept, dropped-with-reason).
 
@@ -854,8 +896,44 @@ def validate_scenarios(
         if unrunnable:
             drop(sc, unrunnable)
             continue
+        own_credential = _own_credential_reason(sc, auth)
+        if own_credential:
+            drop(sc, own_credential)
+            continue
         kept.append(sc)
     return kept, dropped
+
+
+def _own_credential_reason(
+    sc: AcceptanceScenario, auth: Optional["AuthContract"],
+) -> Optional[str]:
+    """Rejection reason when a scenario authenticates itself with a literal.
+
+    The fixture's client already carries the valid credential, so a scenario
+    that writes its own ``Authorization`` header with a string it made up
+    (``Bearer test-token``) is sending a WRONG credential and then asserting
+    success. It cannot pass, and the failure reads as a production defect:
+    repair is sent to change an app that is right. Left alone when the body
+    reads the credential from the environment (the fixture sets it, so that
+    is correct) or expects a rejection (an invalid-credential criterion is
+    supposed to send a wrong value).
+    """
+    if auth is None or sc.altitude != ALTITUDE_INTEGRATION:
+        return None
+    body = sc.body or ""
+    if not re.search(
+        r"""['"]%s['"]\s*[:\]]""" % re.escape(auth.header), body, re.IGNORECASE,
+    ):
+        return None
+    if re.search(r"environ|getenv", body):
+        return None
+    if re.search(r"\b40[13]\b|unauthori[sz]ed|forbidden", body, re.IGNORECASE):
+        return None
+    return (
+        f"sends its own `{auth.header}` value but never expects a rejection — "
+        "the client fixture already carries the valid credential, so a "
+        "literal one is wrong"
+    )
 
 
 def _unrunnable_reason(sc: AcceptanceScenario) -> Optional[str]:
@@ -2120,6 +2198,177 @@ def discover_db_env_var(workspace_path: str, *, max_files: int = 300) -> Optiona
     return found.env_var if found else None
 
 
+#: The one credential every generated suite authenticates with. Long enough
+#: to satisfy a minimum-length check on a bearer token, and obviously not a
+#: real secret. It lives in the conftest, never in a test.
+ACCEPTANCE_CREDENTIAL = "acceptance-test-credential-0123456789abcdef"
+
+#: A settings field (or env var) that holds the credential a client must send.
+#: Matches on the NAME ENDING (``token``, ``api_token``, ``api_key``) so
+#: ``rate_limit_per_minute`` and ``token_ttl`` are not mistaken for one, and
+#: excludes the secrets an app keeps for ITSELF — a JWT signing key is not a
+#: credential a client presents.
+_CREDENTIAL_NAME_RE = re.compile(r"(?:^|_)(?:token|api_?key)$", re.IGNORECASE)
+_CREDENTIAL_EXCLUDE_RE = re.compile(
+    r"secret|csrf|jwt|refresh|signing|salt|encrypt|public|webhook",
+    re.IGNORECASE,
+)
+_ENV_READ_RE = re.compile(
+    r"""os\.(?:environ(?:\.get)?\s*[\[(]|getenv\s*\()\s*["']([A-Za-z0-9_]+)["']"""
+)
+_API_KEY_HEADER_RE = re.compile(
+    r"""APIKeyHeader\s*\(\s*(?:name\s*=\s*)?["']([^"']+)["']"""
+)
+_BEARER_RE = re.compile(r"HTTPBearer\b|\bbearer\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class AuthContract:
+    """How the app wants to be authenticated, and the env var that sets it.
+
+    ``header``/``scheme`` say how a client presents the credential
+    (``Authorization: Bearer <credential>``, or ``X-API-Key: <credential>``
+    with an empty scheme); ``env_var`` is the setting the app reads it from,
+    which is how the conftest decides what the valid credential IS.
+    """
+
+    env_var: str
+    header: str = "Authorization"
+    scheme: str = "Bearer "
+
+    def header_value(self) -> str:
+        return f"{self.scheme}{ACCEPTANCE_CREDENTIAL}"
+
+
+def _is_credential_name(name: str) -> bool:
+    return bool(
+        _CREDENTIAL_NAME_RE.search(name)
+        and not _CREDENTIAL_EXCLUDE_RE.search(name)
+    )
+
+
+def _settings_credential_vars(text: str) -> list[str]:
+    """Env vars of credential-named fields on ``BaseSettings`` subclasses."""
+    import ast
+
+    if not _BASE_SETTINGS_RE.search(text):
+        return []
+    pm = _ENV_PREFIX_RE.search(text)
+    prefix = pm.group(1) if pm else ""
+    names: list[str] = []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        # A file the model is mid-edit on still declares its fields; fall back
+        # to class-attribute indentation rather than losing the contract.
+        for m in re.finditer(r"^ {4}([A-Za-z_]\w*)\s*[:=]", text, re.MULTILINE):
+            names.append(m.group(1))
+    else:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            if not any("BaseSettings" in ast.dump(b) for b in node.bases):
+                continue
+            for item in node.body:
+                if isinstance(item, ast.AnnAssign) and isinstance(
+                    item.target, ast.Name
+                ):
+                    names.append(item.target.id)
+                elif isinstance(item, ast.Assign):
+                    names.extend(
+                        t.id for t in item.targets if isinstance(t, ast.Name)
+                    )
+    return [f"{prefix}{n.upper()}" for n in names if _is_credential_name(n)]
+
+
+def discover_auth_contract(
+    workspace_path: str, *, max_files: int = 300,
+) -> Optional[AuthContract]:
+    """The credential the app requires and how a client presents it.
+
+    Needs BOTH halves and returns None without either: an env var the app
+    reads its credential from (a ``BaseSettings`` field named like a token, or
+    a literal ``os.environ`` read of one), and a presentation scheme
+    (``HTTPBearer``, or ``APIKeyHeader(name=...)``). Half a contract would
+    tell the generator to rely on an authentication the fixture cannot give.
+
+    Exists because the generated suite had NO authentication contract at all.
+    The app required a bearer token on every endpoint (the spec's NFR), the
+    conftest provisioned none, and each scenario invented its own: an
+    environment lookup with a ``test-token`` fallback, a hard-coded
+    ``Bearer test-token``, or nothing. lumina run 01a226da then failed 23
+    tests with ``UNAUTHORIZED`` and repair bent production — a hard-coded
+    fallback token in ``security.py`` — toward a credential that matched none
+    of them. Who owns the credential is a property of the test environment,
+    so the test environment owns it.
+    """
+    _skip = {"node_modules", ".venv", ".git", "__pycache__", "tests", "test"}
+    env_vars: list[str] = []
+    header: Optional[tuple[str, str]] = None
+    bearer = False
+    scanned = 0
+    for root, dirs, files in os.walk(workspace_path):
+        dirs[:] = [d for d in dirs if d not in _skip and not d.startswith(".")]
+        for name in sorted(files):
+            if not name.endswith(".py"):
+                continue
+            if scanned >= max_files:
+                break
+            scanned += 1
+            try:
+                with open(os.path.join(root, name), "r", encoding="utf-8",
+                          errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            for v in _settings_credential_vars(text):
+                if v not in env_vars:
+                    env_vars.append(v)
+            for m in _ENV_READ_RE.finditer(text):
+                v = m.group(1)
+                if _is_credential_name(v) and v not in env_vars:
+                    env_vars.append(v)
+            if _BEARER_RE.search(text):
+                bearer = True
+            hm = _API_KEY_HEADER_RE.search(text)
+            if hm and header is None:
+                header = (hm.group(1), "")
+    if not env_vars:
+        return None
+    if bearer:
+        return AuthContract(env_vars[0], "Authorization", "Bearer ")
+    if header is not None:
+        return AuthContract(env_vars[0], header[0], header[1])
+    return None
+
+
+def auth_contract_from_conftest(conftest_text: str) -> Optional[AuthContract]:
+    """The contract a rendered conftest provides, read back from its constants.
+
+    The regeneration path has no discovery of its own and must agree with the
+    suite it is rewriting; the conftest on disk is that suite's source of
+    truth (``db_isolated`` and ``clock_available`` are read the same way).
+    """
+    import ast
+
+    def _const(name: str) -> Optional[str]:
+        m = re.search(rf"^{name} = (.+)$", conftest_text, re.MULTILINE)
+        if not m:
+            return None
+        try:
+            value = ast.literal_eval(m.group(1).strip())
+        except (ValueError, SyntaxError):
+            return None
+        return value if isinstance(value, str) else None
+
+    env = _const("_ACCEPTANCE_AUTH_ENV")
+    header = _const("_ACCEPTANCE_AUTH_HEADER")
+    scheme = _const("_ACCEPTANCE_AUTH_SCHEME")
+    if not env or not header or scheme is None:
+        return None
+    return AuthContract(env, header, scheme)
+
+
 # Self-contained (stdlib-only) seed applier inlined into the generated conftest.
 # It CANNOT import teane's harness package — the conftest runs in the workspace
 # sandbox, which has none of teane installed. Inserts into the already-migrated
@@ -2158,6 +2407,23 @@ def _apply_seed(db_path):
         _conn.commit()
     finally:
         _conn.close()
+'''
+
+
+#: ``client.anonymous()`` — the same app, no credential. Defined on the client
+#: so a test never constructs one (and never learns how the app is built).
+_ANONYMOUS_METHOD_SRC = '''
+    def anonymous(self):
+        """A client for the SAME app and database that carries NO credential.
+
+        For a criterion about a missing credential. The fixture's own client
+        sends the valid one on every request, so "no credential" has to be a
+        different client.
+        """
+        _c = _Client(self.app, base_url=_ACCEPTANCE_BASE_URL,
+                     raise_server_exceptions=False)
+        _c._acceptance_db = getattr(self, "_acceptance_db", None)
+        return _c
 '''
 
 
@@ -2832,6 +3098,7 @@ def render_acceptance_conftest(
     db_value_kind: str = DB_VALUE_PATH,
     seed: bool = False,
     clock: Optional[dict[str, Any]] = None,
+    auth: Optional[AuthContract] = None,
 ) -> str:
     """Render a pytest ``conftest.py`` providing the ``client`` fixture.
 
@@ -2851,6 +3118,12 @@ def render_acceptance_conftest(
     :func:`build_system_prompt`) so it never asserts on collection totals. Any
     build/seed failure surfaces as a fixture error, which the run engine defers —
     never a false acceptance failure.
+
+    When ``auth`` is given the conftest OWNS the credential: it sets the app's
+    credential env var before the app is imported, the ``client`` carries the
+    matching header on every request, and ``client.anonymous()`` is the same
+    app with none (for a missing-credential criterion). A scenario therefore
+    never has to know, or guess, what the credential is.
     """
     module = discovery["module"]
     symbol = discovery["symbol"]
@@ -2868,7 +3141,20 @@ def render_acceptance_conftest(
     imports = ""
     if db_env_var:
         imports += "import os\nimport shutil\nimport tempfile\n"
+    elif auth:
+        imports += "import os\n"
     imports += "import pytest\nfrom fastapi.testclient import TestClient\n\n"
+    if auth:
+        # BEFORE the app is imported: settings read the environment when their
+        # module is imported, and the non-isolated variant imports at the
+        # bottom of this block.
+        imports += (
+            f"_ACCEPTANCE_AUTH_ENV = {auth.env_var!r}\n"
+            f"_ACCEPTANCE_AUTH_HEADER = {auth.header!r}\n"
+            f"_ACCEPTANCE_AUTH_SCHEME = {auth.scheme!r}\n"
+            f"_ACCEPTANCE_CREDENTIAL = {ACCEPTANCE_CREDENTIAL!r}\n"
+            "os.environ[_ACCEPTANCE_AUTH_ENV] = _ACCEPTANCE_CREDENTIAL\n\n"
+        )
     if db_env_var:
         # NO module-level app import: it would bind the engine to the real
         # database before the fixture ever re-points the env var.
@@ -2901,9 +3187,18 @@ def render_acceptance_conftest(
         "                                 if k.lower() not in ('host', 'origin')}\n"
         "        return super().request(method, url, **kwargs)\n"
         + clock_method_src
+        + (_ANONYMOUS_METHOD_SRC if auth else "")
         + _SEED_METHOD_SRC
         + "\n\n"
     )
+    def _auth_line(indent: str) -> str:
+        """The credential every request carries unless the test passes its own."""
+        if not auth:
+            return ""
+        return (
+            f"{indent}c.headers[_ACCEPTANCE_AUTH_HEADER] = (\n"
+            f"{indent}    _ACCEPTANCE_AUTH_SCHEME + _ACCEPTANCE_CREDENTIAL)\n"
+        )
     if db_env_var:
         header += _FRESH_IMPORT_SRC + "\n\n"
     if seed:
@@ -2932,6 +3227,7 @@ def render_acceptance_conftest(
             "        app = _build_app()\n"
             "        with _Client(app, base_url=_ACCEPTANCE_BASE_URL, raise_server_exceptions=False) as c:\n"
             "            c._acceptance_db = _db\n"
+            f"{_auth_line('            ')}"
             f"{seed_call}"
             "            yield c\n"
             "    finally:\n"
@@ -2947,7 +3243,8 @@ def render_acceptance_conftest(
         "def client():\n"
         f"    app = {build}\n"
         "    with _Client(app, base_url=_ACCEPTANCE_BASE_URL, raise_server_exceptions=False) as c:\n"
-        "        yield c\n"
+        + _auth_line("        ")
+        + "        yield c\n"
     )
 
 
@@ -3298,6 +3595,8 @@ __all__ = [
     "gather_story_acceptance_context",
     "discover_app_factory", "render_acceptance_conftest", "discover_db_env_var",
     "discover_db_override", "DbOverride", "DB_VALUE_PATH", "DB_VALUE_URL",
+    "AuthContract", "ACCEPTANCE_CREDENTIAL", "discover_auth_contract",
+    "auth_contract_from_conftest",
     "GENERATED_CONFTEST_MARKER",
     # Seed generator
     "SeedContext", "SeedGenResult", "generate_seed_data_llm", "validate_seed",

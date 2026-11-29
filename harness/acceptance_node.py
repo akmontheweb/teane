@@ -169,10 +169,29 @@ async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at run
             clock_override["module"], clock_override["symbol"],
         )
 
+    # The credential the app requires, resolved once for the same reason: the
+    # prompt promises the `client` fixture is authenticated, and the rendered
+    # conftest has to keep that promise. Discovery reads the app's source
+    # deterministically, so unlike the clock it does not need remembering.
+    auth_contract = ag.discover_auth_contract(workspace)
+    if auth_contract is not None:
+        logger.info(
+            "[acceptance] the client fixture authenticates every request via "
+            "%s (credential set through %s); scenarios use client.anonymous() "
+            "for missing-credential criteria.",
+            auth_contract.header, auth_contract.env_var,
+        )
+    else:
+        logger.info(
+            "[acceptance] no credential mechanism discovered — the client "
+            "fixture sends none and scenarios are told not to invent one.",
+        )
+
     scenarios, not_runtime, budget = await _generate_batch_scenarios(
         workspace, story_keys, cfg, gateway=gateway, budget=budget,
         db_isolated=db_override is not None,
         clock_available=clock_override is not None,
+        auth=auth_contract,
         # Criteria verified in an earlier pass need no new scenario: they are
         # filtered out of ``runnable`` below and never written to the suite,
         # so generating them was pure waste — about half of run 11's wall
@@ -201,6 +220,7 @@ async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at run
     written = _write_integration_suite(
         workspace, integ_dir_rel, runnable, cfg, seed=seed_dict,
         db_override=db_override, clock_override=clock_override,
+        auth=auth_contract,
     )
     if not written:
         return _passthrough(state, reason="could not write integration suite / no app client")
@@ -362,6 +382,7 @@ async def _generate_batch_scenarios(
     budget: float,
     db_isolated: bool = False,
     clock_available: bool = False,
+    auth: Optional[ag.AuthContract] = None,
     already_passed: Optional[set[str]] = None,
 ) -> tuple[list[ag.AcceptanceScenario], dict[str, str], float]:
     """Generate scenarios for the criteria in this batch that still need one.
@@ -448,7 +469,7 @@ async def _generate_batch_scenarios(
                 return await ag.generate_acceptance_scenarios(
                     _ctx, gateway=gateway, budget_remaining_usd=budget,
                     config=cfg, db_isolated=db_isolated,
-                    clock_available=clock_available,
+                    clock_available=clock_available, auth=auth,
                 )
 
         logger.info(
@@ -532,6 +553,7 @@ def _write_integration_suite(
     cfg: dict[str, Any], *, seed: Optional[dict[str, Any]] = None,
     db_override: Optional[ag.DbOverride] = None,
     clock_override: Optional[dict[str, Any]] = None,
+    auth: Optional[ag.AuthContract] = None,
 ) -> list[str]:
     """Write one pytest module per story + a shared conftest. Return abs paths.
 
@@ -560,7 +582,7 @@ def _write_integration_suite(
         os.makedirs(out_dir, exist_ok=True)
         conftest = ag.render_acceptance_conftest(
             discovery, db_env_var=db_env_var, db_value_kind=db_value_kind,
-            seed=apply_seed, clock=clock_override)
+            seed=apply_seed, clock=clock_override, auth=auth)
         with open(os.path.join(out_dir, "conftest.py"), "w", encoding="utf-8") as fh:
             fh.write(conftest)
         if apply_seed:

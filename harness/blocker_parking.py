@@ -34,14 +34,22 @@ from __future__ import annotations
 import logging
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PARK_ON_CAP = True
 DEFAULT_MAX_PARKED_BLOCKERS = 12
-DEFAULT_MAX_TESTS_PER_PARK = 12
+#: Ceiling on how many INDEPENDENT failures one park may carry. A blocker
+#: whose tests all fail for the same reason counts once however many tests it
+#: holds (see :func:`failure_cause`); a failing set spread over many unrelated
+#: causes is a broken build, and that is what this stops.
+DEFAULT_MAX_CAUSES_PER_PARK = 8
+#: Ceiling on the raw number of tests one park may quarantine. Deliberately
+#: generous: it is a sanity bound for the case where every failure shares a
+#: cause, not the judge of whether the build is broken.
+DEFAULT_MAX_TESTS_PER_PARK = 60
 
 #: ``loop_counter`` keys. Both are plain JSON so they survive a checkpoint.
 LC_PARKED_BLOCKERS = "parked_blockers"
@@ -74,8 +82,49 @@ NON_TEST_TRIGGER_CLASSES = frozenset({
 # local so this module does not depend on a private pattern there.
 _SUMMARY_ROW = re.compile(
     r"^(?P<kind>FAILED|ERROR)\s+(?P<file>[^\s:]+\.py)(?P<tail>::\S+)?"
-    r"(?:\s+-\s+.*)?$"
+    r"(?:\s+-\s+(?P<msg>.*))?$"
 )
+
+_UUID = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I,
+)
+_HEX = re.compile(r"\b[0-9a-f]{12,}\b", re.I)
+# Only LONG numeric runs (ports, timestamps, row counts in the thousands) are
+# noise. A status code or a small count is the substance of a failure:
+# ``assert 401 == 201`` and ``assert 404 == 200`` are different defects.
+_LONG_NUMBER = re.compile(r"\d{5,}")
+_SPACE = re.compile(r"\s+")
+_CAUSE_MAX_CHARS = 200
+
+
+def failure_cause(message: str) -> str:
+    """A failure message reduced to what makes it the SAME failure.
+
+    Identifiers vary between tests that fail for one reason — a generated
+    id, a port, a timestamp — so uuids, long hex strings and long numeric runs
+    are collapsed; the exception class, status codes, small numbers and the
+    words around them are what is kept. Anything that errs, errs toward
+    NOT grouping: a split cause only makes parking refuse sooner.
+
+    Empty in, empty out, and a message that is a bare exception name
+    (``AssertionError``) says nothing about WHY the test failed, so it is
+    empty too: such a failure is never grouped with another.
+
+    Two tests with the same cause failed for the same reason, so parking them
+    is one decision about one defect, not N decisions. lumina run 01a226da
+    refused to park 23 acceptance tests that all failed with
+    ``{"error":{"code":"UNAUTHORIZED"}}`` because the cap counted tests; the
+    unit of a broken build is an independent cause.
+    """
+    text = _SPACE.sub(" ", str(message or "")).strip()
+    if not text:
+        return ""
+    if not re.search(r"[\s:]", text):
+        return ""
+    text = _UUID.sub("<id>", text)
+    text = _HEX.sub("<id>", text)
+    text = _LONG_NUMBER.sub("<n>", text)
+    return text[:_CAUSE_MAX_CHARS]
 
 
 def clamp_max_parked_blockers(raw: Any) -> int:
@@ -88,11 +137,20 @@ def clamp_max_parked_blockers(raw: Any) -> int:
 
 
 def clamp_max_tests_per_park(raw: Any) -> int:
-    """``hitl.max_parked_tests_per_blocker`` → [1, 200]."""
+    """``hitl.max_parked_tests_per_blocker`` → [1, 500]."""
     try:
         value = int(raw)
     except (TypeError, ValueError):
         return DEFAULT_MAX_TESTS_PER_PARK
+    return max(1, min(500, value))
+
+
+def clamp_max_causes_per_park(raw: Any) -> int:
+    """``hitl.max_parked_causes_per_blocker`` → [1, 200]."""
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_CAUSES_PER_PARK
     return max(1, min(200, value))
 
 
@@ -103,6 +161,10 @@ class FailingTest:
     nodeid: str
     file: str       # workspace-relative, forward slashes
     function: str   # bare function name, parametrisation stripped
+    cause: str = ""
+    """Normalised failure text (:func:`failure_cause`). Tests with the same
+    non-empty cause failed for the same reason. Empty = unknown, which counts
+    as a cause of its own — never grouped on the strength of nothing."""
 
 
 @dataclass
@@ -111,6 +173,8 @@ class ParkDecision:
 
     tests: list[FailingTest] = field(default_factory=list)
     refusal: str = ""
+    causes: list[tuple[str, int]] = field(default_factory=list)
+    """``(cause, tests sharing it)``, most-shared first."""
 
     @property
     def parkable(self) -> bool:
@@ -167,12 +231,21 @@ def failing_tests(
     is not a Python test at all.
     """
     found: dict[tuple[str, str], FailingTest] = {}
+    causes: dict[tuple[str, str], str] = {}
     obstacles: list[str] = []
 
-    def _add(nodeid: str) -> None:
+    def _add(nodeid: str, message: str = "") -> None:
         ft = _split_nodeid(nodeid, workspace)
-        if ft is not None:
-            found.setdefault((ft.file, ft.function), ft)
+        if ft is None:
+            return
+        key = (ft.file, ft.function)
+        found.setdefault(key, ft)
+        cause = failure_cause(message)
+        # The summary row is per TEST; a diagnostic is per (file, error code)
+        # after dedup, so it speaks for one test at most. Whichever reached
+        # a test first with a message names its cause; neither overwrites.
+        if cause and key not in causes:
+            causes[key] = cause
 
     loose: list[str] = []
     for d in compiler_errors or []:
@@ -180,7 +253,7 @@ def failing_tests(
             continue
         nid = str(d.get("pytest_nodeid") or "")
         if nid:
-            _add(nid)
+            _add(nid, str(d.get("message") or ""))
             continue
         f = _rel(str(d.get("file") or ""), workspace)
         if f:
@@ -191,7 +264,7 @@ def failing_tests(
         if not m:
             continue
         if m.group("tail"):
-            _add(m.group("file") + m.group("tail"))
+            _add(m.group("file") + m.group("tail"), m.group("msg") or "")
         else:
             # "ERROR tests/test_x.py - ImportError: ..." — the module never
             # imported, so there is no function to mark and an xfail on one
@@ -210,12 +283,36 @@ def failing_tests(
             obstacles.append(f"{f} is not a Python test failure")
 
     # Stable order so a park, its log line and its tests are reproducible.
-    tests = sorted(found.values(), key=lambda t: (t.file, t.function))
+    tests = sorted(
+        (
+            replace(t, cause=causes[k]) if k in causes else t
+            for k, t in found.items()
+        ),
+        key=lambda t: (t.file, t.function),
+    )
     return tests, sorted(set(obstacles))
+
+
+def group_by_cause(tests: list[FailingTest]) -> list[tuple[str, int]]:
+    """``(cause, count)`` per distinct cause, most-shared first.
+
+    A test with no recorded cause is its own group: grouping on the absence
+    of evidence would let an unrelated failure ride in on another's.
+    """
+    counts: dict[str, int] = {}
+    order: list[str] = []
+    for t in tests:
+        key = t.cause or f"\0{t.file}::{t.function}"
+        if key not in counts:
+            order.append(key)
+        counts[key] = counts.get(key, 0) + 1
+    ranked = sorted(order, key=lambda k: (-counts[k], order.index(k)))
+    return [("" if k.startswith("\0") else k, counts[k]) for k in ranked]
 
 
 def decide(
     state: dict[str, Any], *, max_tests: int, max_blockers: int,
+    max_causes: int = DEFAULT_MAX_CAUSES_PER_PARK,
 ) -> ParkDecision:
     """Can the blocker in ``state`` be parked? Pure read."""
     loop_counter = state.get("loop_counter") or {}
@@ -253,15 +350,23 @@ def decide(
         return ParkDecision(refusal=(
             "every failing test is already parked and the build is still red"
         ))
+    causes = group_by_cause(fresh)
+    if len(causes) > max_causes:
+        # Many INDEPENDENT failures is a broken build, not a blocker. Sealing
+        # an application behind a wall of unrelated quarantined tests is worse
+        # than stopping. The unit is the cause, not the test: twenty-three
+        # tests failing one way is one defect (run 01a226da), and a count of
+        # tests could not tell that from twenty-three defects.
+        return ParkDecision(refusal=(
+            f"{len(fresh)} failing tests have {len(causes)} distinct failure "
+            f"causes, over max_parked_causes_per_blocker ({max_causes})"
+        ), causes=causes)
     if len(fresh) > max_tests:
-        # A large failing set is a broken build, not a blocker. Sealing an
-        # application behind a wall of quarantined tests is worse than
-        # stopping.
         return ParkDecision(refusal=(
             f"{len(fresh)} failing tests exceed max_parked_tests_per_blocker "
             f"({max_tests})"
-        ))
-    return ParkDecision(tests=fresh)
+        ), causes=causes)
+    return ParkDecision(tests=fresh, causes=causes)
 
 
 def apply(
@@ -351,6 +456,7 @@ def _record(
             from harness import acceptance_gen as ag
         except Exception:  # noqa: BLE001
             ag = None  # type: ignore[assignment]
+        _sizes = {c: n for c, n in group_by_cause(outcome.parked) if c}
         for t in outcome.parked:
             story_key: Optional[str] = None
             if ag is not None:
@@ -376,6 +482,8 @@ def _record(
                         "nodeid": t.nodeid, "file": t.file,
                         "function": t.function, "trigger": trigger,
                         "cap": cap_reason, "reason": outcome.reason[:300],
+                        "cause": t.cause,
+                        "tests_sharing_cause": _sizes.get(t.cause, 1),
                     },
                 )
             except Exception as exc:  # noqa: BLE001
@@ -462,8 +570,14 @@ def park_blocker(
     max_tests = clamp_max_tests_per_park(
         _setting("max_parked_tests_per_blocker", DEFAULT_MAX_TESTS_PER_PARK)
     )
+    max_causes = clamp_max_causes_per_park(
+        _setting("max_parked_causes_per_blocker", DEFAULT_MAX_CAUSES_PER_PARK)
+    )
 
-    decision = decide(state, max_tests=max_tests, max_blockers=max_blockers)
+    decision = decide(
+        state, max_tests=max_tests, max_blockers=max_blockers,
+        max_causes=max_causes,
+    )
     if not decision.parkable:
         logger.warning(
             "[park] blocker NOT parked (%s) — %s. Terminating as before.",
@@ -474,6 +588,7 @@ def park_blocker(
             emit_event(
                 "blocker_park_refused", trigger=trigger, cap=cap_reason,
                 reason=decision.refusal[:300],
+                causes=[{"cause": c, "tests": n} for c, n in decision.causes[:8]],
             )
         except Exception:  # noqa: BLE001 — telemetry must not block
             pass
@@ -525,15 +640,22 @@ def park_blocker(
 
     _record(state, outcome, trigger=trigger, cap_reason=cap_reason)
 
+    _grouped = group_by_cause(outcome.parked)
+    _shared = (
+        f" Largest shared cause ({_grouped[0][1]} tests): {_grouped[0][0]!r}."
+        if _grouped and _grouped[0][1] > 1 and _grouped[0][0] else ""
+    )
     logger.warning(
         "[park] PARKED blocker %d/%d instead of terminating (%s, trigger "
-        "'%s'): %d test(s) in %d file(s) now carried as expected failures — "
-        "%s%s. Recorded as defects; the build resumes and later batches run.",
+        "'%s'): %d test(s) with %d distinct cause(s) in %d file(s) now "
+        "carried as expected failures — %s%s.%s Recorded as defects; the "
+        "build resumes and later batches run.",
         len(history), max_blockers, cap_reason, trigger,
-        len(outcome.parked), len(outcome.files),
+        len(outcome.parked), len(_grouped), len(outcome.files),
         ", ".join(f"{t.file}::{t.function}" for t in outcome.parked[:6]),
         (f" (+{len(outcome.parked) - 6} more)"
          if len(outcome.parked) > 6 else ""),
+        _shared,
     )
     try:
         from harness.observability import emit_event
@@ -541,6 +663,7 @@ def park_blocker(
             "blocker_parked", trigger=trigger, cap=cap_reason,
             tests=[f"{t.file}::{t.function}" for t in outcome.parked],
             ac_keys=list(outcome.ac_keys), files=list(outcome.files),
+            causes=[{"cause": c, "tests": n} for c, n in _grouped[:8]],
             parked_blockers=len(history), max_parked_blockers=max_blockers,
         )
     except Exception:  # noqa: BLE001 — telemetry must not block

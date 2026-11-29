@@ -1201,6 +1201,9 @@ async def _regenerate_acceptance_suite(
         conftest = ""
     db_isolated = "_acceptance_db = _db" in conftest
     clock_available = "def freeze_today" in conftest
+    # Read back from the conftest the suite is actually running against, so a
+    # regenerated scenario authenticates the way the rest of the file does.
+    auth_contract = ag.auth_contract_from_conftest(conftest)
     acc_cfg = dict(state.get("acceptance_config", {}) or {})
     budget = float(state.get("budget_remaining_usd", 0.0) or 0.0)
 
@@ -1219,6 +1222,7 @@ async def _regenerate_acceptance_suite(
         res = await ag.generate_acceptance_scenarios(
             ctx, gateway=gateway, budget_remaining_usd=budget, config=acc_cfg,
             db_isolated=db_isolated, clock_available=clock_available,
+            auth=auth_contract,
         )
         budget = res.budget_remaining_usd
         not_runtime.update(res.not_runtime)

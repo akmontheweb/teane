@@ -211,7 +211,8 @@ class TestWhenParkingIsRefused:
         diags = [_diag(f"{UNIT}::test_{i}") for i in range(13)]
         d = self._decide(_state(ws, *diags))
         assert not d.parkable
-        assert "exceed max_parked_tests_per_blocker (12)" in d.refusal
+        assert "13 distinct failure causes" in d.refusal
+        assert "max_parked_causes_per_blocker (8)" in d.refusal
 
     def test_the_session_bound_on_parks_holds(self, ws):
         st = _state(ws, _diag(RATE))
@@ -509,6 +510,126 @@ class TestThePermanentRecord:
 
 
 # ---------------------------------------------------------------------------
+# One cause is one blocker (lumina run 01a226da)
+# ---------------------------------------------------------------------------
+
+UNAUTH = 'AssertionError: {"error":{"code":"UNAUTHORIZED"}}'
+
+
+def _rows(cause_for, n: int) -> str:
+    return "\n".join(
+        f"FAILED {UNIT}::test_{i} - {cause_for(i)}" for i in range(n)
+    )
+
+
+def _write_many(ws: pathlib.Path, n: int) -> None:
+    """``test_0 .. test_{n-1}`` in the unit file, so a park has real functions."""
+    body = "\n\n".join(f"def test_{i}():\n    assert {i} == -1\n" for i in range(n))
+    (ws / UNIT).write_text("# @tests: server/app/services/birthday_service.py\n\n\n" + body)
+
+
+class TestSharedCauseIsOneBlocker:
+    """The park refused 23 acceptance tests because it counted TESTS.
+
+    All 23 failed with the same ``UNAUTHORIZED`` body — one defect (the suite
+    had no authentication contract) — and the cap of 12 read them as a broken
+    build. The unit of a broken build is an independent cause.
+    """
+
+    def _decide(self, state, **kw):
+        base = dict(max_tests=60, max_blockers=12, max_causes=8)
+        base.update(kw)
+        return bp.decide(state, **base)
+
+    def test_twenty_three_tests_with_one_cause_are_parkable(self, ws):
+        # The run's shape. Under the old test count this was refused.
+        st = _state(ws, raw=_rows(lambda i: UNAUTH, 23))
+        d = self._decide(st)
+        assert d.parkable and len(d.tests) == 23
+        assert d.causes == [(bp.failure_cause(UNAUTH), 23)]
+
+    def test_twenty_three_tests_with_twenty_three_causes_are_refused(self, ws):
+        # The same size, but unrelated failures: that IS a broken build.
+        st = _state(ws, raw=_rows(lambda i: f"AssertionError: case {i} broke", 23))
+        d = self._decide(st)
+        assert not d.parkable
+        assert "23 distinct failure causes" in d.refusal
+
+    def test_the_cause_count_is_what_is_bounded(self, ws):
+        raw = _rows(lambda i: f"ValueError: kind {i % 4}", 20)
+        st = _state(ws, raw=raw)
+        assert self._decide(st, max_causes=4).parkable
+        assert not self._decide(st, max_causes=3).parkable
+
+    def test_the_test_ceiling_still_holds_for_a_shared_cause(self, ws):
+        st = _state(ws, raw=_rows(lambda i: UNAUTH, 23))
+        d = self._decide(st, max_tests=22)
+        assert not d.parkable
+        assert "23 failing tests exceed max_parked_tests_per_blocker (22)" in d.refusal
+
+    def test_a_bare_exception_name_is_never_grouped(self, ws):
+        # "AssertionError" says nothing about why. Twenty tests that merely
+        # share it are not one defect.
+        st = _state(ws, raw=_rows(lambda i: "AssertionError", 20))
+        d = self._decide(st)
+        assert not d.parkable and "20 distinct failure causes" in d.refusal
+
+    def test_a_status_code_is_part_of_the_cause(self, ws):
+        # 401 and 404 are different defects; only long runs are noise.
+        assert bp.failure_cause("AssertionError: assert 401 == 201") != (
+            bp.failure_cause("AssertionError: assert 404 == 201")
+        )
+
+    def test_identifiers_are_noise(self, ws):
+        a = bp.failure_cause(
+            "KeyError: 'id 3f2b8c1e-aaaa-4bbb-8ccc-123456789abc' at port 54321")
+        b = bp.failure_cause(
+            "KeyError: 'id 9d9d9d9d-bbbb-4ccc-9ddd-abcdefabcdef' at port 60001")
+        assert a == b and a
+
+    def test_a_diagnostic_message_names_the_cause_when_the_raw_is_silent(self, ws):
+        st = _state(ws, _diag(RATE, message=UNAUTH), _diag(CREATE, message=UNAUTH))
+        d = self._decide(st)
+        assert d.parkable and [n for _c, n in d.causes] == [2]
+
+    def test_the_park_records_the_cause_and_how_many_share_it(self, ws):
+        _write_many(ws, 3)
+        st = _state(ws, raw=_rows(lambda i: UNAUTH, 3))
+        out = bp.park_blocker(
+            st, trigger="zero_patch_loop:2", cap_reason="cap 6/6",
+            hitl_config={"max_parked_causes_per_blocker": 1},
+        )
+        assert out is not None and len(out.parked) == 3
+        app = story_state.app_name_for_workspace(str(ws))
+        conn = story_state.open_story_db(workspace_path=str(ws))
+        try:
+            rows = conn.execute(
+                "SELECT diagnostic_json FROM defects WHERE workspace = ?",
+                (app,),
+            ).fetchall()
+        finally:
+            conn.close()
+        diags = [json.loads(r[0]) for r in rows]
+        assert len(diags) == 3
+        assert {d["cause"] for d in diags} == {bp.failure_cause(UNAUTH)}
+        assert {d["tests_sharing_cause"] for d in diags} == {3}
+
+    def test_the_causes_bound_is_config_driven(self, ws):
+        _write_many(ws, 3)
+        st = _state(ws, raw=_rows(lambda i: f"ValueError: kind {i}", 3))
+        refused = bp.park_blocker(
+            st, trigger="zero_patch_loop:2", cap_reason="cap",
+            hitl_config={"max_parked_causes_per_blocker": 2},
+        )
+        assert refused is None
+        st = _state(ws, raw=_rows(lambda i: f"ValueError: kind {i}", 3))
+        assert bp.park_blocker(
+            st, trigger="zero_patch_loop:2", cap_reason="cap",
+            hitl_config={"max_parked_causes_per_blocker": 3},
+        ) is not None
+
+
+# ---------------------------------------------------------------------------
 # Config and wiring
 # ---------------------------------------------------------------------------
 
@@ -516,7 +637,7 @@ class TestThePermanentRecord:
 class TestTheBoundsAreConfigDriven:
     KEYS = (
         "park_blocker_on_cap", "max_parked_blockers",
-        "max_parked_tests_per_blocker",
+        "max_parked_tests_per_blocker", "max_parked_causes_per_blocker",
     )
 
     @pytest.mark.parametrize(("raw", "want"), [
@@ -526,10 +647,16 @@ class TestTheBoundsAreConfigDriven:
         assert bp.clamp_max_parked_blockers(raw) == want
 
     @pytest.mark.parametrize(("raw", "want"), [
-        (-3, 1), (0, 1), (12, 12), (999, 200), ("x", 12), (None, 12),
+        (-3, 1), (0, 1), (12, 12), (999, 500), ("x", 60), (None, 60),
     ])
     def test_max_tests_per_park_is_clamped(self, raw, want):
         assert bp.clamp_max_tests_per_park(raw) == want
+
+    @pytest.mark.parametrize(("raw", "want"), [
+        (-3, 1), (0, 1), (5, 5), (999, 200), ("x", 8), (None, 8),
+    ])
+    def test_max_causes_per_park_is_clamped(self, raw, want):
+        assert bp.clamp_max_causes_per_park(raw) == want
 
     @pytest.mark.parametrize("key", KEYS)
     def test_config_json_carries_the_key(self, key):

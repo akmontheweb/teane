@@ -1399,7 +1399,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # set of failing tests, quarantine them and continue instead of
         # ending the run. See harness/blocker_parking.py.
         "park_blocker_on_cap", "max_parked_blockers",
-        "max_parked_tests_per_blocker",
+        "max_parked_tests_per_blocker", "max_parked_causes_per_blocker",
     }),
     # Agile tuning knobs. batch_size = max stories per dependency batch;
     # commit_on_story = git-commit after each green story; repair_cap =
@@ -1486,6 +1486,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "hitl.park_blocker_on_cap": (bool,),
     "hitl.max_parked_blockers": (int,),
     "hitl.max_parked_tests_per_blocker": (int,),
+    "hitl.max_parked_causes_per_blocker": (int,),
     "sandbox.backend": (str,),
     "sandbox.docker_image": (str,),
     "sandbox.docker_memory_limit": (str,),

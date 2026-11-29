@@ -108,9 +108,11 @@ abandoning the run.
   `acceptance_gen.quarantine_function`.
 - **When parking is refused,** and the run terminates as before: no failing
   test can be identified; a test module fails to collect; a failure is not a
-  Python test; the failing set is larger than
-  `hitl.max_parked_tests_per_blocker` (a large set means a broken build, not a
-  blocker); `hitl.max_parked_blockers` is spent; or every failing test is
+  Python test; the failing set holds more than
+  `hitl.max_parked_causes_per_blocker` independent failure causes (many
+  unrelated failures mean a broken build, not a blocker; tests sharing one
+  normalised failure message are one cause) or more than
+  `hitl.max_parked_tests_per_blocker` tests; `hitl.max_parked_blockers` is spent; or every failing test is
   already parked, which means the previous park did not turn the build green.
 - **Verification is empirical.** Nothing tries to prove in advance that the
   park will work. The resumed compile says so. If the same blocker returns,
@@ -326,7 +328,8 @@ branch they sat in:
 |---|---|---|
 | `hitl.park_blocker_on_cap` | `true` | Park instead of terminating. `false` restores the old behaviour exactly. |
 | `hitl.max_parked_blockers` | `12` | Parks allowed per session, clamped [0, 200]. `0` also disables parking. |
-| `hitl.max_parked_tests_per_blocker` | `12` | Largest failing set one park may quarantine, clamped [1, 200]. |
+| `hitl.max_parked_causes_per_blocker` | `8` | Most distinct failure causes one park may carry, clamped [1, 200]. Tests failing with the same normalised message count once (run 01a226da: 23 tests, one `UNAUTHORIZED` cause, refused under the old test count). |
+| `hitl.max_parked_tests_per_blocker` | `60` | Sanity ceiling on tests one park may quarantine, clamped [1, 500]. Was `12` and was the only bound. |
 
 ### Config (Step 2)
 

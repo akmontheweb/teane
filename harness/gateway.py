@@ -3243,6 +3243,37 @@ class GatewayConfig:
     # a separate reset. Set repair.sticky_production_fault_evidence=false to
     # restore strict per-round recomputation.
     repair_sticky_production_fault_evidence: bool = True
+    # ADR-0010 step 2 — the ``run_tests`` tool in repair's in-round tool
+    # loop. Until it existed the model could edit and read and nothing
+    # else: a patch was a guess the next full outer cycle checked, and run
+    # 01a21db1 spent 176 repair dispatches on about 13 rounds looping
+    # blind. With it the model runs named pytest selectors in the sandbox,
+    # either against the workspace or against the edits it put in the same
+    # turn (a trial, rolled back afterwards). See harness/test_experiment.py.
+    #
+    #   repair_run_tests_tool                 master switch
+    #   repair_run_tests_max_per_round        sandbox runs per repair
+    #                                         iteration, [0, 20]; 0 also
+    #                                         withholds the tool
+    #   repair_run_tests_max_selectors        selectors per call, [1, 50]
+    #   repair_run_tests_timeout_seconds      sandbox timeout for one run,
+    #                                         [10, 1800]
+    #   repair_run_tests_max_output_chars     failure output returned to
+    #                                         the model, [500, 40000]
+    #   repair_run_tests_trial_edits          allow run_tests alongside
+    #                                         edit calls (apply, run, undo)
+    #   repair_run_tests_accept_passing_trial a trial whose selected tests
+    #                                         all pass ends the tool loop
+    #                                         with its edits as the answer,
+    #                                         instead of asking the model
+    #                                         to emit them a second time
+    repair_run_tests_tool: bool = True
+    repair_run_tests_max_per_round: int = 4
+    repair_run_tests_max_selectors: int = 10
+    repair_run_tests_timeout_seconds: int = 120
+    repair_run_tests_max_output_chars: int = 6000
+    repair_run_tests_trial_edits: bool = True
+    repair_run_tests_accept_passing_trial: bool = True
     # Characters of file content the preflight "## Current Content of Files
     # You Need to Edit" section may spend before it starts omitting files.
     #
@@ -6273,6 +6304,47 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
         repair_sticky_production_fault_evidence=bool(
             (config_dict.get("repair", {}) or {}).get(
                 "sticky_production_fault_evidence", True,
+            )
+        ),
+        repair_run_tests_tool=bool(
+            (config_dict.get("repair", {}) or {}).get("run_tests_tool", True)
+        ),
+        repair_run_tests_max_per_round=_clamp_positive_int(
+            (config_dict.get("repair", {}) or {}).get(
+                "run_tests_max_per_round", 4,
+            ),
+            name="repair.run_tests_max_per_round",
+            default=4, floor=0, ceiling=20,
+        ),
+        repair_run_tests_max_selectors=_clamp_positive_int(
+            (config_dict.get("repair", {}) or {}).get(
+                "run_tests_max_selectors", 10,
+            ),
+            name="repair.run_tests_max_selectors",
+            default=10, floor=1, ceiling=50,
+        ),
+        repair_run_tests_timeout_seconds=_clamp_positive_int(
+            (config_dict.get("repair", {}) or {}).get(
+                "run_tests_timeout_seconds", 120,
+            ),
+            name="repair.run_tests_timeout_seconds",
+            default=120, floor=10, ceiling=1800,
+        ),
+        repair_run_tests_max_output_chars=_clamp_positive_int(
+            (config_dict.get("repair", {}) or {}).get(
+                "run_tests_max_output_chars", 6000,
+            ),
+            name="repair.run_tests_max_output_chars",
+            default=6000, floor=500, ceiling=40000,
+        ),
+        repair_run_tests_trial_edits=bool(
+            (config_dict.get("repair", {}) or {}).get(
+                "run_tests_trial_edits", True,
+            )
+        ),
+        repair_run_tests_accept_passing_trial=bool(
+            (config_dict.get("repair", {}) or {}).get(
+                "run_tests_accept_passing_trial", True,
             )
         ),
         llm_judgment_discovery_followup_focus=bool(

@@ -1,6 +1,6 @@
 # ADR-0010: Contain Failure, Then Verify by Experiment — Rethinking the In-Build Test Loop
 
-**Status:** Accepted in direction. **Step 1 (park-and-continue) shipped, default on, not yet validated live.** Steps 2–4 are proposed and each is gated on the previous step's live result — see Action Items.
+**Status:** Accepted in direction. **Steps 1 (park-and-continue) and 2 (`run_tests`) shipped, default on, neither yet validated live.** Step 2 was built ahead of Step 1's live result at the maintainer's direction, so the first live run exercises both. Steps 3–4 are proposed — see Action Items.
 **Date:** 2026-11-28
 **Deciders:** Teane harness maintainers
 **Related:** [[ADR-0001]] (test-author regeneration), [[ADR-0003]] (deterministic test tiers), [[ADR-0005]] (shift-left test quality), [[ADR-0006]] (in-build acceptance — Step 1 extends its `_park_over_cap` containment to the level where runs actually die). Builds on `hitl_menu_loop` (`cli.py`), `acceptance_gen.quarantine_function`, `story_state.record_acceptance_deferral` / `record_defect`.
@@ -129,12 +129,49 @@ abandoning the run.
   and a new one appears. Once the session cap is spent, each later blocker is
   parked on its first escalation rather than retried.
 
-### Step 2 — Give the repair model a `run_tests` tool (proposed)
+### Step 2 — Give the repair model a `run_tests` tool (shipped)
 
-Add one execution tool to the existing in-round tool loop: run named pytest
-selectors in the sandbox and return the outcome. The model can then check a
-hypothesis before the outer cycle, and can show a test to be wrong by running
-it. Bounded by a per-round tool-call cap.
+One execution tool in repair's existing in-round tool loop
+(`_dispatch_tools_as_dsl`); the mechanics live in `harness/test_experiment.py`.
+
+- **What it runs.** The build command itself with the model's selectors
+  appended, in the same sandbox, so the environment is the one the judging
+  compile will use. Offered only when that is possible: native tool mode, a
+  pytest build whose last shell step is pytest, no positional path arguments.
+  Otherwise the tool is withheld rather than offered and refused.
+- **Two forms, told apart by the rest of the turn.** On its own, `run_tests`
+  runs against the workspace: an *observation*. Alongside edit calls it is a
+  *trial*: the edits are applied, the selectors run, and every touched file is
+  put back to its exact prior bytes.
+- **Trials are in place, not in a copy.** Lumina is not a git repository, so
+  the worktree mechanism `speculative.py` uses is unavailable, and an in-place
+  trial sees the real paths and dependencies. The prior bytes are journalled
+  outside the workspace first; `compiler_node` restores from the journal on
+  entry, so a process killed mid-trial cannot leave trial edits to be judged.
+- **A passing trial is the answer.** When every edit applied, every selected
+  test passed and no test file was edited, the loop stops and that turn's
+  edits go through repair's normal apply — tamper guard, screens and
+  bookkeeping included. The model is not asked to emit them twice.
+- **A failing trial is not a repair round.** It is fed back inside the same
+  dispatch chain. The escape ladder and the no-progress counters see only what
+  the iteration finally applies. This is the inner generate → run → revise
+  loop the outer cycle was standing in for.
+- **Showing a test to be wrong.** A trial may edit a protected test; the edit
+  is never kept. If the selected tests then pass with production untouched,
+  that is recorded per test file and appended to the reason of a later
+  honoured `declare_unsatisfiable_test`, so regeneration is told what the
+  experiment showed.
+- **What it deliberately does not do.** It does not change which declarations
+  are honoured. A test-only trial that passes shows the code is coherent with
+  a *different* expectation; it does not show which expectation the spec
+  wants. Letting that experiment honour a declaration on its own would be one
+  more hand-move of the blame boundary this ADR exists to stop moving. That
+  decision belongs to Step 4, with data from this step.
+- **Bounds.** `repair.run_tests_max_per_round` sandbox runs per repair
+  iteration, shared across the iteration's dispatches; every tool turn also
+  counts against `llm_dispatch.patching_read_file_cap`. Out of runs, a turn
+  that carries edits is taken as the answer, so the budget never costs the
+  model its work.
 
 ### Step 3 — Make the unit tier characterization tests (proposed)
 
@@ -158,6 +195,18 @@ held-out gate. Then delete the escape ladder this makes redundant.
 | `hitl.park_blocker_on_cap` | `true` | Park instead of terminating. `false` restores the old behaviour exactly. |
 | `hitl.max_parked_blockers` | `12` | Parks allowed per session, clamped [0, 200]. `0` also disables parking. |
 | `hitl.max_parked_tests_per_blocker` | `12` | Largest failing set one park may quarantine, clamped [1, 200]. |
+
+### Config (Step 2)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `repair.run_tests_tool` | `true` | Offer the tool. `false` restores the edit-and-read-only surface exactly. |
+| `repair.run_tests_max_per_round` | `4` | Sandbox runs per repair iteration, clamped [0, 20]. `0` also withholds the tool. |
+| `repair.run_tests_max_selectors` | `10` | Selectors per call, clamped [1, 50]. |
+| `repair.run_tests_timeout_seconds` | `120` | Sandbox timeout for one run, clamped [10, 1800]. |
+| `repair.run_tests_max_output_chars` | `6000` | Failure output returned to the model, clamped [500, 40000]. |
+| `repair.run_tests_trial_edits` | `true` | Allow the trial form. `false` leaves observation only. |
+| `repair.run_tests_accept_passing_trial` | `true` | A passing trial ends the loop with its edits. `false` makes the model re-emit them. |
 
 ## Options Considered
 
@@ -231,6 +280,18 @@ to nine failing tests. It should be revisited with data.
 - After the session cap is spent the harness parks on first escalation, which
   gives up on tests one more resume might have fixed.
 
+**From Step 2:**
+- The model can find out whether a fix works in about two seconds and one
+  dispatch, instead of a full outer cycle and its ladder bookkeeping.
+- A trial writes to the live workspace for the length of one sandbox run.
+  The restore is in a `finally` and journalled, but it is a new way for the
+  workspace to be wrong, and the only one that is silent if it fails.
+- A weak tool caller has one more tool to misuse. The run budget and the loop
+  cap bound the cost; nothing bounds a model that never calls it.
+- A passing trial is accepted on the tests the *model* selected. A narrow
+  selection can accept a fix that breaks something it did not name; the full
+  build still runs afterwards and catches it one cycle later.
+
 **Not covered by Step 1:**
 - JavaScript tests. Only pytest node ids are parked; a failing vitest suite
   still terminates the run.
@@ -252,8 +313,15 @@ to nine failing tests. It should be revisited with data.
    end of the run, with fresh context.
 5. [ ] **Self-clear a quarantined unit test** on XPASS, as the acceptance path
    does.
-6. [ ] **Step 2** — `run_tests` in the repair tool surface. Decide after
-   item 2.
+6. [x] **Step 2** — `run_tests` in the repair tool surface. Built ahead of
+   item 2 at the maintainer's direction; validate with it. From the live run,
+   read per repair iteration: `test_experiment` events (how often the model
+   reaches for the tool, trial vs observation), `accepted` trials (rounds the
+   outer cycle did not have to spend), and whether repair dispatches per round
+   fall from run 01a21db1's ~13.
+   - [ ] If the model rarely calls it, the reminder is the lever, not the cap.
+   - [ ] If it burns runs on malformed selectors, tighten the schema examples.
+   - [ ] JavaScript test runs are not covered.
 7. [ ] **Step 3** — characterization unit tier; property tier off.
 8. [ ] **Step 4** — single-agent authority with a test-edit review; then
    remove the ladder machinery it replaces.

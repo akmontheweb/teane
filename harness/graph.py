@@ -4165,7 +4165,114 @@ def _repair_tools_for_state(state: "AgentState") -> list[dict[str, Any]]:
     """
     from harness.tool_schemas import REPAIR_ESCAPE_TOOLS
 
-    return _patch_tools_for_state(state) + list(REPAIR_ESCAPE_TOOLS)
+    tools = _patch_tools_for_state(state) + list(REPAIR_ESCAPE_TOOLS)
+    if _run_tests_offered(state):
+        from harness.test_experiment import RUN_TESTS_TOOLS
+        tools += list(RUN_TESTS_TOOLS)
+    return tools
+
+
+def _experiment_settings() -> Any:
+    """The ``repair.run_tests_*`` settings off the live gateway config.
+
+    Module defaults when the gateway is unavailable: a config fault must
+    not be what stops a repair round.
+    """
+    from harness.test_experiment import ExperimentSettings
+
+    try:
+        cfg = getattr(get_gateway(), "config", None)
+    except Exception:  # noqa: BLE001 — see docstring
+        cfg = None
+    return ExperimentSettings.from_gateway_config(cfg)
+
+
+def _run_tests_offered(state: "AgentState") -> bool:
+    """Whether repair is given the ``run_tests`` tool (ADR-0010 step 2).
+
+    Offered only when it can actually run: the feature is on, and the build
+    command is a pytest run that selectors can be appended to. A tool that
+    can only answer "unavailable" costs this model a round each time it
+    reaches for it, so it is withheld rather than offered-and-refused.
+    """
+    from harness import test_experiment as _tx
+
+    if not _experiment_settings().active:
+        return False
+    return _tx.available(
+        str(state.get("build_command") or ""),
+        has_positional_args=_pytest_cmd_has_positional_args,
+    )
+
+
+def _experiment_runner_for_state(state: "AgentState") -> Any:
+    """Sandbox runner for ``run_tests``: same image, network and install
+    steps as ``compiler_node``'s own run, with the experiment's timeout."""
+
+    async def _run(command: str, timeout_seconds: int) -> Any:
+        from harness.sandbox import SandboxExecutor
+        from harness.test_experiment import TestRun
+
+        build_cmd = str(state.get("build_command") or "")
+        sandbox_cfg, allow_network, *_ = _apply_toolchain_adaptation(
+            build_cmd,
+            dict(state.get("sandbox_config", {}) or {}),
+            bool(state.get("allow_network", False)),
+        )
+        sandbox_cfg = dict(sandbox_cfg)
+        sandbox_cfg["timeout_seconds"] = timeout_seconds
+        executor = SandboxExecutor(
+            workspace_path=state.get("workspace_path", os.getcwd()),
+            allow_network=allow_network,
+            sandbox_config=sandbox_cfg,
+        )
+        result = await executor.run(command)
+        return TestRun(
+            exit_code=int(result.exit_code),
+            output=(getattr(result, "full_output", "")
+                    or result.raw_output or ""),
+            timed_out=bool(getattr(result, "timed_out", False)),
+            elapsed_seconds=float(
+                getattr(result, "elapsed_seconds", 0.0) or 0.0
+            ),
+        )
+
+    return _run
+
+
+def _experiment_applier(workspace: str) -> Any:
+    """Apply a trial's patch blocks in place, under the same path allowlist
+    the real apply uses, so an edit the patcher would refuse is refused in
+    the trial too and the model hears about it before it commits.
+
+    Deliberately NOT under the tamper guard: a trial may edit a protected
+    test, because showing what a test should have asserted is one of the
+    two things the experiment is for. Nothing a trial writes survives it.
+    """
+
+    async def _apply(blocks: list[Any]) -> list[Any]:
+        from harness.patcher import apply_patch_blocks
+
+        results, _ = await apply_patch_blocks(
+            list(blocks), workspace,
+            allowed_paths=_build_patcher_allowlist(workspace),
+        )
+        return results
+
+    return _apply
+
+
+#: Appended to repair's native-mode reminder when ``run_tests`` is offered.
+#: Kept short on purpose: the schema description carries the mechanics, and
+#: this model follows one instruction better than five.
+_RUN_TESTS_REMINDER = """
+You can CHECK a fix before committing to it. Put a `run_tests` call in the
+same turn as your edit calls, naming the failing tests: the edits are tried,
+the tests run, and you get the real result back. If they pass, those edits
+are kept and you are done. If they fail, nothing was changed and you can try
+another fix — at most {max_runs} runs per iteration. Call `run_tests` on its
+own to see exactly why a test fails. Do not guess when you can run it.
+"""
 
 
 async def _patching_tool_loop(
@@ -4460,6 +4567,7 @@ async def _dispatch_tools_as_dsl(
     model_override: Optional[str] = None,
     tool_choice: Optional[str] = None,
     resolve_reads: bool = False,
+    experiment_log: Optional[list[Any]] = None,
 ) -> tuple[Any, float]:
     """Dispatch with native tools, and hand back a response in the text DSL.
 
@@ -4489,9 +4597,21 @@ async def _dispatch_tools_as_dsl(
     be rendered as a ``<<<READ_FILE>>>`` block into content, the caller's
     patch parser would find no patches in it, and the round would be spent
     on a request nobody answered.
+
+    ``experiment_log`` switches on ``run_tests`` (ADR-0010 step 2) when the
+    tool is also in ``tools``. The caller owns the list, one per repair
+    iteration, so the run budget and the model's memory of earlier runs
+    both survive the several dispatches an iteration can make. A turn that
+    calls ``run_tests`` is answered here: on its own it runs against the
+    workspace; alongside edit calls it runs against those edits as a trial
+    and rolls them back. A trial whose selected tests all pass ends the
+    loop with that turn as the answer — the edits are folded to the DSL
+    and go through the caller's normal apply, guards included. A failing
+    trial is fed back and the model tries again, without the outer cycle.
     """
+    from harness import test_experiment as _tx
     from harness.retrieval_tools import RETRIEVAL_TOOL_NAMES, resolve_retrieval_call
-    from harness.tool_schemas import tool_call_to_dsl
+    from harness.tool_schemas import tool_call_to_dsl, tool_call_to_patch_block
 
     extra: dict[str, Any] = {"model_override": model_override} if model_override else {}
     if tool_choice:
@@ -4514,6 +4634,106 @@ async def _dispatch_tools_as_dsl(
             cache_family=cache_family, tools=tools, **extra,
         )
 
+    _exp_on = experiment_log is not None and any(
+        t.get("name") == _tx.TOOL_NAME for t in tools
+    )
+    _exp_settings = _experiment_settings() if _exp_on else None
+    if _exp_on and experiment_log:
+        _prior = _tx.prior_runs_note(experiment_log)
+        if _prior:
+            local.append(MessageDict(role="user", content=_prior))
+
+    async def _experiment_turn(calls: list[dict[str, Any]]) -> Optional[list[dict[str, Any]]]:
+        """Answer a turn that called ``run_tests``. Returns the tool
+        results to feed back, or ``None`` when the turn is itself the
+        answer (an accepted trial, or edits emitted after the run budget
+        was spent) and the loop should stop on it."""
+        assert experiment_log is not None and _exp_settings is not None
+        exp_calls = [c for c in calls if c.get("name") == _tx.TOOL_NAME]
+        blocks = [
+            b for b in (
+                tool_call_to_patch_block(c) for c in calls
+                if c.get("name") != _tx.TOOL_NAME
+                and c.get("name") not in RETRIEVAL_TOOL_NAMES
+                and c.get("name") != "read_file"
+            ) if b is not None and b.file
+        ]
+        left = _exp_settings.max_per_round - sum(
+            1 for e in experiment_log if e.spent
+        )
+        exp = None
+        if left <= 0:
+            if blocks:
+                # Out of runs and the turn carries edits: those edits are
+                # the answer. The run_tests call is dropped in the fold.
+                return None
+            run_text = (
+                f"Error: no test runs left this iteration "
+                f"({_exp_settings.max_per_round} used). Emit your edits "
+                "now, WITHOUT run_tests; the full build will check them."
+            )
+        else:
+            exp = await _tx.run_experiment(
+                exp_calls[0],
+                workspace=workspace,
+                build_command=str(state.get("build_command") or ""),
+                settings=_exp_settings,
+                runner=_experiment_runner_for_state(state),
+                has_positional_args=_pytest_cmd_has_positional_args,
+                runs_left_after=left - 1,
+                trial_blocks=blocks or None,
+                applier=_experiment_applier(workspace),
+                is_test_path=_is_test_artifact,
+            )
+            experiment_log.append(exp)
+            run_text = exp.text
+            logger.info(
+                "[%s] run_tests %s: %s — %d passed, %d failed%s.",
+                node_label,
+                "trial" if exp.is_trial else "observation",
+                exp.error or exp.verdict,
+                len(exp.passed), len(exp.failed),
+                f" (edits: {', '.join(exp.trial_files)})"
+                if exp.trial_files else "",
+            )
+            if exp.acceptable and _exp_settings.accept_passing_trial:
+                exp.accepted = True
+                logger.info(
+                    "[%s] run_tests trial passed — keeping its %d edit(s) "
+                    "as this iteration's answer.",
+                    node_label, len(blocks),
+                )
+                return None
+        results: list[dict[str, Any]] = []
+        answered_run = False
+        for c in calls:
+            name = c.get("name")
+            if name == _tx.TOOL_NAME:
+                content = run_text if not answered_run else (
+                    "Error: one run_tests call per turn. Put every "
+                    "selector in a single call."
+                )
+                answered_run = True
+            elif name in _nav_names:
+                content = await _resolve_nav(c)
+            elif exp is not None and exp.is_trial and (
+                tool_call_to_patch_block(c) is not None
+            ):
+                content = (
+                    "Trial only — rolled back. See the run_tests result."
+                )
+            else:
+                content = (
+                    "Deferred — not done this turn because the turn also "
+                    "called run_tests. Call it again on its own."
+                )
+            results.append({
+                "type": "tool_result",
+                "tool_use_id": c.get("id") or "",
+                "content": content,
+            })
+        return results
+
     response, budget = await _once(local, budget)
     usages = [response.usage]
     cap = _resolve_patching_read_file_cap(state)
@@ -4521,6 +4741,16 @@ async def _dispatch_tools_as_dsl(
     rounds = 0
     while rounds < cap:
         calls = getattr(response, "tool_calls", None) or []
+        if _exp_on and any(c.get("name") == _tx.TOOL_NAME for c in calls):
+            _exp_results = await _experiment_turn(list(calls))
+            if _exp_results is None:
+                break
+            rounds += 1
+            local.append(_build_assistant_tool_turn(response))
+            local.append(MessageDict(role="user", content=_exp_results))
+            response, budget = await _once(local, budget)
+            usages.append(response.usage)
+            continue
         searches = [c for c in calls if c.get("name") in _nav_names]
         # Only a pure-navigation turn is resolved here. A turn that also
         # edits goes to the DSL now; its navigation calls are dropped below,
@@ -4561,6 +4791,10 @@ async def _dispatch_tools_as_dsl(
     rendered: list[str] = []
     dropped: list[str] = []
     for c in calls:
+        if c.get("name") == _tx.TOOL_NAME:
+            # Not an edit and not a loss: either it ran (an accepted
+            # trial), or the round's run budget was already spent.
+            continue
         dsl = None if c.get("name") in RETRIEVAL_TOOL_NAMES else tool_call_to_dsl(c)
         if dsl:
             rendered.append(dsl)
@@ -17175,6 +17409,14 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     loop_counter = state.get("loop_counter", {})
     loop_counter = dict(loop_counter)
     loop_counter["compiler"] = loop_counter.get("compiler", 0) + 1
+    # A process killed inside a run_tests trial leaves the trial's edits on
+    # disk. Put the prior bytes back before any verdict is taken on them.
+    # One stat when there is nothing to recover.
+    try:
+        from harness.test_experiment import recover_interrupted_trial
+        recover_interrupted_trial(state.get("workspace_path", os.getcwd()))
+    except Exception as exc:  # noqa: BLE001 — never block the build on this
+        logger.warning("[compiler_node] trial recovery failed: %s", exc)
     # Suite-order pollution is a per-build observation: this compile's
     # isolation re-run repopulates it. See _record_suite_order_pollution.
     loop_counter.pop("suite_order_pollution_files", None)
@@ -21819,6 +22061,12 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
         # In change-request mode prepend the CR-N attribution rules so
         # repair patches also carry the marker comments.
         _read_file_rounds = _resolve_read_file_rounds(state)
+        _run_tests_reminder = (
+            _RUN_TESTS_REMINDER.format(
+                max_runs=_experiment_settings().max_per_round,
+            )
+            if _repair_use_tools and _run_tests_offered(state) else ""
+        )
         # Tool mode keeps the DSL out of the reminder. In native mode the
         # system prompt carries no DSL at all (see
         # ``_build_patch_interface_block``), so naming block markers here
@@ -21837,7 +22085,7 @@ protected test no production change can satisfy, call
 `declare_unsatisfiable_test`; to override the diagnostic ranking, call
 `promote_deferred_diagnostics`. Nothing belongs in your message text — no
 declaration lines, no explanation, no plan.
-
+{_run_tests_reminder}
 Quality: Write modular, production-ready code with proper error handling, type hints, and docstrings. Handle edge cases.
 Make your fix NOW."""
         _REPAIR_FORMAT_REMINDER = _build_change_request_preamble(
@@ -21913,6 +22161,12 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         # rebuilt ``messages`` with the "You are the repair LLM" framer —
         # that framer's system prompt does NOT match the main-repair
         # bucket's prefix, so it needs its own drift bucket.
+        # One log per repair iteration (ADR-0010 step 2). Every dispatch
+        # this iteration makes shares it, so the run budget is per
+        # iteration rather than per dispatch, and a result the model paid
+        # for is still in front of it after a read_file ends the tool turn.
+        _round_experiments: list[Any] = []
+
         async def _dispatch_repair(
             cur_messages: list[MessageDict], cur_budget: float,
         ) -> tuple[Any, float]:
@@ -21976,6 +22230,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                     # failing the round.
                     tool_choice=_resolve_repair_tool_choice(state),
                     model_override=_override,
+                    experiment_log=_round_experiments,
                 )
             if _override:
                 return await gateway.dispatch(
@@ -22112,6 +22367,15 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         )
         # If the LLM is still emitting READ_FILE after the forced retry,
         # ignore them (strip below) and let the rest of the response apply.
+
+        # Dispatching for this iteration is over: fold what the model's
+        # test runs showed into loop_counter, where a later declaration
+        # about a test can cite it.
+        if _round_experiments:
+            from harness import test_experiment as _tx_rec
+            _tx_rec.record(loop_counter, _round_experiments)
+            if any(e.accepted for e in _round_experiments):
+                _tx_rec.note_accepted(loop_counter)
 
         # Update token tracker (per-stage attribution: repair). Reflects
         # the FINAL response after any READ_FILE resolutions.
@@ -22625,8 +22889,24 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 _unsat_path_norm = _normalize_ws_path(
                     _unsat_decl_raw[0], workspace,
                 )
+                # What the model's own test runs showed about this file,
+                # if anything. Carried with the reason so regeneration is
+                # told; it does NOT widen what is honoured — the offer set
+                # and the no-real-patch rule below are unchanged.
+                from harness.test_experiment import (
+                    declaration_evidence as _declaration_evidence,
+                )
+                _unsat_experiment = _declaration_evidence(
+                    loop_counter, _unsat_path_norm,
+                )
                 if _unsat_path_norm in _unsat_offer_files and not _any_real_patch:
-                    _unsat_declared = (_unsat_path_norm, _unsat_decl_raw[1])
+                    _unsat_declared = (
+                        _unsat_path_norm,
+                        "; ".join(
+                            p for p in (_unsat_decl_raw[1], _unsat_experiment)
+                            if p
+                        ),
+                    )
                     logger.warning(
                         "[repair_node] LLM declared unsatisfiable test "
                         "%s (%s). Escalating to HITL via "
@@ -22648,6 +22928,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                         file=_unsat_decl_raw[0],
                         reason=_unsat_decl_raw[1],
                         honoured=_unsat_declared is not None,
+                        experiment_backed=bool(_unsat_experiment),
                         total_repairs=loop_counter.get("total_repairs", 0),
                     )
                 except Exception:  # noqa: BLE001 — telemetry must not block

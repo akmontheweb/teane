@@ -1440,6 +1440,14 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # Remember per-file production-fault evidence while the file keeps
         # failing, instead of recomputing it every round (lumina 01a21db1).
         "sticky_production_fault_evidence",
+        # ADR-0010 step 2: the run_tests tool in repair's in-round loop.
+        "run_tests_tool",
+        "run_tests_max_per_round",
+        "run_tests_max_selectors",
+        "run_tests_timeout_seconds",
+        "run_tests_max_output_chars",
+        "run_tests_trial_edits",
+        "run_tests_accept_passing_trial",
     }),
 }
 
@@ -1586,6 +1594,13 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     # unusable in practice.
     "repair.structured_diagnostic_payload": (bool,),
     "repair.sticky_production_fault_evidence": (bool,),
+    "repair.run_tests_tool": (bool,),
+    "repair.run_tests_max_per_round": (int,),
+    "repair.run_tests_max_selectors": (int,),
+    "repair.run_tests_timeout_seconds": (int,),
+    "repair.run_tests_max_output_chars": (int,),
+    "repair.run_tests_trial_edits": (bool,),
+    "repair.run_tests_accept_passing_trial": (bool,),
     "repair.guarded_test_window_head_lines": (int,),
     "repair.guarded_test_window_radius": (int,),
     # ADR-0001 test-author regeneration for unsatisfiable tests.

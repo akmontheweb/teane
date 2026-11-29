@@ -381,7 +381,7 @@ harness/
 │   ├── format_human / format_table / format_prometheus
 │   └── write_atomic()    # <dest>.tmp → fsync → os.replace, atomic from a scraper's POV
 ├── parser_registry.py    # Diagnostic parser plugins (FR-026)
-│   ├── PythonParser      # Traceback extraction
+│   ├── PythonParser      # Traceback extraction; for `--tb=long --showlocals` it records each frame's source line and locals separately, and a failure re-anchored on an inner workspace frame shows THAT frame's locals (lumina run 01a22794: the malformed DB URL was in the inner frame's `url` local)
 │   ├── JavaParser        # javac / maven / gradle diagnostic shapes
 │   ├── TypeScriptParser  # tsc / eslint (React + Tailwind, Vite-built)
 │   ├── GenericParser     # file:line:col: severity: message

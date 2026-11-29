@@ -409,6 +409,21 @@ class PythonParser(BaseLanguageParser):
         # middleware locals — every app frame had been discarded.
         stanza_user_frames: list[tuple[str, int, str]] = []
         _MAX_USER_FRAMES = 10
+        # ``--tb=long --showlocals`` prints each frame as: [argument
+        # dump] [source snippet with the ``>`` line] [locals dump], then
+        # the frame's own ``path:line:`` boundary. The source line and
+        # locals buffered since the previous boundary therefore belong to
+        # THAT frame. Kept per frame so a diagnostic re-anchored on an
+        # inner workspace frame shows ITS source and locals, not whichever
+        # frame printed first. lumina run 01a22794: the ``url`` local that
+        # held the malformed ``sqlite+pysqlcipher://:/path`` sat in
+        # ``_build_engine``; the 10-line cap had been spent on the test
+        # fixture's locals (the outermost frame), the repair model never
+        # saw the URL, and spent 31 rounds editing the wrong files.
+        # ``(file, line) -> (failing_source, locals)``.
+        stanza_frame_info: dict[
+            tuple[str, int], tuple[Optional[str], dict[str, str]]
+        ] = {}
         # Function name for the NEXT long-tb frame boundary — tracked from
         # the ``def`` line in the frame's source snippet.
         last_def_name: Optional[str] = None
@@ -549,6 +564,7 @@ class PythonParser(BaseLanguageParser):
                 last_frame = None
                 last_frame_is_long_boundary = False
                 stanza_user_frames = []
+                stanza_frame_info = {}
                 last_def_name = None
                 block_start_idx = len(diags)
                 conftest_path = None
@@ -595,6 +611,15 @@ class PythonParser(BaseLanguageParser):
                 # the flag's declaration comment. Recorded for terminal
                 # re-anchoring, but not a valid anchor for a typed E-line.
                 last_frame_is_long_boundary = True
+                # The source line and locals buffered since the previous
+                # boundary are THIS frame's. Park them under its location
+                # and start the next frame with empty buffers.
+                if pending_failing_src is not None or pending_locals:
+                    stanza_frame_info[last_frame] = (
+                        pending_failing_src, dict(pending_locals),
+                    )
+                pending_failing_src = None
+                pending_locals = {}
                 if PythonParser._is_user_frame(last_frame[0]):
                     entry = (last_frame[0], last_frame[1], last_def_name or "")
                     if (
@@ -666,8 +691,18 @@ class PythonParser(BaseLanguageParser):
                     and stanza_user_frames
                 ):
                     lib_note = f"raised in library frame: {term_file}:{term_line}"
-                    ctx = f"{ctx}\n{lib_note}" if ctx else lib_note
                     term_file, term_line, _fn = stanza_user_frames[-1]
+                    # The innermost WORKSPACE frame is where the fix lives:
+                    # show its own failing source and locals, not the
+                    # library frame's (``return int(port)`` inside
+                    # sqlalchemy) nor the outermost frame's.
+                    _own = stanza_frame_info.get((term_file, term_line))
+                    if _own is not None:
+                        ctx = _fmt_context(
+                            pending_e_bare, _own[0], _own[1],
+                            pending_teane, stanza_user_frames,
+                        )
+                    ctx = f"{ctx}\n{lib_note}" if ctx else lib_note
                 diag = DiagnosticObject(
                     file=term_file,
                     line=term_line,
@@ -706,6 +741,7 @@ class PythonParser(BaseLanguageParser):
                 last_frame = None
                 last_frame_is_long_boundary = False
                 stanza_user_frames = []
+                stanza_frame_info = {}
                 last_def_name = None
                 pending_e = None
                 pending_e_bare = []
@@ -763,6 +799,7 @@ class PythonParser(BaseLanguageParser):
                 last_frame = None
                 last_frame_is_long_boundary = False
                 stanza_user_frames = []
+                stanza_frame_info = {}
                 last_def_name = None
                 pending_e = None
                 pending_e_bare = []
@@ -826,6 +863,7 @@ class PythonParser(BaseLanguageParser):
                 last_frame = None
                 last_frame_is_long_boundary = False
                 stanza_user_frames = []
+                stanza_frame_info = {}
                 last_def_name = None
                 conftest_path = None
                 pending_e = None

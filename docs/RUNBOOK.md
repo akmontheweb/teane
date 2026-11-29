@@ -885,6 +885,93 @@ which pyright-langserver typescript-language-server
 
 ---
 
+## 21. Stories sealed but tests were parked, regenerated or edited
+
+Since [[ADR-0010]] a story can seal `done` while some of its tests are carried
+as expected failures, and acceptance scenarios can be regenerated inside a
+pass. "Stories done" is therefore read **alongside** the records below, never
+alone.
+
+### Symptom
+
+The build finished more stories than expected, or the batch summary shows
+`unverified` criteria, or the log contains `[park] PARKED blocker`,
+`[acceptance] birth check:` or `test_edit_review` lines.
+
+### Diagnose
+
+```bash
+# Parked tests, one row each (severity parked_at_hitl_cap = FR-083,
+# failed_at_birth = unit tier birth rule, FR-085). diagnostic_json carries the
+# normalised failure cause and how many tests share it.
+sqlite3 ~/.harness/state.db \
+  "select severity, status, summary from defects
+   where workspace like '%lumina%' order by id;"
+
+# Criteria recorded as unverified, by reason:
+sqlite3 ~/.harness/state.db \
+  "select d.status, count(*) from acceptance_deferrals d
+   where d.workspace like '%lumina%' group by 1;"
+
+# What the harness decided, in order (replace the log path):
+grep -E "\[park\]|birth check|\[acceptance\] (the client fixture|no credential)|unit_birth|test_edit_review" \
+  ~/.harness/logs/<session>.jsonl | cut -c1-240
+
+# Structured events in the session JSONL:
+#   blocker_parked / blocker_park_refused   FR-083  (causes: [{cause, tests}])
+#   acceptance_birth_check                  FR-088  (defects by kind, regenerated, recovered)
+#   unit_birth_gate                         FR-085
+#   test_experiment                         FR-084
+#   test_edit_review                        FR-086  (mechanical refusals / reviewer rejections / approvals)
+```
+
+How to read them:
+
+- **`[park] PARKED blocker N/M … K distinct cause(s)`** — a headless cap was
+  spent and the failing tests were quarantined, not fixed. One cause shared by
+  many tests (the log names the largest) usually means ONE defect upstream of
+  those tests; look there before reading the tests one by one.
+- **`[park] blocker NOT parked … distinct failure causes`** — too many unrelated
+  failures to call it one blocker; the run ended as before. Raise
+  `hitl.max_parked_causes_per_blocker` only if the causes are genuinely
+  independent and acceptable to carry.
+- **`[acceptance] birth check: N scenario(s) failed as broken TESTS (kinds)`** —
+  generated scenarios that failed in a way the failure itself proved was the
+  test's fault were regenerated once. `recovered` is how many no longer fail
+  that way. A kind of `fixture-capability` or `auth-misuse` means the generator
+  ignored the contract the prompt stated; if it recurs, read the prompt rule
+  before the code.
+- **`[acceptance] the client fixture authenticates every request via …`** vs
+  **`no credential mechanism discovered`** — whether the suite owns a credential
+  for this app (FR-087). A lot of `UNAUTHORIZED` failures under the second line
+  mean discovery did not see the app's token setting: check that the settings
+  class is a `BaseSettings` subclass with a token-named field and that a
+  `HTTPBearer` / `APIKeyHeader` scheme exists.
+- **`[HITL] … trigger 'zero_patch_loop'`** with `patches=1 succeed=0 no_op=1` —
+  repair is re-emitting an edit already on disk. Before 2026-11-29 this was
+  mislabelled `all_allowlist_rejected` and told the model its paths were outside
+  the layout; a real allowlist rejection now shows an allowlist error naming the
+  refused path.
+- **Approved test edits** (`test_edit_review` events) are the number that decides
+  whether letting repair edit tests was right. After the build, run
+  `teane test`: an approved edit that `teane test` contradicts is the failure
+  mode the reviewer cannot see (it is the same model family as the author unless
+  `code_reviewer_*` is routed elsewhere).
+
+### Fix
+
+- To stop parking and terminate instead: `hitl.park_blocker_on_cap=false`, or
+  `hitl.max_parked_blockers=0`.
+- To stop birth regeneration: `acceptance.birth_check_rounds=0`.
+- Parked tests are not retried on their own. After fixing the underlying cause,
+  re-run `teane build`/`patch`; an acceptance test that now passes clears its
+  own quarantine marker (a quarantined **unit** test does not yet — remove the
+  `teane-quarantine` marker by hand).
+- The escape ladder, `declare_unsatisfiable_test` and the `unsatisfiable_test`
+  HITL trigger no longer exist. Old session logs that mention them are
+  historical; `observability.classify_incident_cause` still maps the trigger so
+  they summarise correctly.
+
 ## Appendix: Useful one-liners
 
 ```bash

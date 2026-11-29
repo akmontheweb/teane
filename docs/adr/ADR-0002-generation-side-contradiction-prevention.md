@@ -1,6 +1,6 @@
 # ADR-0002: Generation-Side Prevention of Contradictory Test Batches
 
-**Status:** Accepted (Python Tier A shipped; see Action Items for the residue)
+**Status:** Accepted (Python Tier A shipped; see Action Items for the residue). **Amended 2026-11-29:** the repair-side half of this ADR no longer exists. [[ADR-0010]] step 4 deleted the `UNSATISFIABLE_TEST` escape, `route_after_unsatisfiable`, the declined-offer floor and the router's diversion to `test_regeneration_node`, so the `Related` and Action Item references to them below describe code that has been removed (last present at commit `1e5d1f6`). What survives, and is the part of this ADR that still governs: the generation-side contradiction gate (`find_contradictions_across`, `_run_contradiction_gate` in `harness/test_generation.py`) and the single-file `find_contradictions`.
 **Date:** 2026-07-20
 **Deciders:** Teane harness maintainers
 **Related:** [[ADR-0001]] (test-author regeneration for unsatisfiable tests)

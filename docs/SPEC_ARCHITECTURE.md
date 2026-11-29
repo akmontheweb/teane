@@ -1,6 +1,6 @@
 # Teane — Architecture Specification
 
-*Refreshed from current codebase state. Companion to `SPEC_REQUIREMENTS.md`.*
+*Synced with the code on 2026-11-29 (commit `9bcf2d8`): module tree (all 104 `harness/` modules and the shipped asset directories), graph topology (39 nodes), data model, configuration and environment. Companion to `SPEC_REQUIREMENTS.md`.*
 
 > **Terminology note (FR-072):** the legacy `teane run` verb is split into
 > `build` / `patch` / `deploy` / `test` (see §5.60). Older decision texts
@@ -112,16 +112,14 @@ The harness is a single-process Python application with these deployable/service
 ```
 harness/
 ├── __init__.py           # Package init, version, __all__
-├── cli.json              # Fallback defaults (shipped config)
-├── cli.py                # CLI entry, subcommand routing (run / resume / status / doctor /
-│                         # purge / metrics), HITL menus, config discovery, doctor healthchecks
-│   ├── _get_harness_version()   # importlib.metadata lookup feeding --version / -V
+├── cli.py                # CLI entry, argparse tree and routing (build / patch / deploy / test / resume / status / doctor /
+│                         # pre-flight / audit / purge / metrics / web / chat / index / gh / cache), HITL menus, config loading + strict validation, discovery interview loop, spec synthesis, doctor healthchecks
+│   ├── _get_harness_version()   # importlib.metadata lookup feeding --version / -v
 │   ├── _acquire_workspace_lock()# fcntl single-writer lock (FR-038); --force-lock override
-│   ├── discover_config()        # Hierarchical merge: workspace → home → cli.json
-│   ├── _validate_config_keys()  # Recursive top-level + nested typo detection (FR-030)
+│   ├── discover_config()        # Load + strictly validate the single canonical config/config.json (a workspace .harness_config.json is ignored with a one-shot INFO)
 │   ├── load_deployment_defaults()  # Optional org-wide policy from config.json deployment_defaults section (FR-048)
-│   ├── cmd_run / cmd_resume / cmd_status / cmd_purge / cmd_metrics
-│   ├── cmd_doctor()             # 6-check healthcheck (FR-025)
+│   ├── cmd_run (shared body) / cmd_resume / cmd_status / cmd_purge / cmd_metrics
+│   ├── cmd_doctor()             # Doctor healthchecks via collect_doctor_results (config first; the rest are skipped when config fails) (FR-025)
 │   ├── _doctor_check_git / global_config / api_keys / sandbox / checkpoint_db / config
 │   ├── _ping_provider_live()    # 1-token chat call per provider (PASS only after auth confirmed)
 │   ├── human_gatekeeper_node()  # Three-phase HITL gatekeeper
@@ -129,32 +127,64 @@ harness/
 │   ├── _emit_output()           # Routes machine-readable metrics to file / stdout
 │   ├── _archive_consumed_change_requests()  # Move consumed CR-*.txt into applied/<sid>/ + manifest.json (FR-045)
 │   ├── _make_git_guardian()     # Returns no-op stub when --git false (FR-049)
+│   ├── ConfigError / load_raw_config()   # Canonical config/config.json loader (no validation; used by the wizard before strict validation)
+│   ├── validate_config_strict()  # One-pass consolidated ConfigError: unknown keys (difflib hints), types, required fields, routing keys, API-key env vars
+│   ├── find_missing_api_keys()   # {env_var: [model_keys]} for models referenced by model_routing
+│   ├── resolve_build_command() / resolve_core_languages()  # Auto-wire build command from workspace; core_languages block
+│   ├── build_parser() / main()   # argparse tree and console-script entry (dispatch → cmd_*)
+│   ├── cmd_build / cmd_patch / cmd_deploy / cmd_test  # Flow entry points; pin args.flow/new_build and delegate to cmd_run (greenfield wipe / brownfield reconcile / deploy / e2e)
+│   ├── cmd_pre_flight()          # `teane pre-flight` — static checklist (human or JSON), exit 1 on FAIL rows
+│   ├── cmd_audit()               # `teane audit` — standalone v5 traceability audit
+│   ├── cmd_cache_clear()         # `teane cache clear`
+│   ├── cmd_chat()                # `teane chat` REPL launcher (see chat.py)
+│   ├── cmd_web_start / cmd_web_stop  # `teane web start|stop` (single-instance marker ~/.harness/web.lock)
+│   ├── cmd_index_build / cmd_index_status / cmd_index_clear  # `teane index ...` (repo_index)
+│   ├── cmd_gh_issue / cmd_gh_pr_create / cmd_gh_pr_comment   # `teane gh ...` (github_integration)
+│   ├── cmd_schedule_run / _list / _validate / _once / _history  # Handlers for the daemon; NOT routed (teane schedule removed from CLI)
+│   ├── DoctorResult / collect_doctor_results()  # Shared doctor check list (config, git, dependencies, product spec, api keys live, tree-sitter, sandbox, checkpoint db, patcher mode, sandbox image, ollama, external tools, LSP, MCP, config paths, env placeholders)
+│   ├── render_doctor_human() / render_doctor_json()  # Doctor renderers (terminal / machine-readable)
+│   ├── discovery_interview_loop()  # Sequential Q&A node for requirements / architecture / deployment discovery
+│   ├── synthesize_requirements() / synthesize_architecture() / synthesize_installation()  # Manifest → SPEC_REQUIREMENTS / SPEC_ARCHITECTURE / INSTALLATION.md
+│   └── _perform_new_build_reset()  # `--new-build true` hard workspace reset
 │   └── interactive_review_loop()# Pre-flight manifest review
-├── wizard.py             # Interactive setup wizard for bare `teane run` (FR-047)
-│   ├── run_setup_wizard()       # Top-level: new vs resume → workspace → prompt → --git → --new-build → --spec-discovery
-│   ├── _prompt_new_or_resume()  # First fork: greenfield/brownfield or `teane resume <id>`
-│   ├── _choose_session()        # Lists checkpointed sessions newest-first for resume
-│   └── _confirm_change_requests_folder()  # Detects change_requests/ and offers brownfield mode
+├── wizard.py             # Interactive setup wizard for a bare `teane build|patch|deploy` with no --workspace/--prompt (FR-047)
+│   ├── run_setup_wizard()       # Top-level: new vs resume → API-key check → workspace → prompt → --git → --spec-discovery → summary/confirm (--new-build is derived: build resets, patch/deploy do not)
+│   ├── _ask_session_mode()      # First fork: new session vs resume (`q` quits)
+│   ├── _ask_session_id() / _list_recent_sessions_sync()  # Numbered recent-session picker (or typed id) for resume; sync SELECT mirror of storage.list_all_sessions
+│   ├── _check_and_prompt_api_keys()  # getpass prompts for missing {PROVIDER}_API_KEY (never echoed)
+│   ├── _ask_workspace / _ask_prompt / _ask_git / _ask_discover  # HitlChannel prompts
+│   └── _print_summary()         # Summary + y/n/q confirm loop
 ├── gateway.py            # Model-agnostic LLM Gateway
 │   ├── GatewayConfig     # Runtime config dataclass (incl. max_discovery_iterations)
 │   ├── Gateway           # Orchestrator: dispatch + budget + retry + circuit breaker
-│   │   ├── _preflight_budget_check() # Raises BudgetTooLowError before any HTTP call (FR-035)
-│   │   ├── _circuit_is_open()        # 3-in-5min rate-limit breaker → divert to Ollama (FR-037)
-│   │   └── _retry_empty_response()   # Up to 2 retries on empty content (FR-036)
+│   │   ├── dispatch() / _dispatch_guarded()  # Entry point; the guarded path holds the inline budget pre-flight (BudgetTooLowError, FR-035) and the empty-content retry (up to 2, then EmptyLLMResponseError, FR-036)
+│   │   ├── select_model() / should_use_thinking() / _role_fallback() / _fallback_dispatch()  # Role routing and one-round fallback model
+│   │   ├── _circuit_is_open()        # 3 failures in 300 s per provider → divert to Ollama (FR-037)
+│   │   └── aggregate_tokens() / session_cost_summary() / track_embedding_call()  # Cost accounting
 │   ├── BudgetTooLowError / EmptyLLMResponseError  # Pre-flight + empty-content exceptions
 │   ├── DeepSeekProvider  # OpenAI-compatible /v1/chat/completions
 │   ├── AnthropicProvider # Claude /v1/messages with system prompt extraction
-│   ├── OpenAIProvider    # Standard /v1/chat/completions
+│   ├── OpenAIProvider    # Standard /v1/chat/completions (GoogleProvider and MoonshotProvider subclass it)
 │   ├── OllamaProvider    # Local inference, free
-│   ├── BaseProviderClient# api_key resolution: explicit arg → env var → spec.api_key
+│   ├── BaseLLM           # ABC for provider clients; __init__ resolves api_key: explicit arg → env var → spec.api_key
 │   ├── retry_with_backoff()  # Exponential backoff + jitter
+│   ├── NodeRole          # Enum of dispatch roles (planning / patching / repair / ...) driving model selection
+│   ├── ModelSpec / TokenUsage / LLMResponse  # Model metadata + peak/off-peak rates, usage accounting, normalized response
+│   ├── BaseLLM           # ABC for provider clients (replaces the listed "BaseProviderClient"): api_key resolution explicit arg → env var → spec.api_key
+│   ├── GoogleProvider / MoonshotProvider  # OpenAI-compatible subclasses
+│   ├── create_provider() / create_gateway_from_config()  # Factories (config → Gateway, clamps and routing validation)
+│   ├── load_model_prices() / register_model / register_models_from_config()  # Price table + model registry
+│   ├── resolve_hard_cap_usd()    # Session budget cap from token_budget config
+│   ├── ensure_prefix_cache_anchor() / hash_stable_prefix()  # Prefix-cache anchoring at messages[0]
+│   ├── estimate_token_count() / count_text_tokens()  # Token estimation
+│   ├── HarnessConfigError / ProviderEmbeddedError   # Fatal config error; HTTP-200-with-error-payload
 │   └── check_context_window() # 85% threshold truncation
-├── graph.py              # LangGraph StateGraph topology
+├── graph.py              # LangGraph StateGraph topology, AgentState schema, and the core planning / patching / compiler / repair / HITL / discovery / spec-review / code-review / deployment-spec / install-doc nodes; story-loop, acceptance, test-generation, diagnostics, lintgate, security-scan, decomposition and deployment nodes live in their own modules and are wired in build_graph()
 │   ├── AgentState        # TypedDict state schema
 │   ├── planning_node()   # LLM: generate implementation blueprint
 │   ├── patching_node()   # LLM: generate SEARCH/REPLACE patches (CR-N markers in change-request mode)
 │   ├── compiler_node()   # Deterministic: run build in sandbox
-│   ├── repair_node()     # LLM: analyze errors, fix, escalate to fallback model
+│   ├── repair_node()     # LLM: analyze errors and fix code or tests (test edits pass _review_test_edits; run_tests experiment tool), escalate to fallback model
 │   ├── human_intervention_node() # Set HITL flags
 │   ├── requirements_discovery_node() # LLM: 8-sector requirements discovery (delta-mode in CR sessions)
 │   ├── architecture_discovery_node() # LLM: 8-sector architecture discovery (delta-mode in CR sessions)
@@ -163,16 +193,36 @@ harness/
 │   ├── reverse_engineer_architecture_node() # One-shot SPEC_ARCHITECTURE.md synthesis on first contact (FR-046)
 │   ├── write_spec_node() # Serialize discovery to .md files (delta-merge in CR sessions)
 │   ├── generate_deployment_spec_node() # Produce DEPLOYMENT_BLUEPRINT.md + cr_attribution
-│   ├── route_after_start()       # Conditional: ingest_change_requests / patching / requirements_discovery
-│   ├── route_after_compiler()    # Conditional: repair / HITL (short-circuits on llm_silent) / security_scan
+│   ├── route_after_start()       # Conditional (8 ordered outcomes): deploy chain / reverse_spec / ingest_change_requests / patch_reconcile / decomposition / patching / requirements_discovery
+│   ├── route_after_compiler()    # Conditional: green → acceptance_node (the legacy "security_scan_node" key is remapped) ; red → repair / HITL (budget, env_misconfig, llm_silent, zero-patch and repair caps) / test_generation (no tests collected)
 │   ├── route_after_discovery()   # Conditional: write_spec / discovery loop (capped at max_discovery_iterations, FR-043)
 │   ├── route_after_gatekeeper()  # Conditional: next phase / refinement loop
-│   ├── route_after_security_scan() # Conditional: repair / HITL / END (no --deploy-dev, FR-044) / deployment_discovery (--cd-discovery true) / deployment_node (--cd-discovery false)
-│   ├── route_after_hitl()        # Conditional: compiler / END
+│   ├── route_after_security_scan() # Conditional: repair / HITL / compiler / end_of_session_regression_node (clean scan); downstream of that: deployment_discovery / deployment_node / installation_doc (no --deploy-dev, FR-044)
+│   ├── route_after_hitl()        # Conditional (by hitl_trigger): compiler / decomposition / traceability / END
 │   ├── _build_patcher_allowlist()# Conservative fallback when source root unclear (FR-041); includes Node-JS allowlist
 │   ├── _apply_toolchain_adaptation() # pip/npm network auto-enable gated by config opt-in (FR-042)
 │   ├── apply_memory_cleanse()    # Compress verbose repair messages
 │   ├── build_graph()             # Assemble full StateGraph
+│   ├── route_after_diagnostics() # Conditional: repair (new non-baseline diagnostics only) / compiler; never escalates to HITL
+│   ├── reverse_spec_node()       # LLM: reverse-engineer SPEC_* drafts for an existing codebase (flow=patch + generate_specs)
+│   ├── patch_reconcile_node()    # Append the patch-flow "reconcile against existing tree" preamble, hand off to planning
+│   ├── story_reopen_node()       # LLM: reclassify DONE stories after a patch-flow spec revision (unaffected / reopen / new)
+│   ├── spec_review_node()        # Independent doc-reviewer critique + revise of the freshly written spec (no-op if doc_reviewer_primary empty)
+│   ├── code_review_node()        # Independent code-reviewer critique + patcher revise after a green compile (no-op if code_reviewer_primary empty)
+│   ├── installation_doc_node()   # End-of-run docs/INSTALLATION.md synthesis (best-effort)
+│   ├── route_after_installation_doc()  # Conditional: HITL (traceability gate, enforce=true) / END
+│   ├── end_of_session_regression_node()  # One final full build/test run after security_scan, before deployment
+│   ├── route_after_end_of_session_regression()  # Conditional: repair / HITL / deployment_discovery / deployment / installation_doc
+│   ├── route_after_deployment()  # Conditional: installation_doc / repair / HITL (terminal, never re-enters security_scan)
+│   ├── hitl_next_node()          # Map hitl_trigger → node the router re-enters on resume (shared with CLI auto-resume log)
+│   ├── _review_test_edits()      # ADR-0010 step 4: mechanical gates + independent review for repair edits to test files
+│   ├── create_initial_state()    # Initial AgentState with anchored system prompt at messages[0]
+│   ├── set_gateway / get_gateway / set_gateway_config / get_gateway_config  # Process-wide Gateway injection
+│   ├── apply_repair_iteration_cleanse()  # Trim mid-loop debugging chatter before repair round >= 2
+│   ├── _infer_hitl_trigger() / _build_hitl_escalation_summary_prompt()  # Why-HITL label and escalation summary prompt
+│   ├── _format_diagnostics_for_repair()  # Grouped diagnostics → repair prompt
+│   ├── compile_graph()           # Compile StateGraph with optional checkpointer
+│   └── _rewind_suspended_checkpoint()  # Resume: rewind a checkpoint that ended at END via hitl_suspend
 │   └── run_graph()               # Async entry point (now threads dev_deployment, change_request_mode, …)
 ├── sandbox.py            # Sandbox execution engine
 │   ├── SandboxBackend    # ABC for isolation backends
@@ -184,6 +234,12 @@ harness/
 │   ├── MemoryLogStreamer # In-memory log accumulator
 │   ├── filter_critical_errors()  # Regex log interceptor
 │   ├── _execute_subprocess_with_timeout() # PGID-managed subprocess
+│   ├── execute_build()           # Build in the sandbox; returns a LangGraph state fragment (BuildResult)
+│   ├── BuildResult / DiagnosticObject / FixSuggestion  # Result, structured diagnostic, machine-applicable compiler fix
+│   ├── create_backend()          # Factory: backend by name (auto / docker / unshare / bare)
+│   ├── resolve_builder_image() / is_docker_launch_failure()  # Image resolution; "docker refused to launch" detection
+│   ├── run_subprocess_kill_on_timeout()  # Subprocess reliably killed on asyncio timeout
+│   └── BaseLanguageParser / register_parser / get_parser  # Parser hooks (registry also in parser_registry.py)
 │   └── extract_diagnostics()     # Multi-language diagnostic parser
 ├── patcher.py            # Hybrid file modification engine
 │   ├── PatchBlock        # Parsed patch instruction
@@ -194,19 +250,31 @@ harness/
 │   ├── _awrite()         # Symlink guard: refuses os.path.islink targets + O_NOFOLLOW (FR-041)
 │   ├── _classify_patch_failure() # Error → short tag (file missing / search miss / ambiguous / …)
 │   ├── parse_patch_blocks() # Extract blocks from LLM text
+│   ├── BasePatcher / OperationType / Placement  # ABC; CREATE_FILE/REPLACE_BLOCK/... enum; insert placement
+│   ├── apply_patch_blocks()      # Apply pre-parsed PatchBlocks through the same allowlist / hash / hybrid pipeline as process_llm_patch_output
+│   ├── parse_read_blocks / strip_read_blocks  # <<<READ_FILE>>> request DSL
+│   ├── parse_promote_deferred_blocks / strip_promote_deferred_blocks  # <<<PROMOTE_DEFERRED>>> error-code DSL
+│   ├── normalize_dsl_markers() / normalize_xml_read_requests()  # Alias markers → canonical DSL
+│   ├── render_patch_block() / summarize_parse_miss()  # Block → DSL text; explain empty parse when markers were present
+│   └── sha256_file_bytes() / get_language_for_file()  # File-hash guard input; extension → grammar
 │   └── process_llm_patch_output() # Primary integration point
 ├── patch_feedback.py     # Shared post-patcher LLM feedback composer (FR-079)
 │   ├── compose_patch_feedback() # Status message + patch_failures + allowlist buckets
 │   ├── _DIRECTIVE_BY_TAG # Per-classification corrective directive text
 │   └── _store_patch_failure_error() # Cap regular errors at 3000 chars; preserve wider-context marker window
-├── repair_context.py     # Repair-loop message-array pruning (FR-082)
+├── repair_context.py     # Repair-loop message-array pruning and LLM condensing (FR-082)
+│   └── condense_repair_messages()  # LLM-digest variant: dropped middle replaced by a cached cheap-judge summary at index 2; fail-open to prune
 │   └── prune_repair_messages() # Keep msg[0:2] (system + initial task) + last 6 turns from round 4 onward
-├── security.py           # Lifecycle & security
+├── security.py           # Lifecycle & security: git guardian, command validator, HITL gate, and the multi-scanner security gate (gitleaks / bandit / semgrep / trivy with per-scanner status and a config-driven block/warn policy)
 │   ├── GitGuardian       # Branch creation, commit, rollback
 │   ├── CommandValidator  # Whitelist/blocklist command scanner
 │   ├── set_command_validator / get_command_validator # Process-wide singleton (FR-034)
 │   ├── create_command_validator_from_config()  # Built once in cmd_run / cmd_resume
 │   ├── HITLGate          # Pre-execution sensitive operation confirmation
+│   ├── SecurityFinding / ScannerStatus / ScannerOutcome  # Per-finding record; per-scanner status so a missing scanner is not silently "clean"
+│   ├── SecurityScanPolicy / apply_policy()  # Config-driven block/warn partition
+│   ├── run_gitleaks_scan / run_bandit_scan / run_semgrep_scan / run_trivy_scan  # Individual scanners (run_sast_scan = legacy bandit+semgrep bundle)
+│   └── CommandValidationResult  # CommandValidator verdict
 │   └── security_scan_node() # SAST + secret scanning gatekeeper
 ├── storage.py            # Checkpoint persistence
 │   ├── HarnessAsyncSqliteSaver # LangGraph checkpointer with message redaction +
@@ -218,30 +286,41 @@ harness/
 │   ├── CheckpointSummary # Read-only state snapshot
 │   ├── generate_session_id()
 │   ├── inspect_session() # Read-only status inspector
+│   ├── create_checkpointer()     # Factory for the checkpointer backend
+│   └── purge_checkpoints()       # Delete ALL checkpoint rows (teane purge)
 │   └── list_all_sessions()
 ├── deploy.py             # Containerization & deployment
 │   ├── scan_workspace_telemetry() # Deterministic workspace scanner
 │   ├── synthesize_architecture()  # LLM: JSON blueprint → compose
 │   ├── generate_assets_from_blueprint() # Dockerfile, compose, Caddyfile
 │   ├── health_check_loop() # docker inspect polling
+│   ├── validate_deployment_artifacts()  # Deterministic Dockerfile/compose/Caddyfile validation before bring-up (zero tokens)
+│   ├── render_access_hints()     # Deterministic "how to use the running app" text from the blueprint
+│   └── teardown_containers()     # Stop/remove this workspace's stack (optionally volumes)
 │   └── deployment_node() # Phase orchestrator
 ├── lintgate.py           # Deterministic format verification
 │   ├── FormatterSpec     # Tool command spec
 │   ├── lintgate_node()   # Pre-build format + lint runner
+│   ├── LintGateResult / get_formatter_for_file / register_formatter / is_tool_available
+│   └── register_formatters_from_config()  # Custom formatters from lintgate.formatters
 │   └── _resolve_path()   # Workspace-relative path resolution
 ├── redactor.py           # Zero-knowledge secret scanner
 │   ├── SecretScanner     # Regex + entropy-based detection
 │   ├── RedactionResult   # Replacement stats
 │   ├── redact_text()     # String redaction
+│   └── set_redactor / get_redactor / create_redactor_from_config()  # Process-wide scanner from the redaction section
 │   └── redact_messages() # Message list redaction
-├── speculative.py        # Multi-variant compilation
+├── speculative.py        # Multi-variant compilation and repair fanout
 │   ├── VariantResult     # Per-variant compilation result
 │   ├── SpeculativeResult # Aggregate speculation result
 │   ├── speculate_node()  # N-variant parallel compilation
+│   ├── SpeculativeConfig / VotingConfig  # Strategy surface (selection_strategy incl. voted adversarial judges)
+│   └── repair_fanout_should_engage() / maybe_run_repair_fanout() / RepairFanoutOutcome  # N-variant repair fanout when the no-progress streak hits the configured round count (once per climb; never raises)
 │   └── _select_winner()  # first_success / fewest_changes / all_pass
 ├── impact.py             # Semantic dependency graph
 │   ├── DependencyGraph   # Cross-file dependency scanner
 │   ├── ImpactAnalyzer    # Pre-patch impact checker
+│   └── create_impact_analyzer_from_config()  # Build ImpactAnalyzer from impact_analysis config
 │   └── ImpactResult      # Warning + impacted files
 ├── skills.py             # Unified skill registry
 │   ├── SkillBase         # ABC for all skill types
@@ -249,6 +328,9 @@ harness/
 │   ├── PipelineSkill     # LangGraph node wrapper
 │   ├── SubAgentSkill     # Autonomous mini-agent
 │   ├── DocGenSkill       # Documentation sub-agent
+│   ├── SkillType / SkillParameter / SkillSchema  # Skill metadata types
+│   ├── register_builtin_skills() / register_docgen_skills() / load_user_skills_directory()  # Startup registration; user *.py skills dir
+│   └── generate_documentation()  # Doc-generation helper behind DocGenSkill
 │   └── SkillRegistry     # Global singleton
 │   # NOTE: stack-aware skill filtering (FR-027) lives in
 │   # graph.py:_parse_skill_frontmatter() — it reads the
@@ -261,16 +343,23 @@ harness/
 │   ├── FileChannel       # Read prompts/answers from JSONL files
 │   ├── HttpChannel       # POST prompts to a webhook; receive answers as JSON
 │   ├── get_channel / set_channel / reset_channel  # Process-wide singleton
+│   └── HitlChannelUnavailable    # Transport down: HttpChannel fails closed instead of returning the default
 │   └── _auto_approve()   # CI / HARNESS_AUTO_APPROVE / non-TTY auto-approve
 ├── observability.py      # Structured logging + JSONL session events
 │   ├── JSONFormatter     # One JSON object per log line, with `extra=` merge
 │   ├── configure_logging()  # Stderr + per-session JSONL (RotatingFileHandler,
 │   │                          10 MB × 5 backups default; max_bytes=0 disables) + LangSmith (FR-040)
 │   ├── emit_event()      # INFO-level structured event (successful / observational)
+│   ├── set_active_session_id / get_active_session_id / active_session_scope  # Active-session context
+│   ├── emit_session_end() / process_uptime_s()
+│   ├── classify_incident_cause() # HITL/long-loop trigger → stable cause bucket (test_generation, patching_zero_patch, budget_exhausted, ...)
+│   ├── emit_incident()           # Structured `incident` event: cause, $ spent, wall-clock, on_test_file
+│   ├── summarize_incidents()     # Cause x cost distribution across session logs (test_share)
+│   └── prune_session_logs()      # Retention by age / count (default 90 days, 500 sessions); never prunes the live session
 │   └── log_failure()     # ERROR-level structured failure event (FR-029)
 │                         # Catalogue: sandbox_start_failed, token_budget_exhausted,
 │                         #            hitl_gate_blocked, llm_empty_response, llm_circuit_open.
-├── trust.py              # Workspace boundary enforcement + structured-output trust
+├── trust.py              # Workspace boundary enforcement + structured-output trust + outbound-URL (SSRF) and MCP-command validation
 │   ├── safe_resolve()           # Block path traversal outside workspace_root
 │   ├── is_path_allowed()
 │   ├── is_valid_docker_image / service_name / env_var_name / port_mapping
@@ -278,6 +367,9 @@ harness/
 │   ├── validate_discovery_json()# Discovery-LLM trust gate: 1 MB byte cap + depth-10 walk (FR-039)
 │   ├── validate_blueprint_json()# Deploy-LLM output trust gate
 │   ├── validate_synthesized_spec()  # Manifest-synthesis trust gate (Bug 7 closure)
+│   ├── validate_outbound_url()   # SSRF gate for LLM-supplied URLs (private/metadata hosts)
+│   ├── validate_mcp_server_command()  # Allowlist/denylist for MCP server launch commands
+│   └── strip_code_fences()
 │   └── safe_subprocess_env()    # Scrub envrionment passed to sandbox subprocess
 ├── metrics.py            # Cost-metrics aggregation for `teane metrics` (FR-032)
 │   ├── SessionMetrics    # @dataclass: per-session cost / tokens / errors / burn rate
@@ -295,6 +387,8 @@ harness/
 │   ├── GenericParser     # file:line:col: severity: message
 │   ├── register_parser / register_extension_parser
 │   ├── get_parser / get_parser_for_extension / list_registered_parsers
+│   ├── PyrightJSONParser         # pyright --outputjson
+│   └── MypyParser                # mypy text output
 │   └── detect_and_parse() # Auto-detect + parse
 ├── mcp_client.py         # Model Context Protocol client (FR-051)
 │   ├── McpServerConfig / McpPoolConfig
@@ -302,6 +396,7 @@ harness/
 │   ├── McpClientPool     # Concurrent server startup; per-server lifecycle
 │   ├── McpToolSkill      # ToolSkill subclass; mcp__<server>__<tool> names
 │   ├── parse_mcp_blocks / strip_mcp_blocks  # <<<MCP_CALL>>> text-DSL
+│   └── McpError
 │   └── register_mcp_skills(pool)
 ├── web_tools.py          # WebFetchSkill / WebSearchSkill (FR-053)
 │   ├── WebToolsConfig    # max_bytes / max_results / allow_private_ips / backends
@@ -309,12 +404,16 @@ harness/
 │   ├── DuckDuckGoLiteBackend  # No-key search backend
 │   ├── WebFetchSkill / WebSearchSkill   # ToolSkill subclasses
 │   ├── parse_tool_blocks / strip_tool_blocks  # <<<WEB_FETCH>>>/<<<WEB_SEARCH>>>
+│   ├── SearchBackend / SearchResult / ParsedToolBlock
+│   └── register_backend / unregister_backend / registered_backends / make_search_backend  # Pluggable search backends
 │   └── register_web_tool_skills(cfg)
 ├── github_integration.py # `teane gh` family (FR-054)
 │   ├── gh_path / gh_available / gh_auth_status
 │   ├── fetch_issue       # gh issue view --json
 │   ├── ingest_issue_to_change_request  # Bridge → change_requests/CR-N-<slug>.txt
 │   ├── create_pr         # gh pr create
+│   ├── default_repo()            # owner/name from github.default_owner + github.default_repo config (None if either missing)
+│   └── GhAuthStatus / GithubIssue / CreatedPullRequest  # Result dataclasses
 │   └── post_pr_comment   # gh pr comment
 ├── repo_index.py         # Semantic retrieval index (FR-056)
 │   ├── RepoIndexConfig   # backend / chunk_lines / top_k / inject_max_bytes
@@ -323,11 +422,17 @@ harness/
 │   ├── TfidfBackend      # Pure-Python TF-IDF (default)
 │   ├── OpenAIEmbeddingsBackend  # Opt-in dense backend
 │   ├── build_index / get_stats / clear_index / query_top_chunks
+│   ├── IndexBackend / Chunk / RetrievalResult / IndexStats  # Backend ABC and data types
+│   ├── make_backend()            # Backend factory (tfidf / openai_embeddings)
+│   ├── update_index_for_files()  # Incremental re-index after patches
+│   ├── render_results_for_injection()  # Retrieval results → planner prompt block
+│   └── purge_workspace / purge_all
 │   └── async_query_top_chunks  # asyncio.to_thread wrapper for planner
 ├── repo_memory.py        # Per-repo session log (FR-057)
 │   ├── RepoMemoryConfig  # enabled / dir / max_bytes / inject_max_bytes
 │   ├── repo_identity     # SHA-256 of git origin URL or workspace path
 │   ├── read_repo_memory  # Returns trimmed file content for planner
+│   └── memory_file_path()        # ~/.harness/memory/<repo_id>.md
 │   └── append_session_note  # FIFO-trimmed atomic append
 ├── chat.py               # teane chat REPL (FR-058)
 │   ├── ChatSession       # Dataclass with reader/writer injection points
@@ -353,6 +458,7 @@ harness/
 │   │   ├── _due_oneshots / _fire_oneshot  # Web one-shot integration
 │   │   └── run_forever
 │   ├── record_run_started / record_run_finished / history_for_job
+│   └── find_inflight_runs / reap_orphan_run / last_run_for_job / build_run_command  # Crash-safe history helpers
 │   └── _run_hook         # /bin/sh -c with HARNESS_JOB_* env vars
 ├── dashboard.py          # Read-only viewer + interactive web app (FR-063 / FR-064)
 │   ├── DashboardConfig   # Host/port/token/csrf/writes_enabled/web_db_path
@@ -371,6 +477,11 @@ harness/
 │   │   ├── _handle_run_schedule / _handle_cancel / _handle_note
 │   │   ├── _handle_hitl_answer / _handle_hitl_webhook  # Blocking webhook
 │   │   └── _handle_schedule_add
+│   ├── list_running_sessions / spawn_harness_resume / tail_session_stdout / session_events
+│   ├── summarize_sessions_window / SessionSummary
+│   ├── list_docs / read_doc_file / render_markdown_minimal   # Docs viewer
+│   ├── config_file_mtime_ns / remove_schedule_job_from_config
+│   └── (do_POST handlers also include _handle_config_tree_save, _handle_config_preset_apply, _handle_preset_save/_delete, _handle_run_subcommand, _handle_run_resume, _handle_wizard_setup/_start, _handle_api_upload_spec, _handle_api_skills_upload/_delete, _handle_api_memory_new, _handle_session_purge)
 │   └── start_server      # Returns ServerHandle (carries csrf_token for tests)
 ├── web_state.py          # Web app runtime state (FR-064)
 │   ├── WebProcess / ProcessRegistry    # Spawned-subprocess tracking
@@ -379,15 +490,19 @@ harness/
 │   ├── queue_chat_note / consume_chat_notes / pending_chat_notes
 │   ├── add_oneshot_job / list_pending_oneshot_jobs / mark_oneshot_consumed
 │   ├── save_run_preset / list_run_presets / delete_run_preset
+│   ├── get_process_registry / get_hitl_queue / reset_shared_state  # Process-wide singletons
+│   └── claim_oneshot_job / find_oneshot_jobs_near / list_all_oneshot_jobs / prune_audit_log
 │   └── append_audit / list_audit
 ├── diagnostics_gate.py   # Static diagnostics gate — read-only type-checkers between lintgate and compiler (FR-075)
 │   ├── diagnostics_node()        # pyright/mypy (Python) + tsc --noEmit (TS/TSX) over batch files + reverse-dep closure
 │   ├── capture_baseline()        # Detached HEAD-worktree fingerprint baseline (brownfield suppression, keyed to HEAD sha)
 │   ├── detect_checkers() / run_checker() / diagnostic_fingerprint()
+│   └── CheckerSpec               # Per-checker command spec
 │   └── _expand_with_impacted_lsp()  # LSP tier of impact expansion; None → DependencyGraph fallback (FR-077)
 ├── post_mortem.py        # Automated failure post-mortems — the HITL learning loop (FR-076)
 │   ├── generate_post_mortem()    # JUDGMENT-model distillation on a synthetic budget floor; deterministic template fallback
 │   ├── deterministic_rule() / sanitize_rule() / rule_fingerprint() / parse_rule_note() / already_recorded()
+│   └── format_rule_note() / _build_post_mortem_prompt()
 │   └── retire_learned_rules()    # Clean run retires all active [learned-rule:*] notes
 ├── lsp_client.py         # Brownfield LSP navigation pool (FR-077) — Content-Length JSON-RPC clone of mcp_client.py
 │   ├── StdioLspClient            # initialize/initialized handshake; 3-way msg classification (answers server→client requests)
@@ -395,177 +510,780 @@ harness/
 │   ├── set_active_pool / get_active_pool  # Module accessor — nothing in AgentState (resume-safe)
 │   ├── find_references_by_symbol / find_definition_by_symbol / callers_of_file
 │   ├── register_lsp_skills()     # lsp__find_references / lsp__go_to_definition ToolSkills
+│   ├── LspServerConfig / LspPoolConfig / LspError / ProbeResult
+│   ├── probe_workspace_health()  # Gate servers on venv / tsconfig+node_modules
+│   ├── find_symbol_locations() / clear_active_pool() / strip_lsp_blocks()
 │   └── parse_lsp_blocks()        # <<<LSP_CALL tool="..." symbol="...">>> DSL (planner tool loop)
 ├── spec_reconciler.py    # Story-mode requirement-ID authority (FR-074)
+│   ├── parse_spec_requirements() # Parse SPEC_REQUIREMENTS.md into FEAT/STORY/STORY-NFR rows
+│   ├── reconcile_workspace_from_spec()  # Rewrite features/stories rows with spec-authored IDs, preserving LLM scope_files
+│   └── _match_llm_to_spec()      # story_key then title-similarity match
 │   └── spec_reconciler_node()    # SPEC_REQUIREMENTS.md is authoritative; LLM output = scope_files enrichment only
+├── acceptance_gen.py     # Dual-altitude acceptance-scenario generator + the in-process client conftest (ADR-0006)
+│   ├── generate_acceptance_scenarios()  # one dispatch per story; prompt states the DB / clock / credential contract
+│   ├── discover_db_override / discover_clock_override / discover_auth_contract  # what the conftest can promise
+│   ├── render_acceptance_conftest()     # `client` fixture: isolated DB, optional freeze_today, optional credential + anonymous() (FR-087)
+│   ├── auth_contract_from_conftest()    # read the contract back from the conftest on disk (regeneration path)
+│   ├── validate_scenarios()             # weak / tautological / unrunnable / own-literal-credential scenarios are dropped
+│   ├── StoryAcceptanceContext / AcceptanceScenario / AcceptanceGenResult / AuthContract / DbOverride  # Data types
+│   ├── gather_story_acceptance_context()  # Story + ACs + discovered routes/models/tables
+│   ├── discover_routes / discover_response_models / discover_db_tables / discover_table_schemas / discover_app_factory / discover_db_env_var
+│   ├── fallback_acceptance_scenarios()    # Offline TODO scaffolds (never a green-looking tautology)
+│   ├── render_integration_file() / splice_integration_scenarios() / render_e2e_spec()
+│   ├── quarantine_criterion() / unquarantine_criterion()  # Criterion-level counterparts of quarantine_function
+│   ├── gather_seed_context / build_seed_prompt / generate_seed_data_llm / validate_seed  # Seed-data generation
+│   └── load_scenario_feedback() / record_scenario_feedback()
+│   └── quarantine_function()            # tagged non-strict xfail marker (also used by blocker_parking, unit_birth)
+├── acceptance_run.py     # Run-and-triage engine: passed / attributable / deferred:* / test-bug (conservative: doubt defers)
+│   ├── run_acceptance()            # Run scenarios once in the sandbox via an injected runner
+│   ├── classify_acceptance_failure() / is_collection_error() / parse_pytest_outcomes()  # Triage: attributable / deferred:* / test-bug
+│   ├── AcceptanceRunResult / ACOutcome / TestOutcome / AcceptanceCollectionError
+│   └── select_runnable() / unverifiable_outcomes() / summarize()
+├── acceptance_node.py    # Graph node: generate → write suite → sandbox run → birth check → record → route (repair | review | unit tier)
+│   ├── acceptance_node()           # Graph node (pass-through when acceptance.enabled=false)
+│   ├── route_after_acceptance()    # Routes on flags the node set (repair | review); graph wraps it with the unit-tier hop
+│   ├── _park_over_cap()            # Over-cap attributable residue: deferral + tagged xfail quarantine, batch proceeds
+│   └── _regenerate_birth_defects() # Feeds acceptance_birth
+├── acceptance_birth.py   # Regenerate a scenario once when its failure PROVES the test is at fault (FR-088)
+│   ├── find_birth_defects()     # test-bug / seed-schema / fixture-capability / auth-misuse, evidence in the failure only
+│   ├── BirthDefect / BirthReport
+│   └── clamp_birth_rounds / clamp_birth_max_criteria
+│   └── run_birth_check()        # bounded rounds; fail-soft (a failing generator or sandbox changes nothing)
+├── blocker_parking.py    # Park a failing-test blocker at a headless HITL cap instead of ending the run (FR-083)
+│   ├── failing_tests() / failure_cause() / group_by_cause()   # node ids from diagnostics + raw output; causes, not tests, are the bound
+│   ├── decide() / apply()          # Pure decision (refusal reasons) / mutate state + quarantine tests
+│   ├── FailingTest / ParkDecision / ParkOutcome
+│   └── clamp_max_parked_blockers / clamp_max_tests_per_park / clamp_max_causes_per_park
+│   └── park_blocker()           # quarantine marker + deferral + defects row; refusals terminate as before
+├── test_experiment.py    # `run_tests` repair tool: observation and in-place trial with a journalled restore (FR-084)
+│   ├── run_experiment() / Experiment / TestRun / ExperimentSettings  # Observation vs trial
+│   ├── TrialWorkspace              # Journalled in-place trial (prior bytes saved outside the workspace)
+│   ├── recover_interrupted_trial() # Restore after a killed trial
+│   └── validate_selectors() / selector_command() / parse_outcomes() / prior_runs_note()
+├── unit_birth.py         # Unit tier as characterization tests; failing at birth = the test is the suspect (FR-085)
+│   ├── birth_gate()                # Run new unit tests; failing-at-birth go back to the author once, then quarantine; crashes stay with repair
+│   ├── should_defer() / deferral() / pending() / mark_done() / active()  # Defer the unit tier until acceptance has run for the batch
+│   ├── parse_failures() / BirthFailure / BirthOutcome / BirthSettings
+│   └── stamp_acceptance() / acceptance_still_stands()
+├── test_edit_review.py   # Mechanical gates + one independent reviewer dispatch for any repair edit to a test (FR-086)
+│   ├── mechanical_gate()           # Deterministic refusals: delete/move test, drop assertion/marker, add skip/xfail/hook, always-true assert
+│   ├── judge()                     # One independent dispatch: "after the edit, is the test still a real check?" (fails closed)
+│   ├── production_fault_reason() / refusal_message() / changed_tests() / criteria_touched()
+│   └── ReviewSettings / FileEdit / Verdict / ReviewResult
+├── test_generation.py    # Unit-test generation + generation-time gates (triage, contradiction, spec-consistency); defers the unit tier until acceptance has run
+│   ├── test_generation_node()      # Generate stack-canonical unit tests for modified sources, run them in the sandbox
+│   ├── route_after_test_generation()  # Conditional: HITL (llm_behavior / env_misconfig) / repair (TEST_FAILURE) / lintgate
+│   ├── _run_pre_repair_triage_gate() / _run_contradiction_gate() / _run_spec_consistency_gate()  # Generation-time gates
+│   ├── backfill_untested_nfr_acs() / sweep_verifies_links() / autofix_markers_by_body_reference()  # NFR stubs and @verifies upkeep
+│   └── _ensure_js_test_env() / _ensure_pytest_importlib_config()  # Per-stack test environment setup
+├── test_regeneration.py  # Test-author regeneration of one defective file — a generation-time function, no longer a graph node (ADR-0001, ADR-0010 step 4)
+│   ├── test_regeneration_node()    # Function (not a graph node): rewrite one defective test file against its code contract
+│   ├── build_regeneration_messages() / salvage_canonical_rewrite()
+│   └── coverage_nonregression_ok() / count_test_functions / count_assertion_sites / symbol_coverage / public_symbols / has_code_linkage  # Non-regression guards
 ├── test_target.py        # `teane test` — Playwright e2e vs deployed compose stack (FR-073)
+│   └── test_node()                 # Graph entry for the test flow: prereq gate (flow_state) → test_runtime.run_test_pipeline
 ├── playwright_gen.py     # E2E scenario generation for the test target (FR-073)
+│   ├── gather_scenario_context / generate_scenarios / fallback_scenarios / write_scenarios / cached_scenarios_dir
+│   ├── ScenarioContext / Scenario / SpecFile / compute_scenario_cache_key
+│   └── ensure_chromium_installed()
 ├── test_defects.py       # e2e failures → CR-DEFECT-* change-request files consumable by `teane patch` (FR-073)
+│   ├── parse_playwright_json() / FailureRecord
+│   └── cluster_failures() / Cluster / emit_defect_cr()  # N failures → one CR-DEFECT-* dir per cluster
 ├── flow_state.py         # Cross-flow completion markers (`teane test` prereq gate reads these)
-└── web_forms.py          # Form schema derivation (FR-064)
-    ├── FormField / FormSection / FormParseError
-    ├── kind_for_type_tuple    # bool→checkbox, int/float→number, list/dict→JSON textarea
-    ├── build_section          # Pulls from _KNOWN_NESTED_KEYS + _TYPE_SCHEMA
-    ├── all_sections           # All top-level config sections
-    ├── parse_value / parse_section_post  # Form POST → typed Python values
-    └── renderable_dotted_keys # Coverage gate for the drift detector test
+│   └── record_flow_completion() / read_flow_completion() / check_test_prereqs()  # <workspace>/.teane/last_<flow>.json markers
+├── web_forms.py          # Form schema derivation (FR-064)
+│   ├── FormField / FormSection / FormParseError
+│   ├── kind_for_type_tuple    # bool→checkbox, int/float→number, list/dict→JSON textarea
+│   ├── build_section          # Pulls from _KNOWN_NESTED_KEYS + _TYPE_SCHEMA
+│   ├── all_sections           # All top-level config sections
+│   ├── parse_value / parse_section_post  # Form POST → typed Python values
+│   └── renderable_dotted_keys # Coverage gate for the drift detector test
+│   ├── RunFlag / run_flags / run_flags_for
+│   ├── build_subcommand_argv_from_form() / build_run_argv_from_form()
+│   └── ConfigGroup / grouped_sections()
+├── _filelock.py          # Cross-platform whole-file lock helper (fcntl.flock on POSIX, msvcrt.locking on Windows)
+│   ├── LOCKING_AVAILABLE # True when either backend imported; callers skip locking when False
+│   ├── lock_exclusive_nonblocking()  # Raises BlockingIOError if held (same class the POSIX call sites catch)
+│   ├── lock_exclusive_blocking()     # Blocks until acquired (Windows loops over msvcrt's ~10s per-call wait)
+│   ├── unlock()          # Best-effort; swallows OSError for "already released" races
+│   └── _msvcrt_lock()    # Locks byte 0 only, restores the file pointer -> whole-file mutex semantics
+├── _platform.py          # OS-dispatch primitives: the one place the harness branches on the host OS
+│   ├── is_windows() / is_linux() / is_macos()  # Detection; single mock point for Linux-side tests
+│   ├── harness_temp_dir()        # /tmp/.harness on POSIX (kept byte-identical, not /var/folders on macOS); %TEMP% on Windows
+│   ├── posix_shell_path()        # Cached `sh` probe (reset_posix_shell_probe() is the test hook)
+│   ├── shell_argv()              # argv to run a command under a shell: sh -c "cd <wd> && cmd", or cmd /d /c fallback on Windows
+│   ├── split_path_components()   # Splits on "/"; normalises backslashes only on Windows
+│   ├── new_process_group_kwargs()# start_new_session=True (POSIX) / CREATE_NEW_PROCESS_GROUP (Windows)
+│   └── kill_process_tree()       # killpg(SIGKILL) on POSIX, `taskkill /T /F` on Windows; force=False -> SIGTERM
+├── arch_summary.py       # Reader for the machine-readable §11 jsonc summary embedded in SPEC_ARCHITECTURE.md
+│   ├── load_arch_summary()       # Parse the LAST fenced jsonc/json block; None on any failure (prose-only fallback)
+│   ├── _strip_jsonc_comments()   # Remove // comments while preserving "http://..." inside strings
+│   ├── render_arch_preamble()    # Compact endpoint/component/contract preamble; per-consumer guidance (patcher / reviewer / test_generator)
+│   └── EXPECTED_SCHEMA_VERSION   # Summary is rejected unless schema_version matches
+├── architecture_inventory.py  # Structured file inventory + workspace layout: parse and cross-check
+│   ├── FileEntry / InventoryParseResult   # One inventory file row / parse outcome (files or error)
+│   ├── parse_inventory()         # First fenced JSON block with a "files" array wins; json-tagged fences tried first
+│   ├── LayoutRoot / LayoutParseResult     # workspace_layout roots, test_placement, root_files
+│   ├── parse_layout()            # workspace_layout block; derives roots from the files inventory when the block is absent
+│   ├── InventoryDiagnostic       # MISSING_FROM_PLAN / EXTRA_IN_PLAN (advisory) / PATH_MISMATCH / MISSING_FROM_DISK
+│   ├── cross_check_inventories() # Architecture inventory vs planning inventory (basename-aware path-drift detection)
+│   ├── check_files_on_disk()     # Post-patch: every manifest file must exist
+│   └── ARCHITECTURE_INVENTORY_INSTRUCTION / PLANNING_INVENTORY_INSTRUCTION  # Prompt text asking the LLM to emit the blocks
+├── autofix.py            # Deterministic, zero-LLM autofix pass over diagnostics before repair/security LLM calls
+│   ├── apply_autofixes()         # Per diagnostic: try each dispatcher in order, apply the first PatchBlock via TextPatcher; returns (unhandled, applied)
+│   ├── AutofixResult             # One landed fix: diagnostic_index, fix_kind, rule_id, file, patch_block, apply_status
+│   ├── autofix_system_message()  # One-shot "do not re-attempt these" note appended so the LLM skips what was already fixed
+│   ├── _try_compiler_suggestion()# R1: machine-applicable suggested_fix -> REPLACE_BLOCK
+│   ├── _try_missing_import()     # R2: undefined symbol with exactly ONE workspace definition -> INSERT_AT_BLOCK import (py / ts / java); stdlib + known third-party table
+│   │   └── _module_available_to_workspace()  # Gate third-party imports on the sandbox / workspace manifests, not the harness venv; fails closed
+│   ├── _try_security_autofix()   # R3: SCANNER:RULE_ID diagnostics routed via _SECURITY_FIX_TABLE
+│   │   ├── _fix_bandit()         # Targeted flips (e.g. debug=True, shell=True with list args)
+│   │   ├── _fix_gitleaks()       # Delete the offending line + placeholder in .env.example
+│   │   ├── _fix_trivy()          # Bump the version pin to FixedVersion in requirements.txt / package.json
+│   │   └── _fix_semgrep()        # Layer 1: scanner-supplied fix -> REPLACE_LINE_RANGE; Layer 2: security_fix_rules table
+│   ├── _try_missing_dep() / _try_deps_not_installed()      # MISSING_DEP / DEPS_NOT_INSTALLED -> append pip package(s) to requirements.txt (batched in one block)
+│   ├── _resolve_install_name()   # import-name -> pip-name: config dependencies.install_name_overrides > built-in map > identity
+│   ├── _try_missing_dep_pyproject() / _try_multiple_deps_pyproject()  # Same, editing pyproject.toml dependencies = [...]
+│   ├── _try_missing_npm_dep()    # Add a missing npm package to package.json (dependencies vs devDependencies)
+│   ├── _try_missing_init_py()    # PROD_IMPORT_SMOKE:ModuleNotFoundError on an on-disk package dir -> CREATE_FILE __init__.py
+│   ├── _try_dep_resolution_conflict()  # DEP_RESOLUTION_CONFLICT -> strip all version pins from requirements.txt
+│   ├── _try_asset_reference_fix()# R6: WEB_ASSET_REF -> rewrite broken local reference to suggested path (only if unique in the file)
+│   └── web_asset_diagnostics_to_standard()  # Convert lintgate web_asset_errors into the standard diagnostic shape
+├── batch_sizing.py       # Batch-grouping helpers (LLM proposal with deterministic fallback); pure, no DB/graph access
+│   ├── DETERMINISTIC_BATCH_SIZE  # Default stories-per-batch (5); re-exported by story_loop as DEFAULT_BATCH_SIZE
+│   ├── MAX_STORIES               # 20: above this the LLM path is skipped
+│   ├── build_batch_sizing_prompt()  # Keys, titles and dep edges only; same-batch deps allowed if ordered
+│   ├── validate_batches()        # Contiguous batch ids, every story exactly once, deps not in a later batch, intra-batch topo order
+│   ├── deterministic_batches()   # Dependency-frontier layering
+│   ├── _topo_sort_within_batch() # Stable topological sort of one batch's story_keys
+│   ├── _llm_propose()            # Dispatch the sizing prompt to the planning LLM
+│   └── propose_or_fallback()     # (batches, used_llm, budget); any failure falls back to deterministic_batches
+├── best_of_n.py          # Trajectory-level best-of-N primitive (provider- and graph-agnostic)
+│   ├── TrajectoryResult  # Outcome of one full solve: compiled_ok, changed_files, lines_changed, cost_usd, payload
+│   ├── select_winner()   # Strategies first_success / fewest_changes / voted; only compiled_ok trajectories eligible
+│   └── run_best_of_n()   # N injected solves under a semaphore; exception-isolated; stops launching once shared budget is spent
+├── best_of_n_runner.py   # Opt-in wiring of best_of_n to real `teane` subprocess trajectories in git worktrees
+│   ├── BestOfNConfig     # best_of_n config section (enabled, n, strategy, max_concurrency, diversity_mode, per_variant_budget_usd); is_active() = enabled and n > 1
+│   ├── make_worktree() / remove_worktree()  # Per-variant `git worktree` on branch agent/bon-<sid>-v<N>; teardown never raises
+│   ├── make_subprocess_variant_runner()     # Runs `teane ... -w <worktree>` as a child; sets TEANE_BEST_OF_N_CHILD=1 and HARNESS_AUTO_APPROVE=true; kills the process group on timeout
+│   ├── reconstruct_child_argv()  # Strips -w / --workspace / --best-of from the parent argv
+│   ├── is_best_of_n_child()      # Recursion guard (no fork bomb)
+│   ├── apply_winner_diff()       # git apply of the winner's full delta (committed + uncommitted) vs the branch-point commit; fail-closed
+│   └── run_best_of_n_build()     # Orchestrate N variants, apply winner; saves a rescue patch if the apply fails before worktree teardown
+├── config_tree.py        # Generic JSON-tree form editor for config.json (renderer + POST parser)
+│   ├── render_tree()            # Walks any JSON-like value → nested HTML form; every leaf carries hidden __path[] / __type[] fields beside __value[]
+│   ├── parse_tree()             # Rebuilds the nested value from the parallel __path[]/__type[]/__value[] arrays (+ optional __container[] for empty containers); collapses duplicate bool entries ("true" wins)
+│   ├── TreeParseError           # Raised on array-length mismatch, unknown type tag, bad int/float/JSON
+│   ├── infer_collection_kind()  # Classifies dict_of_records / list_of_records / list_of_scalars / dict_of_scalars / none → decides which "+ Add" control to render
+│   ├── default_record_schema()  # Blank record templates for known-empty collections (models, mcp/servers, schedule/jobs, web_tools/backends) so "+ Add" works on an empty list
+│   ├── render_model_routing()   # Custom Role → Primary/Fallback tree for model_routing; model <select>s fed from the live `models` registry; emits the same flat paths so parse_tree round-trips unchanged
+│   ├── _input_for_scalar()      # Typed inputs (bool = hidden value + JS-synced checkbox, int/float number, password mask for api_key/token/secret/password keys, textarea for long strings)
+│   └── TYPE_STR / TYPE_INT / TYPE_FLOAT / TYPE_BOOL / TYPE_NULL / TYPE_JSON  # Type tags carried in __type[]
+├── contract_tests.py     # Deterministic contract-test emitter, AST-only, no LLM (ADR-0003 Tiers 1-3)
+│   ├── FieldSpec / ModelSpec    # One Pydantic field's declarative contract / one model
+│   ├── parse_pydantic_models()  # AST parse: Field(max_length/min_length/ge/le/gt/lt), required-vs-optional, validator presence, aliases
+│   ├── render_contract_test()   # Tier 1: valid construction, one required-omission test per field, max_length / ge / le boundaries; None when a required field cannot be synthesised
+│   ├── emit_contract_tests()    # Writes <root>/tests/contract/test_<module>_contract.py; re-derives its own files, retires stale ones, never clobbers a file it did not write
+│   ├── RouteSpec / find_fastapi_app() / parse_fastapi_routes()  # FastAPI route extraction incl. APIRouter prefixes (also reused by route_index)
+│   ├── render_api_contract_test() / emit_api_contract_tests()   # Tier 2: empty body -> 422, non-numeric int path param -> 422; every assertion carries resp.text
+│   ├── render_property_test() / emit_property_tests()           # Tier 3: Hypothesis model_dump round-trip, scalar-only models (caller gates it, default off)
+│   ├── refresh_generated_contract_tests()  # Staleness sweep: re-derive every generated *_contract.py / *_property.py from the CURRENT model (run at top of compiler_node)
+│   ├── UnexecutableCall / find_unexecutable_model_calls()  # Proves a happy-path Model(...) omits declared-required fields, so it can never construct
+│   └── _has_python_source() / _looks_like_test()  # Tiers fire on any Python source in the batch, not only when Python is the primary stack
+├── contract_tests_react.py  # Deterministic React/TS render smoke tests (ADR-0003 React tier)
+│   ├── PropSpec / ComponentSpec  # Props interface parsed from tsx tree-sitter AST
+│   ├── parse_react_component()   # `export default function X(props: NamedInterface)` only; None on parse error or any provider hook (_PROVIDER_HOOKS)
+│   ├── render_smoke_test()       # @testing-library/react render with minimal valid props (string/number/boolean, [] for arrays, () => {} for functions)
+│   └── emit_react_contract_tests()  # Writes <dir>/__tests__/<Name>.contract.test.tsx; leaves an existing file alone
+├── dashboard_runlike.py  # Subcommand-aware subprocess spawner for the dashboard's Run page
+│   ├── is_valid_subcommand()    # Accepts exactly build / patch / deploy / test / audit
+│   └── spawn_harness_subcommand()  # Builds `teane <sub> -w <ws> [-p <prompt>] --session-id web-<uuid4[:12]> …`; no -p for audit; resolves the binary via shutil.which; pre-creates the JSONL log; sets HARNESS_HITL_WEBHOOK_URL/SECRET/TIMEOUT; registers a WebProcess; watcher thread records exit; audit row action=run_<subcommand>
+├── dashboard_v5views.py  # Read-only story-model views (state.db v4/v5 + session JSONL) for the dashboard
+│   ├── resolve_workspace_from_log()   # Workspace path from the log's first session_start event
+│   ├── render_session_features_card() # "Features & stories" card (grouped by feature, build_kind / CR-id badges)
+│   ├── render_session_batches_card()  # Batches of this session with commit SHA and build_kind
+│   ├── render_session_test_results_card()  # Verdict from the last node_state.test event + CR-DEFECT attachment links; prereq_failed → link to /run/deploy
+│   ├── render_traceability_card()     # Coverage percentages + untraced / untested lists from traceability.audit_workspace()
+│   ├── render_stories_index_page()    # GET /stories — one row per workspace with feature/story/batch/defect rollups
+│   ├── render_stories_workspace_page()# GET /stories/<workspace_basename> — feature rollups, recent batches, defects
+│   └── _open_state_db_readonly()      # sqlite `mode=ro` URI connection to ~/.harness/state.db; None → empty-state card
+├── dashboard_workspace.py # Workspace-scoped dashboard views (read-only)
+│   ├── render_workspace_status_widget()  # Build / Patch / Deploy tiles from <ws>/.teane/last_*.json + a "Run test" gate tile via flow_state.check_test_prereqs()
+│   ├── render_workspace_traceability_page()  # Standalone /workspaces/<app>/traceability page (wraps render_traceability_card)
+│   ├── workspace_file_payload()       # Path-traversal-safe server for /api/workspace-file (CR-DEFECT attachments only)
+│   └── list_cr_defects()              # CR-DEFECT-* directory names under <ws>/change_requests/
+├── decomposition.py      # decomposition_node: approved SPEC_REQUIREMENTS.md -> features + stories in state.db (Agile entry point)
+│   ├── decomposition_node()      # Read spec, ingest requirements, prompt planner, validate, persist, regenerate STORIES.md
+│   ├── _ingest_requirements()    # Parse spec headings (req_ids) and UPSERT the requirements table before the planner runs
+│   ├── _build_decomposition_prompt() / _build_decomposition_augment_prompt()  # From-scratch vs delta-only (change-request) planner prompts
+│   ├── _payload_from_tool_calls() / _serialize_prose_via_tool()  # Strict tool payload; prose-recovery second phase
+│   ├── _validate_stories_payload() / _validate_augment_payload() # Shape, ACs, req keys, feature refs, dependency graph
+│   │   ├── _validate_story_requirement_keys()   # requirement_keys must exist in the registry (shape-only if registry is empty)
+│   │   ├── _validate_features_payload() / _validate_stories_against_features()
+│   │   └── _check_depends_on_acyclic()          # Membership + cycle check (forward refs allowed)
+│   ├── _build_cycle_repair_prompt() / _build_unknown_req_repair_prompt() / _build_too_many_features_repair_prompt()  # One-shot targeted repairs
+│   ├── scope_files hygiene       # _enforce_stack_on_scope_files, _drop_cross_domain_scope_files, _drop_cross_test_root_scope_files_in_decomposition, _drop_repo_root_test_mirror_when_package_nested_exists, _drop_test_only_scope_files_in_decomposition
+│   ├── NFR embedding (ADR-0004)  # _classify_nfr, _classify_nfr_banded, classify_nfrs_cascade, _parse_nfr_class_markers, _inject_nfr_class_markers, _nfr_policy_registry, _embed_constraint_nfrs
+│   ├── MAX_FEATURES_PER_PASS / MAX_STORIES_PER_AUGMENT_PASS  # Feature cap per pass (8); soft cap on the change-request augment path (50)
+│   └── strip_json_fence()        # Tolerate a code-fenced JSON reply (also used by the review modules)
+├── decomposition_review.py  # Decomposition-quality review (ADR-0007): deterministic + LLM tiers, optional AC remediation
+│   ├── deterministic_findings()  # Pure checks: dangling / circular deps, zero-AC stories, blank ACs, duplicate stories
+│   ├── review_decomposition_quality()  # Adversarial LLM pass on NodeRole.DECOMPOSITION_REVIEWER (right_sizing / overlap / ac_quality / dependency / balance)
+│   ├── remediate_acceptance_criteria() # Rewrite flagged AC text in place (same ac_key and ordinal, so traceability edges survive)
+│   ├── _remediable_findings() / _ac_is_remediable()  # Only ac_quality + rewrite_ac findings; [NFR:...]-tagged ACs excluded
+│   ├── render_review_doc()       # docs/DECOMPOSITION_REVIEW.md
+│   ├── decomposition_quality_review_node()  # Config-gated node; advisory unless decomposition.quality_enforce
+│   └── route_after_decomposition_quality()  # Enforced gap -> END, else STORIES gate
+├── diff_render.py        # Server-side unified-diff HTML renderer (difflib, no LLM) for the dashboard patch-approval card
+│   ├── render_unified_diff()     # HTML-escaped hunks with .diff-add/.diff-del/.diff-ctx classes; truncates past max_lines
+│   ├── render_patch_list()       # Stacks one diff block per patch entry in an approval payload; skips malformed entries
+│   └── looks_binary()            # NUL-byte-in-first-1024 heuristic -> "Binary file" placeholder
+├── docgen_prompts.py     # Cached loader for documentation-generation system prompts stored as markdown
+│   ├── load()                    # Verbatim body of harness/skills/docgen/<name>.md; missing file raises FileNotFoundError (no stub fallback)
+│   ├── apply_agile_directive()   # Substitute {AGILE_MODE_DIRECTIVE} (Path A agile RSD vs Path B ISO 29148) in requirements_doc
+│   └── clear_cache()             # For tests that edit the files
+├── error_explain.py      # Plain-English "why did this session end" cards for the dashboard
+│   ├── ErrorExplanation  # Frozen dataclass: status, headline, cause, suggested_action
+│   ├── explain_session_end()     # Event tail + stderr + exit code -> running / ok / crashed / killed explanation
+│   └── _RULES            # Short ordered regex table (provider overload, bad key, rate limit, budget, Docker, disk full, signal, network); first hit wins, raw last line as fallback
+├── gap_fill.py           # Requirement gap-fill: LLM-drafted covering stories written into the spec
+│   ├── next_story_ordinal()      # max(STORY-n)+1 over `#### Story:` headings (STORY-NFR keys excluded)
+│   ├── render_story_block()      # `#### Story:` heading + `**Parent feature:**` marker + As-a/I-want/So-that + gherkin ACs
+│   ├── append_stories_to_spec()  # Appends blocks to docs/SPEC_REQUIREMENTS.md with fresh keys; returns assigned keys
+│   ├── draft_gap_fill_stories()  # DECOMPOSITION role; one story per uncovered feature, parent_feature validated against the asked-for set
+│   ├── review_gap_fill_stories() # DECOMPOSITION_REVIEWER role; accepts a subset, fails open on reviewer error or when the role is unset
+│   └── requirement_gap_fill_node()  # LangGraph node: kind=="feat" gaps only, bumps loop_counter['requirement_gap_fill_cycles'], always routes back to spec_reconciler_node
+├── link_check.py         # Pre-build relative-import resolver (JS/TS and Python)
+│   ├── BrokenLink                        # source file, literal import spec, searched paths, language
+│   ├── scan_workspace_for_broken_imports()  # Walk workspace; Node/Vite resolution (literal, +extensions, /index.*); Python `from .x import` via mod.py / mod/__init__.py
+│   ├── _strip_js_comments() / _detect_vite_root()  # Mask comments before scanning; root for `/`-rooted imports
+│   └── broken_links_to_diagnostics()     # LINK_BROKEN compiler_errors-shaped dicts (run by compiler_node before the sandbox build)
+├── loop_counter_keys.py  # Single source of truth for loop_counter key groups that several reset sites must zero together
+│   ├── PER_BATCH_CAP_COUNTERS    # patching, repair, compiler, review_spec, review_code, test_generation, test_generation_zero_emit
+│   └── STALL_TRIPWIRE_KEYS       # "N bad rounds in a row" tripwires consulted by the routers (zero-patch, all-allowlist-rejected, distraction, low-signal, ...)
+├── model_prices.json     # Shipped model/price catalogue (USD per 1M tokens + capability flags)
+│   ├── "<provider>:<model_id>" entries # provider, model_id, context_window, input/output/cached/cache_creation costs, api_base_url, supports_thinking / supports_cache / supports_tools, thinking_budget_tokens; optional off_peak_multiplier / peak_windows_utc / peak_weekdays
+│   └── "_comment" / "_version" / "_update_guide"  # Metadata keys, skipped by the loader
+├── no_progress.py        # Global no-progress failsafe: budget spent without code changes escalates to HITL
+│   ├── NO_PROGRESS_BUDGET_THRESHOLD_USD  # Default $1.50 of spend since last progress; per-run override state["no_progress_budget_usd"]
+│   ├── update_and_check()        # Called by patching/repair nodes after each LLM turn; progress resets the marker, else trips at threshold; emits progress_tracker_warn on the trip
+│   ├── tripped()                 # Read-only check used by routers
+│   └── reset()                   # Re-baseline after operator intervention (human_intervention_node)
+├── preflight.py          # `teane pre-flight` machine-readiness probe (no workspace or config needed)
+│   ├── CheckResult               # name / status (pass|warn|fail|skip) / detail / section
+│   ├── probe_python / probe_git / probe_home_writable / probe_temp_writable / probe_disk_space / probe_outbound_https  # REQUIRED
+│   ├── probe_docker / probe_docker_buildx / probe_harness_builder_image / probe_unshare / probe_taskkill  # SANDBOX
+│   ├── probe_xcode_cli / probe_long_paths / probe_git_longpaths_config  # Per-OS required checks
+│   ├── probe_posix_sh / probe_curl / probe_uvx / probe_playwright / probe_security_scanners / probe_formatters / probe_typecheckers / probe_lsp_servers  # RECOMMENDED
+│   ├── probe_gh_cli / probe_node / probe_language_toolchains  # OPTIONAL
+│   ├── probe_llm_api_keys()      # ENV, informational
+│   ├── run_all()                 # Select the probe set by detected or overridden platform; quick=True skips the network probe
+│   └── render_tty() / render_json()  # Sectioned checklist / stable JSON; exit code 1 only when a row is FAIL
+├── presets.py            # Named config presets (Frugal / Balanced / Maximum quality) as dotted-key overlays
+│   ├── PRESETS / PRESET_LABELS        # Name → {dotted key: value} tables and UI titles/taglines
+│   ├── PresetChange / preview_preset()# Per-key before/after diff shown before Apply
+│   ├── ApplyPresetResult              # ok / changed_keys / written_path / error
+│   └── apply_preset()                 # Load config.json → overlay keys → validate_config_strict (on a _comment-stripped copy) → atomic tmp+os.replace write → emit preset_applied
+├── pytest_plugins/       # Pytest plugin shipped into the sandbox (not imported by the harness itself)
+│   ├── __init__.py              # Empty package marker
+│   └── teane_diagnostics.py     # Self-contained plugin loaded with `-p teane_diagnostics`
+│       ├── pytest_configure()/pytest_addoption()  # Off-switches: TEANE_DIAGNOSTICS env, `teane_diagnostics` ini option, disable_for_this_run()
+│       ├── _extract_extra_lines()   # Shape-aware `[teane]` lines for httpx.Response, CompletedProcess, pathlib.Path, exception chains at the deepest user frame
+│       ├── _on_exception_handled() / _start_swallow_recorder()  # sys.monitoring EXCEPTION_HANDLED recorder for exceptions swallowed by a broad except in workspace production code
+│       └── debug mode (TEANE_DIAGNOSTICS_MODE=debug)  # pre-call locals snapshot, httpx/requests body cache, asyncio task-exception capture ([teane-debug] lines)
+├── req_ids.py            # Shared requirement-identifier regexes, canonicaliser and spec parser
+│   ├── FR_ID_RE / US_ID_RE / NFR_ID_RE / EPIC_ID_RE / FEAT_ID_RE / STORY_ID_RE / STORY_NFR_ID_RE  # Seven ID families (waterfall + agile/SAFe)
+│   ├── normalize_dashes()        # Fold Unicode hyphen/dash variants to ASCII before any ID regex runs
+│   ├── canonicalize_req_key() / canonicalize_story_key()  # Zero-pad to family width (STORY-1 == STORY-001)
+│   ├── canonicalize_ac_key()     # STORY-1.AC-01 -> STORY-001.AC-1
+│   ├── kind_for()                # ID -> requirements.kind
+│   ├── ParsedRequirement / parse_spec_requirements()  # Heading parser with body capture; _parse_declaration_fallback salvages non-heading declarations
+│   └── scan_requirement_tokens() # Every canonical ID mentioned anywhere in a text
+├── retrieval_tools.py    # Read-only repository navigation tools for the native tool-use loop
+│   ├── RETRIEVAL_TOOLS / RETRIEVAL_TOOL_NAMES  # grep, glob, list_dir, find_symbol, file_outline, semantic_search, git_blame, git_log
+│   ├── RetrievalToolsConfig      # retrieval_tools config section: master switch + result/byte/timeout caps
+│   ├── resolve_retrieval_call()  # Execute one call; never raises (errors become "Error:" strings); emits tool_call_succeeded / tool_call_failed
+│   ├── _grep()                   # ripgrep when present, pure-Python fallback otherwise
+│   ├── _find_symbol() / _file_outline()  # LSP workspace/symbol and documentSymbol
+│   ├── _semantic_search()        # Queries the repo_index semantic index; hint when no index is built
+│   └── _resolve_in_ws()          # Rejects paths that escape the workspace root
+├── route_check.py        # Client-to-server HTTP route contract check
+│   ├── ClientCall / BrokenRoute  # Statically-extracted call / call with no matching server route
+│   ├── _normalize_path()         # Collapses `${id}`, `{id}`, `:id` to `{}`; drops query and trailing slash
+│   ├── _has_static_prefix()      # Confidence firewall: calls whose first segment is dynamic are never checked
+│   ├── extract_client_calls()    # Regex over JS/TS: fetch(), axios.<verb>(), axios({url, method})
+│   ├── _load_committed_openapi() # openapi.json/yaml in the workspace root or common subdirs (YAML only if PyYAML importable)
+│   ├── extract_server_routes()   # {(METHOD, normalized_path)} from an OpenAPI document
+│   ├── match_routes()            # One BrokenRoute per unmatched call site, with the available routes attached
+│   └── broken_routes_to_diagnostics()  # ROUTE_UNRESOLVED diagnostics (schema acquisition lives in graph._run_route_contract_check)
+├── route_index.py        # Workspace-wide HTTP route -> source-file index (AST only), feeds repair-judge evidence
+│   ├── build_route_index()        # (full_path_template, rel_file) per FastAPI route, composing APIRouter prefix and include_router prefixes across files
+│   ├── _include_router_edges()    # Resolves `app.include_router(mod.router, prefix=...)` through the file's own imports
+│   ├── request_paths_in_text()    # HTTP-looking path literals in a diagnostic's message/context, longest first
+│   ├── route_modules_for_paths()  # Files registering a route an observed path would reach (most specific first)
+│   ├── module_refs_in()           # Workspace files named by dotted STRING literals (e.g. `_APP_MODULE = 'server.app.main'`)
+│   └── conftest_chain_for()       # The conftest.py files pytest would load for given test files
+├── security_fix_rules.py # Layer-2 table-driven security autofix (absence-based findings with no scanner fix template)
+│   ├── Rule              # Frozen dataclass parsed from YAML: scanner, rule_id, content, before_regex, fallback, idempotency_regex
+│   ├── load_rules()      # Shipped YAML merged with optional {workspace}/security_fix_rules.yaml; workspace wins on collision
+│   ├── apply_rule()      # Hash-pinned INSERT_AT_LINE PatchBlock; skips when the idempotency regex matches a non-comment line
+│   └── try_rule_table_fix()      # Entry point used by autofix._fix_semgrep; fail-open (None) on any error
+├── security_fix_rules.yaml  # Shipped rules: Dockerfile missing-user, last-user-is-root, missing-workdir, missing-healthcheck
+├── semantic_review.py    # Semantic coverage review (P3): do a feature's stories actually satisfy its intent?
+│   ├── _gather_feature_coverage()  # Feature intent + covering stories (title + ACs) from state.db
+│   ├── review_semantic_coverage()  # DECOMPOSITION_REVIEWER verdict per feature: satisfied / partial / unsatisfied; flags one-sided client-server contracts
+│   └── semantic_coverage_review_node()  # Advisory (log + event); with traceability.semantic_review_enforce sets exit_code=1
+├── skills/               # Markdown prompt content injected into LLM system prompts (harness defaults; per-project override dirs mirror the layout)
+│   ├── *.md (14 files)          # Stack skills with `applies_to:` frontmatter (python_fastapi, python_django, react, makefile_*, unit_tests_*, postgresql_redis_mysql, java_spring_boot, web-app-assets); agent-standards.md and deployment.md have no frontmatter
+│   └── docgen/                  # 7 doc-generation / discovery prompts (requirements_doc, arch_doc, requirements_discovery[_followup|_waterfall], architecture_discovery[_followup])
+├── spec_constraints.py   # Carry documented field-length constraints from the spec data model into generated models
+│   ├── parse_documented_lengths()  # Data-model table rows with numeric ranges -> min_length / max_length
+│   ├── unconstrained_fields()      # Pydantic request-model str fields the spec bounds but the model leaves undeclared
+│   └── constraint_diagnostics()    # compiler_errors-shaped SPEC_CONSTRAINT_NOT_DECLARED diagnostics
+├── spec_files.py         # Shared product-spec / change-request file ingestion helpers
+│   ├── SPEC_FILE_EXTS            # .txt, .md, .pdf
+│   ├── is_spec_file() / list_spec_files()  # Extension filter; sorted basenames at the top of a folder
+│   └── read_spec_file()          # UTF-8 (errors=replace) for text; pypdf for PDF
+├── spec_slice.py         # Per-call spec context assembly (ADR-0008 item 3)
+│   ├── tier1_preamble()          # Text before the first EPIC/FEAT/STORY heading
+│   ├── cross_cutting_context()   # Region minus each story's heading span (keeps trailing cross-cutting sections and the architecture doc)
+│   ├── scoped_slice()            # Requirement bodies for the in-scope stories plus parent feature/epic and ACs, read from state.db
+│   ├── resolve_scope()           # current story, else batch_patched_story_keys, else the batch's stories from the DB
+│   └── apply_to_messages()       # Narrow messages[0]'s spec region; extract inserted as a later message; unresolved scope returns the input unchanged
+├── spec_usage.py         # Measurement: did an LLM call use the anchored spec region? (ADR-0008 item 2)
+│   ├── split_spec_region()       # Locate the spec region in an anchored system prompt
+│   ├── SpecIndex / build_index() # Requirement blocks of the region plus distinctive word shingles
+│   ├── measure_call()            # cited (names an ID found only in the region) / echoed (reproduces region-only shingles)
+│   └── maybe_emit()              # Emits spec_region_usage event, never raises; gateway calls it when debug.measure_spec_usage is on
+├── stall_watchdog.py     # Off-event-loop watchdog that makes a wedged dispatch diagnose itself
+│   ├── watch()           # Context manager around a dispatch; soft_seconds <= 0 disables; never raises, cancels or retries
+│   ├── mark_phase()      # ContextVar-based phase marker, a no-op when nothing watches
+│   ├── _monitor_loop() / _tick()  # Lazy daemon thread polling the in-flight register every 5s
+│   ├── _dump()           # Writes ~/.harness/stalls/stall_*.txt: in-flight register, every asyncio task's await chain, all thread stacks (faulthandler)
+│   ├── _arm_hard()       # faulthandler.dump_traceback_later as a GIL-proof backstop, armed only once a scope is already suspect
+│   └── inflight_snapshot()       # (label, phase, elapsed) per watched scope
+├── static/               # Packaged web-UI assets served by `teane web` at /static/ (operator override dir checked first)
+│   ├── css/                     # app.css (layout/Carbon scaffolding) + tokens.css (design tokens + Carbon compat layer)
+│   ├── js/dashboard.js          # Vanilla-JS enhancements: table sort/filter, toasts, CSRF form wiring, SSE streams, config-tree add/remove handlers
+│   ├── icons/sprite.svg         # Carbon icon <symbol> sprite referenced as /static/icons/sprite.svg#i-<name>
+│   ├── fonts/README.txt         # Empty vendor slot for IBM Plex Sans woff2 files (system-font fallback otherwise)
+│   ├── vendor/                  # Pinned, locally served htmx 1.9.12, htmx-sse 1.9.12, Alpine 3.14.1 + LICENSES.md
+│   ├── templates/starter-*.json # Three starter prompts (flask-todo, fastapi-notes, static-site) read by web_wizard.load_starter_templates()
+│   └── favicon.ico
+├── static_preflight.py   # Cheap static checks over the generated workspace, before the sandbox runs
+│   ├── run_static_preflight()     # Entry point; returns compiler_errors-shaped diagnostics, never raises, capped by `limit`
+│   ├── _undefined_name_diagnostics()  # One `ruff --isolated --select F821` run -> STATIC_UNDEFINED_NAME (skips files using dynamic-name markers)
+│   └── _module_level_assert_diagnostics()  # Bare module-scope `assert` in production code -> MODULE_LEVEL_ASSERT_IN_PRODUCTION
+├── story_loop.py         # Per-batch orchestration nodes for the Agile path (state of record: state.db)
+│   ├── batch_planner_node()      # Feature-first batch selection; no LLM; empty story DB routes to HITL
+│   ├── story_loop_node()         # Cursor to next story; zero-patch auto-advance; batch_complete when exhausted
+│   ├── _next_story_in_batch()    # in_progress first, then bs.sequence; skips patched stories and stories with unmet intra-batch deps
+│   ├── story_complete_node()     # Per-story outcome: done / blocked at repair cap / left in_progress
+│   ├── batch_commit_node()       # Seal a batch, optional BATCH-N git commit, reset batch-scoped cursor and per-batch counters
+│   ├── traceability_node()       # Regenerate STORIES.md + TRACEABILITY.md (with arch coverage) and log an audit summary
+│   ├── route_after_batch_planner() / route_after_story_loop() / route_after_story_complete() / route_after_batch_commit()
+│   │   └── route_after_story_loop  # Batch exhausted: enters verification at the first un-passed gate from batch_gate_progress
+│   ├── _commit_for_story() / _commit_for_batch() / _stage_and_commit()  # Git commit helpers
+│   ├── _recover_batch_files()    # Rebuild a batch's modified files from disk (batches.started_at) after a resume
+│   └── STORY_ZERO_PATCH_CAP      # Default 3; overridable via state['story_zero_patch_cap']
+├── story_state.py        # SQLite state store for stories, batches, requirements, ACs and their links
+│   ├── SCHEMA_VERSION            # 6; forward-only migrations (_migrate_v3_to_v4, v4_to_v5 are clean-slate; v5_to_v6 is additive)
+│   ├── open_story_db() / state_db_path() / app_name_for_workspace()  # Global DB (~/.harness/state.db, TEANE_STATE_DB override); rows scoped by workspace basename
+│   ├── Features / requirements    # create_features, list_features, ensure_feature, create_requirements, list_requirements, ensure_requirement
+│   ├── Stories                    # create_stories, list_stories, get_story, get_planned_stories, mark_in_progress / mark_done / mark_blocked / mark_reopened
+│   ├── Acceptance criteria        # create_acceptance_criteria, list_acceptance_criteria, get_ac_by_key
+│   ├── Link tables                # link_story_to_requirements (story_satisfies_req), link_test_to_ac (test_verifies_ac with provenance), link_file (file_links)
+│   ├── Batches                    # start_batch, complete_batch, story_keys_for_batch, files_for_batch, set_batch_committed_sha
+│   ├── Coverage queries           # requirements_without_satisfying_story (hierarchical roll-up), acs_without_verifying_test
+│   ├── Acceptance deferrals       # record_acceptance_deferral, clear_acceptance_deferral, list_acceptance_deferrals (ADR-0006)
+│   ├── seal_batch_atomically()    # One-transaction batch seal
+│   ├── rollback_unlinked_done_stories()  # Downgrade done stories with no file_links to blocked
+│   ├── record_defect / resolve_defects_for_story / record_test_run / record_commit
+│   ├── purge_state_db() / purge_state_db_all() / workspace_is_agile_managed()
+│   └── regenerate_markdown_views()  # Render docs/STORIES.md and docs/TRACEABILITY.md from the DB
+├── style_guides.py       # Technology-specific style-guide loader for patcher/repair prompts
+│   ├── load_style_guides()       # Project overrides ({workspace}/style_guides/) win over shipped harness/style_guides/ on filename collision
+│   ├── _load_style_guides_markdown()  # Stack-tag filtering via applies_to frontmatter plus per-file byte cap
+│   └── DEFAULT_MAX_FILE_CHARS / DEFAULT_MAX_TOTAL_CHARS  # 24576 / 49152
+├── style_guides/         # Per-technology coding style guides (10 files: css, html, java, javascript, nodejs, python, react, sql, typescript, web-design-system)
+│   └── <name>.md                # `applies_to: [tags]` frontmatter; loaded by style_guides.load_style_guides() into the patching prompt
+├── task_dispatcher.py    # Async/sync shell-command runner with timeout, env control and bounded parallelism (no production caller)
+│   ├── TaskDispatcher    # run_task / run_parallel / run_task_sync
+│   └── TaskError         # Carries returncode, stdout, stderr
+├── test_contradiction.py # Machine-checkable contradictions in generated tests (AST only)
+│   ├── Contradiction              # One proven same-input / opposite-expectation pair
+│   ├── find_contradictions()      # Single-file detector
+│   ├── find_contradictions_across()  # Same normalised call required to raise in one test and succeed in another, across a batch (ADR-0002 gate)
+│   ├── _BindingSubstituter / _normalize_call()  # Substitutes local bindings so `X(contact)` with different `contact` values is NOT "identical input"
+│   ├── _TestFnScanner.state_dependent_sigs()    # A signature seen both bare and under pytest.raises in one test is state-dependent and proves nothing
+│   ├── is_raises_call()           # Shared pytest.raises predicate (also used by contract_tests)
+│   └── immutable_patch_reason()   # `patch()` targets on immutable built-in types (datetime.date, builtins.str ...) can never run
+├── test_data_gen.py      # Synthetic seed-data generator for `teane test`
+│   ├── detect_flow_kind()         # "agile" or "waterfall" via story_state.workspace_is_agile_managed; defaults to waterfall on error
+│   ├── SchemaContext / gather_schema_context()  # Spec files verbatim plus, for agile workspaces, per-story acceptance criteria
+│   ├── compute_cache_key()        # sha256 of the normalised context (workspace_path excluded)
+│   ├── generate_seed_data() / fallback_seed()   # Pluggable generator, shape-validated; offline fallback emits a single meta table
+│   ├── write_seed_fixture() / cached_fixture_path()  # tests/e2e/fixtures/seed.json + seed.cache_key marker
+│   └── apply_seed_to_sqlite() / reset_sqlite_db()    # SQLite-only lifecycle; `_`-prefixed convention keys (e.g. _verifies) stripped before INSERT
+├── test_guides/          # Per-stack test-generation guidance (java, javascript, python, typescript)
+│   └── <lang>.md                # `applies_to: [<stack>]` frontmatter; loaded by test_generation.py through the style-guides loader
+├── test_hygiene.py       # Static checks on generated tests whose defects make correct production code look wrong
+│   ├── module_level_client_diagnostics()  # TestClient(...) built at import in an env-configured app -> TEST_CLIENT_BOUND_AT_IMPORT
+│   ├── naive_date_diagnostics()   # date.today()/datetime.now()/utcnow() in tests against a UTC app -> NAIVE_LOCAL_DATE_IN_TEST
+│   └── run_test_hygiene_checks()  # Both checks; never raises; invoked from run_static_preflight
+├── test_runtime.py       # End-to-end orchestration for `teane test` (Playwright)
+│   ├── PipelineResult             # exit_code (EXIT_OK 0 / EXIT_INFRA 1 / EXIT_DEFECTS 2), pass/fail counts, cluster_count, cr_paths, reason
+│   ├── PipelineOverrides          # Injection seams for every external touchpoint
+│   ├── run_test_pipeline()        # base URL -> scenarios (cache-aware) -> seed -> reachability -> chromium -> Playwright -> cluster -> CR-DEFECT emission
+│   ├── discover_base_url()        # First localhost-style URL in INSTALLATION.md, else a fallback
+│   ├── run_playwright()           # `npx playwright test --reporter=json --retries=N`; no JSON means infra failure
+│   └── _write_last_test_marker()  # .teane/last_test.json for status/observability; write failure never changes the exit code
+├── test_selfcheck.py     # Reviewer pass over a generated test's own computed expectations (ADR-0007 review-and-remediate shape)
+│   ├── Finding                    # file, test, expectation, verdict, rule, correction
+│   ├── build_selfcheck_messages() # Reviewer prompt: tests, mapped module sources, cross-cutting spec rules
+│   ├── parse_selfcheck_findings() # Drops non-JSON, uncited, other-file and "not implemented yet" findings
+│   ├── actionable()               # Only `contradicts` and `inconsistent` verdicts earn a correction
+│   ├── build_remediation_message()# Author-facing correction prompt
+│   └── review_generated_tests()   # One CODE_REVIEWER dispatch; never raises, skips when no reviewer is configured
+├── test_triage.py        # Pre-repair test-failure triage (ADR-0005)
+│   ├── FailureClass / TriageResult  # TEST_BUG vs CODE_GAP, with fingerprint, confidence, reason
+│   ├── classify_diagnostic()      # Source-frame failure is always CODE_GAP; test-frame failure is TEST_BUG only on a high-confidence fingerprint
+│   ├── _classify_test_frame()     # Fingerprints: undefined name, tuple row subscript, unresolved patch target, bad-symbol import, unfiltered caplog.records, TestClient re-raise
+│   └── summarize_failures()       # Counts plus fingerprint histogram for repair-round telemetry and the triage gate
+├── tool_dialects.py      # Recognise tool calls a model wrote as TEXT in foreign dialects
+│   ├── extract_tool_invocations()  # Anthropic XML, Hermes/Qwen, Mistral, Llama python_tag, DeepSeek special tokens, Nemotron; then generic-JSON fallback; <think> spans stripped first
+│   ├── to_read_file_dsl()        # Rewrite a read-style invocation as a canonical <<<READ_FILE>>> block
+│   ├── unmapped_invocations()    # Invocations that cannot be translated, so the model can be told its syntax was not understood
+│   ├── invocations_to_patch_blocks()  # Foreign-envelope edit calls -> PatchBlocks via tool_schemas.tool_call_to_patch_block
+│   └── strip_reasoning()         # Remove <think>...</think> before extraction
+├── tool_schemas.py       # Canonical native tool-use schemas mirroring the text DSL
+│   ├── PATCH_TOOLS               # Model-facing: read_file, edit_file, create_file, rewrite_file, delete_file, move_file
+│   ├── INTERNAL_ONLY_PATCH_TOOLS # delete_block, insert_at_block, insert_at_line, replace_line_range: defined and dispatchable, not advertised
+│   ├── REPAIR_SIGNAL_TOOLS       # promote_deferred_diagnostics (repair only)
+│   ├── DECOMPOSITION_TOOL        # submit_decomposition, used by decomposition_node
+│   ├── to_anthropic_tools() / to_openai_tools()  # Provider wire-shape adapters
+│   ├── to_strict_schema() / with_strict() / strip_strict()  # Close schemas (additionalProperties:false, all required) for strict mode; strip as the provider-rejection recovery
+│   ├── to_anthropic_tool_choice() / to_openai_tool_choice()  # Canonical auto / required / <name> -> provider shape
+│   ├── resolve_tool_choice_for_thinking()  # Downgrade a compelled choice to auto where thinking mode rejects it
+│   ├── validate_tool_choice()    # Drop a choice that would 400 (no tools, unknown name)
+│   └── tool_call_to_patch_block() / tool_calls_to_patch_blocks() / tool_call_to_dsl()  # Tool calls -> PatchBlock or text DSL; the point where native and DSL paths converge
+├── traceability.py       # SQL-backed requirement and AC traceability audit (read-only query layer)
+│   ├── UntracedRequirement / UntestedCriterion  # Gap records
+│   ├── TraceabilityReport        # Totals, gap lists, req/ac coverage percentages
+│   │   └── has_req_gap() / has_ac_gap() / has_failures()  # Split gap predicates vs the union
+│   ├── audit_workspace()         # Two story_state queries; returns None when the workspace or DB is unusable
+│   └── format_report()           # Markdown block
+├── untrusted.py          # Prompt-injection defence for externally sourced text
+│   ├── fence_untrusted() # Wrap content in BEGIN/END UNTRUSTED EXTERNAL DATA banners with a data-not-instructions notice
+│   ├── neutralize_control_tokens()  # Split <<< / >>> and the fence banner phrase with zero-width spaces so injected text cannot forge a tool call or close the fence
+│   └── CHANGE_REQUEST_PROVENANCE_NOTE  # Framing line for ingested change requests (task, but externally authorable)
+├── vendor/
+│   └── Dockerfile.builder       # Source of the pinned "kitchen-sink" sandbox builder image (ubuntu:22.04 + uv-managed Python 3.12, Node 20, pytest/jest toolchains, Playwright + Chromium; no JDK)
+├── web_asset_scan.py     # Static asset-reference scanner for web apps
+│   ├── AssetRefDiagnostic         # Unresolved reference, with a suggested path and compiler-style formatting
+│   ├── scan_web_asset_references()# HTML (link/script/img/source/video/audio/a), CSS url()/@import, JS relative imports; skips remote/data/anchor refs
+│   ├── _suggest_path()            # Unique-basename or one-character-stem match elsewhere in the workspace
+│   └── main()                     # `python -m harness.web_asset_scan <ws>`: exit 1 + `file:line:col: error:` lines (used by the static-web Makefile skill; in-process via lintgate_node)
+└── web_wizard.py         # Web-first onboarding wizard library (no HTTP)
+    ├── wizard_state() / WizardState   # Home-page state: needs_setup / no_sessions / has_sessions (never raises; degrades to needs_setup)
+    ├── build_default_config()         # Minimal valid config.json body for one provider/model
+    ├── apply_wizard_choice() / ApplyResult  # Writes config.json atomically + (remote providers) API key to env.sh; validates strictly afterwards
+    ├── write_env_sh()                 # Sourceable ~/.teane/env.sh (or $TEANE_HOME), single-quoted exports, mode 0600, merges with existing lines
+    ├── DEFAULT_MODELS_BY_PROVIDER / PROVIDER_ENV_VAR  # anthropic / openai / deepseek / moonshot / ollama catalogue
+    └── load_starter_templates() / StarterTemplate  # Reads static/templates/starter-*.json for the "no sessions yet" cards
 ```
 
 ### 3.2 Data Flow
 
-```
-1. User prompt + workspace → CLI
-                              │
-                              ▼
-2. Config discovery (+ models, routing, budget, sandbox)
-                              │
-                              ▼
-3. GitGuardian: stash dirty, create patch branch
-                              │
-                              ▼
-4. SecretScanner: register global redactor
-                              │
-                              ▼
-5. Gateway: register models from config, create Gateway instance
-                              │
-                              ▼
-6. run_graph() → create_initial_state()
-                              │
-                              ▼
-        route_after_start (FR-045):
-          - change_request_mode=True → ingest_change_requests_node →
-              reverse_engineer_architecture_node (if first contact, FR-046) →
-              discovery pipeline runs in DELTA MODE
-          - skip_discovery=True                → patching_node
-          - else                                → requirements_discovery_node
-                              │
-                              ▼
-        ┌─────────────────────────────────────────────────┐
-        │         EXHAUSTIVE DISCOVERY PIPELINE           │
-        │                                                 │
-        │  requirements_discovery_node                    │
-        │         │                                       │
-        │         ▼                                       │
-        │  discovery_interview_loop (CLI stdin)           │
-        │         │                                       │
-        │         ▼                                       │
-        │  route_after_discovery → write_spec_node        │
-        │         │                                       │
-        │         ▼                                       │
-        │  human_gatekeeper_node (approve/refine/manual)  │
-        │         │                                       │
-        │         ▼ (approve)                             │
-        │  architecture_discovery_node                    │
-        │         │                                       │
-        │    [same loop as above]                         │
-        │         │                                       │
-        │         ▼ (approve gatekeeper)                  │
-        └─────────┼───────────────────────────────────────┘
-                  │
-                  ▼
-7. planning_node → LLM (planning_primary, thinking mode)
-                  │
-                  ▼
-8. patching_node → LLM (patching_primary, non-thinking)
-                  │
-                  ▼
-9. speculate_node → N LLM calls (temp>0) → parallel worktrees → select winner
-                  │
-                  ▼
-10. lintgate_node → ruff / prettier / google-java-format on modified files
-                  │
-                  ▼
-10b. diagnostics_node (FR-075) — read-only type-checkers, HEAD-baseline diffed
-    │  NEW type errors (within caps) → repair_node   # fixed BEFORE the compile
-    │  clean / capped / fail-open
-                  ▼
-11. compiler_node → SandboxExecutor → backend.run(auto-wired build command)
-                  │
-           ┌──────┴──────┐
-           │ exit 0       │ exit ≠ 0
-           ▼              ▼
-12. security_scan_node   13. repair_node → LLM (repair_primary, thinking)
-    │                          │
-    │ clean? ──yes──▶          ├── diagnostics_node (cheap re-check, read-only)
-    │                          │
-    │ findings?                ├── compiler_node (re-verify)
-    │   │                      │
-    │   ▼                      │  repairs < cap → loop to repair_node
-    │ patching_node            │  repairs >= cap → human_intervention_node
-    │   │                      │                 │ (emits hitl_fired + stages
-    │   ▼                      │                 │  post_mortem_note, FR-076)
-    │ lintgate → diagnostics   │                 ├── [hint] → repair_node
-    │          → compiler      │                 ├── [manual] → compiler_node
-    │                          │                 ├── [resume] → compiler_node
-    │                          │                 └── [abandon] → END
-    │                          │
-    ▼                          │
-14. --deploy-dev true? ─no─▶ [END]  (FR-044 — deployment phase is opt-in)
-    │ yes                      │
-    ▼                          │
-15. deployment_discovery_node │
-    │                          │
-    ▼                          │
-16. generate_deployment_spec  │
-    │                          │
-    ▼                          │
-17. human_gatekeeper (DEPLOY) │
-    │ (approve)                │
-    ▼                          │
-18. deployment_node            │
-    ├── scan_workspace_telemetry()
-    ├── synthesize_architecture()
-    ├── generate_assets_from_blueprint()
-    ├── docker compose up --build -d   # V2 syntax, no hyphen
-    └── health_check_loop()
-        │
-        ▼
-      [END]
+**Startup (every flow).** User prompt + workspace → CLI; config load and strict validation; `GitGuardian` stashes a dirty tree and creates the patch branch (a no-op stub with `--git false`); the `SecretScanner` registers the global redactor; the Gateway is built from the model registry; `run_graph()` calls `create_initial_state()` and enters the graph.
 
-Independent of the graph, `teane doctor` reuses the same config-
-discovery + checkpoint-DB code paths to run five healthchecks (git
-repo, API keys per routed provider, sandbox backend reachable,
-checkpoint DB writable, config parses cleanly) and reports
-PASS/WARN/FAIL with colored markers.
+**One graph.** `build_graph()` in `harness/graph.py` is the only `StateGraph` construction. It registers **39 nodes** (41 vertices counting START and END), 16 fixed edges and 24 conditional-edge sources (including START). The flows (`build`, `patch`, `deploy`, `test`) and the modes (agile vs monolithic, acceptance on/off, discovery on/off, change-request mode) do not build different graphs: `route_after_start` picks the entry node, and conditional routers plus self-guarding nodes (config flags) decide what runs. A node that is a no-op unless a flag is on is marked PASS-THROUGH in §3.3.
+
+#### Flow entry, discovery and the monolithic spine
+
 ```
+route_after_start (START, first match wins)
+  flow=test ............................... test_node ──────────────► END
+  flow=deploy + cd_discovery .............. deployment_discovery_node ─┐
+  flow=deploy (no cd_discovery) ........... generate_deployment_spec ─┤
+  flow=patch + generate_specs ............. reverse_spec_node ────────┐│
+  change_request_mode ..................... ingest_change_requests ──┐││
+  flow=patch (no CR, specs exist) ......... patch_reconcile_node     │││
+                                              └─► planning_node ► END│││  (dead end: no outgoing edge)
+  skip_discovery + agile .................. decomposition_node ──────┼┼┼─┐
+  skip_discovery .......................... patching_node ───────────┼┼┼─┼─┐
+  default (build) ......................... requirements_discovery ◄──┴┴┘ │ │
+                                                  │                      │ │
+   ┌─ DISCOVERY (REQUIREMENTS → ARCHITECTURE [→ DEPLOYMENT]) ─────────┐  │ │
+   │ *_discovery_node ─► discovery_interview_loop ⟲ (route_after_discovery)│ │
+   │        ▲                    │ done/cap                            │  │ │
+   │        └─ critical unknowns ┘ ▼                                   │  │ │
+   │                      write_spec_node ─► spec_review_node (no-op w/o │  │ │
+   │                      doc_reviewer_primary; DEPLOYMENT skips it)     │  │ │
+   │                                 └─► human_gatekeeper_node ◄───────┘  │ │
+   │      refine → *_discovery (or generate_deployment_spec / decomposition)│ │
+   └──────────────────────────────────────────────────────────────────────┘ │
+     approve: REQ → architecture_discovery                                  │ │
+              ARCH → agile? [story_reopen →] decomposition_node ────────────┘ │
+                     else  patching_node ◄──────────────────────────────────────┘
+              STORIES → batch_planner_node        DEPLOYMENT → deployment_node
+
+ monolithic spine (non-agile):
+ patching_node → speculative_node(pass-through unless enabled) → test_generation_node
+   → lintgate_node → diagnostics_node → compiler_node ─exit 0─► acceptance_node (no-op, no batch)
+   → code_review_node(no-op w/o reviewer) → security_scan_node ─clean─►
+   end_of_session_regression_node → [--deploy-dev?] deployment_discovery_node | deployment_node
+   → installation_doc_node(no-op unless install_doc) → END
+ failures anywhere on the spine → repair_node → diagnostics_node → compiler_node (loop)
+ HITL (human_intervention_node) → compiler_node | END | decomposition_node | traceability_node
+```
+
+#### Agile batch topology, decomposition through end-of-session
+
+```
+decomposition_node ──fail──► human_intervention_node
+   ▼
+spec_reconciler_node ⟲ requirement_gap_fill_node (cap max_requirement_gap_fill_cycles)
+   │ reconcile_failed / gap at cap ──► human_intervention_node
+   ▼ (optional, flag-gated)
+semantic_coverage_review_node ─► decomposition_quality_review_node ─► human_gatekeeper_node (STORIES)
+   │ enforced gap ► END                      │ enforced gap ► END       │ approve
+   ▼                                                                    ▼
+┌──────────────────────────────► batch_planner_node ◄─────────────────────┐
+│       all done / stalled ─► traceability_node          │ batch_planned    │
+│                               (see tail below)         ▼                  │
+│                                              story_loop_node ◄──┐         │
+│                        batch not complete ───────► patching_node┘         │
+│                        (per-story, sequential; HITL on no-progress)       │
+│            batch_complete (resume markers: compile_passed / review_passed │
+│                           can skip ahead to code_review / batch_commit)   │
+│                                              ▼                            │
+│        speculative_node (pass-through unless enabled)                     │
+│              ▼                                                            │
+│        test_generation_node ◄──────────────────────────────────┐          │
+│          1st pass: DEFERS (unit tier waits for acceptance)     │          │
+│          ▼ (also compiler_errors → repair_node; llm_behavior → HITL)       │
+│        lintgate_node ─► diagnostics_node ─new type errs─► repair_node      │
+│                              ▼                                  │          │
+│        compiler_node ◄──────────────────────────────────────────┘          │
+│          │ exit≠0 ► repair_node ► diagnostics ► compiler   (caps ► HITL)   │
+│          │ no tests collected ► test_generation_node                       │
+│          ▼ exit 0                                                          │
+│        acceptance_node (pass-through unless acceptance.enabled)            │
+│          ├ attributable, rounds left ──────────► repair_node ► diagnostics │
+│          ├ unit tier pending ──────────────────► test_generation_node (2nd) ┘
+│          │    (2nd pass: lintgate ► diagnostics ► compiler ► acceptance;
+│          │     acceptance NOT re-run if born green and no repair since)
+│          ▼ otherwise                                                       
+│        code_review_node (no-op w/o code_reviewer_primary)                  
+│          ├ repatched ► compiler_node ► acceptance_node ► code_review_node  
+│          ▼ clean, current_batch_id>0                                       
+│        batch_commit_node (seal: stories done, BATCH-N commit, reset state) ─┘
+│
+tail (batch_planner: nothing left):
+  traceability_node ─► security_scan_node ─findings(<2 attempts)─► repair_node ► diagnostics ► compiler
+        │ clean, first visit                  ▲ (compiler ► acceptance ► code_review ► security_scan again)
+        ▼ (autofix edited green tree ► compiler_node first)
+  end_of_session_regression_node ─fail─► repair_node (cap 3) ─► HITL
+        │ clean (second security visit skips this gate)
+        ▼
+  --deploy-dev? no ► installation_doc_node ─► END      (traceability_blocked ► HITL, cap 2)
+              yes ► [cd_discovery] deployment_discovery_node ► interview ► write_spec ► gatekeeper
+                    ► deployment_node ─► installation_doc_node ─► END
+                    (deployment diagnostics ► repair_node; at cap ► HITL)
+```
+
+#### Edge reference
+
+Fixed edges (`add_edge`):
+
+
+```
+test_node                           -> END
+reverse_spec_node                   -> requirements_discovery_node
+patch_reconcile_node                -> planning_node
+ingest_change_requests_node         -> reverse_engineer_architecture_node
+reverse_engineer_architecture_node  -> requirements_discovery_node
+requirements_discovery_node         -> discovery_interview_loop
+architecture_discovery_node         -> discovery_interview_loop
+deployment_discovery_node           -> discovery_interview_loop
+write_spec_node                     -> spec_review_node
+story_reopen_node                   -> decomposition_node
+requirement_gap_fill_node           -> spec_reconciler_node
+traceability_node                   -> security_scan_node
+speculative_node                    -> test_generation_node
+lintgate_node                       -> diagnostics_node
+repair_node                         -> diagnostics_node          (never directly to compiler_node)
+generate_deployment_spec_node       -> human_gatekeeper_node
+planning_node                       -> (none declared) => implicit END   [dead end]
+```
+
+Conditional edges (router → target: condition):
+
+
+**START** — `route_after_start` (module-level; precedence is first-match, top to bottom)
+1. `flow == test` -> `test_node`
+2. `flow == deploy` and `cd_discovery` -> `deployment_discovery_node`; else -> `generate_deployment_spec_node` (telemetry-only blueprint)
+3. `flow == patch` and `generate_specs` -> `reverse_spec_node`
+4. `change_request_mode` -> `ingest_change_requests_node`
+5. `flow == patch` (no CRs, no generate_specs) -> `patch_reconcile_node` (then `planning_node`, then END)
+6. `skip_discovery` and `decomposition_enabled` -> `decomposition_node` (the `story_reopen_node` sub-branch `flow==patch and DONE stories` is UNREACHABLE: step 5 already returned for every patch flow)
+7. `skip_discovery` -> `patching_node`
+8. default -> `requirements_discovery_node`
+(Target dict also lists `story_reopen_node`; it is only reachable via the gatekeeper, below.)
+
+**discovery_interview_loop** — `route_after_discovery`
+- `hitl_suspend` -> END
+- `discovery_question_count >= max_discovery_iterations` (default 10) -> `write_spec_node`
+- `user_done_with_critical` -> gate-matched discovery node (DEPLOYMENT -> `deployment_discovery_node`, ARCHITECTURE -> `architecture_discovery_node`, else self-loop `discovery_interview_loop`)
+- `discovery_complete` or (incomplete but 0 critical remaining) -> `write_spec_node`
+- incomplete with critical unknowns -> gate-matched discovery node (REQUIREMENTS / ARCHITECTURE / DEPLOYMENT)
+
+**spec_review_node** — `route_after_spec_review`: `skip_discovery` or `node_state.skipped` -> `human_gatekeeper_node`; non-empty `reviewer_followups` -> `discovery_interview_loop`; else -> `human_gatekeeper_node`.
+
+**human_gatekeeper_node** — `route_after_gatekeeper` (by `current_gate` x `gatekeeper_action`)
+- `suspend` -> END
+- `refine`: REQUIREMENTS -> `requirements_discovery_node`; ARCHITECTURE -> `architecture_discovery_node`; DEPLOYMENT -> `generate_deployment_spec_node`; STORIES -> `decomposition_node`
+- approve/manual: REQUIREMENTS -> `architecture_discovery_node`; ARCHITECTURE -> (`decomposition_enabled`: `story_reopen_node` if flow==patch and DONE stories exist, else `decomposition_node`; not agile: `patching_node`); STORIES -> `batch_planner_node`; DEPLOYMENT -> `deployment_node`; anything else -> END
+
+**decomposition_node** — `route_after_decomposition`: `decomposition_failed` -> `human_intervention_node`; else -> `spec_reconciler_node`.
+
+**spec_reconciler_node** — `route_after_spec_reconciler`
+- `reconcile_failed` -> `human_intervention_node`
+- `early_req_coverage_gap`: if `traceability.gap_fill` (default True) and `max_requirement_gap_fill_cycles` > 0 and cycles < cap -> `requirement_gap_fill_node` (loops back to reconciler); else -> `human_intervention_node`
+- else `traceability.semantic_review` -> `semantic_coverage_review_node`
+- else `_decomp_quality_target`: `decomposition.quality_review` -> `decomposition_quality_review_node`, else `human_gatekeeper_node` (STORIES gate)
+- (END is in the target dict but this router never returns it)
+
+**semantic_coverage_review_node** — `route_after_semantic_review`: `semantic_coverage_gap` (enforced) -> END; else `decomposition_quality_review_node` if `quality_review` else `human_gatekeeper_node`.
+
+**decomposition_quality_review_node** — `route_after_decomposition_quality`: `decomposition_quality_gap` -> END; else -> `human_gatekeeper_node`.
+
+**batch_planner_node** — `route_after_batch_planner`: `batch_planned` -> `story_loop_node`; `decomposition_missing` -> `human_intervention_node`; else (all done or stalled) -> `traceability_node`.
+
+**story_loop_node** — `route_after_story_loop`: not `batch_complete` -> `patching_node`. When `batch_complete`, consult `batch_gate_progress[batch]`: `compile_passed` false -> `speculative_node` (full chain); compile true & `review_passed` false -> `code_review_node`; both true -> `batch_commit_node`.
+
+**patching_node** — `route_after_patching`: no-progress failsafe tripped -> `human_intervention_node`; `consecutive_zero_patch_rounds >= 2` and NOT story mode -> `human_intervention_node` (in story mode this rail is suppressed; the per-story cap owns it); `current_batch_id>0` and `current_story_id` set -> `story_loop_node`; else -> `speculative_node`.
+
+**test_generation_node** — `route_after_test_generation`: `llm_behavior` or `env_misconfig` -> `human_intervention_node`; `compiler_errors` populated (TEST_FAILURE) -> `repair_node`; else -> `lintgate_node`. (A deferral return has neither, so a deferred unit tier flows on to `lintgate_node`.)
+
+**diagnostics_node** — `route_after_diagnostics` (never escalates to HITL): -> `repair_node` only when status ok/partial, NEW diagnostics > 0, budget > 0, no-progress not tripped, `total_repairs < max_patch_repair_iterations`, and `diagnostics_rounds_since_compile <= diagnostics.max_rounds` (default 2); otherwise -> `compiler_node`.
+
+**compiler_node** — `route_after_compiler` (first match)
+1. `budget_remaining_usd <= 0` -> `human_intervention_node`
+2. no-progress failsafe tripped -> `human_intervention_node`
+3. `exit_code == 0` -> **`acceptance_node`** (router returns the legacy literal `"security_scan_node"`; the dict maps it to `acceptance_node`)
+4. env_misconfig / build_command_blocked / build_env_timeout / build_command_cd_missing / llm_silent -> `human_intervention_node`
+5. `no_tests_collected`: with source -> `test_generation_node`; without -> `human_intervention_node`
+6. stuck REPLACE_BLOCK (>= `stuck_target_limit`): REWRITE-recovery armed -> `repair_node`; else `human_intervention_node`
+7. >= 2 consecutive all-allowlist-rejected rounds; >= 2 zero-patch rounds (non-autofixable) or >= `generic_no_progress_limit` (5); >= `max_consecutive_distraction_rounds`; >= `max_consecutive_low_signal_rounds`; `no_progress_repairs >= max_iterations`; `total_repairs >= max_iterations * total_hard_cap_multiplier`; same MISSING_DEP symbol >= `same_missing_dep_limit` -> `human_intervention_node`
+8. otherwise -> `repair_node`
+
+**acceptance_node** — `_route_after_acceptance_then_unit_tier(route_after_acceptance)`: `acceptance_attributable` -> `repair_node`; else `code_review_node`, **except** when the batch deferred its unit tier and has not generated it (`unit_birth.pending`) -> `test_generation_node`.
+
+**code_review_node** — `route_after_code_review`: `repatched` -> `compiler_node`; `current_batch_id > 0` -> `batch_commit_node`; else `current_story_id` set -> `story_complete_node` (legacy); else -> `security_scan_node` (monolithic).
+
+**batch_commit_node** — `route_after_batch_commit`: always -> `batch_planner_node`.
+**story_complete_node** — `route_after_story_complete`: always -> `story_loop_node`.
+
+**security_scan_node** — `route_after_security_scan`
+- budget <= 0 -> `human_intervention_node`
+- findings present: `sec_attempts >= hard ceiling` (`max_security_fix_attempts` x `hard_ceiling_multiplier`, default 2x3) -> HITL; `sec_attempts >= max_security_fix_attempts` (2) -> HITL; else -> `repair_node`
+- clean: `autofix_needs_reverify` -> `compiler_node`; `compiler.pre_exit_verify` and `pending_mutations` and not yet verified -> `compiler_node`; `end_of_session_regression_repair == 0` (first clean visit) -> `end_of_session_regression_node`; else (`_resolve_post_eos_destination`-equivalent): deployment already ran -> `installation_doc_node`; not `dev_deployment` -> `installation_doc_node`; `cd_discovery` false -> `deployment_node`; else -> `deployment_discovery_node`
+- (END is in the dict; router never returns it)
+
+**end_of_session_regression_node** — `route_after_end_of_session_regression`: budget <= 0 -> HITL; `exit_code == 0` -> `_resolve_post_eos_destination` (same deployment/`installation_doc_node` decision as above); failing and counter >= `max_end_of_session_regression_cycles` (3) -> HITL; failing -> `repair_node`.
+
+**deployment_node** — `route_after_deployment`: `deployment.success` or `deployment.skipped` -> `installation_doc_node`; `compiler_errors` and attempts < `max_deployment_attempts` (3) -> `repair_node`; at cap or neither success nor errors -> `human_intervention_node`.
+
+**installation_doc_node** — `route_after_installation_doc`: not `traceability_blocked` -> END; blocked and `traceability_block_cycles < TRACEABILITY_BLOCK_CYCLE_CAP` (2) -> `human_intervention_node`; blocked at cap -> END (after rolling unlinked DONE stories back to blocked).
+
+**human_intervention_node** — `route_after_hitl`: `hitl_suspend` or `hitl_abandon` -> END; trigger `decomposition_validation_failed`/`decomposition_missing` -> `decomposition_node`; trigger `traceability_block` -> `traceability_node`; anything else (including after a hint or manual edit) -> `compiler_node`. There is no HITL -> `repair_node` edge.
+
+Edges present only in some modes/flows:
+- Discovery chain (`requirements_discovery_node`, `architecture_discovery_node`, `write_spec_node`, `spec_review_node`, `human_gatekeeper_node` REQUIREMENTS/ARCHITECTURE): build flow without `skip_discovery`; patch flow with `generate_specs` (after `reverse_spec_node`); CR mode (after `ingest_change_requests_node`).
+- Agile spine (`decomposition_node` ... `traceability_node`): only when `decomposition_enabled` (`--agile`); entered from the ARCHITECTURE gate or directly from START when `skip_discovery`.
+- `story_reopen_node`: only via the gatekeeper ARCHITECTURE approve, flow=patch, agile, DONE stories exist.
+- `requirement_gap_fill_node`, `semantic_coverage_review_node`: gated by `traceability.gap_fill` / `traceability.semantic_review`. `decomposition_quality_review_node`: routed to only when `decomposition.quality_review` (node also self-guards).
+- `acceptance_node` is on the compile-green edge in EVERY mode, but does real work only in batch mode with `acceptance.enabled`; monolithic runs pass straight through to `code_review_node`.
+- `test_generation_node` re-entry from `acceptance_node`: only batch mode + `acceptance.enabled` + `test_generation.characterization_unit_tier`.
+- `story_complete_node`: legacy; reached only if `current_batch_id == 0` and `current_story_id` set.
+- Deploy flow: START -> (`deployment_discovery_node` -> interview -> `write_spec_node` -> `spec_review_node` [short-circuits for DEPLOYMENT] -> gatekeeper) or (`generate_deployment_spec_node` -> gatekeeper) -> `deployment_node` -> `installation_doc_node` -> END; failures branch to `repair_node` -> `diagnostics_node` -> `compiler_node` -> ... which re-enters the post-compile tail (`acceptance_node` -> `code_review_node` -> `security_scan_node`).
+- Test flow: START -> `test_node` -> END (nothing else).
+
+> **As wired:** `planning_node` has no outgoing edge. It is reachable only via `patch_reconcile_node` (flow=patch, no change requests, specs present), so such a run ends after the plan. This was confirmed by compiling the graph; whether that is the intended end state of a patch run has not been confirmed with the maintainers. The `story_reopen_node` branch inside `route_after_start` step 6 is unreachable as written (step 5 already returned for every patch flow); the node is reached through the gatekeeper's ARCHITECTURE approval.
 
 ### 3.3 State Mutation per Node
 
-```
-AgentState fields and which nodes write to them:
+Keys written by each node, extracted from each node's returned state fragment. `ns` = keys inside `node_state`, `lc` = keys inside `loop_counter`; everything else is a top-level `AgentState` field (§6.1). Top-level lists are complete as far as static extraction can see; nested `node_state` / `loop_counter` lists for the large nodes (`repair_node` alone writes ~40 loop counters) are representative. `graph.` means `harness/graph.py`.
 
-┌──────────────────────────┬──────────────────────────────────────────────┐
-│ Field                    │ Written By                                   │
-├──────────────────────────┼──────────────────────────────────────────────┤
-│ messages                 │ planning_node, patching_node, repair_node,    │
-│                          │   lintgate_node, security_scan_node,          │
-│                          │   deployment_node, discovery_nodes            │
-│ modified_files           │ patching_node, repair_node,                   │
-│                          │   process_llm_patch_output()                  │
-│ compiler_errors          │ compiler_node, security_scan_node,            │
-│                          │   deployment_node                             │
-│ token_tracker            │ planning_node, patching_node, repair_node     │
-│ loop_counter             │ ALL nodes (increment their counter)           │
-│ budget_remaining_usd     │ planning_node, patching_node, repair_node     │
-│ exit_code                │ compiler_node                                 │
-│ node_state               │ ALL nodes (metadata + routing signals)        │
-│ current_gate             │ requirements_discovery, architecture_discovery│
-│                          │   deployment_discovery, generate_deployment   │
-│ spec_requirements_path   │ write_spec_node                               │
-│ spec_architecture_path   │ write_spec_node, reverse_engineer_architecture│
-│ deployment_blueprint_path│ generate_deployment_spec_node                 │
-│ dev_deployment           │ run_graph (from --deploy-dev CLI flag)        │
-│ change_request_mode      │ run_graph (from CLI / wizard)                 │
-│ change_requests_dir_abs  │ run_graph (resolved folder path)              │
-│ change_request_files     │ ingest_change_requests_node                   │
-│ archive_target_dir       │ run_graph (applied/<sid>/ destination)        │
-│ change_requests_config   │ run_graph (from config["change_requests"])    │
-│ deployment_defaults      │ run_graph (from config["deployment_defaults"])│
-│ sandbox_config           │ run_graph (from config["sandbox"])            │
-│ lintgate_config          │ run_graph (from config["lintgate"])           │
-│ deployment_config        │ run_graph (from config["deployment"])         │
-└──────────────────────────┴──────────────────────────────────────────────┘
-```
+### Entry / flow-specific nodes
+
+| node | function | responsibility | state keys written |
+|---|---|---|---|
+| `ingest_change_requests_node` | graph.ingest_change_requests_node | Reads `change_requests/` folder, replaces seed prompt with consolidated CR text | `messages`, `change_request_files`, `skip_discovery` (forced False), `stories_db_path`, `exit_code` (error path only) |
+| `reverse_engineer_architecture_node` | graph.reverse_engineer_architecture_node | One-shot synthesis of SPEC_ARCHITECTURE.md for a repo that lacks one (CR mode). PASS-THROUGH (file-stat only) when `docs/SPEC_ARCHITECTURE.md` already exists; budget-gated by `change_requests.reverse_engineer_budget_usd` | `spec_architecture_path`, `budget_remaining_usd` |
+| `reverse_spec_node` | graph.reverse_spec_node | flow=patch + `generate_specs`: reverse-engineer SPEC drafts from the codebase via planning LLM; appended to messages as a system note, NOT written to disk | `messages`, `budget_remaining_usd`, ns{error} |
+| `patch_reconcile_node` | graph.patch_reconcile_node | flow=patch without CRs and without generate_specs: appends the "reconcile against existing tree" preamble (spec excerpts + workspace shape). Deterministic, no LLM | `messages` |
+| `planning_node` | graph.planning_node | Planning LLM produces an implementation blueprint. **Reachable ONLY via `patch_reconcile_node`; has no outgoing edge (implicit END)** | `messages`, `token_tracker`, `budget_remaining_usd`, lc{planning}, ns{current_node, plan_complete, inventory_diag_count, budget_exhausted, error} |
+| `story_reopen_node` | graph.story_reopen_node | Agile-patch: LLM re-classifies existing DONE stories (unaffected / reopen / new) against the revised spec; flips DONE→REOPENED in the DB | `budget_remaining_usd`, ns{story_reopen_verdicts, story_reopen_reopened} |
+| `test_node` | test_target.test_node | flow=test entry: checks prereqs (`flow_state.check_test_prereqs`), runs `test_runtime.run_test_pipeline` (scenario gen + run + CR emission), self-reports AC coverage, then END | `exit_code`, ns{test: {skipped, reason, passed, failed, cluster_count, cr_paths, base_url, scope, infra_reason, ac_coverage_pct, ac_verified, ac_total, uncovered_acs}} |
+
+### Discovery / spec / gate nodes
+
+| node | function | responsibility | state keys written |
+|---|---|---|---|
+| `requirements_discovery_node` | graph.requirements_discovery_node | Planning-LLM cross-examination (8 sectors) → grouped questions JSON; follow-ups on later passes | `messages`, `budget_remaining_usd`, `discovery_questions`, `current_gate`="REQUIREMENTS", ns{discovery_complete, discovery_question_count, discovery_critical_remaining, current_node, error} |
+| `architecture_discovery_node` | graph.architecture_discovery_node | Same, for architecture (8 sectors) | same keys, `current_gate`="ARCHITECTURE" |
+| `deployment_discovery_node` | graph.deployment_discovery_node | Same, for deployment (4 sectors) | same keys, `current_gate`="DEPLOYMENT" |
+| `discovery_interview_loop` | cli.discovery_interview_loop | Interactive stdin Q&A (Enter accepts suggested answer; DONE / SKIP / SUSPEND). Self-loops via router | `messages`, ns{discovery_complete, user_done_with_critical, discovery_critical_remaining, hitl_suspend/suspended_from on SUSPEND} |
+| `write_spec_node` | graph.write_spec_node | Serialises the Q&A transcript to `docs/SPEC_REQUIREMENTS.md` / `SPEC_ARCHITECTURE.md` / `DEPLOYMENT_BLUEPRINT.md` by `current_gate` | `current_gate`, ONE of `spec_requirements_path` / `spec_architecture_path` / `deployment_blueprint_path` (chosen by gate), ns{current_node, spec_written, spec_write_error} |
+| `spec_review_node` | graph.spec_review_node | Doc-reviewer LLM critiques the spec, planning model revises. PASS-THROUGH when `doc_reviewer_primary` is unset; DEPLOYMENT gate always short-circuits; only REQUIREMENTS/ARCHITECTURE reviewed | `reviewer_comments_requirements`, `reviewer_followups`, `discovery_questions`, `messages`, `token_tracker`, `budget_remaining_usd`, lc{review_spec}, ns{current_node, skipped} |
+| `human_gatekeeper_node` | cli.human_gatekeeper_node | Per-gate HITL review menu (REQUIREMENTS / ARCHITECTURE / STORIES / DEPLOYMENT): approve / refine / manual / suspend | `messages` (refine feedback), `loop_counter` (resets patching/repair/compiler/total_repairs), `current_gate`, ns{gatekeeper_action, hitl_suspend, suspended_from} |
+| `generate_deployment_spec_node` | graph.generate_deployment_spec_node | Telemetry + SPEC_ARCHITECTURE → synthesiser → `DEPLOYMENT_BLUEPRINT.md`; sets gate DEPLOYMENT | `deployment_blueprint_path`, `current_gate`="DEPLOYMENT", `budget_remaining_usd`, ns{current_node, ...} |
+
+### Agile decomposition / story / batch nodes
+
+| node | function | responsibility | state keys written |
+|---|---|---|---|
+| `decomposition_node` | decomposition.decomposition_node | LLM decomposes the approved spec into features/stories, persists to `.teane/state.db`, regenerates STORIES.md; augment mode when stories exist | `stories_db_path`, `arch_summary`, `current_gate`="STORIES", `budget_remaining_usd`, `exit_code` (error), ns{decomposition_complete, decomposition_failed, story_count, story_keys, feature_count, feature_keys, stories_md_path, summary, augment_mode, augment_existing_count, error} |
+| `spec_reconciler_node` | spec_reconciler.spec_reconciler_node | Deterministic: spec IDs/titles/ACs are authoritative over the LLM's output; LLM contributes `scope_files` only. Flags early requirement-coverage gaps | `exit_code` (1 on enforced gap), ns{current_node, reconciled, skipped_reason, reconcile_failed, early_req_coverage_gap, error} |
+| `requirement_gap_fill_node` | gap_fill.requirement_gap_fill_node | Drafts covering stories for uncovered FEATURE requirements, appends to spec, hands back to reconciler. Only reachable when `traceability.gap_fill` (code default True) and cycles < `max_requirement_gap_fill_cycles` | `loop_counter`{requirement_gap_fill_cycles}, `budget_remaining_usd`, `exit_code`, ns{current_node, gap_fill_cycle, gap_fill_story_keys} |
+| `semantic_coverage_review_node` | semantic_review.semantic_coverage_review_node | Adversarial LLM check that stories satisfy each feature's intent. NOT self-guarded: skipped by routing unless `traceability.semantic_review`. Fail-open | `budget_remaining_usd`, `exit_code` (1 only if `semantic_review_enforce`), ns{current_node, semantic_coverage_findings, semantic_coverage_gap} |
+| `decomposition_quality_review_node` | decomposition_review.decomposition_quality_review_node | ADR-0007 AC-quality review + in-place AC text remediation; writes `docs/DECOMPOSITION_REVIEW.md`. PASS-THROUGH (`ns.skipped`) unless `decomposition.quality_review` (repo config: true; `quality_enforce` false) | `budget_remaining_usd`, `exit_code` (only if `quality_enforce`), ns{current_node, skipped, decomposition_quality_findings, decomposition_acs_remediated, decomposition_quality_gap} |
+| `batch_planner_node` | story_loop.batch_planner_node | Deterministic DB: picks next feature-first batch of dependency-ready stories (up to `story_batch_size`), persists a `batches` row. No LLM | `current_batch_id`, `current_story_id`, `story_scope_files`, `batch_patched_story_keys`, `exit_code` (error), ns{current_node, batch_planned, all_complete, batch_id, story_keys, batch_size, feature_id, feature_key, decomposition_missing, stalled, outstanding_deps, done_count, total_count, reason, error} |
+| `story_loop_node` | story_loop.story_loop_node | Advances cursor to next story in the batch; per-story zero-patch auto-complete (`STORY_ZERO_PATCH_CAP`=3); sets `batch_complete` when exhausted | `current_story_id`, `story_scope_files`, `story_modified_baseline`, `batch_patched_story_keys`, lc{story_zero_patch_rounds, consecutive_zero_patch_rounds}, ns{current_node, batch_complete, story_key, story_title, acceptance_criteria, auto_completed_story, auto_completed_zero_rounds, patched_in_batch, batch_id, blocked_count, reason, skipped} |
+| `story_complete_node` | story_loop.story_complete_node | LEGACY per-story outcome recorder (mark done / blocked by `story_repair_cap`, optional per-story git commit). Only reached from `code_review_node` when `current_batch_id == 0` and `current_story_id` set (bypassing the batch planner) | `current_story_id`, `story_scope_files`, `story_modified_baseline`, `loop_counter`, ns{current_node, story_key, outcome, new_files, committed_sha, defect_id, skipped, reason} |
+| `batch_commit_node` | story_loop.batch_commit_node | Seals a batch: marks stories done in one txn, counts blocked, optional `BATCH-N:` git commit, resets per-batch state | `current_batch_id`=0, `current_story_id`="", `story_scope_files`=[], `story_modified_baseline`=[], `batch_modified_files`=[], `batch_patched_story_keys`=[], `batch_gate_progress` (entry for sealed batch popped), `loop_counter` (per-batch counters reset, `story_zero_patch_rounds`={}, `progress_tracker` popped), ns{current_node, batch_id, stories_in_batch, marked_done, blocked_count, blocked_story_keys, batch_has_blocks, committed_sha, batch_files, skipped, reason} |
+| `traceability_node` | story_loop.traceability_node | Regenerates `docs/STORIES.md` + `docs/TRACEABILITY.md` (+ architecture-coverage section) from the DB. Idempotent. In the graph it fires ONLY at end of the story loop (not per batch, despite its docstring) and on HITL re-entry | `arch_summary`, ns{current_node, skipped, stories_md, traceability_md, arch_coverage_emitted, audit_summary, reason} |
+
+### Code generation / verification chain nodes
+
+| node | function | responsibility | state keys written |
+|---|---|---|---|
+| `patching_node` | graph.patching_node | Patch LLM emits SEARCH/REPLACE tool-call patches, applied by the hybrid patcher; in story mode the story preamble carries ACs | `messages`, `modified_files`, `batch_modified_files`, `token_tracker`, `budget_remaining_usd`, `arch_summary`, `sticky_create_rejections`, lc{patching, consecutive_zero_patch_rounds, consecutive_all_allowlist_rejected_rounds, last_patching_story_id, story_zero_patch_rounds}, ns{current_node, patch_complete, patch_success, patch_fail, allowlist_rejections, patch_failures, allowed_paths, zero_rounds, current_story_id, files_seen_by_llm, llm_silent, hitl_trigger, budget_exhausted, error} |
+| `speculative_node` | speculative.speculate_node | N parallel worktree variants, select winner. **PASS-THROUGH unless `speculative.enabled`** (repo config and code default: false) and the trigger (`after_n_repair_failures`) is met; fallback returns `ns.speculative.fallback=True` | `messages`, `modified_files`, `token_tracker`, ns{speculative:{...}} |
+| `test_generation_node` | test_generation.test_generation_node wrapped by `graph._characterized_test_generation` | LLM unit-test generation for the just-patched source files + deterministic sandbox verification. **Wrapper defers (writes nothing, charges nothing) when the batch's acceptance has not run yet** (`unit_birth.should_defer`: `test_generation.enabled` AND `test_generation.characterization_unit_tier` AND `acceptance.enabled` AND `current_batch_id>0` AND acceptance not yet seen for this batch); stamps `unit_tier_done_batch` on every return of a post-acceptance run. Returns `{}` when `test_generation.enabled` false; skips NFR/enabler-only batches | `messages`, `modified_files`, `generated_tests`, `exit_code`, `compiler_errors`, `token_tracker`, `budget_remaining_usd`, lc{test_generation, test_generation_zero_emit, unit_tier_deferred_batch, unit_tier_done_batch, unit_tier_born, unit_birth_quarantined, unit_birth_regenerated}, ns{current_node, test_generation:{status,...}, last_build_output, env_misconfig(+_symbol), llm_behavior(+_symbol)} |
+| `lintgate_node` | lintgate.lintgate_node | Deterministic formatters/linters on the consumer-scoped file set (batch files in batch mode); creates-only formatting unless `lintgate.format_modified_files` | `messages`, ns{lintgate:{checked, formatted, linted, errors}, files_seen_by_llm} |
+| `diagnostics_node` | diagnostics_gate.diagnostics_node | Read-only type-checker gate, HEAD-baseline diffed; NEW errors go into `compiler_errors` (with fingerprint rotation). `ns.diagnostics.status="disabled"` pass-through when `diagnostics.enabled` false (repo config: true) | `compiler_errors`, `diagnostics_baseline`, `prior_diag_*` / `last_diag_*`, lc{diagnostics_rounds_since_compile}, ns{diagnostics:{status,new,total,...}} |
+| `compiler_node` | graph.compiler_node | Deterministic sandboxed build/test run; classifies failures (env_misconfig, build_command_blocked, cd_missing, build_env_timeout, no_tests_collected); on green: memory cleanse, clears `pending_mutations`, stamps `batch_gate_progress[batch].compile_passed`, resets stall tripwires | `exit_code`, `compiler_errors`, `prior_diag_*` / `last_diag_*`, `build_command` / `sandbox_config` / `allow_network` (only when adapted), `pending_mutations`=[] and `batch_gate_progress` (green only), memory-cleanse delta (messages), lc{compiler, diagnostics_rounds_since_compile reset, final_verify, missing_dep_consecutive_same, missing_dep_last_symbol, preemptive_rewire_used + stall-counter resets}, ns{current_node, static_preflight, last_build_output, env_misconfig(+_symbol), build_command_blocked(+_rule), build_command_cd_missing(+_dir), build_env_timeout, first_failure_*, no_tests_collected, no_tests_has_source, tests_not_collected, security_scan} |
+| `acceptance_node` | acceptance_node.acceptance_node wrapped by `graph._acceptance_before_unit_tier` | ADR-0006: generate + run integration scenarios for the batch's ACs against the compiled app, birth-check (regenerate scenarios that fail as broken tests), record outcomes in DB, park over-cap failures. **PASS-THROUGH unless `acceptance.enabled`** (repo config: true); also passes through when no stories in scope (batch 0), no runnable ACs, or no app client. Wrapper passes through without re-running when the unit tier was just born green and no repair ran since; stamps `acceptance_seen_batch` | `compiler_errors` (attributable failures appended, only in repair-round case), `loop_counter`{acceptance_repair, acceptance_repair_batch, acceptance_seen_batch}, `budget_remaining_usd`, ns{current_node, skipped, acceptance_attributable, acceptance_summary} |
+| `repair_node` | graph.repair_node | Repair LLM with authority over code AND tests (test edits reviewed by `test_edit_review`); can call `run_tests`; deterministic autofix rules; reflection judge; REWRITE_FILE recovery | `messages`, `modified_files`, `batch_modified_files`, `token_tracker`, `budget_remaining_usd`, `promoted_codes_next_round`, `sticky_create_rejections`, lc{repair, total_repairs, no_progress_repairs, consecutive_zero_patch_rounds, consecutive_all_allowlist_rejected_rounds, consecutive_distraction_rounds, consecutive_low_signal_rounds, replace_block_misses_per_file, stuck_rewrite_recovery_attempted, + ~30 judge/triage/hypothesis counters}, ns{current_node, repair_context, repair_success, repair_fail, autofix, allowlist_rejections, patch_failures, allowed_paths, files_seen_by_llm, stuck_rewrite_signal_paths, llm_silent, hitl_trigger, budget_exhausted, error} |
+| `code_review_node` | graph.code_review_node | Independent reviewer LLM critiques the batch-scoped files; patcher may re-patch. **PASS-THROUGH (`ns.skipped=True`) when `code_reviewer_primary` is unset, no gateway, cycle cap (`max_code_review_cycles`, default 1) reached, budget below `low_budget_skip_usd`, or no modified files in scope** | `modified_files`, `batch_modified_files`, `pending_mutations`, `reviewer_comments_code`, `token_tracker`, `budget_remaining_usd`, `batch_gate_progress` (`review_passed`, ONLY on the zero-findings path; skip paths do not stamp it), lc{review_code}, ns{current_node, skipped, repatched, findings_count, repatch_success, repatch_real_success, repatch_no_ops, repatch_total, code_review_revert_snapshot} |
+| `security_scan_node` | security.security_scan_node | SAST + secrets (gitleaks/bandit/semgrep/trivy) + deterministic autofix; block-severity findings become `compiler_errors`. **Returns `{}` when `security_scan.enabled` is false** (default true) | `compiler_errors`, `modified_files` (autofix), `pending_mutations` (autofix appends), `arch_summary`, `messages`, `prior_diag_*`/`last_diag_*` (via fingerprint rotation), lc{security}, ns{security_scan:{passed, attempt, max_attempts, autofix_applied, autofix_needs_reverify, autofix_files, warnings, crashed_scanners, ...}} |
+| `end_of_session_regression_node` | graph.end_of_session_regression_node | Phase G: ONE extra full build/test run after the first clean security scan; delegates by direct call to `compiler_node` (not via an edge) | everything `compiler_node` writes, plus lc{end_of_session_regression_repair}+=1, ns{current_node="end_of_session_regression", end_of_session_phase=True} |
+| `human_intervention_node` | graph.human_intervention_node | HITL breakpoint: LLM escalation summary, post-mortem staging, then blocking `cli.hitl_menu_loop` (view/resume/hint/manual/budget/abandon/suspend). Returns the FULL state dict | `budget_remaining_usd` (post-mortem cost, `[b]` increase), `post_mortem_note`, `loop_counter` (iteration/trip counters reset, no-progress reset, `hitl_auto_resumes_*`), `messages` (injected hint), ns{hitl_trigger, hitl_escalation_summary, hitl_active, hitl_awaiting_input, hitl_resolved, hitl_suspend, hitl_abandon, hitl_auto_resume_cap_hit, hitl_terminated_reason, budget_terminated} |
+
+### End-of-session / deployment nodes
+
+| node | function | responsibility | state keys written |
+|---|---|---|---|
+| `deployment_node` | deploy.deployment_node | Telemetry scan → blueprint synthesis → generate Dockerfiles/compose/Caddyfile → build, launch, health-check | `compiler_errors` (DEPLOYMENT_* diagnostics), `messages`, `prior_diag_*`/`last_diag_*`, lc{deployment}, ns{deployment:{success|skipped|phase|blueprint,...}} |
+| `installation_doc_node` | graph.installation_doc_node | Synthesises `docs/INSTALLATION.md`; then runs the v5 traceability audit and sets `traceability_blocked`. **PASS-THROUGH (`{}`) unless `state["install_doc"]` is true** (= `--install-doc`, else `--new-build`, forced on for agile `teane patch`). NB the traceability audit lives inside this node, so it is skipped too when `install_doc` is false | `installation_doc_path`, `budget_remaining_usd`, `exit_code` (on audit block), `loop_counter`{traceability_block_cycles}, ns{traceability_blocked, ...} |
+
+**Fields not tied to one node.** `run_graph()` / `create_initial_state()` seed the configuration snapshots (`sandbox_config`, `lintgate_config`, `deployment_config`, `diagnostics_config`, `post_mortem_config`, `test_generation_config`, `acceptance_config`, `decomposition_config`, `speculative_config`, `compiler_config`, `repo_memory_config`, `repo_index_config`, `llm_dispatch_config`, `harness_config`, `full_config`, `change_requests_config`, `deployment_defaults`) and the run flags (`flow`, `generate_specs`, `decomposition_enabled`, `commit_on_story`, `story_batch_size`, `story_repair_cap`, `dev_deployment`, `change_request_mode`, `change_requests_dir_abs`, `archive_target_dir`, `install_doc`). `compiler_node` also overwrites `build_command`, `sandbox_config` and `allow_network` when it adapts the toolchain or image. `loop_counter` is written by most nodes (not by `lintgate_node`, `speculative_node`, `decomposition_node`, `spec_reconciler_node`, `traceability_node`, `batch_planner_node`, the discovery nodes or `test_node`); `node_state` by nearly all.
+
+**Declared-key caveat.** LangGraph silently drops a returned key that is not declared on the `AgentState` TypedDict. Several keys that nodes return or read are not declared (see §6.1), so they do not persist across nodes.
 
 ---
 
@@ -573,48 +1291,56 @@ AgentState fields and which nodes write to them:
 
 | Layer | Technology | Justification |
 |-------|-----------|---------------|
-| **Orchestration** | LangGraph ≥ 0.4.0 | Stateful graph execution with checkpointing; typed state schema |
-| **Language** | Python 3.14+ (CI: 3.14) | TypedDict, asyncio improvements, `None`-aware operators |
-| **Persistence** | aiosqlite + WAL mode | Crash-safe, zero-config, survives reboots; WAL for concurrent reads |
-| **File I/O** | aiofiles ≥ 24.0 | Non-blocking disk ops with sync fallback for missing dep |
-| **AST Parsing** | tree-sitter + tree-sitter-language-pack ≥ 1.8 | Single wheel covering the locked stack (Python / Java / JS / TS / TSX) plus surrounding grammars used by the patcher; replaces individual grammar packages with one dependency line. |
-| **HTTP Client** | httpx ≥ 0.28 | Async HTTP/2 with connection pooling and timeout management |
-| **Config** | JSON (discovered hierarchically) | Workspace `.harness_config.json` → `~/.harness/config.json` → `cli.json` |
-| **Testing** | pytest + pytest-asyncio | Async test support, fixture injection, coverage |
-| **CI** | GitHub Actions matrix | `pytest tests/ -q --tb=short` across Python 3.14 on `ubuntu-latest` (blocking) + Python 3.14 on `macos-latest` and `windows-latest` (advisory `continue-on-error`); separate `quality` job runs `ruff check` (blocking) plus `ruff format` and `mypy` (advisory). |
-| **Pre-commit** | pre-commit + local pytest hook + ruff | Same suite + lint gate runs locally as in CI; bypassable with `--no-verify` for emergencies only |
-| **Linting** | ruff ≥ 0.8 | Fast Python linter + formatter; `ruff check harness/ tests/` is the blocking CI gate |
-| **Type Checking** | mypy ≥ 1.13 (strict mode) | TypedDict validation; advisory in CI pending typing backlog |
-| **Pinned install (pilot)** | `requirements-prod.txt` | Exact transitive pins for reproducible installs: `pip install -e . --constraint requirements-prod.txt` |
-| **License** | MIT (`LICENSE` at repo root) | `pyproject.toml` references the file so the wheel ships it and GitHub auto-detects |
-| **Sandbox (primary)** | Docker CLI | Strongest isolation, built-in resource limits; preferred by `backend: "auto"` |
-| **Sandbox (fallback)** | Linux unshare(2) | Kernel namespace isolation without Docker dependency |
-| **Sandbox (opt-in)** | bare subprocess | Zero isolation; opt-in via `HARNESS_ALLOW_UNSAFE_SANDBOX=true` for environments where neither Docker nor user-namespaces are available |
-| **Secrets** | SHA-256 hashing | Stable hash for traceability without exposing values |
-| **Release** | `make release` + `scripts/release.py` | SemVer bump → CHANGELOG roll → tag → push; refuses dirty trees and off-`main` runs |
+| **Orchestration** | LangGraph ≥ 0.4.0 (dev venv: 1.2.9) | Stateful graph execution with checkpointing; `StateGraph(AgentState)` typed state schema. Undeclared state keys are silently dropped by the channel layer, so every key a node reads/writes must be declared on `AgentState`. |
+| **Language** | Python ≥ 3.14 (`requires-python = ">=3.14"`) | Session/thread ids use stdlib `uuid.uuid7()` (time-ordered, new in 3.14); this replaced the abandoned third-party `uuid7` package, which is no longer a dependency. `teane doctor` fails below 3.14. |
+| **Checkpoint persistence** | `langgraph-checkpoint-sqlite` ≥ 2.0.0 (brings `aiosqlite` transitively) + WAL mode | `HarnessAsyncSqliteSaver` subclasses LangGraph's `AsyncSqliteSaver`: adds message redaction before write, TTL garbage collection, schema-version stamp, tracked/daemonised aiosqlite worker thread. Crash-safe, zero-config. |
+| **Application state stores** | stdlib `sqlite3` (synchronous), WAL + `busy_timeout=5000` | `state.db` (stories/traceability, schema v6), `web.db` (dashboard), `repo_index.db` (retrieval), `schedule.db` (job history). See §6.4–6.7. |
+| **File I/O** | aiofiles ≥ 24.0 | Non-blocking disk ops in the patcher; lazily imported with a sync `open()` fallback when absent. |
+| **AST Parsing** | tree-sitter ≥ 0.23 + tree-sitter-language-pack ≥ 1.8 | One wheel covers the locked stack (Python / Java / JS / TS / TSX) plus surrounding grammars; used by the patcher, impact analysis, React contract tests and the CLI. |
+| **HTTP Client** | httpx ≥ 0.28 | Async client with connection pooling and per-call timeouts; used by every provider class and the embeddings backend. |
+| **YAML** | PyYAML ≥ 6.0 | Loads the operator-editable Layer-2 security autofix rule table `harness/security_fix_rules.yaml` (degrades to an empty rule set if missing); also used (lazily) by the compose validator. |
+| **PDF text extraction** | pypdf ≥ 4.0 | `.pdf` files in `product_spec/` and `change_requests/` are read via `harness.spec_files.read_spec_file`. |
+| **Typing** | typing-extensions ≥ 4.12 | `TypedDict` state schema. |
+| **Dashboard server** | stdlib `http.server.ThreadingHTTPServer` | `teane web`; zero web-framework dependency, binds 127.0.0.1 by default. |
+| **Config** | One JSON file: `config/config.json` in the repo | Single canonical source; strictly validated at every CLI entry (exit code 2 on any error, before any LLM call). Comment keys (`_*`) stripped; `${TEANE_*}` / `${HARNESS_*}` placeholders expanded. See §8.2. |
+| **Testing** | pytest ≥ 8 + pytest-asyncio ≥ 0.24 + pytest-cov ≥ 5 | Async test support; `make coverage` is for visibility only (no CI gate on the number). |
+| **CI** | GitHub Actions workflow kept as `.github/workflows/ci.yml.disabled` | **Currently disabled** (renamed in 38c343f so the runner does not pick it up; restore with `git mv`). Its definition: `pytest tests/ -q --tb=short` on Python 3.14 / `ubuntu-latest` (blocking) plus `macos-latest` and `windows-latest` (advisory `continue-on-error`); a `quality` job runs `ruff check harness/ tests/` (blocking) with `ruff format --check` and `mypy harness/` advisory. |
+| **Pre-commit** | pre-commit + two local hooks (`pytest tests/ -q --tb=short`, `ruff check harness/ tests/`) | Same suite + lint gate locally as the CI definition; installed with `make hooks-install`; bypassable with `--no-verify` for emergencies only. |
+| **Linting** | ruff ≥ 0.8 | `line-length = 120`; the rule set is pinned to `E4, E7, E9, F` on purpose (an implicit-default widening once exploded the gate from 14 to 2543 findings); widening is a deliberate opt-in. |
+| **Type Checking** | mypy ≥ 1.13, `strict = true`, `python_version = "3.14"` | Advisory pending typing backlog. |
+| **Install pins** | none shipped | `requirements-prod.txt` was removed from the repo (commit 55f407e). `docs/installation.md` still describes regenerating one with `pip freeze`. |
+| **License** | MIT (`LICENSE` at repo root) | `pyproject.toml` references the file so the wheel ships it. |
+| **Sandbox (primary)** | Docker CLI | Strongest isolation; preferred by `backend: "auto"`. Pinned `harness-builder@sha256:…` kitchen-sink builder image (`sandbox.BUILDER_IMAGE`, with a local-tag fallback). |
+| **Sandbox (fallback)** | Linux `unshare(2)` | Kernel namespace isolation without Docker. |
+| **Sandbox (opt-in)** | bare subprocess | Zero isolation; opt-in via `HARNESS_ALLOW_UNSAFE_SANDBOX=true`. |
+| **Secrets** | SHA-256 hashing + `harness/redactor.py` | Stable hash for traceability without exposing values. |
+| **Release** | `make release` → `scripts/release.py` | SemVer bump → CHANGELOG roll → tag → push; refuses dirty trees. Requires a `CHANGELOG.md` with an `[Unreleased]` section, which is **not currently in the repo**. |
 
 **Dependency Versions (pyproject.toml):**
 ```
-# runtime
+# runtime  ([project].dependencies)
 langgraph>=0.4.0
 langgraph-checkpoint-sqlite>=2.0.0
 aiofiles>=24.0.0
 tree-sitter>=0.23.0
 tree-sitter-language-pack>=1.8.0
 httpx>=0.28.0
-uuid7>=0.1.0
 typing-extensions>=4.12.0
+pyyaml>=6.0
+pypdf>=4.0.0
 
 # dev (extras = "dev")
 pytest>=8.0.0
 pytest-asyncio>=0.24.0
+pytest-cov>=5.0.0
 ruff>=0.8.0
 mypy>=1.13.0
 pre-commit>=3.7.0
 msgpack>=1.0.0          # storage GC regression test; runtime falls back to JSON if missing
 ```
+(`uuid7` removed. `aiosqlite` is not a direct dependency; it arrives via `langgraph-checkpoint-sqlite`. Optional, runtime-detected: `tiktoken` for exact token counts, `langsmith` for tracing.)
 
----
+Package data shipped in the wheel (`[tool.setuptools.package-data]`): `model_prices.json`, `static/**` (css/js/icons/fonts/ico/png), `skills/*.md`, `skills/docgen/*.md`, `style_guides/*.md`, `security_fix_rules.yaml`. (`cli.json` is still listed in package-data but the file does not exist.)
 
 ## 5. Key Design Decisions
 
@@ -658,11 +1384,13 @@ msgpack>=1.0.0          # storage GC regression test; runtime falls back to JSON
 
 **Trade-off**: Regex-based detection has false negatives (custom secret formats) and false positives (long random strings). The entropy-based fallback mitigates unknowns; the hash mode (`[REDACTED:sha256:xxxxxxxx]`) allows tracing without exposure.
 
-### 5.6 Hierarchical Config with Deep Merge
+### 5.6 Single Canonical Config, Strictly Validated
 
-**Decision**: Configuration is loaded in priority order: workspace `.harness_config.json` → `~/.harness/config.json` → shipped `cli.json` fallback. Nested dicts are deep-merged rather than replaced.
+**Decision**: Exactly one config file is read: `config/config.json` in the Teane repo (resolved from the installed `harness` package location). There is no per-workspace override, no home-directory layer and no deep merge; a workspace `.harness_config.json` is ignored with a single INFO line, and `harness/cli.json` no longer exists. `discover_config()` strips `_*` comment keys, expands `${TEANE_*}` / `${HARNESS_*}` placeholders, then runs `validate_config_strict`, which collects every unknown key (with did-you-mean hints), wrong type, missing required field and missing API-key variable into one `ConfigError`; the CLI exits with code 2 before any lock, logging, gateway or LLM work.
 
-**Rationale**: Different projects need different models, budgets, and sandbox configs. Deep merge allows overriding a single nested key (e.g., `token_budget.hard_cap_usd`) without re-declaring the entire section.
+**Rationale**: The earlier three-layer merge made it impossible to say which value a run used and let a stale workspace file silently change models or budgets. One file, validated in one pass, turns a typo into an immediate, complete error message instead of a mid-run surprise. Per-run variation is expressed through CLI flags and `${...}` placeholders.
+
+**Trade-off**: Different projects cannot carry different configs without changing the repo's file; operators who want that edit `config/config.json` or use the dashboard's config editor, which writes the same file.
 
 ### 5.7 GitGuardian: Isolated Patch Branches
 
@@ -688,7 +1416,7 @@ msgpack>=1.0.0          # storage GC regression test; runtime falls back to JSON
 
 **Decision**: When `_validate_routing_keys()` detects unregistered model names in config (likely typos), it no longer raises a blocking `ValueError`. Instead, it logs the error and auto-falls back to the configured `ollama_local_model` if available.
 
-**Rationale**: Stopping execution for a typo in `.harness_config.json` is unnecessarily disruptive. Ollama is configured as a zero-cost fallback — using it keeps the graph alive while alerting the developer to fix their config.
+**Rationale**: Stopping execution for a typo in `config/config.json` is unnecessarily disruptive. Ollama is configured as a zero-cost fallback — using it keeps the graph alive while alerting the developer to fix their config. (Since §5.6, `validate_config_strict` rejects most unknown or unregistered routing keys at load time with exit code 2, before the gateway is built; this fallback is the second line of defence for whatever reaches the gateway.)
 
 ### 5.11 Repair Prompt Fallback Triad
 
@@ -869,11 +1597,11 @@ msgpack>=1.0.0          # storage GC regression test; runtime falls back to JSON
 
 **Trade-off**: Defaults baked into discovery prompts can drift from policy if both are edited independently; the section's values win because they are loaded at startup and treated as already-resolved by the planner. The `_KNOWN_NESTED_KEYS["deployment_defaults"]` whitelist enumerates the four sub-section keys; leaf fields inside each sub-section are intentionally NOT enumerated so operators can set organisation-specific policies the harness has never heard of.
 
-### 5.34 Setup Wizard for Bare `teane run` (FR-047)
+### 5.34 Setup Wizard for a Bare `teane build|patch|deploy` (FR-047)
 
-**Decision**: When `teane run` is invoked without `-w` and `-p`, the CLI hands off to `harness/wizard.py:run_setup_wizard`. The wizard first asks new-vs-resume; for new it walks workspace → prompt → `--git` (defaults `false` so non-git workspaces work) → `--new-build` (defaults `false` so the harness does not clobber files in an existing repo) → `--spec-discovery` (defaults `false`). Resume lists checkpointed sessions newest-first and re-enters `cmd_resume`. Direct flags bypass the wizard.
+**Decision**: When `teane build`, `teane patch` or `teane deploy` is invoked without `-w` and `-p`, the CLI hands off to `harness/wizard.py:run_setup_wizard`. The wizard first asks new-vs-resume; for new it checks for missing provider API keys (entered with `getpass`, never echoed), then walks workspace → prompt → `--git` (defaults `false` so non-git workspaces work) → `--spec-discovery` (defaults `false`), and ends with a summary and a y/n/q confirm. `--new-build` is not asked: it is derived from the invoking command (a build resets the workspace; patch and deploy do not). Resume lists checkpointed sessions newest-first and re-enters `cmd_resume`. Direct flags bypass the wizard.
 
-**Rationale**: The harness used to fail with an argparse error when invoked bare. Operators ran `teane run --help`, hand-built a command, and often missed `--git` or `--new-build`. A wizard turns first-run discovery into a guided dialog without changing the contract for power users — flags still work.
+**Rationale**: The harness used to fail with an argparse error when invoked bare. Operators ran `teane build --help`, hand-built a command, and often missed `--git` or `--spec-discovery`. A wizard turns first-run discovery into a guided dialog without changing the contract for power users — flags still work.
 
 **Trade-off**: Two paths to invoke the same `cmd_run` (wizard vs flags). Tests exercise both; the wizard is kept thin (it just resolves into the same `args` namespace `argparse` would have produced).
 
@@ -967,7 +1695,7 @@ msgpack>=1.0.0          # storage GC regression test; runtime falls back to JSON
 
 ### 5.46 Cron-Driven Scheduled Job Daemon (FR-062)
 
-**Decision**: `harness/schedule.py` ships a foreground daemon (`teane schedule run`) that ticks every `tick_seconds` (default 60s), polls config-declared jobs in `schedule.jobs` AND web one-shot jobs in `~/.harness/web.db:web_oneshot_jobs`, and fires due jobs as `teane run` subprocesses with their own per-job log file. History persists to `~/.harness/schedule.db`. The cron syntax subset (`every Nm/h/d`, `hourly :MM`, `daily HH:MM`, `weekly DAY HH:MM`) is hand-rolled, no `croniter` dep. Notifications are generic shell hooks (`on_success` / `on_failure`) with `HARNESS_JOB_*` env vars exported.
+**Decision**: `harness/schedule.py` ships a foreground daemon (`ScheduleDaemon`, formerly started with `teane schedule run` — that CLI subcommand has since been removed and its history is read by the dashboard's Schedule page) that ticks every `tick_seconds` (default 60s), polls config-declared jobs in `schedule.jobs` AND web one-shot jobs in `~/.harness/web.db:web_oneshot_jobs`, and fires due jobs as `teane` subprocesses with their own per-job log file. History persists to `~/.harness/schedule.db`. The cron syntax subset (`every Nm/h/d`, `hourly :MM`, `daily HH:MM`, `weekly DAY HH:MM`) is hand-rolled, no `croniter` dep. Notifications are generic shell hooks (`on_success` / `on_failure`) with `HARNESS_JOB_*` env vars exported.
 
 **Rationale**: Recurring runs ("regenerate failing tests every night", "open the security review every Monday") are high-value workloads. A foreground daemon under systemd / docker is simpler than reinventing process management. The hand-rolled cron subset covers >90% of real use cases; full POSIX cron is a clean follow-up. Generic shell hooks let operators wire Slack/Discord/PagerDuty/email in one curl line without us shipping per-vendor notifier code.
 
@@ -998,6 +1726,8 @@ msgpack>=1.0.0          # storage GC regression test; runtime falls back to JSON
 **Trade-off**: An in-memory registry means the dashboard restart drops the live process tracking; the watcher threads that mark `exit_code` survive only as long as the dashboard. Operators who need persistence run the schedule daemon for everything (cron-style) and use the dashboard purely for observability.
 
 ### 5.50 Per-Batch Verification Topology (FR-065 — replaces per-story chain)
+
+> *Amended 2026-11-29: the chain below omits `diagnostics_node` (between `lintgate_node` and `compiler_node`), `acceptance_node` and the deferred unit tier, and a clean `code_review_node` re-patch loops back through `compiler_node`; the current post-compile flow is in §5.70 and §3.2.*
 
 **Decision**: Story-mode used to run the entire `patching → speculative → test_gen → lintgate → compiler → code_review` chain once **per story**. The redesign reframes stories as a *coverage mechanism* (ensure every requirement gets implemented) and batches as the *unit of verification*. Stories within a batch patch sequentially via `story_loop_node → patching_node → story_loop_node`; when `_next_story_in_batch` returns `None` the loop sets `batch_complete=True` and `route_after_story_loop` enters the verification chain ONCE for the batch:
 
@@ -1038,7 +1768,7 @@ A new `batch_modified_files: list[str]` state field is populated by `patching_no
 
 **Rationale**: The per-batch test pack runs INSIDE each batch's verification chain. After the last batch seals, `security_scan_node` may emit findings, route through `repair_node`, and re-enter `compiler_node` — landing patches AFTER the last green test pass. Without an end-of-session regression those security-repair patches could ship a regression. The gate is also a defensive against any other post-batch mutation (e.g. a future hook that touches code between batches and deploy).
 
-**Trade-off**: Adds one extra full-pack run (~30s–2min depending on stack) on every successful session. Operators who don't want it can set `max_end_of_session_regression_cycles` to a very high value and configure `end_of_session_repair_diagnostic_cap` to bypass — but in practice the single extra run is cheap relative to a botched deploy.
+**Trade-off**: Adds one extra full-pack run (~30s–2min depending on stack) on every successful session. There is no switch that skips the gate: `max_end_of_session_regression_cycles` only bounds how many repair rounds a failing run may trigger before HITL, and `end_of_session_repair_diagnostic_cap` (like its inventory counterpart) only sets the file-slice cap used by `_repair_file_caps` for end-of-session repair rounds. On failure the repair loop returns through `repair_node → diagnostics_node → compiler_node → acceptance_node → code_review_node → security_scan_node`, not back through the end-of-session node; the second `security_scan_node` visit skips the gate because its counter is already non-zero. A clean-but-autofixed tree is re-verified by `compiler_node` BEFORE the gate (`autofix_needs_reverify`). The single extra run is cheap relative to a botched deploy.
 
 ### 5.53 End-of-Session Repair Authority (FR-068)
 
@@ -1060,7 +1790,7 @@ A pre-existing bug fix landed alongside: `DependencyGraph._scan_file` used to sk
 
 ### 5.55 Mid-Batch Resume via Per-Gate Progress Markers (FR-070)
 
-**Decision**: A new `AgentState.batch_gate_progress: dict[str, dict[str, bool]]` field tracks per-batch verification-gate state, keyed by `str(current_batch_id) → {gate_name → True/False}`. `compiler_node` sets `compile_passed=True` on clean exit when `current_batch_id > 0`; `code_review_node` sets `review_passed=True` when it passes without re-patching. `route_after_story_loop` (when `batch_complete=True`) consults the active batch's markers:
+**Decision**: A new `AgentState.batch_gate_progress: dict[str, dict[str, bool]]` field tracks per-batch verification-gate state, keyed by `str(current_batch_id) → {gate_name → True/False}`. `compiler_node` sets `compile_passed=True` on the first clean exit when `current_batch_id > 0` — which in the current flow is BEFORE `acceptance_node` and the deferred unit tier, so those two are not covered by a marker; `code_review_node` sets `review_passed=True` only on the zero-findings path of a review that actually ran (its skip paths — no `code_reviewer_primary`, cycle cap, low budget, no files — never stamp it). `route_after_story_loop` (when `batch_complete=True`) consults the active batch's markers:
 
 - `compile_passed` False → `speculative_node` (full chain re-runs)
 - `compile_passed` True, `review_passed` False → `code_review_node` (skip ahead)
@@ -1068,13 +1798,15 @@ A pre-existing bug fix landed alongside: `DependencyGraph._scan_file` used to sk
 
 `batch_commit_node` pops the sealed batch's entry from `batch_gate_progress` before returning. Two helpers — `_batch_gate_passed(state, gate)` and `_mark_batch_gate(state, gate)` — keep the dict immutable across updates so the LangGraph checkpointer can compare snapshots cleanly.
 
+A crash during acceptance or the unit tier therefore resumes at `code_review_node` (`compile_passed` true, `review_passed` false) and skips both for that batch.
+
 **Rationale**: The `HarnessAsyncSqliteSaver` checkpointer (`harness/storage.py:221`) snapshots state after every node transition, so LangGraph's standard resume mechanics already restart the graph at the last node. But within a batch's verification chain, the per-node resume doesn't reflect "compile + review passed before crash" — the routers used to always re-enter at `speculative_node`. Markers tell the router which gates can be skipped, turning the resume from "re-run everything in the verification chain" into "re-enter at the gate where the crash actually happened."
 
 **Trade-off**: The markers live only in the checkpointed state, not in a separate `batch_gates` DB table. Cross-session inspection (e.g. dashboard view of "which batch is at which gate") requires reading the most recent checkpoint, not querying the story DB directly. The original Phase K plan called for a v3 schema migration to mirror progress into `batch_gates`; this was deferred as nice-to-have since the checkpointer covers the resume case.
 
 ### 5.56 Intra-Batch Story Dependency Ordering (FR-071)
 
-**Decision**: When the batch sizer places multiple stories with a dependency relationship in the same batch, the patcher MUST process them in topological order. Three layered enforcements:
+**Decision**: When a batch holds stories with a dependency relationship, the patcher MUST process them in topological order. *Status 2026-11-29: items 1–3 below describe `harness/batch_sizing.py`'s LLM batch proposal and validator, which are exercised only by tests — production batching is `story_loop.batch_planner_node` (feature-first, up to `story_batch_size` dependency-ready stories; see §5.75), and `story_loop` imports only the `DETERMINISTIC_BATCH_SIZE` constant from `batch_sizing`. Only item 4 is live.* Four layered enforcements were designed:
 
 1. **`batch_sizing._topo_sort_within_batch`** runs over each emitted batch's `story_keys`, performing a stable topological sort over intra-batch dep edges. Ties preserve input order so a batch already in topo order is returned unchanged.
 2. **`batch_sizing.build_batch_sizing_prompt`** instructs the LLM that same-batch deps are allowed but the dep must be listed before its dependent in `story_keys`.
@@ -1161,22 +1893,222 @@ A pre-existing bug fix landed alongside: `DependencyGraph._scan_file` used to sk
 
 **Trade-off**: Aggressive pruning risks losing signal the LLM would have used from a middle turn. Conservative parameters (`prune_after_round=3`, `keep_tail=6`) — cover 3 free-context rounds first, keep enough tail context to see the last 2-3 patcher exchanges once pruning kicks in.
 
+
+### 5.66 Acceptance Suite Owns the Credential (FR-087)
+
+**Decision**: When the app authenticates requests, the generated acceptance conftest provisions the credential instead of leaving each scenario to invent one. `acceptance_gen.discover_auth_contract` reads the app's source for an environment variable the app takes its credential from (a `BaseSettings` field named like a token or API key, or a literal `os.environ` read) and a presentation scheme (`HTTPBearer` or `APIKeyHeader`); both halves or no contract. `render_acceptance_conftest(auth=...)` sets the variable to a fixed test credential before the app is imported, the `client` carries the header on every request, and `client.anonymous()` is the same app and database with none. The scenario prompt states the contract, `validate_scenarios` drops a scenario that writes its own literal credential and expects success, and the regeneration path reads the contract back from the conftest on disk.
+
+**Rationale**: lumina run 01a226da. The spec required a bearer token on every endpoint and the app implemented it; the conftest provisioned none and each scenario chose its own (an environment lookup with a `test-token` fallback, a hard-coded `Bearer test-token`, or nothing), so 23 tests failed `UNAUTHORIZED`. Repair, unable to touch the tests, bent production toward a token that matched none of them. Who owns the credential is a fact about the test environment, which no blame mechanism downstream can know; a deterministic fixture removes the failure class instead of arbitrating it.
+
+**Trade-off**: Discovery is static and name-based. An app that authenticates by a mechanism it cannot see (a login flow, a token minted at setup) gets no contract and the prompt tells the generator not to invent one, so those apps keep today's behaviour. The fixed credential could fail a minimum-length or format check in an unusual app (it is 43 characters, obviously not a secret).
+
+### 5.67 Acceptance Birth Check (FR-088)
+
+**Decision**: After the first run of freshly generated scenarios, `acceptance_node` regenerates once each scenario whose failure itself proves the test is at fault — the classifier's `test-bug`, a `client.seed` rejection naming the real schema, a method the harness's own client lacks, or a 401/403 expected from the authenticated client without `client.anonymous()` — records the failure as scenario feedback the generator sees, and re-runs the suite. Ordinary assertion mismatches are not touched.
+
+**Rationale**: The generator writes JSON and never runs it. The triage dropped a `test-bug` without a retry and deferred unrecognised shapes until a later batch regenerated them. An acceptance test is anchored on the spec, so "it failed" is not evidence it is wrong — the code may be behind — and treating it that way is the blame pendulum [[ADR-0010]] exists to stop. Evidence in the failure itself is the only trigger that does not move that boundary.
+
+**Trade-off**: One extra generation dispatch per affected story and one sandbox run per round, on passes with a defect only. It recovers only defects with proof in the message; a test asserting a wrong value for a reason the message cannot show still reaches repair.
+
+### 5.68 Park a Failing-Test Blocker at a Headless Cap (FR-083)
+
+**Decision**: When a headless auto-resume cap is spent and the blocker is a bounded set of failing pytest functions, `harness/blocker_parking.py` quarantines them (tagged non-strict xfail), records deferrals and `defects` rows, and the graph resumes. The bound is the number of independent failure causes (failure messages normalised to the same text are one cause), with a test-count ceiling and a per-session park limit. Verification is empirical: if the same tests fail again they are already parked and the run ends one cycle later.
+
+**Rationale**: Every recorded lumina run since September ended inside the test loop, one bounded set of failing tests costing every story after it (run 12 had 13 of 17 criteria verified and zero stories sealed). The park replaces "end the run" with "carry the failure as a recorded expected failure" at the point where the loop had already given up; it decides nothing about blame. It first counted tests (12); run 01a226da refused 23 tests that shared one `UNAUTHORIZED` cause, so the unit became the cause.
+
+**Trade-off**: A story can seal `done` over a quarantined test. The record (deferral, defect row, event, a marker that clears itself on an acceptance XPASS) is the mitigation; a quarantined unit test does not yet self-clear. Cause grouping errs toward splitting (a bare exception name is never grouped), which only makes parking refuse sooner.
+
+### 5.69 `run_tests` Tool in the Repair Loop (FR-084)
+
+**Decision**: Repair gets one execution tool in its existing in-round tool loop. Alone it observes the workspace; alongside edit calls it is a trial — the edits are applied in place, the selectors run, and every file is restored to its exact prior bytes. Prior bytes are journalled outside the workspace first and `compiler_node` restores from the journal on entry. A passing trial ends the loop with its edits as the answer.
+
+**Rationale**: The model decided blind: the facts that settle "is it the test or the code" usually need an experiment, and a sandbox run costs about two seconds. Trials are in place because the lumina workspace is not a git repository, so the worktree mechanism speculative execution uses is unavailable.
+
+**Trade-off**: A trial writes to the live workspace for one sandbox run; the restore is journalled and in a `finally`, but it is a new way for the workspace to be wrong. A passing trial is accepted on the tests the model chose; the full build still runs afterwards.
+
+### 5.70 Characterization Unit Tier and the Current Post-Compile Flow (FR-085)
+
+**Decision**: In batch mode with acceptance enabled, the unit tier is generated after the batch's acceptance has run, against the code acceptance left behind, and a fresh unit test that fails is the suspect (regenerated once, then quarantined) — except a programming error from a production frame or a 5xx, which goes to repair.
+
+```
+patching → speculative → test_generation (defers: nothing generated) → lintgate → compiler
+  compiler (clean) → acceptance_node
+      ├─ attributable, rounds left ──→ repair_node → compiler
+      ├─ batch has a deferred unit tier ──→ test_generation (unit tier) → lintgate → compiler → acceptance_node
+      └─ otherwise ──→ code_review_node → batch_commit_node
+```
+
+**Rationale**: A unit test anchored on the code should characterize the code; [[ADR-0005]] measured 77% of repair calls spent on tests that were wrong when written. Acceptance is the independent oracle ahead of the unit tier. Acceptance is not re-run on the second pass when the tier was born green and no repair has run, since re-running regenerates every unverified scenario and could restart a repair loop on a criterion that was just parked.
+
+**Trade-off**: A characterization test pins what the code does, including a defect acceptance missed, and the unit tier no longer checks code against the spec at all (acceptance and `teane test` do). The first compile of a batch runs without that batch's unit tests. Outside batch mode or without acceptance nothing changes.
+
+### 5.71 Reviewed Test Edits; the Tamper Guard and Escape Ladder Removed (FR-086)
+
+**Decision**: Repair may edit a test. `harness/test_edit_review.py` judges each edit before it is applied: mechanical gates (no deleted test or file, no removed or weakened assertion, no dropped `@verifies:`/`@tests:` marker, no added skip/xfail/`.only`, no new hook, no discovery or collection change, no always-true assertion), then one independent reviewer dispatch that sees only the diff and, for an acceptance test, the criterion text. It fails closed and writes nothing. Evidence that the application is at fault (a framework default 404 body, a 2xx where a 4xx was asserted, a 500) refuses any edit to that test. The tamper guard, the `UNSATISFIABLE_TEST` escape ladder and its router diversions, and `test_regeneration_node` as a graph node were deleted, not flagged off.
+
+**Rationale**: The escape ladder moved one blame boundary by hand, one incident at a time, with a costly error on each side, for three months. One agent that can fix whichever side is wrong, under a check that the test is still a real check, removes the decision instead of tuning it.
+
+**Trade-off**: The reward-hack defence is weaker on purpose: four mechanical gates and a model's opinion, where the original prohibition was absolute. The reviewer is the same model family as the author unless `code_reviewer_*` is routed elsewhere, and `teane test` is the only backstop for a lenient approval. There is no off switch; recovery is from git (last commit with the old path: `1e5d1f6`).
+
+### 5.72 HITL Trigger `all_allowlist_rejected` Requires an Allowlist Rejection (FR-089)
+
+**Decision**: `graph._round_all_rejected_by_allowlist` is the single definition used by `patching_node` and `repair_node`: no real success, at least one allowlist refusal, and every non-success an allowlist refusal. A round of only resume-safe no-ops has no refusal and is counted by `consecutive_zero_patch_rounds` (`zero_patch_loop`).
+
+**Rationale**: The check was `len(allowlist_rejections) == non_successes`, and a no-op round has both at zero. Run 01a226da tripped it 13 times on rounds inside the allowlist, charging the wrong class and telling the model its paths were outside the layout.
+
+**Trade-off**: A relabel only. The loop it describes (repair re-emitting an edit already on disk) is unchanged and still ends on its own cap.
+
+### 5.73 SQLite Story/Batch State Store with Typed Helpers
+**Decision**: Work units live in a single harness-global SQLite database (`~/.harness/state.db`, or the `TEANE_STATE_DB` path), not in markdown or LLM output. Rows are scoped by a `workspace` column holding the workspace folder basename. Schema v6 has `features`, `stories`, `batches`, `batch_stories`, `defects`, `test_runs`, `file_links`, `commits`, `requirements`, `acceptance_criteria`, `story_satisfies_req`, `test_verifies_ac` (with `provenance`) and `acceptance_deferrals`. Graph nodes go through typed helpers in `harness/story_state.py`; the LLM never composes SQL. `docs/STORIES.md` and `docs/TRACEABILITY.md` are regenerated from the DB by `regenerate_markdown_views`, never edited directly. Migrations are forward-only.
+**Rationale**: A queryable record makes coverage, resume and defect attribution joins instead of text scraping, and every view is reproducible from one source of truth.
+**Trade-off**: The app name is the folder basename, so two workspaces with the same name collide. The v3 to v4 and v4 to v5 migrations are clean-slate and drop old rows, so upgrading operators must re-decompose.
+
+### 5.74 Atomic Batch Sealing and Empty-Batch Parking
+**Decision**: `story_state.seal_batch_atomically` applies all seal effects in one `BEGIN IMMEDIATE` transaction: stories to `done`, open defects resolved, batch-granular `file_links` stamped with `batch_id`, `batches.status` and `committed_sha`, and a `commits` row. The git commit stays outside, runs first, and its SHA is stamped in the transaction. A batch with zero modified files cannot have delivered anything, so its stories are parked `blocked` with an `empty_batch_seal` defect rather than marked done. The exception is `STORY-NFR-*` stories, which are marked done with a low-severity deferral defect because their verification is owed to `teane test`. `rollback_unlinked_done_stories` is the safety net that downgrades `done` stories with no `file_links` when the traceability gate fails the run.
+**Rationale**: A crash between separate commits previously left a `running` batch with some stories done, which confused the planner on resume. Silent empty seals hid missing code from traceability.
+**Trade-off**: File attribution is batch-granular, not per story.
+
+### 5.75 Feature-First Batch Planning and Story Cursor
+**Decision**: `batch_planner_node` makes no LLM call. It picks the lowest-id feature that has at least one dependency-ready story (`get_planned_stories` treats `planned` and `reopened` stories as candidates and requires every `depends_on` story to be `done`) and takes up to `story_batch_size` of them, so a batch never spans features. An empty story DB is routed to HITL and never treated as "all done". `story_loop_node` walks the batch through `_next_story_in_batch` (`in_progress` first, then `bs.sequence`). That function skips stories whose patching turn already ran and stories whose intra-batch dependencies are not yet `done`. After `STORY_ZERO_PATCH_CAP` consecutive zero-patch rounds a story is auto-completed so the batch cannot stall.
+**Rationale**: Feature-scoped batches give coherent units for the per-batch verification chain. The cap and the DB-side dependency re-check prevent infinite patching loops and out-of-order stories after a resume.
+**Trade-off**: A vacuous or mis-identified story is marked done with a warning rather than escalated.
+
+### 5.76 Decomposition Pipeline: Structured Output, Recovery and Validation
+**Decision**: `decomposition_node` ingests requirement headings into the registry first, then prompts the planning model with the spec and architecture. It attaches the schema as a strict tool in a non-compelled call and gives the model two attempts with a JSON-only nudge. If the model only emits prose, `_serialize_prose_via_tool` converts that prose into the payload with a compelled tool call and no re-planning. The validators check shape, at least one AC per story, `requirement_keys` against the registry (shape-only when the registry is empty but the spec cites IDs), feature references, and dependency membership and acyclicity. Cycles, unknown requirement keys and an over-cap feature count each get one targeted repair prompt before the node gives up. `scope_files` hints pass through hygiene filters before persistence. A non-empty story DB switches the node to a delta-only augment prompt.
+**Rationale**: The planner's real failure mode was never serialising a correct plan, so recovery keeps that work instead of repeating it.
+**Trade-off**: Several extra dispatches on failure paths. The feature cap (`MAX_FEATURES_PER_PASS`) and augment cap (`MAX_STORIES_PER_AUGMENT_PASS`) are module constants.
+
+### 5.77 Constraint-NFR Embedding (ADR-0004)
+**Decision**: NFR stories are classified `constraint` or `capability`. The deterministic classifier (`_classify_nfr`) scores keyword signals and resolves ties and silence to `capability`. `classify_nfrs_cascade` sends only the ambiguous band to an LLM and keeps the deterministic label if the LLM is absent or errors. When `planning.embed_constraint_nfrs` is on, `_embed_constraint_nfrs` appends each constraint NFR's ACs to every functional story with overlapping `scope_files`. Each is tagged `[NFR:<policy-id>]`, and the NFR story is then dropped. An NFR with no scope or no overlapping story is kept as a standalone story.
+**Rationale**: A constraint such as sanitisation is built and verified inside the functional pass instead of becoming a separate story that gets lost. The tag preserves single ownership and traceability.
+**Trade-off**: Classification heuristics can be wrong, and the cascade adds an LLM call for ambiguous NFRs. The keep-when-unmatched rule trades some embedding coverage for never silently dropping a requirement.
+
+### 5.78 Decomposition Reviews: Semantic Coverage and Craft Quality
+**Decision**: Two optional reviews run after reconciliation and before the STORIES gate, both on `NodeRole.DECOMPOSITION_REVIEWER` and fail-open. `semantic_review` (`traceability.semantic_review`) hands each feature's intent and its covering stories' ACs to the reviewer and flags `partial` or `unsatisfied` verdicts, including one-sided client/server contracts; enforcement is `traceability.semantic_review_enforce`. `decomposition_review` (ADR-0007, `decomposition.quality_review`) combines zero-false-positive deterministic findings (dangling or circular dependencies, empty ACs, duplicates) with an LLM rubric, and writes `docs/DECOMPOSITION_REVIEW.md`. With `quality_remediate`, only `ac_quality` / `rewrite_ac` findings are rewritten in place, keeping the same `ac_key` and ordinal, and `[NFR:...]`-tagged ACs are skipped. Structural actions (split, merge, resize) are never applied.
+**Rationale**: Structural checks cannot see hollow coverage or poorly written ACs. Rewriting only text preserves story keys and test links.
+**Trade-off**: Extra LLM spend. The reviewer is a different role but may share a model family with the planner.
+
+### 5.79 Scoped Spec Context and Usage Measurement (ADR-0008)
+**Decision**: `spec_slice.apply_to_messages` replaces the anchored spec region in `messages[0]` with its cross-cutting remainder (`cross_cutting_context`, which removes per-story heading spans) and inserts the in-scope story extract (`scoped_slice`, read from the requirements and ACs rows plus parent feature and epic) as a later message. By default the extract goes just before the last message, so the repair format reminder keeps the last word. It applies to the call only, never to the state. If the scope or the extract cannot be resolved, the full region is kept. Currently `repair_node` calls it when `planning.scoped_spec_context` is set. `spec_usage` measures, when `debug.measure_spec_usage` is on, whether each response cites or echoes content unique to the spec region and emits `spec_region_usage`.
+**Rationale**: Measurement showed repair did not reproduce spec content while patching did, so only repair is narrowed.
+**Trade-off**: Positioning and scope logic add complexity. Silent under-injection is guarded only by the keep-full-region fallback.
+
+### 5.80 Requirement-ID Canonicalisation and Hierarchical Traceability Audit
+**Decision**: `req_ids` is the single source for requirement identifiers across seven families (FR, NFR, US, EPIC, FEAT, STORY, STORY-NFR). Unicode dashes are folded to ASCII first, and numeric segments are zero-padded so `STORY-1` equals `STORY-001`; AC keys are canonicalised the same way. Spec ingestion, decomposition validation and test-marker parsing share it. `traceability.audit_workspace` reduces the audit to two queries: requirements with no satisfying story, and ACs with no verifying test. Coverage rolls up the hierarchy using the `**Parent feature:**` / `**Parent epic:**` markers in requirement bodies, so a feature or epic counts as covered when a descendant story is. `TraceabilityReport` keeps `has_req_gap` and `has_ac_gap` separate.
+**Rationale**: A stylised dash in an LLM-written ID otherwise leaves the registry empty, and relying on structured feature links read as untraced a feature that stories actually covered.
+**Trade-off**: Roll-up trusts the parent markers inside the requirement body.
+
+### 5.81 Structured Spec Handoffs: Architecture Summary, Inventory and Field Constraints
+**Decision**: Three modules turn architecture prose into machine-checked inputs, all fail-soft. `arch_summary.load_arch_summary` reads the last jsonc block of `SPEC_ARCHITECTURE.md` and returns `None` on a missing file, parse error or schema mismatch, so downstream nodes fall back to prose; `render_arch_preamble` turns it into a patching/review/test-gen preamble. `architecture_inventory` parses the file inventory and `workspace_layout` blocks and cross-checks architecture against planning (`MISSING_FROM_PLAN`, `PATH_MISMATCH`, `EXTRA_IN_PLAN`) and plan against disk. `spec_constraints` reads documented length ranges from the data-model table and reports request-model `str` fields that do not declare them (`SPEC_CONSTRAINT_NOT_DECLARED`); `static_preflight` calls it.
+**Rationale**: Documented constraints and file paths that are never declared in code let generated tiers disagree. The property-test generator read the bare annotation and asserted that any string was valid, while the validation tests asserted the opposite, so repair oscillated.
+**Trade-off**: Only numeric length ranges are extracted, and only simple `str` fields are checked.
+
+### 5.82 Deterministic, conservative contract-test tiers
+**Decision**: `contract_tests.py` and `contract_tests_react.py` emit tests with no LLM and no import of the code under test. A Pydantic model's `Field(max_length/ge/le...)` declarations yield construction, required-omission and boundary tests (Tier 1). FastAPI routes yield 422 contracts for an empty body and a non-numeric int path param (Tier 2). Scalar-only models can get a Hypothesis `model_dump` round-trip (Tier 3, opt-in). React components with a parseable `Props` interface get a render smoke test. **Rationale**: a declarative constraint is a machine-readable spec, so deriving the test removes the LLM's inconsistency over prose rules. The emitter covers a surface first, so the author is told not to re-test it. **Trade-off**: anything not provable is skipped. Validator-bearing models, non-scalar required fields, provider-hook components and arrow components all go to the LLM. Coverage is deliberately narrower than a human would write.
+
+### 5.83 Staleness sweep: a derived test must not outlive its model
+**Decision**: Every generated `*_contract.py` / `*_property.py` carries a marker and an `# @tests:` header. The emitters re-derive and rewrite their own files and delete one whose model is no longer derivable. `refresh_generated_contract_tests()` repeats that over everything on disk at the top of `compiler_node`, because the repair loop mutates models after the per-batch emit. An unparseable or empty source is left alone, and a file the harness did not write is never touched. **Rationale**: the code cites a case where a model gained a `@field_validator` mid-repair while the stale happy-path test kept asserting the old shape, and the judge named the same schema for 11 verdicts. The build is the single funnel every mutation passes through. **Trade-off**: the sweep deletes and rewrites files in the workspace on every build. It relies on file markers for ownership and is best-effort.
+
+### 5.84 Generation-time test-quality gates: prove, then review
+**Decision**: Before the build sees new tests, `test_generation_node` runs three gates that re-prompt the test author, up to a cap. (1) `find_contradictions_across` finds the same normalised call required both to raise and to succeed. Local bindings are substituted into the signature, and signatures that depend on ambient state or prior state are excluded. (2) `find_unexecutable_model_calls` finds a happy-path `Model(...)` that omits declared-required fields; it is on by default (`unexecutable_call_review`). (3) `test_selfcheck` makes one CODE_REVIEWER call asking which spec rule fixes each computed expected value. **Rationale**: no production change satisfies a false assertion. Gates 1 and 2 are provable from the AST. Gate 3 covers what an AST cannot see, such as a wrong sort order or label. **Trade-off**: the reviewer never acts on a test that merely outruns the code (a keyword filter drops such findings), because remediating it would delete a valid requirement. That also means gate 3 misses real defects phrased that way. A missing reviewer model disables it.
+
+### 5.85 Conservative TEST_BUG / CODE_GAP triage
+**Decision**: `classify_diagnostic()` labels a failure `TEST_BUG` only when its innermost frame is a test file and a specific fingerprint matches (undefined name, raw-tuple row subscript, unresolved `patch` target, bad-symbol import, unfiltered `caplog.records` counting a third-party record, an exception re-raised through `TestClient`). Everything else is `CODE_GAP`, the residual bucket. The classifier feeds the optional pre-repair regeneration gate (`pre_repair_triage`, default false, `triage_gate_max_regens`), repair-round telemetry, and the check in `graph.py` that lets a triaged test file be mandated for edit. **Rationale**: behaviour assertions are often downstream symptoms of real code bugs, so triage must never mask one. The worst case is today's behaviour, where the failure goes to repair. **Trade-off**: low recall, and `CODE_GAP` is not evidence that production is at fault.
+
+### 5.86 Cheap, false-negative-biased static seam checks
+**Decision**: Several pure-static checks run before the sandbox and emit `compiler_errors`-shaped diagnostics. `link_check` (`LINK_BROKEN`) and `route_check` (`ROUTE_UNRESOLVED`) cover unresolved relative imports and client HTTP calls. `static_preflight` runs ruff F821 plus module-level asserts, and calls `test_hygiene`. `web_asset_scan` covers broken HTML/CSS/JS asset references. In `compiler_node`, preflight findings short-circuit the sandbox build, and link-check and route-check findings also short-circuit it. Every check never raises, returns nothing on any internal failure, and only reports high-confidence findings (e.g. `_has_static_prefix` skips dynamic URLs, and an OpenAPI schema with no routes is treated as unreliable). **Rationale**: the code states that a false diagnostic sends repair to edit a correct file, which is worse than a miss the build would catch anyway. Static finds cost milliseconds against a container build and several regeneration rounds. **Trade-off**: known gaps are left unchecked (e.g. date-dependent tests without clock control). Route checking needs the schema from a committed OpenAPI file or a sandboxed `app.openapi()` call.
+
+### 5.87 Route-aware grounding evidence for the repair judge
+**Decision**: `route_index.build_route_index()` maps each FastAPI route template, with the `APIRouter` prefix and any `include_router` prefix from another file, to the file that registers it. `graph._related_files_evidence` uses it first. Paths found in a failing diagnostic's text resolve to route modules, then static imports are added, then the `conftest.py` chain plus modules named by dotted strings. **Rationale**: an acceptance test imports only `pytest` and reaches the app through a fixture, so an import walk finds no production file. The judge's rule of naming only grounded files then left the real defect unnameable (run 20, per the module docstring). The fix widens the evidence, not the permission. **Trade-off**: FastAPI-specific, AST-only, and capped by the related-files limit. Relative imports and dynamically built prefixes are not resolved.
+
+### 5.88 Requirement gap-fill writes covering stories into the spec
+**Decision**: When decomposition leaves a `feat` requirement with no covering story, `requirement_gap_fill_node` has the DECOMPOSITION model draft one story per feature. The draft is validated against the uncovered set, optionally reviewed by the DECOMPOSITION_REVIEWER role (which fails open), then appended to `docs/SPEC_REQUIREMENTS.md` as a `#### Story:` block with a `**Parent feature:**` marker. It routes back to `spec_reconciler_node`, bounded by `max_requirement_gap_fill_cycles` and `traceability.gap_fill`; beyond that cap the router goes to HITL. **Rationale**: the reconciler rebuilds the `stories` table from the spec on every pass, so a story survives only as a spec heading. Writing to the spec closes the gap durably, and the existing coverage check verifies it. **Trade-off**: the harness edits a human-authored spec file. Only feature-level gaps are auto-filled, and acceptance criteria use a generic Given/When/Then when the draft gives only a title.
+
+### 5.89 Deterministic autofix before any LLM call
+**Decision**: `autofix.apply_autofixes()` runs per diagnostic ahead of the repair and security-scan LLM turns. It tries a fixed dispatcher chain in order: compiler-suggested fix, missing import, security finding, missing pip dependency, batched not-installed dependencies, missing `__init__.py`, missing npm dependency, pip resolution conflict, broken web asset reference. The first PatchBlock is applied through `TextPatcher`. Whatever stays unhandled goes on to the LLM, and `autofix_system_message()` tells it what was already fixed. **Rationale**: These fixes have one correct answer, and handing them to the LLM burned repair rounds. The code comments cite sessions that looped on exactly these cases (missing `__init__.py`, a bundled `DEPS_NOT_INSTALLED`). **Trade-off**: Every dispatcher is deliberately conservative, for example import insertion needs exactly one definition and third-party imports are gated on the sandbox environment. Anything ambiguous escalates, so coverage is narrow by design. `TextPatcher` is used directly rather than `HybridPatcher`, which skips the AST structural-uniqueness check.
+
+### 5.90 Two-layer table-driven security autofix
+**Decision**: `_fix_semgrep` first consumes the scanner's own fix template as a hash-pinned `REPLACE_LINE_RANGE`. If there is none, `security_fix_rules.try_rule_table_fix()` looks the rule up in `harness/security_fix_rules.yaml`, with an optional `{workspace}/security_fix_rules.yaml` override that wins on collision, and emits an `INSERT_AT_LINE` patch. The shipped table covers four Dockerfile rules. Bandit, gitleaks and trivy have hand-written fixers. `mutated_files` blocks line-coordinate fixes against files an earlier autofix already changed. **Rationale**: Absence-based findings such as a missing USER or WORKDIR give the LLM no anchor text and it thrashes. The fix is well known, and an idempotency regex that ignores comment lines keeps a rule from firing twice or being masked by a comment. **Trade-off**: Fixes are generic (USER 1000:1000, WORKDIR /app, a generic HEALTHCHECK), so operators must override them where they need specifics. Every failure path returns None, so a finding is never blocked, only passed on to the LLM.
+
+### 5.91 Native tool schemas as the canonical edit vocabulary, with a trimmed model-facing menu
+**Decision**: `tool_schemas.py` defines JSON-schema tools that mirror the text DSL. Providers receive them in Anthropic or OpenAI shape, and `tool_call_to_patch_block()` / `tool_call_to_dsl()` translate calls back into `PatchBlock`s or DSL text, so the patcher is unaware which path was used. Only six tools are advertised: `read_file`, `edit_file`, `create_file`, `rewrite_file`, `delete_file`, `move_file`. Four line- and anchor-based ops remain defined and dispatchable but internal (`INTERNAL_ONLY_PATCH_TOOLS`). Strict mode closes schemas, and `tool_choice` can compel a call. **Rationale**: The code comment measures 1,229 tool calls, where the four internal ops made up 1.4%. Each advertised tool is another choice to get wrong and a schema in every prompt. `autofix` and `security_fix_rules` still need those ops. **Trade-off**: `resolve_tool_choice_for_thinking()` downgrades a compelled tool to `auto` for models that reject forcing in thinking mode (DeepSeek), which loses the structure guarantee and requires every caller to keep a fallback path.
+
+### 5.92 Text-dialect tool-call recovery
+**Decision**: `tool_dialects.extract_tool_invocations()` parses tool calls written as plain text in six dialects (Anthropic XML, Hermes/Qwen, Mistral, Llama python_tag, DeepSeek special tokens, Nemotron). If none match, a guarded generic-JSON tier requires a string `name` plus an arguments mapping. `<think>` spans are stripped first so a call the model only considered is not run. `read_file` is rewritten to the DSL block. Edit-shaped calls become PatchBlocks through the same translator as native tool use. Anything else is reported by `unmapped_invocations()`, never guessed at. **Rationale**: A tool-less role or a model ignoring the `tools` array still asks for things, in whatever syntax it was trained on. The module docstring cites a run that lost four repair rounds and ended on `zero_patch_loop` because a read request in XML parsed as prose. **Trade-off**: Unrecognised formats still cost a round, though the model is told its syntax was not understood. Each new dialect needs a literal pattern entry, and only read and edit calls are actually executed.
+
+### 5.93 Read-only retrieval tools in the patching/repair tool loop
+**Decision**: When native tool-use is on, `graph._patch_tools_for_state()` offers `PATCH_TOOLS` plus eight read-only tools from `retrieval_tools.py`: `grep`, `glob`, `list_dir`, `find_symbol`, `file_outline`, `semantic_search`, `git_blame`, `git_log`. They are resolved inside the tool loop and fed back as tool results, and they never become PatchBlocks. A `retrieval_tools` config section sets the master switch and caps. **Rationale**: Before this, the model could only `read_file` paths it already knew and could not discover anything. Every backend is best-effort (ripgrep, language server, semantic index, git), and a missing one returns a short "unavailable" string so the model moves on. Paths are confined to the workspace, and the loop steers the model away from repeated identical queries. **Trade-off**: Each tool adds a schema to the prompt and results are truncated to a byte cap. A model can still spend rounds exploring instead of emitting patches, which the repeated-query steer only partly contains.
+
+### 5.94 Stall watchdog that runs off the event loop
+**Decision**: `Gateway.dispatch` wraps each dispatch in `stall_watchdog.watch()`. A lazily started daemon thread polls every 5 seconds. Once a dispatch outlives `stall_watchdog_seconds` (default 300) it writes a dump to `~/.harness/stalls/`, repeating every `stall_watchdog_repeat_seconds`. The dump holds the in-flight register with role and phase, each pending asyncio task's await chain, and every thread stack from `faulthandler`. After the first dump, `faulthandler.dump_traceback_later` is armed at `stall_watchdog_hard_seconds` as a backstop that still fires if the GIL is held. Setting `stall_watchdog_seconds` to 0 disables it. **Rationale**: `asyncio.timeout` runs on the loop and cannot explain a wedged loop or say what the await was. Two runs died to unexplained stalls, one of 68 minutes in a single HTTP read. **Trade-off**: It is diagnostic only: it aborts nothing, so a stalled run still depends on the separate total-request deadline. Dumps go outside `~/.harness/debug` so age-based pruning does not remove them.
+
+### 5.95 Global no-progress failsafe
+**Decision**: `no_progress.update_and_check()` is called after each LLM turn of the patching and repair nodes with a `progress_made` flag (for patching, `success_count > 0`). It stores `budget_at_last_progress` in `loop_counter["progress_tracker"]`. Once spend since the last progress reaches the threshold (default $1.50, override `state["no_progress_budget_usd"]`), the tracker is marked tripped. The routers check `tripped()` and send the run to human intervention. One progress turn clears it, and `reset()` re-baselines after an operator resume. **Rationale**: This is a backstop for runaway loops no one has anticipated. The invariant is that no run keeps spending without producing code changes. **Trade-off**: It measures dollars rather than rounds, so it is blind to cheap but endless loops. Real progress rewinds the marker, so a loop that alternates one trivial success with failures can evade it.
+
+### 5.96 Opt-in trajectory-level best-of-N
+**Decision**: When `best_of_n.enabled` with `n > 1` (or `--best-of N`), `cli` fans out N independent `teane` subprocesses, each in its own git worktree. The child sets `TEANE_BEST_OF_N_CHILD` (recursion guard) and `HARNESS_AUTO_APPROVE`, with stdin detached from the tty. `best_of_n.run_best_of_n()` bounds concurrency, isolates exceptions, and stops launching new variants once the shared budget is spent. `select_winner()` picks among green trajectories by `first_success` or `fewest_changes`. The winner's whole delta is applied to the operator workspace, and a rescue patch file is saved if the apply fails. **Rationale**: Subprocess isolation avoids the process-wide singletons (command validator, redactor, LSP pool, session id) that the in-process graph relies on. **Trade-off**: Cost is roughly N times a single run, and it is off by default. The runner reports no cost, so `per_variant_budget_usd` is enforced by each child's own `--budget`. Diversity relies on sampling nondeterminism, since `diversity_mode` is not yet wired.
+
+### 5.97 Untrusted-content fencing and control-token neutralisation
+**Decision**: `untrusted.fence_untrusted()` wraps web fetch, web search and MCP tool results in BEGIN/END UNTRUSTED EXTERNAL DATA banners with a trusted notice that the contents are data, not instructions. `neutralize_control_tokens()` splits `<<<`, `>>>` and the banner phrase with zero-width spaces, so injected text cannot forge a patch or tool block or close the fence early. Ingested change requests are not fenced, because they are the task. They are neutralised and prefixed with `CHANGE_REQUEST_PROVENANCE_NOTE`. **Rationale**: Instruction-side hardening complements the execution-side guards (sandbox, command allowlist). The module itself states neither mechanism is a complete defence. **Trade-off**: It is a signal to the model, not an enforcement boundary. Neutralised markers stay human-readable, but tokens already split get another break. The real backstop remains the execution-side guards.
+
+### 5.98 Generic Path/Type-Tagged Form Round-Trip for the Config Editor (`harness/config_tree.py`)
+**Decision**: The Configure Harness page does not hand-code a form per config section. `render_tree()` walks any JSON-like value and emits nested HTML in which every scalar leaf carries parallel hidden `__path[]` (slash-joined, numeric segments = list indices) and `__type[]` (`str/int/float/bool/null/json`) fields next to `__value[]`; empty containers are preserved through `__container[]`. `parse_tree()` rebuilds the original nested value from those arrays on POST, raising `TreeParseError` on length mismatch or bad coercion. `infer_collection_kind()` decides which "+ Add" control a container gets, and `default_record_schema()` supplies templates for known collections (`models`, `mcp/servers`, `schedule/jobs`, `web_tools/backends`) when they are empty. `model_routing` has a custom Role to Primary/Fallback renderer that emits the same flat paths.
+**Rationale**: Types travel with the value, so the form can reconstruct ints, floats and bools without consulting a schema, and any new config key is editable the day it exists. The strict validator in `cli.py` still runs at save time, so coercion mistakes are caught before the write lands.
+**Trade-off**: Mixed-shape containers fall back to a raw JSON textarea. `_DEFAULT_RECORD_SCHEMAS` must be kept in step with the validator by hand (the file says so). A custom renderer such as `render_model_routing` is presentation-only and must keep emitting identical paths or the round-trip silently changes.
+
+### 5.99 Presets as Additive Dotted-Key Overlays (`harness/presets.py`)
+**Decision**: Frugal, Balanced and Maximum quality are plain dicts of dotted keys (`model_routing.planning_primary`, `token_budget.hard_cap_usd`, `speculative.enabled`, and so on). `preview_preset()` returns a before/after `PresetChange` per key; `apply_preset()` loads `config.json`, sets only those keys, runs `validate_config_strict` on a `_comment`-stripped copy (so the written file keeps its operator comments), writes via tmp file + `os.replace`, and emits a `preset_applied` event. The dashboard route `/config-ui/preset/apply` calls it and records a `preset_apply` audit row; bare `/config-ui` redirects to the preset page, and the full tree editor lives at `/config-ui/advanced`.
+**Rationale**: A dotted-key table makes the preview diff trivial and the overlay additive, so an operator can apply Frugal on top of a heavily tuned config without losing unrelated tuning. The module carries no HTTP code so the wizard and the UI can share it.
+**Trade-off**: Presets bake in concrete model names (DeepSeek v4 for Frugal/Balanced, `anthropic:claude-sonnet-4` for Maximum), so the table needs maintenance as models change, and an applied preset can enable features the operator had turned off (see CAVEATS).
+
+### 5.100 Secrets Never Enter config.json: Wizard Writes a 0600 env.sh Sidecar (`harness/web_wizard.py`)
+**Decision**: `wizard_state()` classifies the install as `needs_setup` (no config, unparseable config, or a routed model whose API-key env var is unset), `no_sessions`, or `has_sessions`, and degrades to `needs_setup` rather than raising. `apply_wizard_choice()` builds a minimal config for one provider, and for remote providers writes the key only to `~/.teane/env.sh` (or `$TEANE_HOME`) through `write_env_sh()`: names must match `^[A-Z][A-Z0-9_]*$`, values may not contain CR/LF/NUL, values are single-quoted with POSIX escaping, existing exports are updated in place, and the file is chmod 0600. The config is then written atomically and validated strictly.
+**Rationale**: Keeping keys out of `config.json` lets that file live in a repository; the validation rules stop a pasted key from smuggling extra shell statements into a file the user will `source`.
+**Trade-off**: The key is also exported into the dashboard process's `os.environ` so the validator can resolve it, and the sidecar lives under `~/.teane` while the rest of the state is under `~/.harness`. The strict validation runs after the config is already written, so a failure leaves the invalid file on disk.
+
+### 5.101 Dashboard Run Page Spawns the CLI Through One Subcommand-Aware Spawner (`harness/dashboard_runlike.py`)
+**Decision**: `spawn_harness_subcommand()` is the single path by which the dashboard starts a run. It accepts only `build/patch/deploy/test/audit`, uses `-w` for the workspace, omits `-p` for `audit`, resolves a relative binary name via `shutil.which` so a planted `./harness` cannot shadow the real one, and names the session `web-<12 hex of uuid4>`. It pre-creates the JSONL log so the SSE tail can start immediately, exports the HITL webhook URL/secret/timeout (timeout = dashboard wait + 30 s) so `HttpChannel` calls back into the dashboard, registers a `WebProcess` in `web_state.ProcessRegistry`, and a watcher thread records the exit code and an audit row. The audit action is `run_<subcommand>`. `dashboard.spawn_harness_run` remains only as a deprecated shim that calls it with `build`.
+**Rationale**: The old spawner emitted the removed `run` subcommand; one function means every subcommand is tracked, cancellable (pgid captured at spawn) and auditable the same way.
+**Trade-off**: The allowed-subcommand set is duplicated from the CLI parser rather than derived from it, and the audit subparser's narrower argument set is encoded as a special case.
+
+### 5.102 Read-Only Story-Model Views and a Closed Allowlist for Defect Attachments (`dashboard_v5views.py`, `dashboard_workspace.py`)
+**Decision**: The session-detail page and the `/stories` pages render from the global `state.db` opened with a SQLite `mode=ro` URI (a missing database yields an empty-state card, not a 500) and from the session JSONL (last `node_state.test` event). Nothing in these two modules writes. `/api/workspace-file` is served by `workspace_file_payload()`: the realpath must stay under `<workspace>/change_requests/`, the first path component must match `CR-DEFECT-*`, the leaf name must be in a fixed allowlist (`narrative.txt`, `source_spec.md`, `cluster_evidence.json`, `screenshot.png`, `trace.zip`, `dom.html`), and every rejection returns the same 404 so "denied" is indistinguishable from "missing".
+**Rationale**: The dashboard must be able to inspect a workspace while a build holds the write path, and defect bundles contain screenshots and traces that need to be reachable from the browser without exposing the filesystem.
+**Trade-off**: Views are tied to the state.db schema; adding a defect artefact type requires editing the allowlist.
+
+### 5.103 Sandbox Diagnostics Plugin that Surfaces Swallowed Exceptions (`harness/pytest_plugins/teane_diagnostics.py`)
+**Decision**: One self-contained pytest plugin is bind-mounted into the sandbox (`/opt/teane_pytest_plugins` for Docker, the host directory for the bare backend) and activated by `PYTHONPATH` plus `-p teane_diagnostics` appended to `PYTEST_ADDOPTS`, both done by `sandbox._apply_teane_diagnostics_env` (idempotent, composes with operator values). It prints extra `[teane]`-prefixed lines on failures: httpx response bodies, subprocess streams, exception chains, and any exception that workspace production code caught with a broad `except` during the failing test, captured with `sys.monitoring` EXCEPTION_HANDLED and resolved to the matching handler clause. The `[teane]` prefix is what `parser_registry` greps to keep the lines. Disable it with `TEANE_DIAGNOSTICS=off`, the `teane_diagnostics = off` ini option, `disable_for_this_run()` from a conftest, or the host-side `TEANE_DIAGNOSTICS_INJECT=off`. Report size and traceback length come from `sandbox.swallowed_exception_report_max` / `swallowed_exception_traceback_lines` via env.
+**Rationale**: "assert 500 == 200" hides the cause inside an object the app already discarded; showing the real traceback gives the repair model the cause.
+**Trade-off**: The recorder needs Python 3.12+ `sys.monitoring` and silently does nothing without it. Every renderer swallows its own errors so the plugin cannot break a test run, at the cost of silent gaps.
+
+### 5.104 Two-Tier, Tag-Filtered Markdown Prompt Assets (`skills/`, `style_guides/`, `test_guides/`)
+**Decision**: Prompt guidance ships as markdown. Files carry an optional `applies_to: [tags]` frontmatter and load only when it intersects the workspace stack tags; files without frontmatter load unconditionally. Harness defaults live in the package and per-project directories (`{workspace}/skills/`, `{workspace}/style_guides/`) are loaded alongside or in place of them (a same-named style guide replaces the default). `skills/*.md` are loaded by `graph._load_skills_markdown` (8,000-character cap per shipped file, `{{coverage.*}}` placeholders substituted from config); `style_guides/` goes through `style_guides.load_style_guides` into its own prompt section with its own byte budget; `test_guides/` reuses the style-guide loader inside `test_generation`; `skills/docgen/` is read by `docgen_prompts.load` (workspace override first), and `deployment.md` also by `deploy.py`.
+**Rationale**: Stack conventions can be revised without code changes, stay out of the prompt for stacks the workspace does not use, and are overridable per project.
+**Trade-off**: A tag mismatch silently drops guidance, and an unreadable or missing directory degrades to an empty prompt section rather than an error.
+
 ---
 
 ## 6. Data Model Overview
 
 ### 6.1 AgentState (Primary State Object)
 
+Source: `harness/graph.py:96` `class AgentState(TypedDict, total=False)`, 77 fields. `create_initial_state` seeds the subset marked (init).
+Note `loop_counter` is `dict[str, Any]` (not `dict[str,int]`): a few sentinel-string entries live in it.
+
 ```
-AgentState
+AgentState                            (TypedDict, total=False — 77 fields)
+│
+│  ── core conversation / build loop ──
 ├── workspace_path: str              # Absolute path to target repo
-├── messages: list[MessageDict]      # Conversation history
+├── messages: list[MessageDict]      # Conversation history; system prompt anchored at index 0 (init)
 │   ├── role: "system"|"user"|"assistant"|"tool"
-│   ├── content: str
+│   ├── content: Any                 # str, or Anthropic-style list of content blocks
 │   ├── name: Optional[str]
-│   ├── tool_calls: Optional[list]
-│   └── tool_call_id: Optional[str]
-├── modified_files: list[str]        # Paths edited this session
+│   ├── tool_calls: Optional[list[dict]]
+│   ├── tool_call_id: Optional[str]
+│   └── reasoning_content: Optional[str]   # DeepSeek thinking-mode echo on reconstructed assistant tool turns
+├── system_prompt_no_spec: str       # Operating contract WITHOUT the spec prepended; whole-spec readers (decomposition) use this instead of messages[0] (ADR-0008)
+├── modified_files: list[str]        # Paths edited this session (git-staging / traceability source of truth)
 ├── compiler_errors: list[DiagnosticObjectDict]
 │   ├── file: str
 │   ├── line: int
@@ -1185,90 +2117,159 @@ AgentState
 │   ├── error_code: str
 │   ├── message: str
 │   └── semantic_context: str
-├── token_tracker: TokenTrackerDict
+├── last_diag_fingerprints: list[str]    # Sorted "<code>::<message>" fingerprints of the CURRENT compiler run (rotated at top of compiler_node)
+├── prior_diag_fingerprints: list[str]   # Fingerprints of the PREVIOUS run; groups in this set are force-promoted to top-N in the next repair prompt
+├── last_diag_count: int                 # Raw error-diagnostic count, current run (second no-progress signal)
+├── prior_diag_count: int                # Raw count, previous run
+├── promoted_codes_next_round: list[str] # Codes the LLM asked to promote via <<<PROMOTE_DEFERRED>>>; consumed (cleared) after one round
+├── token_tracker: TokenTrackerDict      # (init, zeroed)
 │   ├── total_input_tokens: int
 │   ├── total_output_tokens: int
 │   ├── total_cached_tokens: int
 │   ├── total_cost_usd: float
-│   └── per_model: dict[str, dict]   # Per-model breakdown
-├── loop_counter: dict[str, int]     # {patching, repair, compiler, total_repairs, security, deployment}
-├── allow_network: bool
+│   └── per_model: dict[str, dict[str, int|float]]   # Per-model breakdown
+├── loop_counter: dict[str, Any]     # Per-node visit counters; init {patching, repair, compiler, total_repairs, review_spec, review_code}; more keys added lazily (test_generation, test_generation_zero_emit, stall tripwires…) plus a few sentinel-string entries
+├── allow_network: bool              # Sandbox network permission (init)
 ├── build_command: str               # Auto-wired from workspace markers (no config key, no CLI flag)
 ├── budget_remaining_usd: float
-├── session_id: str                  # UUIDv4 or user-provided
-├── exit_code: int                   # Last compiler exit code
-├── node_state: dict[str, Any]       # Node-specific metadata
+├── budget_initial_usd: float        # Snapshot of the session cap at boot; HITL displays show "$remaining / $cap"; read-only after init
+├── session_id: str                  # stdlib uuid.uuid7() string, or user-provided ([A-Za-z0-9._-]{1,64})
+├── exit_code: int                   # Last compiler exit code; init -1
+├── node_state: dict[str, Any]       # Node-specific routing metadata
+│
+│  ── documents / gates / discovery ──
 ├── current_gate: str                # "REQUIREMENTS"|"ARCHITECTURE"|"DEPLOYMENT"|""
 ├── spec_requirements_path: str
 ├── spec_architecture_path: str
 ├── deployment_blueprint_path: str
-├── dev_deployment: bool             # Opt-in deployment phase gate (FR-044)
-├── change_request_mode: bool        # True when change_requests/ folder was found / chosen (FR-045)
+├── skip_discovery: bool             # Forced True when a pre-approved product_spec/ spec_override exists
+├── discovery_questions: dict[str, Any]  # Latest discovery JSON {modules:[{name,questions}], complete, summary}
+├── reviewer_comments_requirements: str  # Doc-reviewer artifact (absent if reviewer slot unset)
+├── reviewer_comments_code: str          # Code-reviewer artifact
+├── reviewer_followups: list[dict[str, Any]]  # Discovery-shaped follow-ups for a second interview pass
+├── generated_tests: list[str]       # Test files test_generation_node wrote (telemetry/status only)
+│
+│  ── per-node config sections threaded into state (loaded from config/config.json by run_graph) ──
+├── sandbox_config: dict[str, Any]           # config["sandbox"]
+├── lintgate_config: dict[str, Any]          # config["lintgate"]
+├── diagnostics_config: dict[str, Any]       # config["diagnostics"] — static diagnostics gate (FR-075)
+├── post_mortem_config: dict[str, Any]       # config["post_mortem"] — learning loop (FR-076)
+├── deployment_config: dict[str, Any]        # config["deployment"]
+├── deployment_defaults: dict[str, Any]      # config["deployment_defaults"]; empty when absent (FR-048)
+├── test_generation_config: dict[str, Any]   # config["test_generation"]
+├── test_regeneration_config: dict[str, Any] # config["test_regeneration"] (ADR-0001)
+├── acceptance_config: dict[str, Any]        # config["acceptance"] (ADR-0006); node is a no-op when disabled
+├── decomposition_config: dict[str, Any]     # config["decomposition"] (ADR-0007)
+├── speculative_config: dict[str, Any]       # config["speculative"]
+├── llm_dispatch_config: dict[str, Any]      # config["llm_dispatch"] (e.g. continue_on_length per role)
+├── repo_memory_config: dict[str, Any]       # config["memory"] — per-repo session memory
+├── repo_index_config: dict[str, Any]        # config["repo_index"] — semantic retrieval
+├── retrieval_tools_config: dict[str, Any]   # config["retrieval_tools"] — native tool-loop search tools
+├── change_requests_config: dict[str, Any]   # config["change_requests"] (reverse_engineer_budget_usd)
+├── run_prod_import_smoke_check: bool        # compiler.run_prod_import_smoke_check (default true)
+├── run_route_check: bool                    # compiler.run_route_check — client↔server route contract check (default true)
+├── pre_exit_verify: bool                    # config pre_exit_verify; force one extra compile before terminal exit if pending_mutations (default false)
+├── harness_config: dict[str, Any]           # Merged config dict passed to create_initial_state; readers use .get("section", {}).get(...) (e.g. traceability.enforce, security.*)
+│
+│  ── post-green drift ──
+├── pending_mutations: list[str]     # Files changed since the last green compile; cleared on exit_code==0 (audit #18)
+│
+│  ── flow / deployment toggles ──
+├── flow: str                        # "build"|"patch"|"deploy"|"test" — pinned by the CLI target; first thing route_after_start reads; used by resume (FR-072)
+├── generate_specs: bool             # patch flow: reverse-engineer SPEC_*.md before reconciling (inert elsewhere)
+├── dev_deployment: bool             # Opt-in deployment phase gate (FR-044), set by --deploy-dev / `teane deploy`
+├── cd_discovery: bool               # Run LLM-driven deployment discovery (--cd-discovery); only meaningful with dev_deployment
+├── clean_deploy: bool               # `teane deploy --clean`: tear compose stack down (volumes + orphans) before up
+├── install_doc: bool                # End-of-run docs/INSTALLATION.md synthesis (build always sets it)
+├── installation_doc_path: str       # Path installation_doc_node wrote; "" if skipped/failed (telemetry)
+│
+│  ── change-request mode (FR-045 / FR-046) ──
+├── change_request_mode: bool        # True when change_requests/ was found / chosen
 ├── change_requests_dir_abs: str     # Resolved abs path of change_requests/
-├── change_request_files: list[dict] # [{cr_id: int, original_name: str, abs_path: str}]
-├── archive_target_dir: str          # change_requests/applied/<session-id>/ (set in run_graph)
-├── change_requests_config: dict[str, Any]  # config["change_requests"] (e.g. reverse_engineer_budget_usd)
-├── deployment_defaults: dict[str, Any]     # Org-wide policy from config.json deployment_defaults section (FR-048); empty when absent
-├── sandbox_config: dict[str, Any]          # config["sandbox"] threaded into state (P0)
-├── lintgate_config: dict[str, Any]         # config["lintgate"] threaded into state
-├── deployment_config: dict[str, Any]       # config["deployment"] threaded into state
-├── flow: str                               # "build"|"patch"|"deploy"|"test" — pinned by the CLI target (FR-072)
-├── diagnostics_config: dict[str, Any]      # config["diagnostics"] — gate knobs (FR-075)
-├── diagnostics_baseline: dict[str, Any]    # {commit, mode, fingerprints} HEAD-worktree baseline cache (FR-075)
-├── post_mortem_config: dict[str, Any]      # config["post_mortem"] — learning-loop knobs (FR-076)
-└── post_mortem_note: str                   # [learned-rule:*] note staged by human_intervention_node; cli finalize is the single writer (FR-076)
+├── change_request_files: list[dict] # [{cr_id: int, original_name: str, abs_path: str}], sorted by cr_id
+├── archive_target_dir: str          # change_requests/applied/<session-id>/
+│
+│  ── Agile story mode (decomposition + per-batch verification; see §6.7) ──
+├── decomposition_enabled: bool      # Route ARCHITECTURE gate → decomposition_node instead of patching_node
+├── stories_db_path: str             # Absolute path of the shared story DB (= story_state.state_db_path(), ~/.harness/state.db or $TEANE_STATE_DB)
+├── current_story_id: str            # Story key being patched ("" outside story mode)
+├── current_batch_id: int            # batches.id of the active batch; 0 = monolithic/non-batch mode
+├── story_defects_open: int
+├── story_scope_files: list[str]
+├── story_modified_baseline: list[str]       # modified_files snapshot when story_loop picked the story (file attribution)
+├── batch_modified_files: list[str]          # Files touched in THIS batch (per-batch gates read this, not modified_files); cleared at batch commit
+├── batch_patched_story_keys: list[str]      # Stories already patched in the current batch (cursor advance); reset per batch
+├── batch_gate_progress: dict[str, dict[str,bool]]  # {str(batch_id): {compile_passed, review_passed, …}} mid-batch resume markers (FR-070)
+├── arch_summary: dict[str, Any]     # Structured summary parsed from SPEC_ARCHITECTURE.md §11 jsonc block; {} if absent
+├── commit_on_story: bool            # agile_defaults.commit_on_story (git commit per green story)
+├── story_batch_size: int            # agile_defaults.batch_size; factory default 5
+└── story_repair_cap: int            # agile_defaults.repair_cap; factory default 3 (enforced only in legacy non-batch story mode)
 ```
 
 The brownfield LSP pool (FR-077) deliberately stores NOTHING in `AgentState`
 — graph code reaches it via `lsp_client.get_active_pool()`, so checkpoint
 resume simply cold-starts (or skips) a fresh pool.
 
+**Undeclared-key hazard (add to the section as a note; verified experimentally):** LangGraph silently drops state keys that are not declared on the TypedDict (a minimal `StateGraph` test: undeclared input key never reaches the node; undeclared key in a node's return never appears in the output). The code base still reads/writes these keys through `state[...]` without declaring them: `compiler_config` (assigned into `initial_state` in `run_graph`, listed in `_CONFIG_STATE_CHANNELS`; the "fix" comment says it makes `compiler.targeted_tests_first` / `advisory_exit_codes` take effect, but it is dropped), `sticky_create_rejections` (returned by repair/code-review nodes), `impact_config`, `security_scan_config`, `no_progress_budget_usd`, `run_link_check`, `story_zero_patch_cap`, `test_scope`, `test_retries`, `test_overrides`, `test_no_cleanup`, `force_speculative`, `hitl_auto_resume_cap`, `hitl_auto_resume_cap_per_trigger`, `hitl_auto_resume_cap_per_blocker`, `hitl_auto_resume_class_cap_resets_on_progress`, `hitl_auto_resume_class_charged_to_first_owner`. Readers use `.get(..., default)` so they silently run on defaults. Not fixed by this doc sync; flag to the owner.
+
 ### 6.2 Checkpoint Schema (SQLite)
+
+Source: LangGraph's own DDL (`langgraph/checkpoint/sqlite/aio.py`), confirmed against the live `~/.harness/checkpoints.db`.
 
 ```
 Table: checkpoints
-├── thread_id: TEXT (PK composite)
-├── checkpoint_ns: TEXT (PK composite)
-├── checkpoint_id: TEXT (PK composite)
+├── thread_id: TEXT            (PK composite, NOT NULL)
+├── checkpoint_ns: TEXT        (PK composite, NOT NULL DEFAULT '')
+├── checkpoint_id: TEXT        (PK composite, NOT NULL)
 ├── parent_checkpoint_id: TEXT
-├── type: TEXT
-├── checkpoint: BLOB (msgpack — channel_values with `messages` redacted via harness.redactor)
-├── metadata: BLOB (msgpack — includes `_harness_schema_version` stamp, current = 1)
-├── created_at: TEXT
-└── updated_at: TEXT
+├── type: TEXT                 # serde type tag for the checkpoint blob
+├── checkpoint: BLOB           # LangGraph serde (msgpack-family) — channel_values; `messages` redacted via harness.redactor before write; contains an ISO-8601 `ts` used by TTL GC
+└── metadata: BLOB             # JSON (json.dumps) — LangGraph metadata plus `_harness_schema_version` stamp (current = 1)
 
 Table: writes
-├── thread_id, checkpoint_ns, checkpoint_id,
-│   task_id, idx (PK composite)
-├── channel: TEXT
+├── thread_id, checkpoint_ns, checkpoint_id, task_id, idx   (PK composite)
+├── channel: TEXT NOT NULL
 ├── type: TEXT
-├── value: BLOB
-└── created_at: TEXT
-
-Table: blobs
-├── thread_id, checkpoint_ns, channel,
-│   version (PK composite)
-├── type: TEXT
-├── blob: BLOB
-└── created_at: TEXT
+└── value: BLOB                # pending writes; `messages` writes redacted the same way
 ```
+- There is **no `blobs` table** and **no `created_at` / `updated_at` columns** (remove them from the spec).
+- Pragmas applied by `_configure_sqlite_pragmas`: `journal_mode=WAL` (falls back to `synchronous=FULL` with a warning if WAL does not take), otherwise `synchronous=NORMAL`; `busy_timeout=5000`; `foreign_keys=ON`.
+- Versioning: `CHECKPOINT_SCHEMA_VERSION = 1`, `MIN_RESUMABLE_SCHEMA_VERSION = 1`, key `_harness_schema_version` in the metadata JSON. `validate_checkpoint_schema` rejects version > current (newer harness wrote it) or < min (incompatible); a missing stamp is a legacy checkpoint: warn and allow. Raises `CheckpointSchemaMismatchError`.
+- GC: `HarnessAsyncSqliteSaver._run_gc` deletes whole threads whose latest checkpoint `ts` is older than `persistence.ttl_days` (factory default 30; `<= 0` disables) from `writes` and `checkpoints` in one transaction. Threads whose latest blob cannot be decoded are preserved, not deleted.
+- Redaction: `persistence.redact_messages` (default true) controls `messages` redaction; on any redactor exception the saver fails safe and replaces message contents with a cleansed placeholder rather than writing raw text.
+- Backends: `storage.create_checkpointer(backend=…)` supports `sqlite` (default) and `memory` (LangGraph `MemorySaver`); `redis` / `postgres` raise `NotImplementedError`. Path is `persistence.db_path` (config.json: `~/.harness/checkpoints.db`).
+- `teane purge` deletes all rows from `writes` and `checkpoints` (one `BEGIN IMMEDIATE` transaction).
 
 ### 6.3 Model Registry
 
 ```
 _MODEL_REGISTRY: dict[str, ModelSpec]
-├── key: "provider:model_id" (e.g., "openai:gpt-4o")
-└── ModelSpec
-    ├── provider: "deepseek"|"anthropic"|"openai"|"ollama"
+├── key: "provider:model_id" (e.g., "openai:gpt-4o", "deepseek:deepseek-v4-pro")
+└── ModelSpec (dataclass)
+    ├── provider: "deepseek"|"anthropic"|"openai"|"google"|"moonshot"|"ollama"
     ├── model_id: str
     ├── context_window: int
-    ├── input_cost_per_1m: float
+    ├── input_cost_per_1m: float                 # PEAK (undiscounted) rate, USD
     ├── output_cost_per_1m: float
-    ├── cached_input_cost_per_1m: float
+    ├── cached_input_cost_per_1m: float          # cache READ rate
+    ├── cache_creation_cost_per_1m: float        # cache WRITE rate (0 → derived as 1.25 × input)
+    ├── off_peak_multiplier: float = 1.0         # applied to all four rates outside peak windows
+    ├── peak_windows_utc: tuple[str, ...] = ()   # "HH:MM-HH:MM" UTC; end <= start wraps midnight
+    ├── peak_weekdays: tuple[int, ...] = (0..4)  # Mon=0; peak applies only on these days
     ├── api_base_url: str
+    ├── api_key: str                             # optional inline key (see §8.3 precedence caveat)
     ├── supports_thinking: bool
-    └── supports_cache: bool
+    ├── suppress_reasoning_when_off: bool        # send thinking={"type":"disabled"} for non-thinking roles
+    ├── thinking_rejects_forced_tool_choice: bool  # downgrade a compelled tool_choice to "auto" under thinking
+    ├── supports_cache: bool
+    ├── supports_tools: bool                     # native function calling; false → text-DSL patching fallback
+    ├── anthropic_version: str = "2023-06-01"
+    ├── thinking_budget_tokens: int = 8000
+    └── fixed_temperature: Optional[float]       # for models that only accept one temperature (Moonshot Kimi)
 ```
+Methods: `is_peak(when)`, `rates_at(when) -> _Rates` (all cost calculation goes through it; `when` is the request start time in UTC).
+Population order (later wins): (1) `harness/model_prices.json` catalogue loaded at import (22 entries across anthropic / openai incl. embeddings / deepseek / moonshot / ollama; `load_model_prices`, existing keys are not clobbered); (2) `config.json` `models` entries via `register_models_from_config`, merged OVER the catalogue baseline so a config entry may override only the keys it names; (3) explicit `register_model()` calls. DeepSeek entries declare `off_peak_multiplier 0.5` with UTC peak windows (weekday-only); other providers are flat.
+Provider classes (`gateway._provider_classes`): `deepseek`, `anthropic`, `openai`, `google` (subclass of OpenAI-compat), `moonshot` (subclass of OpenAI-compat, default base `https://api.moonshot.ai/v1`), `ollama`.
 
 ### 6.4 Web App SQLite Store (`~/.harness/web.db`)
 
@@ -1312,6 +2313,14 @@ config-driven jobs; entries fire once and are marked `consumed_at`.
 The dashboard's `_handle_hitl_answer` drains pending `chat_notes` for
 the session and prepends them to the response's `extra_notes`.
 
+**Verified notes (2026-11-29).**
+
+- Config key is `dashboard.web_db_path` (valid). `schedule.web_db_path` is read by `ScheduleConfig` but is NOT in `_KNOWN_NESTED_KEYS["schedule"]`, so setting it in config.json fails validation; the schedule daemon therefore always uses the default `~/.harness/web.db` unless constructed in code.
+- Add indexes to the DDL block: `idx_audit_ts ON audit_log(ts DESC)`, `idx_oneshot_pending ON web_oneshot_jobs(consumed_at, fire_at_utc)`, `idx_notes_session_pending ON chat_notes(session_id, consumed_at)`.
+- NOT NULL detail: `audit_log.ts/action/target` NOT NULL, `detail` nullable; `run_presets.workspace/created_at` NOT NULL, `prompt/harness_args` nullable; `web_oneshot_jobs.name/fire_at_utc/workspace/created_at` NOT NULL; `chat_notes.session_id/ts/note` NOT NULL.
+- Pragmas: `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`. Schema is `CREATE … IF NOT EXISTS` only (no version table, no migrations). Connections are opened/closed per call.
+- Audit-log `action` values include (non-exhaustive): `config_tree_save`, `preset_save/apply/delete`, `run_<subcommand>`, `run_schedule`, `cancel`, `spec_upload`, `skill_upload/delete`, `memory_new`.
+
 ### 6.5 Repo Index SQLite Store (`~/.harness/repo_index/repo_index.db`)
 
 Per-workspace semantic retrieval index. Two tables:
@@ -1334,6 +2343,14 @@ repo_index.db
     └── PRIMARY KEY (workspace_id, file_path, chunk_index)
 ```
 
+**Verified notes (2026-11-29).**
+
+- Path is `<repo_index.index_dir>/repo_index.db`; default `index_dir = ~/.harness/repo_index`. (The module docstring still says `~/.harness/repo_index.db`; the code uses the directory form, as the spec heading already does.)
+- `workspace_id` is the first **16** hex chars of SHA-256 of the absolute workspace path.
+- Column constraints: `repo_meta.backend` NOT NULL, `idf_json` nullable (only set for the tfidf backend), `built_at` NOT NULL, `chunk_count` NOT NULL DEFAULT 0; `repo_chunks.file_sha/content/vector_json` NOT NULL. Add index `idx_repo_chunks_ws ON repo_chunks(workspace_id)`.
+- Pragmas: WAL, `busy_timeout=5000`, `synchronous=NORMAL`. No version/migration table.
+- Backends: `tfidf` (pure Python, default) or `openai_embeddings` (opt-in; reads `OPENAI_API_KEY`, endpoint `repo_index.openai_api_base`, default `https://api.openai.com/v1`, `/embeddings`).
+
 ### 6.6 Schedule History SQLite Store (`~/.harness/schedule.db`)
 
 Per-job execution history persisted by the schedule daemon so
@@ -1353,14 +2370,129 @@ schedule.db
 
 ---
 
+**Verified notes (2026-11-29).**
+
+- Add column `pid INTEGER` (in-flight tracking across daemon crashes). Add indexes `idx_schedule_job_time ON schedule_runs(job_name, started_at DESC)` and `idx_schedule_in_flight ON schedule_runs(ended_at, pid)`. Legacy tables are migrated in place by `_ensure_schedule_pid_column` (runs before index creation).
+- Path is `schedule.history_db` (default `~/.harness/schedule.db`).
+- Remove "so `teane schedule list` / `history` survives restarts": the `teane schedule` CLI was removed (cli.py comment at ~13912; `cmd_schedule` still exists but no subparser is registered). The history is now read by the dashboard's Schedule page (`dashboard.list_schedule_runs`, `dashboard.schedule_db` points at the same file). Per-run logs land in `~/.harness/schedule_logs/<job>/<iso8601>.log` (`schedule.log_dir`).
+
+### 6.7 Story State Store (`~/.harness/state.db`)
+
+The Agile/story pipeline (decomposition, batches, per-batch verification, traceability, acceptance verification) persists to a single **harness-global, multi-workspace** SQLite file, `harness/story_state.py`. Path resolution (`story_state.state_db_path()`): `$TEANE_STATE_DB` if set (tests redirect it per `tmp_path`; an operator may point it at a shared mount), else `~/.harness/state.db`. It is opened with the stdlib `sqlite3` module, WAL, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`. The LLM never composes SQL; all access goes through typed helpers that take the workspace identifier explicitly. `AgentState.stories_db_path` carries the resolved path.
+
+**Workspace scoping.** Every top-level table carries `workspace TEXT NOT NULL`, whose value is the workspace folder's **basename** ("app name", `app_name_for_workspace`; `""`, `.`, `..` raise). The DB is shared by every workspace teane has touched, and the basename is assumed unique machine-wide: two workspaces with the same folder name WILL share rows. Natural keys are unique per workspace (`UNIQUE(workspace, story_key)`, `UNIQUE(workspace, feature_key)`, `UNIQUE(workspace, req_key)`). Child/link tables without their own `workspace` column are scoped through their FK to a scoped parent. `--new-build` calls `purge_state_db(workspace)` (rows for that app only); `teane purge --all` calls `purge_state_db_all()` (every row, schema kept). `workspace_is_agile_managed()` (any `stories` row for the app) is the default for `teane patch --agile`.
+
+**Key canonicalisation.** Story keys and requirement keys are stored zero-padded canonical (`STORY-001`, `FR-007`, `NFR-SEC-001`, `STORY-NFR-003`); AC keys as `<canonical story>.AC-<n>` (`STORY-003.AC-2`, tail not padded). `_canon` / `_canon_ac` (wrapping `harness.req_ids`) fold either spelling at every public helper boundary.
+
+**SCHEMA_VERSION = 6** (`schema_meta(key, value)` row `schema_version`). Fresh DBs are created straight at v6 from `_SCHEMA_SQL`. `open_story_db()` ensures `schema_meta`, runs `_apply_migrations` BEFORE `_SCHEMA_SQL` (the DDL's indexes reference v4+ columns), then `executescript(_SCHEMA_SQL)`. Forward-only registry `_MIGRATIONS = [(4, v3→v4), (5, v4→v5), (6, v5→v6)]`.
+
+| Version | Change | Migration behaviour |
+|---|---|---|
+| v1, v2 | Per-workspace DBs (v2 added `file_links.batch_id`, `batches.committed_sha`) | Not migrated; v3 explicitly ignores per-workspace DBs |
+| v3 | Global multi-workspace DB: `workspace` column on stories/batches/defects/test_runs/file_links/commits; `story_key` unique only within a workspace; `build_kind` (`greenfield`\|`cr`) + `cr_ids` JSON on stories and batches | (base shape; no step) |
+| v4 | Feature-first decomposition: new `features` table; `stories.feature_id` FK replaces free-text `epic`; `batches.feature_id` (a batch never spans features) | `_migrate_v3_to_v4`: **destructive** — drops all story/batch tables when `stories.epic` exists |
+| v5 | Industry-grade traceability: new `requirements`, `acceptance_criteria`, `story_satisfies_req`, `test_verifies_ac`; JSON `stories.acceptance_criteria` column dropped | `_migrate_v4_to_v5`: **destructive** — drops all v4 tables when `stories.acceptance_criteria` exists (re-decomposition required) |
+| v6 | ADR-0006: `test_verifies_ac.provenance`, new `acceptance_deferrals` table | `_migrate_v5_to_v6`: **additive** `ALTER TABLE test_verifies_ac ADD COLUMN provenance TEXT NOT NULL DEFAULT ''`, idempotent, preserves edges; `acceptance_deferrals` appears via the `CREATE IF NOT EXISTS` DDL |
+
+### Tables (14, plus `sqlite_sequence`) — verified against the live file (`schema_version|6`)
+
+```
+state.db
+├── schema_meta                        # key TEXT PK, value TEXT NOT NULL  (schema_version)
+├── features
+│   ├── id INTEGER PK AUTOINCREMENT
+│   ├── workspace TEXT NOT NULL
+│   ├── feature_key TEXT NOT NULL      # UNIQUE(workspace, feature_key); synthetic "change-request" for CR-bridged stories
+│   ├── name TEXT NOT NULL, description TEXT, created_at TEXT NOT NULL
+├── stories
+│   ├── id PK AUTOINCREMENT, workspace NOT NULL, story_key NOT NULL   # UNIQUE(workspace, story_key)
+│   ├── feature_id → features.id ON DELETE SET NULL
+│   ├── title NOT NULL, description
+│   ├── depends_on TEXT NOT NULL DEFAULT '[]'   # JSON list[story_key]
+│   ├── scope_files TEXT NOT NULL DEFAULT '[]'  # JSON list[path]
+│   ├── status TEXT NOT NULL DEFAULT 'planned'  # planned | in_progress | done | blocked | reopened
+│   ├── external_ref TEXT
+│   ├── build_kind TEXT NOT NULL DEFAULT 'greenfield'  # greenfield | cr
+│   ├── cr_ids TEXT                    # JSON list[int] | NULL (change requests that created the row)
+│   └── created_at NOT NULL, started_at, completed_at
+├── batches
+│   ├── id PK, workspace NOT NULL, session_id NOT NULL
+│   ├── feature_id → features.id ON DELETE SET NULL
+│   ├── started_at NOT NULL, completed_at
+│   ├── status TEXT NOT NULL DEFAULT 'running'  # running | complete | complete_with_blocks
+│   ├── committed_sha TEXT             # BATCH-N git commit when committed
+│   └── build_kind NOT NULL DEFAULT 'greenfield', cr_ids TEXT
+├── batch_stories                      # membership + order; PK(batch_id, story_id)
+│   ├── batch_id → batches.id ON DELETE CASCADE
+│   ├── story_id → stories.id ON DELETE CASCADE
+│   └── sequence INTEGER NOT NULL
+├── defects
+│   ├── id PK, workspace NOT NULL, story_id → stories.id ON DELETE SET NULL, session_id NOT NULL
+│   ├── severity TEXT NOT NULL         # free-form category (see below)
+│   ├── summary TEXT NOT NULL, diagnostic_json TEXT
+│   ├── status TEXT NOT NULL DEFAULT 'open'   # open | resolved
+│   └── created_at NOT NULL, resolved_at
+├── test_runs
+│   ├── id PK, workspace NOT NULL, story_id → stories.id ON DELETE SET NULL, session_id NOT NULL
+│   ├── phase TEXT NOT NULL            # intended tests_first | repair | final
+│   ├── exit_code INTEGER NOT NULL, passed/failed/errors INTEGER NOT NULL DEFAULT 0
+│   └── stdout_tail TEXT, created_at NOT NULL
+├── file_links                         # PK(story_id, path, kind); the spine of code↔story traceability
+│   ├── workspace NOT NULL
+│   ├── story_id → stories.id ON DELETE CASCADE
+│   ├── path TEXT NOT NULL, kind TEXT NOT NULL      # code | test | doc | infra (story_loop._classify_file)
+│   └── batch_id → batches.id ON DELETE SET NULL    # batch that last touched the file (repair attribution)
+├── commits
+│   ├── sha TEXT PK, workspace NOT NULL, story_id → stories.id ON DELETE SET NULL (NULL for batch commits)
+│   └── session_id NOT NULL, message NOT NULL, created_at NOT NULL
+├── requirements                       # FR/NFR/US/… parsed from docs/SPEC_REQUIREMENTS.md
+│   ├── id PK, workspace NOT NULL, req_key NOT NULL  # UNIQUE(workspace, req_key)
+│   ├── kind TEXT NOT NULL             # fr | nfr | us | epic | feat | safe_story | safe_nfr_story | cr_synthetic
+│   ├── title, body, source_path, source_line, created_at NOT NULL
+├── acceptance_criteria
+│   ├── id PK, workspace NOT NULL, story_id → stories.id ON DELETE CASCADE
+│   ├── ac_key TEXT NOT NULL           # "STORY-003.AC-2"; UNIQUE(story_id, ac_key)
+│   └── text TEXT NOT NULL, ordinal INTEGER NOT NULL
+├── story_satisfies_req                # M:N story → requirement; PK(story_id, requirement_id); no workspace column
+│   ├── story_id → stories.id ON DELETE CASCADE
+│   └── requirement_id → requirements.id ON DELETE CASCADE
+├── test_verifies_ac                   # M:N test → AC; PK(test_path, test_function_name, ac_id)
+│   ├── workspace NOT NULL
+│   ├── test_path TEXT NOT NULL, test_function_name TEXT NOT NULL DEFAULT ''   # '' = file-level marker (NOT NULL so the PK dedupes)
+│   ├── ac_id → acceptance_criteria.id ON DELETE CASCADE
+│   └── provenance TEXT NOT NULL DEFAULT ''   # '' legacy/unit @verifies marker | 'build' in-build acceptance run | 'test' post-deploy `teane test` (ADR-0006)
+└── acceptance_deferrals               # ADR-0006: ACs not verified this batch but NOT failed
+    ├── workspace NOT NULL, ac_id → acceptance_criteria.id ON DELETE CASCADE   # PK(workspace, ac_id)
+    ├── status TEXT NOT NULL           # a harness.acceptance_run STATUS_* value
+    ├── detail TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+```
+Indexes: `idx_<table>_workspace` on every workspace-scoped table; plus `idx_stories_status (workspace,status)`, `idx_stories_feature (workspace,feature_id)`, `idx_stories_build_kind`, `idx_batches_feature`, `idx_batches_build_kind`, `idx_defects_story`, `idx_defects_status`, `idx_file_links_path`, `idx_file_links_batch`, `idx_commits_story`, `idx_requirements_kind`, `idx_ac_story`, `idx_ssr_req`, `idx_tva_ac`.
+
+Relationship summary: `features 1─* stories`; `features 1─* batches`; `batches *─* stories` via `batch_stories`; `stories 1─* acceptance_criteria`; `stories *─* requirements` via `story_satisfies_req`; `acceptance_criteria *─* tests` via `test_verifies_ac`; `acceptance_criteria 1─0..1 acceptance_deferrals` (per workspace); `stories 1─* file_links / defects / test_runs / commits`. The SQL coverage audit (`harness/traceability.py`) joins requirements → stories → ACs → tests to surface untraced FRs and untested ACs; `regenerate_markdown_views` rebuilds `docs/STORIES.md` and `docs/TRACEABILITY.md` from the DB (teane never edits those files directly).
+
+### The three tables the spec most needs to explain
+- **`defects`** — queryable record of stories that did not cleanly complete. `status` is `open` until a later seal resolves it (`resolve_defects_for_story`, or `seal_batch_atomically` when the story finally seals `done`). `severity` is a free-form category string. Values written today: `repair_cap_exceeded` (story_loop, legacy non-batch story mode, also marks the story `blocked`), `empty_batch_seal` (batch sealed with zero modified files; stories `blocked`), `nfr_deferred_to_functional_pack` (NFR/enabler story in an empty batch is sealed `done` with an open low-severity note; verification owed to `teane test`), `traceability_rollback` (stories sealed `done` with no `file_links` downgraded to `blocked` when the traceability gate fails the session), `parked_at_hitl_cap` (ADR-0010 step 1, `blocker_parking`: failing-test blocker quarantined at a headless HITL cap), `failed_at_birth` (ADR-0010 step 3, `unit_birth`: unit test failing at birth). `diagnostic_json` carries structured context (compiler errors, exit code, repair total).
+- **`acceptance_deferrals`** — written by `acceptance_node` for ACs it could not verify without failing them (prerequisite not built, needs a browser, not runtime-testable, collection error, quarantined) and by `blocker_parking` (`deferred:quarantined`). A later batch re-attempts them (`list_acceptance_deferrals` feeds the next run); a pass clears the row (`clear_acceptance_deferral`); TRACEABILITY renders them as pending-not-failed. `status` takes `acceptance_run.STATUS_*` values: `passed`, `attributable`, `deferred:blocked-by-dependency`, `deferred:collection-error`, `deferred:needs-browser`, `deferred:not-runtime`, `test-bug`, `deferred:quarantined`. (Rows persisted are the deferral/attributable statuses; passes go to `test_verifies_ac`.)
+- **`test_verifies_ac`** — the edge from a test (file or function) to the acceptance criterion it verifies. Written by `test_generation` from `# @verifies: STORY-003.AC-2` markers (provenance `''`) and by `acceptance_node` for passing in-build scenarios (provenance `'build'`, `INSERT OR IGNORE` so an existing edge is not overwritten; `acs_verified_with_provenance(…,"build")` lets later batches skip already-verified ACs). The docstring also names provenance `'test'` for the post-deploy browser pass and a `set_test_ac_provenance` upgrade helper; neither exists in the code (see CAVEATS).
+
+### Purge / lifecycle details
+`purge_state_db` deletes child tables first (`test_verifies_ac`, `story_satisfies_req`, `acceptance_criteria`, `file_links`, `test_runs`, `defects`, `commits`, `batch_stories`) then `batches`, `stories`, `requirements`, `features`, all scoped by workspace; `acceptance_deferrals` is not named in either purge list and relies on `ON DELETE CASCADE` from `acceptance_criteria` (foreign keys are ON per connection). `seal_batch_atomically` performs the whole batch seal (story status, defect resolve, `file_links` upsert, batch status/`committed_sha`, `commits` row) in ONE `BEGIN IMMEDIATE` transaction; the git commit itself happens first, outside it.
+
+---
+
 ## 7. Integration Points
 
 ### 7.1 Gateway ↔ Providers
-- **Protocol**: HTTPS REST (httpx AsyncClient)
-- **DeepSeek**: POST `{base_url}/chat/completions` (OpenAI-compatible JSON)
-- **Anthropic**: POST `{base_url}/messages` with `x-api-key` header, system prompt extracted to top-level field
-- **OpenAI**: POST `{base_url}/chat/completions`
-- **Ollama**: POST `{base_url}/chat/completions` (no auth, localhost)
+
+- **Protocol**: HTTPS REST via `httpx.AsyncClient` (per-call timeouts from `llm_dispatch`; TLS verify setting configurable).
+- **DeepSeek**: POST `{base_url}/chat/completions` (OpenAI-compatible JSON, Bearer auth); reasoning content echoed on later turns.
+- **Anthropic**: POST `{base_url}/messages`, headers `x-api-key` and `anthropic-version` (per-model, default `2023-06-01`); system prompt extracted to the top-level field; prompt-cache directives.
+- **OpenAI**: POST `{base_url}/chat/completions`, Bearer auth.
+- **Google (Gemini)**: `GoogleProvider(OpenAIProvider)` against Gemini's OpenAI-compatible endpoint; key from `GEMINI_API_KEY`, then `GOOGLE_API_KEY`, then config.
+- **Moonshot (Kimi)**: `MoonshotProvider(OpenAIProvider)`, default base `https://api.moonshot.ai/v1` (use `https://api.moonshot.cn/v1` for the mainland platform); key `MOONSHOT_API_KEY`; some models accept only one temperature (`fixed_temperature`).
+- **Ollama**: POST `{base_url}/chat/completions`, no auth, cost forced to 0.
+- Cross-cutting: prompt-caching (`llm_dispatch.prompt_cache_enabled`), provider retry/backoff, `<role>_fallback` model routing on empty content or persistent timeout, time-of-day pricing, `force_local_only` routing to Ollama.
+- **Embeddings** (opt-in `repo_index.backend = "openai_embeddings"`): `POST {repo_index.openai_api_base}/embeddings` with `OPENAI_API_KEY`.
 
 ### 7.2 Sandbox ↔ Build Tools
 - **Protocol**: asyncio subprocess with PGID management
@@ -1368,91 +2500,203 @@ schedule.db
 - **Docker**: `docker run --rm --read-only --tmpfs /tmp:exec --memory=... --network=none|bridge -v ...`
 - **Bare**: `sh -c "cd <workspace> && <command>"`
 
+**Verified notes (2026-11-29).**
+
+- Docker: `docker run --rm --name <container> --tmpfs /tmp:exec --memory=… --cpus=… --pids-limit=… --stop-timeout N [--user UID:GID on non-root Linux hosts] [--read-only (+ --tmpfs /root:exec when genuinely root) only when `sandbox.read_only_root` is true] --network none|bridge -v <workspace>:… [named cache volumes at /cache/{pip,uv,npm}] <builder image>`. The spec's literal `--read-only` is conditional, not unconditional. The teane pytest diagnostics plugin (`harness/pytest_plugins/teane_diagnostics.py`) is bind-mounted read-only at `/opt/teane_pytest_plugins` and enabled through `PYTHONPATH` / `PYTEST_ADDOPTS` unless `TEANE_DIAGNOSTICS_INJECT` is falsy.
+- Unshare: `unshare --mount --pid --fork --mount-proc [--net] -- sh -c "<bind-mount caches; cd workspace; command>"` (matches the spec).
+- Bare: unchanged. Auto-detection order: docker → unshare → (bare only with `HARNESS_ALLOW_UNSAFE_SANDBOX=true`, else error).
+- Build subprocess environment is scrubbed of credentials (`trust.SCRUBBED_BUILD_ENV_VARS` + `*_PROXY` family) before launch.
+
 ### 7.3 Persistence ↔ LangGraph
-- **Protocol**: `AsyncSqliteSaver` implementing LangGraph's `BaseCheckpointSaver` interface
-- **Methods**: `put(config, checkpoint, metadata, new_versions)` → `get(config)` → `list(config, limit, before)`
-- **Journal**: WAL mode for concurrent read/write safety
+
+- **Protocol**: `HarnessAsyncSqliteSaver` (alias `AsyncSqliteSaver` in `harness.storage`), a subclass of LangGraph's `AsyncSqliteSaver` / `BaseCheckpointSaver`.
+- **Methods** (async): `aput(config, checkpoint, metadata, new_versions)`, `aput_writes(...)`, `aget_tuple(config)`, `alist(config, limit, before)`; the Harness overrides add message redaction (fail-safe cleanse), the `_harness_schema_version` metadata stamp, and `_run_gc`.
+- **Journal**: WAL; aiosqlite worker threads are marked daemon and tracked so an unclosed connection cannot park interpreter shutdown.
+- Read-only session inspection (`teane status`) goes through `storage.inspect_session` / `list_all_sessions`.
+- Story/batch state is NOT in the checkpoint DB; it lives in `state.db` (§6.7) and is reached by `stories_db_path` in state.
 
 ### 7.4 File I/O
 - **Primary**: aiofiles (async) for all patcher operations
 - **Fallback**: sync `open()` when aiofiles is not installed
 - **Temp Files**: `tempfile.NamedTemporaryFile` for sandbox log buffering
 
-### 7.5 External Tools (Optional, Runtime-Detected)
-- **gitleaks**: Secret scanning (`detect --no-git --report-format json`)
-- **bandit**: Python SAST (`-r -f json -ll -q`)
-- **semgrep**: Universal SAST (`scan --config=auto --json --quiet`)
-- **ruff**: Python formatting (`format --quiet`) and linting (`check --fix --quiet`)
-- **prettier**: JS / TS / TSX / JSX / CSS / HTML / JSON / YAML / Markdown formatting (`--write`) — covers the React + TypeScript + TailwindCSS web stack
-- **google-java-format**: Java formatting
-- **docker compose** (V2 — no hyphen): Container orchestration (`up --build -d`, `down`). The legacy `docker-compose` V1 binary is no longer probed.
+**Verified notes (2026-11-29).**
 
----
+- Add: workspace single-writer lock (`<workspace>/.harness_session.lock`, `fcntl` on POSIX / `msvcrt` on Windows via `harness._filelock`), atomic writes via `harness.metrics.write_atomic` (temp + `fsync` + `os.replace`) for metrics output and change-request archive manifests, and `<path>.lock` file locks for per-repo memory files.
+
+### 7.5 External Tools (Optional, Runtime-Detected)
+
+- **gitleaks**, **bandit**, **semgrep**, **trivy** (`security.scanners`, default order gitleaks, bandit, semgrep, trivy; trivy cache `~/.harness/cache/trivy`)
+- **ruff** (format + lint), **prettier** (JS/TS/TSX/JSX/CSS/HTML/JSON/YAML/Markdown), **google-java-format** (Java) — lintgate
+- **pyright**, **mypy**, **tsc** — static diagnostics gate (`diagnostics`)
+- **pyright-langserver**, **typescript-language-server** — brownfield LSP pool (`lsp`; jdtls/Java not supported)
+- **docker compose V2** (`docker compose …`); `deploy._compose_argv` falls back to the legacy `docker-compose` binary with an EOL warning when the V2 plugin is absent, and `teane doctor` still accepts either. (The spec's claim that V1 "is no longer probed" is incorrect.)
+- **gh** (GitHub CLI; `github.gh_path` or PATH) — `teane gh …`, issue ingest, PR creation
+- **git** (2.x+) — branch lifecycle, batch commits, worktrees for speculative / best-of-N
+- **npx playwright** (chromium; cache `~/.cache/ms-playwright` or `%LOCALAPPDATA%\ms-playwright`) — `teane test`
+- **MCP servers** — stdio transport only, JSON-RPC 2.0 over subprocess stdin/stdout, spawned from `mcp.servers` through a command allowlist (npx, node, python*, uvx, docker + `mcp.command_allowlist`); tools registered as `mcp__<server>__<tool>`
+- **Web research** (`web_tools`, default off): DuckDuckGo HTML endpoint by default (no key); extra backends via `web_tools.backends` / `api_key_env`; SSRF guard (`trust` URL checks, `allow_private_ips`)
+- **LangSmith** (optional `langsmith` package; `logging.langsmith`) — see §8.3
+- **HITL transports** (`harness/hitl.py`): `HttpChannel` (`HARNESS_HITL_WEBHOOK_URL`, used by the dashboard's `/hitl/webhook`), `FileChannel` (`HARNESS_HITL_FILE`), `StdinChannel` (default)
 
 ## 8. Deployment & Environment
 
 ### 8.1 Runtime Requirements
-- Python 3.14+ (3.14 covered by CI; macOS + Windows on 3.14 as advisory `continue-on-error` matrix entries)
-- Linux is the blocking CI target. macOS and Windows + WSL2 are best-effort via the Docker backend; the `unshare` backend and fcntl workspace lock are Linux-only.
-- Git 2.x+ (for branch lifecycle management)
-- Sandbox: Docker daemon (preferred), OR Linux user-namespace support
-  (`unshare --user`), OR opt-in bare via `HARNESS_ALLOW_UNSAFE_SANDBOX=true`.
-- tree-sitter grammars ship in-tree via `tree-sitter-language-pack`; no
-  per-language install needed.
+- Python ≥ 3.14 (`requires-python`; `teane doctor` enforces it). The floor exists because session and thread ids use the stdlib `uuid.uuid7()`.
+- CI: the GitHub Actions workflow is currently disabled (`.github/workflows/ci.yml.disabled`); its definition runs pytest on Python 3.14 (Linux blocking, macOS and Windows advisory) plus a `ruff` quality job. See §4.
+- Linux and macOS are the working targets; Windows + WSL2 is best-effort via the Docker backend. The `unshare` backend is Linux-only; the workspace lock uses `fcntl` on POSIX and `msvcrt` on Windows (`harness._filelock`).
+- Git 2.x+ (branch lifecycle management, batch commits, worktrees for speculative execution and best-of-N).
+- Sandbox: Docker daemon (preferred, also required for `teane deploy` and `teane test`), OR Linux user-namespace support (`unshare`), OR opt-in bare via `HARNESS_ALLOW_UNSAFE_SANDBOX=true`.
+- tree-sitter grammars ship in-tree via `tree-sitter-language-pack`; no per-language install needed.
 
 ### 8.2 Configuration Files
+
 | File | Location | Purpose |
 |------|----------|---------|
-| `cli.json` | Shipped with package | Absolute fallback defaults |
-| `~/.harness/config.json` | User home | Global default models and settings |
-| `.harness_config.json` | Workspace root | Per-project override (highest priority) |
-| `config/config.json` → `deployment_defaults` (optional) | Repo config | Org-wide deployment-discovery defaults (FR-048); absent / `{}` = full questionnaire. Schema documented inline via `_deployment_defaults_comment` in the same file. |
-| `requirements-prod.txt` | Repo root | Exact transitive pins for reproducible pilot installs (`pip install -e . --constraint requirements-prod.txt`) |
-| `LICENSE` | Repo root | MIT license; referenced from `pyproject.toml` so wheels ship it |
+| `config/config.json` | Teane repo root (`<teane_root>/config/config.json`, resolved from the installed `harness` package location via `realpath`) | **The only config file the harness reads.** No fallbacks, no per-workspace overrides, no merge. Missing file, bad JSON, unknown key, wrong type, missing required field or missing API-key env var → `ConfigError`, message to stderr, exit code 2 before any lock/logging/gateway/LLM work. |
+| `config/config_help.md` | Repo `config/` | Operator reference for every setting (documentation only). |
+| `harness/model_prices.json` | Shipped in the package | Price/capability catalogue seeding the model registry (§6.3). |
+| `harness/security_fix_rules.yaml` | Shipped in the package | Operator-editable Layer-2 security autofix rule table. |
+| `~/.harness/config.json` | — | **Not read by the loader.** Only the dashboard's config editor falls back to it when `dashboard.config_path` is unset and the canonical path cannot be resolved. |
+| `.harness_config.json` | Workspace root | **Ignored** (legacy). If present, a single INFO line says it is ignored. |
+| `harness/cli.json` | — | **Does not exist** (still referenced in package-data and stale docstrings). |
 
-**Top-level config sections**: `core_languages`, `allow_network`, `sandbox`, `token_budget`, `node_throttle`, `models`, `model_routing`, `persistence`, `logging`, `lintgate`, `deployment`, `test_generation`, `metrics`, `change_requests`, `speculative`, `compiler`. The `build_command` key was removed — the build command is auto-wired from workspace markers.
+**Resolution/processing order inside `discover_config()`:** (1) read `<repo>/config/config.json`; (2) strip every key starting with `_` recursively (inline documentation; the top-level `_help` key is one); (3) expand `${TEANE_*}` / `${HARNESS_*}` placeholders in every string value (`${VAR}` or `${VAR:-default}`; unset **or empty** variable takes the default, with no default it is a `ConfigError`; nested placeholders rejected; only those two namespaces expand, other `${…}` pass through; a leading `~` is then expanded); (4) `validate_config_strict`: unknown top-level keys, unknown nested keys (with did-you-mean suggestions) for sections registered in `_KNOWN_NESTED_KEYS`, per-field types (`_TYPE_SCHEMA`), required fields, cross-references and API-key env presence. Shipped placeholders: `TEANE_MCP_FS_ROOT`, `TEANE_VOLUME_ROOT`, `TEANE_BACKUP_PATH`.
+**Required:** `product_spec_dir` (bare folder name), `models` (non-empty), `model_routing.planning_primary` / `patching_primary` / `repair_primary` (each a key of `models`), `persistence.db_path`, `token_budget.hard_cap_usd` > 0, `sandbox.backend` in the valid set; `core_languages` values are locked (backend `Python`|`Java`; web must include React + TypeScript + TailwindCSS, optional extra `radix-ui`). Optional routing fields, if set, must reference `models`; each referenced non-local provider needs `{PROVIDER}_API_KEY` set (or an inline `api_key`).
 
-**Key recent additions** (since the prior spec snapshot):
-- `change_requests.reverse_engineer_budget_usd` (default `$0.50`) — budget cap for the first-contact architecture reverse-engineer LLM call (FR-046).
-- `speculative.temperature` / `num_variants` / `strategy` — externalised speculative tuning knobs (previously hard-coded).
-- `compiler.run_prod_import_smoke_check` (default `true`) — toggle the post-build production-import smoke check.
-- Per-role `max_tokens` overrides in `model_routing` (e.g., `planning_max_tokens`) — externalised gateway dispatch caps.
+**Top-level config sections** (51 valid keys in `_KNOWN_TOP_LEVEL_KEYS`; `config/config.json` ships 45 of them, the rest are optional and default when absent). Sections marked * are absent from the shipped file.
 
-**Key recent additions**:
-- `persistence.redact_messages` (default `true`) — opt out of checkpoint message redaction.
-- `sandbox.auto_enable_network_for_install` (default `false`) — opt in to auto-enabling network on detected pip/npm install.
-- `node_throttle.max_discovery_iterations` (default `10`, clamped `[1, 30]`) — hard cap on discovery loop.
-- `logging.max_bytes`, `logging.backup_count` — rotation knobs for the per-session JSONL file (default 10 MB × 5).
-- `metrics.metrics_dir` (default `~/.harness/metrics`) and `metrics.burn_rate_window_minutes` (default `10`) — `teane metrics` output and window.
+| Section | Purpose |
+|---|---|
+| `core_languages` | Locked stack: `backend_language` (Python/Java), `web_language` (React+TypeScript+TailwindCSS) |
+| `product_spec_dir` | Mandatory name of the workspace-root folder holding spec files (.txt/.md/.pdf) |
+| `change_requests_dir`* | Name of the change-request folder (default `change_requests`) |
+| `allow_network` | Default sandbox network permission (override per run with `--allow-network`) |
+| `sandbox` | Backend (`auto`/`docker`/`unshare`/`bare`), image, memory/CPU/PID limits, timeouts, cache volumes, read-only root, swallowed-exception report caps |
+| `token_budget` | Hard cap, context-window threshold, per-stage soft shares, synthesis/doc floors, `retry_charge`, budget `gates` |
+| `node_throttle` | Iteration/cycle caps and repair-loop circuit breakers (repair rounds, review cycles, discovery, gap-fill, end-of-session repair, stuck-target/no-progress limits) |
+| `hitl` | Default per-gate HITL switches; headless auto-resume caps; ADR-0010 blocker parking (`park_blocker_on_cap`, `max_parked_*`) |
+| `models` | Provider/model specs (override the shipped price catalogue) |
+| `model_routing` | Per-role primary/fallback/mode model selection (planning, patching, repair, doc_reviewer, code_reviewer, decomposition, decomposition_reviewer) plus `ollama_local_model` / `force_local_only` |
+| `llm_dispatch` | Per-call dispatch: token caps, continue-on-length, retries/backoff, request timeouts, prompt cache, stall watchdog, tool-choice |
+| `llm_judgment`* | Kill switches for the cheap LLM-judgment touchpoints (escalation summary, rejection diagnosis, repair reflection, …) |
+| `persistence` | Checkpoint DB path, TTL days, message redaction |
+| `logging` | Level, log dir, console level, JSON stderr, LangSmith, rotation, retention/max sessions, delete-on-new-build |
+| `redaction`* | Custom secret patterns for `SecretScanner` |
+| `metrics` | `metrics_dir`, burn-rate window |
+| `debug` | LLM-call dumps to `~/.harness/debug`, `dump_max_files`, spec-usage measurement |
+| `retrieval_tools` | Read-only agentic search tools (grep/glob/list_dir/find_symbol/…) master switch + caps |
+| `repair` | Repair-node tuning: structured diagnostic payload, test-window sizes, ADR-0010 `run_tests` tool knobs and test-edit review bounds |
+| `best_of_n` | Opt-in trajectory-level best-of-N in isolated worktrees |
+| `speculative` | Speculative execution / repair fan-out (trigger, strategy, variants, voting) |
+| `lintgate` | Format modified files; strict missing-formatter behaviour |
+| `diagnostics` | Static type-checker gate (pyright/mypy/tsc), rounds, scope |
+| `lsp` | Brownfield LSP navigation pool |
+| `security` | Scanner set, block/warn thresholds, allowlist rules, diff-approval gate, ceiling multiplier |
+| `post_mortem` | Automated failure post-mortems (learning loop) |
+| `test_generation` | Unit-test generation + gates (triage, spec-consistency review, characterization unit tier, birth caps) |
+| `test_regeneration` | Test-author regeneration (code linkage, coverage non-regression) |
+| `acceptance` | ADR-0006 in-build acceptance verification (altitudes, scenario/seed caps, repair rounds, birth check) |
+| `decomposition` | ADR-0007 decomposition-quality review / enforce / remediate |
+| `traceability` | End-of-run traceability gate (`enforce`, `enforce_reqs`, `enforce_acs`, gap-fill, semantic review) |
+| `planning` | `embed_constraint_nfrs` (ADR-0004), `scoped_spec_context` (ADR-0008) |
+| `fanout` | Parallel-agent fan-out defaults |
+| `compiler` | Prod-import smoke check, route check, targeted-tests-first, advisory exit codes |
+| `patcher` | Read-before-edit invariant, structured tool-use, root files |
+| `coverage`* | Generated-app coverage gate (`min_pct`, `enforce`) |
+| `impact`*, `languages`* | Accepted by the validator; no consumer reading these exact keys was found (see CAVEATS) |
+| `web_tools` | Web fetch/search tools (default off), backends, SSRF guard |
+| `mcp` | MCP client pool, servers, command allowlist |
+| `skills` | `user_skills_dir` for runtime-extensible skills |
+| `memory` | Per-repo session memory (dir, byte caps, compaction) |
+| `github` | `gh_path`, default owner/repo |
+| `dashboard` | `teane web` server: bind, auth/CSRF env names, writes, web.db path, docs dir |
+| `schedule` | Scheduled-job daemon config: jobs, history DB, log dir, tick (CLI removed; consumed via the dashboard) |
+| `repo_index` | Semantic retrieval index (backend, chunking, top_k, index_dir) |
+| `deployment`* | `enabled`, `compose_file`, health-check interval/timeout |
+| `deployment_defaults` | Optional org-wide deployment policy (`network`/`storage`/`secrets`/`infra_sync`) treated as resolved by discovery (FR-048) |
+| `change_requests`* | `reverse_engineer_budget_usd` (default $0.50) (FR-046) |
+| `agile` | Top-level default for engaging story decomposition + per-batch TDD (shipped `true`) |
+| `agile_defaults` | `batch_size`, `commit_on_story`, `repair_cap` (the old `--story-*` flags were removed) |
+
+The `build_command` key was removed (the build command is auto-wired from workspace markers).
 
 ### 8.3 Environment Variables
-| Variable | Purpose |
-|----------|---------|
-| `DEEPSEEK_API_KEY` | DeepSeek API authentication (env wins precedence over `models["<key>"].api_key` config field) |
-| `ANTHROPIC_API_KEY` | Anthropic (Claude) API authentication |
-| `OPENAI_API_KEY` | OpenAI API authentication |
-| `CI` | Detect CI environment (auto-approve HITL gate behavior) |
-| `HARNESS_AUTO_APPROVE` | Force auto-approve for non-interactive runs |
-| `HARNESS_ALLOW_UNSAFE_SANDBOX` | Opt in to the `bare` (zero-isolation) sandbox backend when neither Docker nor `unshare` is available. Never set this outside a disposable VM. |
-| `NO_COLOR` | Suppress ANSI colour markers in `teane doctor` output. |
-| `HARNESS_DOCTOR_SKIP_LIVE` | Truthy value (`1` / `true` / `yes`) skips the live 1-token chat ping the `api keys` check makes against each configured provider. Falls back to key-presence-only validation. Useful for CI runs where outbound HTTPS is blocked. |
-| `LANGCHAIN_API_KEY` | Required when `logging.langsmith=true` to forward traces to LangSmith. |
-| `LANGCHAIN_TRACING_V2`, `LANGSMITH_PROJECT` | Additional LangSmith trace routing knobs honoured by `configure_logging`. |
 
-API keys can also live in `models["<provider>:<model>"].api_key` inside any config layer — the gateway's resolution order is explicit arg → env var → config field, and `teane doctor` reflects the same policy.
+Operator-facing environment variables the harness reads (verified by grepping every `os.environ`/`getenv` in `harness/`).
+
+| Variable | Read in | Purpose |
+|---|---|---|
+| `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `MOONSHOT_API_KEY` | `gateway.BaseLLM`, `cli.find_missing_api_keys`, `cli` doctor, `repo_index` (OpenAI) | Provider auth. Name is `{provider.upper()}_API_KEY` for any non-local provider referenced in `model_routing`; config validation fails (exit 2) when a referenced remote provider's var is unset and no inline `api_key` exists. |
+| `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `gateway.GoogleProvider` | Google Gemini auth (`GEMINI_API_KEY` preferred, then `GOOGLE_API_KEY`). Caveat: the config validator only checks `GOOGLE_API_KEY` for provider `google`. |
+| `CI` | `hitl._auto_approve`, `cli` gate check, `deploy`, `security` | Non-interactive mode: HITL confirms auto-approve. Truthy set `{true,1,yes,on,y}` in `hitl`/`cli`; `deploy.py` and `security.py` compare strictly to `"true"`. A non-TTY stdin also auto-approves. |
+| `HARNESS_AUTO_APPROVE` | same as `CI` | Force auto-approve for non-interactive runs (same truthy-set vs `"true"` difference). |
+| `HARNESS_ALLOW_UNSAFE_SANDBOX` | `sandbox` backend auto-detect | `true` opts in to the zero-isolation `bare` backend when neither Docker nor `unshare` is usable. Disposable VMs only. |
+| `HARNESS_HITL_WEBHOOK_URL` | `hitl.get_channel` | Select `HttpChannel`: POST HITL prompts and wait for a reply (dashboard-spawned runs export it pointing at `/hitl/webhook`). Highest-priority channel. |
+| `HARNESS_HITL_WEBHOOK_SECRET`, `HARNESS_HITL_WEBHOOK_TIMEOUT` (default 30 s), `HARNESS_HITL_WEBHOOK_RETRIES` (default 2) | `hitl.get_channel` | Shared secret, response wait, and retry count for the HTTP channel. |
+| `HARNESS_HITL_FILE` | `hitl.get_channel` | Select `FileChannel` (file-based prompt/answer exchange) when no webhook URL is set; otherwise `StdinChannel`. |
+| `HARNESS_DOCTOR_SKIP_LIVE` | `cli` doctor | Truthy skips the live 1-token ping per provider in `teane doctor`'s API-key check (key-presence only). |
+| `HARNESS_NO_EXIT_WATCHDOG` | `cli._arm_exit_watchdog` | `1`/`true` disables the 60 s forced-exit watchdog (shutdown debugging). Never armed under pytest (`PYTEST_CURRENT_TEST`). |
+| `NO_COLOR` | `cli`, `preflight` | Suppress ANSI colour in `teane doctor` / status output. |
+| `LANGCHAIN_API_KEY` | `observability._init_langsmith` | Required when `logging.langsmith=true`; otherwise tracing is skipped with an INFO line. |
+| `LANGSMITH_PROJECT`, `LANGSMITH_TRACING_V2` | `observability._init_langsmith` | **Set by the harness via `setdefault`** (project `harness-<session[:8]>`, tracing `true`) once the key and `langsmith` package are present; an operator may pre-set them. (The old spec's `LANGCHAIN_TRACING_V2` is not used.) |
+| `TEANE_STATE_DB` | `story_state.state_db_path` | Override the story-state DB path (default `~/.harness/state.db`). Used by the test suite for per-test isolation. |
+| `TEANE_HOME` | `web_wizard._teane_home_dir` | Override the setup wizard's env-sidecar directory (default `~/.teane`, file `env.sh`). |
+| `TEANE_TRIAL_JOURNAL_DIR` | `test_experiment._journal_dir` | Directory for the `run_tests` trial-edit restore journal (default `~/.harness/trials`). |
+| `TEANE_BEST_OF_N_CHILD` | `best_of_n_runner` | `1` marks a best-of-N child process so it does not recurse. Set by the harness. |
+| `TEANE_DIAGNOSTICS_INJECT` | `sandbox` | Host-side kill switch: falsy (`0/off/false/no/disabled`) stops injecting the `teane_diagnostics` pytest plugin into sandboxed builds. |
+| `TEANE_DIAGNOSTICS` | `pytest_plugins/teane_diagnostics` (inside the sandbox) | Falsy value disables the plugin from within the run. |
+| `TEANE_DIAGNOSTICS_MODE` | same plugin | `debug` enables extra plugin output. |
+| `TEANE_SWALLOWED_MAX`, `TEANE_SWALLOWED_TB_LINES` | same plugin | Swallowed-exception report caps. **Set by the harness** from `sandbox.swallowed_exception_report_max` / `swallowed_exception_traceback_lines`. |
+| `${TEANE_*}` / `${HARNESS_*}` placeholders in config.json | `cli._expand_env_placeholders` | Any variable in those two namespaces can parametrise a config string (`${VAR:-default}`). Shipped: `TEANE_MCP_FS_ROOT` (fs MCP server root), `TEANE_VOLUME_ROOT` (default `~/.harness/deploy/volumes`), `TEANE_BACKUP_PATH` (default `~/.harness/deploy/backup`). |
+| Config-named variables | `cli` doctor / dashboard / mcp / web_tools | The *names* are config values: `dashboard.token_env` (bearer token; server refuses to start if named var is empty), `dashboard.csrf_token_env`, `web_tools.api_key_env` / `web_tools.backends[].api_key_env` (e.g. `TAVILY_API_KEY`), `mcp.servers[].api_key_env`, `acceptance.db_path_env` (the app's database-URL variable the acceptance conftest overrides). |
+| `LOCALAPPDATA` | `playwright_gen` | Windows Playwright browser-cache probe. |
+| `PYTEST_CURRENT_TEST` | `cli`, `graph` | Detect a running pytest session (skip watchdog / test-only branches). |
+
+Not read but relevant: build subprocesses (sandbox, speculative, skills) run with credential variables scrubbed (`trust.SCRUBBED_BUILD_ENV_VARS`: provider API keys, `AWS_*`, `GITHUB_TOKEN`/`GH_TOKEN`, `DATABASE_URL`, `SSH_AUTH_SOCK`, `KUBECONFIG`, … and the `*_PROXY` family), so an LLM-generated test cannot read the operator's secrets.
+
+**API-key resolution note:** keys may also live in `models["<provider>:<model>"].api_key` in config.json (committed value is `""`). `BaseLLM.__init__` resolves explicit arg → `{PROVIDER}_API_KEY` env → config field, but `gateway.create_provider` passes `api_key or spec.api_key` as the *explicit* argument, so a non-empty inline config key currently wins over the env var on that path. Treat env as the supported mechanism and keep config `api_key` empty. The setup wizard writes operator-entered keys to `~/.teane/env.sh` for the shell to source.
 
 ### 8.4 Generated Files (during execution)
-- `docs/SPEC_REQUIREMENTS.md` — Requirements specification
-- `docs/SPEC_ARCHITECTURE.md` — Architecture specification
-- `docs/DEPLOYMENT_BLUEPRINT.md` — Container deployment blueprint
-- `Dockerfile` / `Dockerfile.<service>` — Per-service container images
-- `docker-compose.yml` — Multi-service orchestration
-- `Caddyfile` — Reverse proxy routing rules
-- `~/.harness/checkpoints.db` — Session checkpoint database (WAL mode; metadata includes `_harness_schema_version`)
-- `~/.harness/logs/<session-id>.jsonl[.N]` — Per-session structured JSONL log (rotated)
-- `~/.harness/metrics/<session-id>.{json,prom}` — `teane metrics` outputs (configurable via `metrics.metrics_dir`)
-- `<workspace>/.harness_session.lock` — fcntl single-writer lock; auto-released when the process exits
-- `<workspace>/change_requests/` — Operator-authored `CR-N-<name>.txt` files; consumed change-request inputs (FR-045)
-- `<workspace>/change_requests/applied/<session-id>/` — Archive of consumed `.txt` files + `manifest.json` recording `status` (`success` / `cancelled` / `failed-build`) and the linked modified files
-- `<workspace>/Dockerfile` / `docker-compose.yml` / `Caddyfile` — Only produced when `--deploy-dev true` is passed (FR-044)
-- `/tmp/.harness/` — Temporary sandbox build logs (auto-cleaned)
+
+Workspace files (`<workspace>/…`):
+
+| Path | Written by |
+|---|---|
+| `docs/SPEC_REQUIREMENTS.md`, `docs/SPEC_ARCHITECTURE.md` | spec consolidation / write_spec / reverse-spec / `spec_reconciler` (SPEC_REQUIREMENTS is authoritative for requirement IDs) |
+| `docs/DEPLOYMENT_BLUEPRINT.md` | deployment discovery/blueprint node (`--deploy-dev`) |
+| `docs/STORIES.md`, `docs/TRACEABILITY.md` | `story_state.regenerate_markdown_views` — regenerated from `state.db`; never hand-edited |
+| `docs/INSTALLATION.md` | `installation_doc_node` (end of run when `install_doc`; always for `teane build`) |
+| `docs/DECOMPOSITION_REVIEW.md` | `decomposition_review` (ADR-0007) |
+| `Dockerfile` / `Dockerfile.<service>`, `docker-compose.yml`, `Caddyfile` | deployment node, only with `--deploy-dev` / `teane deploy` (FR-044) |
+| `Makefile` and generated code, tests, `.gitignore` etc. | patching / repair / test_generation nodes (LLM-authored, applied by the patcher) |
+| `tests/acceptance/` (`conftest.py` + per-story scenario tests) | `acceptance_node` (ADR-0006; dir is `acceptance.integration_dir`) |
+| `<workspace>/.harness_session.lock` | single-writer lock (`fcntl`/`msvcrt`); holder pid line, truncated on exit |
+| `<workspace>/.teane/last_build.json`, `last_patch.json`, `last_deploy.json` | `flow_state.record_flow_completion` (success markers only; absence == not completed) |
+| `<workspace>/.teane/last_test.json`, `.teane/test_app.db` | `teane test` (`test_runtime`) |
+| `<workspace>/change_requests/` | operator-authored `CR-N-<name>.txt` inputs (FR-045); `teane test` also writes `CR-DEFECT-<yyyymmdd>-<slug>/` directories (`test_defects`) |
+| `<workspace>/change_requests/applied/<session-id>/` | archive of consumed CR files + `manifest.json` (`status` success/cancelled/failed-build, linked modified files) |
+
+Harness-home files (`~/.harness/…`):
+
+| Path | Written by |
+|---|---|
+| `checkpoints.db` (+ `-wal`, `-shm`) | LangGraph checkpointer (§6.2) |
+| `state.db` (+ `-wal`, `-shm`) | story/traceability store (§6.7) |
+| `web.db`, `schedule.db`, `repo_index/repo_index.db` | dashboard store, schedule history, retrieval index (§6.4–6.6) |
+| `logs/<session-id>.jsonl[.N]`, `logs/latest.jsonl` (symlink) | `observability` — per-session structured JSONL, rotated; pruned by `logging.retention_days` / `max_session_logs` |
+| `debug/<sid>_<seqno>_<role>_<model>[__<tag>].txt` | gateway LLM-call dumps when `debug.dump_llm_calls` is on (capped by `dump_max_files`) |
+| `stalls/stall_<UTC>_<label>_NN.txt` | `stall_watchdog` thread/task stack dumps |
+| `metrics/<session-id>.{json,prom}` | `teane metrics --json/--prometheus` (dir = `metrics.metrics_dir`) |
+| `memory/<repo_id>.md` (+ `.lock`) | per-repo session memory (`repo_memory`) |
+| `schedule_logs/<job>/<iso8601>.log` | schedule daemon per-run logs (`schedule.log_dir`) |
+| `user_skills/` | operator-supplied skill `*.py` (read, not written, by the harness; legacy `~/.harness/skills` still honoured) |
+| `dashboard_static/` | optional static-asset override for `teane web` (`dashboard.static_dir`) |
+| `web.lock`, `web.log` | `teane web` start/stop marker (PID) and server log |
+| `cache/trivy/` | trivy vulnerability DB cache |
+| `deploy/volumes`, `deploy/backup` | default targets of the `TEANE_VOLUME_ROOT` / `TEANE_BACKUP_PATH` placeholders for deployed stacks |
+| `trials/` | `run_tests` trial-edit journals (`test_experiment`; `TEANE_TRIAL_JOURNAL_DIR`) |
+| `best_of_n/<session[:8]>-winner.patch` | rescue patch when applying a best-of-N winner fails |
+| `~/.teane/env.sh` | setup wizard sidecar of exported env vars (`TEANE_HOME` override) |
+
+Note: `~/.harness/runs/` and `~/.harness/snapshots/` may exist on a machine but nothing in `harness/` writes them (operator-created).

@@ -1,6 +1,6 @@
 # ADR-0005: Shift-Left Test Quality to Minimize the Repair Loop
 
-**Status:** Accepted (items 1–4 shipped, gate default **on** as of 2026-08-13 — pending first live validation; items 5–6 phased — see Action Items)
+**Status:** Accepted (items 1–4 shipped, gate default **on** as of 2026-08-13 — pending first live validation; items 5–6 phased — see Action Items). **Amended 2026-11-29:** the premise "the tamper guard is correct and must stay" no longer holds. [[ADR-0010]] step 4 deleted the tamper guard and the escape ladder outright; repair may now correct a test, under an independent review of the edit (`harness/test_edit_review.py`). The pre-repair triage gate this ADR introduced is unchanged and is still how test defects are caught before repair. [[ADR-0010]] step 3 adds a second, code-anchored birth gate for the unit tier.
 **Date:** 2026-08-13
 **Deciders:** Teane harness maintainers
 **Related:** [[ADR-0001]] (repair-side test regeneration), [[ADR-0002]] (generation-side contradiction prevention), [[ADR-0003]] (hybrid deterministic + LLM test generation)
@@ -73,7 +73,7 @@ deterministic Tier 1/2/3 tests were **not** among the blockers. The residual
   self-inflicted test bug is the worst outcome. Repair should only ever be
   fixing genuine *code-vs-spec* gaps — which it is good at — never thrashing on
   a wrong protected oracle.
-- **The tamper guard is correct and must stay.** Letting repair edit tests to
+- **The tamper guard is correct and must stay** *(superseded 2026-11-29 by [[ADR-0010]] step 4 — kept as the record of the original reasoning)*. Letting repair edit tests to
   go green is the reward-hack ADR-0001 exists to prevent. The answer is not to
   relax the guard but to stop bad tests from reaching repair.
 - **Comprehensive ≠ sprawling.** The completeness goal (exhaustive per-module

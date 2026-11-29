@@ -44,13 +44,14 @@ Teane is a production-grade, model-agnostic autonomous coding agent built on Lan
   - Given an Anthropic API key, calls to `/messages` succeed with system prompt extraction.
   - Given no API keys, Ollama is auto-detected as a zero-cost local fallback.
 
-### FR-004: Hierarchical Configuration Discovery
-- **Description:** Configuration MUST be loaded in priority order: workspace `.harness_config.json` → `~/.harness/config.json` → shipped `cli.json` fallback. Nested dicts MUST be deep-merged.
+### FR-004: Single Canonical Configuration, Strictly Validated
+- **Description:** *(Rewritten 2026-11-29 to match the code; this requirement used to describe a three-layer merge that no longer exists.)* Exactly one configuration file MUST be read: `config/config.json` in the Teane repo (`cli.discover_config`). There is no per-workspace override, no home-directory layer and no deep merge; a workspace `.harness_config.json` MUST be ignored with a single INFO line. The loader MUST strip `_*` comment keys, expand `${TEANE_*}` / `${HARNESS_*}` placeholders (`${VAR:-default}`), then run `validate_config_strict`, which MUST report every unknown key (with did-you-mean suggestions), wrong type, missing required field and missing provider API-key variable in one `ConfigError`. On any error the CLI MUST exit with code 2 before taking the workspace lock or making any LLM call.
 - **Priority:** Must Have
 - **Acceptance Criteria:**
-  - Given a workspace with `.harness_config.json` overriding `token_budget.hard_cap_usd`, the override takes effect.
-  - Given no workspace config, `~/.harness/config.json` values are used.
-  - Given neither, `harness/cli.json` hardcoded defaults are used.
+  - Given a `config/config.json` with a misspelled nested key, the CLI exits 2 with a message naming the key and the closest valid key.
+  - Given a workspace containing `.harness_config.json`, its values have no effect and one INFO line says it is ignored.
+  - Given a string value `${TEANE_VOLUME_ROOT:-~/.harness/deploy/volumes}` and the variable unset, the default is used (with `~` expanded).
+  - Given a routed provider whose `{PROVIDER}_API_KEY` is unset and no inline `api_key`, validation fails with exit code 2.
 
 **Locked stack via `core_languages`.** The merged config MUST contain a `core_languages` block enforcing the supported stack:
 
@@ -223,7 +224,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a patch to a file with 3 downstream dependents, those dependents are listed in the impact result.
 
 ### FR-025: First-Run Healthcheck (`teane doctor`)
-- **Description:** The CLI MUST expose `teane doctor`, which runs six healthchecks and reports each as PASS / WARN / FAIL with a colored marker (suppressed when stdout is not a TTY or `NO_COLOR` is set): git repo presence, global config presence, API keys per configured `model_routing` provider, sandbox backend reachability, checkpoint DB writability and corruption scan over the 5 most recent rows, and config parse cleanliness (re-running `discover_config` + `_validate_config_keys`). The api-keys check MUST consider a provider satisfied when EITHER the `{PROVIDER}_API_KEY` env var OR the `models["<provider>:<model>"].api_key` config field is set (matching the runtime resolution in `gateway.BaseProviderClient.__init__`); the PASS message MUST report the source (`(env)` vs `(config)`) per model so operators see which key the runtime would actually use. The api-keys check MUST also issue a one-token chat call against each provider in parallel to confirm the resolved key actually authenticates against the configured model; HTTP-status-specific FAIL messages distinguish key-rejected (401), no-model-access (403), model-not-found (404), rate-limited (429), provider error (5xx), and network failures. Set `HARNESS_DOCTOR_SKIP_LIVE=true` to skip the live ping (CI / headless / outbound-network-blocked environments) — the doctor then reports presence and source only.
+- **Description:** The CLI MUST expose `teane doctor`, which runs the checks collected by `cli.collect_doctor_results` (config first; the rest are skipped when the config fails) and reports each as PASS / WARN / FAIL with a colored marker (suppressed when stdout is not a TTY or `NO_COLOR` is set). The set is about twenty checks: config parse and strict validation (`discover_config` + `validate_config_strict`), git repo, Python dependencies, product spec, API keys per configured `model_routing` provider (with the live ping below), tree-sitter, sandbox backend reachability, checkpoint DB writability and corruption scan over the 5 most recent rows, patcher mode, sandbox image, Ollama daemon, external tools, LSP, MCP commands, config paths and `${...}` placeholders. The api-keys check MUST consider a provider satisfied when EITHER the `{PROVIDER}_API_KEY` env var OR the `models["<provider>:<model>"].api_key` config field is set (matching the resolution order documented on `gateway.BaseLLM.__init__`; note that `gateway.create_provider` currently passes `api_key or spec.api_key` as the explicit argument, so a non-empty inline config key wins over the env var at runtime. The env var is the supported mechanism and config `api_key` should stay empty); the PASS message MUST report the source (`(env)` vs `(config)`) per model so operators see which key the runtime would actually use. The api-keys check MUST also issue a one-token chat call against each provider in parallel to confirm the resolved key actually authenticates against the configured model; HTTP-status-specific FAIL messages distinguish key-rejected (401), no-model-access (403), model-not-found (404), rate-limited (429), provider error (5xx), and network failures. Set `HARNESS_DOCTOR_SKIP_LIVE=true` to skip the live ping (CI / headless / outbound-network-blocked environments) — the doctor then reports presence and source only.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given a healthy install, `teane doctor` exits 0.
@@ -273,7 +274,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a clean config, no `Unknown config key` warnings are emitted.
 
 ### FR-031: Continuous Integration Gate
-- **Description:** Every push to `main` and every pull request MUST trigger a GitHub Actions workflow that runs the full pytest pack on Python 3.14 on `ubuntu-latest` (blocking) plus `macos-latest` and `windows-latest` on Python 3.14 (advisory via `continue-on-error: true`). A separate `quality` job MUST run `ruff check` (blocking gate) plus `ruff format --check` and `mypy harness/` (advisory until typing/format backlog clears). The workflow MUST set `CI=true` and `HARNESS_AUTO_APPROVE=true` so HITL gates auto-approve in headless mode. A failing blocking job MUST block merge; advisory failures MUST NOT.
+- **Description:** *(Amended 2026-11-29: the workflow is currently DISABLED — kept as `.github/workflows/ci.yml.disabled` so the runner does not pick it up; restore it with `git mv`. The requirement below describes the workflow when enabled.)* Every push to `main` and every pull request MUST trigger a GitHub Actions workflow that runs the full pytest pack on Python 3.14 on `ubuntu-latest` (blocking) plus `macos-latest` and `windows-latest` on Python 3.14 (advisory via `continue-on-error: true`). A separate `quality` job MUST run `ruff check` (blocking gate) plus `ruff format --check` and `mypy harness/` (advisory until typing/format backlog clears). The workflow MUST set `CI=true` and `HARNESS_AUTO_APPROVE=true` so HITL gates auto-approve in headless mode. A failing blocking job MUST block merge; advisory failures MUST NOT.
 - **Priority:** Must Have
 - **Acceptance Criteria:**
   - Given a PR that breaks any test, the `pytest (py3.14, ubuntu-latest)` job fails and blocks merge.
@@ -517,13 +518,13 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given `cost_strategy=cheap_first_sequential`, variants dispatch one at a time using `cheap_model`; the last variant uses `expensive_model`.
   - Given a legacy config of `{enabled, num_variants, temperature, selection_strategy}`, `_upgrade_legacy_config` populates `diversity_mode=temperature`, `cost_strategy=equal_cost`, `salvage_strategy=merge`, `trigger=first_attempt_only` with a WARNING log.
 
-### FR-062: Cron-Driven Scheduled-Job Daemon (`teane schedule`)
-- **Description:** The harness MUST ship a `teane schedule {run, list, validate, once, history}` subcommand family backed by `harness/schedule.py`. The daemon MUST parse a hand-rolled cron syntax subset: `every Nm/h/d`, `hourly :MM`, `daily HH:MM`, `weekly DAY HH:MM` (DAY ∈ mon..sun); all times UTC. Each job MUST run as a `teane run` subprocess with a per-job log at `~/.harness/schedule_logs/<job>/<iso8601>.log`. History MUST persist to SQLite at `~/.harness/schedule.db`. `on_success` / `on_failure` MUST be generic shell hooks invoked via `/bin/sh -c` with `HARNESS_JOB_NAME` / `HARNESS_JOB_EXIT_CODE` / `HARNESS_JOB_DURATION_SEC` / `HARNESS_JOB_LOG_PATH` exported. In-flight tracking MUST prevent double-firing.
+### FR-062: Cron-Driven Scheduled-Job Daemon (`harness/schedule.py`; CLI removed)
+- **Description:** *(Amended 2026-11-29: the `teane schedule` subcommand family was removed from the CLI; the `cmd_schedule_*` handlers remain in `cli.py` but no subparser routes to them, and the history is read by the dashboard's Schedule page.)* The harness MUST ship the scheduler backed by `harness/schedule.py` (`ScheduleDaemon`, job validation, run history). The daemon MUST parse a hand-rolled cron syntax subset: `every Nm/h/d`, `hourly :MM`, `daily HH:MM`, `weekly DAY HH:MM` (DAY ∈ mon..sun); all times UTC. Each job MUST run as a `teane` subprocess with a per-job log at `~/.harness/schedule_logs/<job>/<iso8601>.log`. History MUST persist to SQLite at `~/.harness/schedule.db`. `on_success` / `on_failure` MUST be generic shell hooks invoked via `/bin/sh -c` with `HARNESS_JOB_NAME` / `HARNESS_JOB_EXIT_CODE` / `HARNESS_JOB_DURATION_SEC` / `HARNESS_JOB_LOG_PATH` exported. In-flight tracking MUST prevent double-firing.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
-  - Given `schedule.enabled=true` and one due job, one `teane schedule run` tick spawns a subprocess and records the result in `schedule.db`.
+  - Given `schedule.enabled=true` and one due job, one daemon tick spawns a subprocess and records the result in `schedule.db`.
   - Given an in-flight job from a prior tick, the next tick does NOT fire a second instance.
-  - Given a malformed schedule string, `teane schedule validate` exits non-zero listing the offending job + the supported forms.
+  - Given a malformed schedule string, job validation rejects it, listing the offending job + the supported forms.
 
 ### FR-063: Read-Only Web Dashboard (`teane web`)
 - **Description:** The harness MUST ship a `teane web` subcommand that runs a localhost-only HTTP server (default bind `127.0.0.1`, port 8729) over the harness's on-disk state. Views MUST include: sessions list, per-session detail, cost burn-down (Chart.js via CDN), scheduled-job history, repo-index status, per-repo memory list. The server MUST support optional bearer-token auth via `dashboard.token_env`; when set but the env var is empty the server MUST refuse to start (fail-closed). Zero new Python dependencies (stdlib `http.server.ThreadingHTTPServer`).
@@ -647,7 +648,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a healthy pool whose server dies mid-session, subsequent prefetches return empty/None without raising and the skills answer with a polite error string.
 
 ### FR-078: Unattended-Run Hardening (Auto-Resume Cap + Anti-Drift Screens)
-- **Description:** To keep headless runs from burning budget in loops: (1) consecutive headless HITL auto-resumes MUST be capped, with direct-abandon at the cap instead of ping-ponging through the `[q]` confirm; (2) a pre-patch anti-drift screen MUST reject patch blocks before application when they trip `[screen:over-cap]` (>3 surgical edits to one file per turn), `[screen:stuck-reread]` (edits against a stale file view after consecutive REPLACE_BLOCK misses), or `[screen:repeat-search]` (a search hash already rejected); (3) the patcher MUST reject `REPLACE_BLOCK`/`DELETE_BLOCK` operations against essentially-empty files (Guard 4).
+- **Description:** To keep headless runs from burning budget in loops: (1) consecutive headless HITL auto-resumes MUST be capped, with direct-abandon at the cap instead of ping-ponging through the `[q]` confirm (*amended 2026-11-29: when the blocker is a bounded set of failing pytest tests, FR-083 parks them and the run continues; abandon remains the outcome for every other blocker*); (2) a pre-patch anti-drift screen MUST reject patch blocks before application when they trip `[screen:over-cap]` (>3 surgical edits to one file per turn), `[screen:stuck-reread]` (edits against a stale file view after consecutive REPLACE_BLOCK misses), or `[screen:repeat-search]` (a search hash already rejected); (3) the patcher MUST reject `REPLACE_BLOCK`/`DELETE_BLOCK` operations against essentially-empty files (Guard 4).
 - **Priority:** Must Have
 - **Acceptance Criteria:**
   - Given a headless session hitting the auto-resume cap, the run abandons directly with `hitl_gate_blocked` logged, without an interactive confirm round-trip.
@@ -694,15 +695,79 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a `repair_node` invocation with `total_repairs=1`, the message array is passed through verbatim (full-history mode).
   - Given a `repair_node` invocation with `total_repairs=5` and a 15-message input, the pruned array is 8 messages long (2 head + 6 tail) and `messages[0:2]` is byte-identical to the pre-prune head (cache anchor preserved).
 
+### FR-083: Park a Failing-Test Blocker Instead of Ending the Run (ADR-0010 Step 1)
+- **Description:** When a headless auto-resume cap (session, class or blocker) is exhausted and the blocker is a bounded set of failing pytest functions, the harness (`harness/blocker_parking.py`, called from `hitl_menu_loop`) MUST quarantine them with the existing tagged non-strict `teane-quarantine` xfail marker, record an `attributable` acceptance deferral for any criterion they verify and a `defects` row (severity `parked_at_hitl_cap`) per test, and resume instead of terminating. The bound is the number of independent failure CAUSES (`hitl.max_parked_causes_per_blocker`, default 8): tests whose failure messages normalise to the same text (uuids, hex strings and long numeric runs collapsed; status codes and small numbers kept) are one cause, and a failure with no message or a bare exception name is a cause of its own. `hitl.max_parked_tests_per_blocker` (default 60) is a sanity ceiling; `hitl.max_parked_blockers` (default 12) bounds parks per session; `hitl.park_blocker_on_cap=false` restores termination. Parking MUST be refused, and the run terminate as before, when the trigger is not a failing-test blocker (budget, decomposition, sandbox/env, security, traceability), no failing pytest function can be identified, a test module fails to collect, a failure is not a Python test, a bound is exceeded, or every failing test is already parked (the previous park did not work). A park that includes an acceptance test MUST also spend the batch's `acceptance.max_repair_rounds_per_batch` so re-entry seals rather than starting a second repair loop. Verification is empirical: nothing predicts that a park will turn the build green; the resumed compile says so.
+- **Priority:** Should Have
+- **Acceptance Criteria:**
+  - Given 23 failing tests that all fail with the same normalised message, the park proceeds (one cause); given 23 tests with 23 distinct messages, it is refused with "23 distinct failure causes".
+  - Given a spent per-trigger cap and one failing acceptance test, the test carries a `teane-quarantine` marker, the criterion has an `attributable` deferral, a `defects` row exists, and the graph resumes.
+  - Given a trigger of `budget_exhausted`, no marker is written and the run terminates.
+  - Given the same tests still failing after a park, the second attempt is refused with "every failing test is already parked".
+  - Given `hitl.park_blocker_on_cap=false`, the run terminates exactly as before.
+
+### FR-084: `run_tests` Tool in the Repair Loop (ADR-0010 Step 2)
+- **Description:** In native-tool mode, `repair_node` MUST offer the model a `run_tests` tool (`harness/test_experiment.py`) that runs the build command itself with the model's pytest selectors appended, in the same sandbox, so the environment matches the judging compile. Alone it is an *observation* against the workspace; alongside edit calls it is a *trial*: the edits are applied in place, the selectors run, and every touched file is restored to its exact prior bytes. The prior bytes MUST be journalled outside the workspace first, and `compiler_node` MUST restore from the journal on entry so a killed process cannot leave trial edits to be judged. A passing trial (every edit applied, every selected test passed, no test file edited, or any test edit approved by FR-086) ends the tool loop with those edits as the turn's answer, applied through repair's normal path. A failing trial is not a repair round. The tool MUST be withheld, not offered and refused, when the build is not a pytest build whose last shell step is pytest with no positional paths. Bounds are config-driven (`repair.run_tests_*`: tool on/off, runs per iteration, selectors per call, timeout, output size, trial edits, accept-passing-trial).
+- **Priority:** Should Have
+- **Acceptance Criteria:**
+  - Given a trial whose edits fail the selected tests, every touched file is byte-identical to its pre-trial state afterwards and the failure output is returned to the model inside the same dispatch chain.
+  - Given a process killed mid-trial, the next `compiler_node` entry restores the journalled bytes.
+  - Given a build command that is not pytest, the tool is absent from the model's tool list.
+  - Given `repair.run_tests_max_per_round` runs already used and a turn carrying edits, the edits are taken as the answer.
+
+### FR-085: Characterization Unit Tier with a Birth Rule (ADR-0010 Step 3)
+- **Description:** In batch-mode builds with `acceptance.enabled`, `test_generation_node` MUST defer the unit tier until the batch's acceptance tests have run, then generate unit tests against the code acceptance left behind (`harness/unit_birth.py`). A freshly generated unit test that fails is the suspect: its file is returned to the author once for regeneration, and what still fails is quarantined with a `defects` row (severity `failed_at_birth`) without reaching repair. A programming error raised from a PRODUCTION frame (`NameError`, `UnboundLocalError`, `AttributeError`, `TypeError`, `ImportError`, `ModuleNotFoundError`, `SyntaxError`, `IndentationError`, `RecursionError`, `NotImplementedError`) or a 5xx in the assertion is the code's fault and goes to repair. `spec_consistency_review` is skipped in this mode, and `test_generation.property_based_tests` defaults to false. More than `test_generation.birth_max_suspect_tests` suspects at one birth is treated as a broken generation and the gate stands down. `test_generation.characterization_unit_tier=false` restores the previous order and blame rule.
+- **Priority:** Should Have
+- **Acceptance Criteria:**
+  - Given a batch with acceptance enabled, no unit test is generated before the batch's acceptance has run.
+  - Given a fresh unit test asserting a value the code does not return, the test is regenerated once and, if still failing, quarantined and not sent to repair.
+  - Given a fresh unit test failing with `NameError` raised from a production module, it is routed to repair.
+  - Given a unit test from an earlier batch that fails now, it is treated as a regression and left alone.
+
+### FR-086: Repair May Correct a Test, Under an Independent Edit Review (ADR-0010 Step 4)
+- **Description:** `repair_node` MAY edit test files. Every such edit MUST pass `harness/test_edit_review.py` before it is applied: (1) mechanical gates with no model — no deleted or moved test file, no removed test, no reduction of any one test's assertions or of the file's total (Python by AST, JS/TS by file-level counts), no dropped `@verifies:` marker or fewer `@tests:` markers, no added skip / xfail / quarantine / `.only`, no new pytest hook, no `collect_ignore` or deselecting option or changed `pytest.ini` discovery key, no always-true assertion; then (2) one dispatch on the code-reviewer role that sees only the diff and, for a `@verifies:` test, the criterion text, and answers whether the test is still a real check. The review MUST fail closed (a rejection, an unparseable reply, a dispatch failure are all refusals, returned to the model as a failed patch that says why) and MUST write nothing. When a test's own failing output proves the application is at fault (the framework's default 404 body, a 2xx where a 4xx was asserted, a 500), no edit to that test is entertained. A test file that does not parse or collect, and the harness's own generated acceptance `conftest.py`, are exempt. The tamper guard, the `UNSATISFIABLE_TEST` escape ladder, `declare_unsatisfiable_test`, the router diversions to a separate test author and the HITL triggers `unsatisfiable_test` / `unauthorable_test_blocker` no longer exist and MUST NOT be reintroduced without a new decision record. Config: `repair.test_edit_max_files_per_round`, `repair.test_edit_max_diff_chars`; there is no off switch.
+- **Priority:** Should Have
+- **Acceptance Criteria:**
+  - Given a test edit that removes an assertion, it is refused mechanically before any model is called.
+  - Given a test edit that adds an assertion and changes an expected value, the reviewer is consulted and its rejection comes back to the model as a failed patch with the reason.
+  - Given a failing output that is the framework's default 404 body, an edit to that test is refused and the round's target is the implementation.
+  - Given a reviewer dispatch that errors, the edit is refused.
+
+### FR-087: Generated Acceptance Suite Owns the Credential
+- **Description:** When the app authenticates requests, the generated acceptance conftest MUST provision the credential so no scenario has to know it (`acceptance_gen.discover_auth_contract` / `render_acceptance_conftest(auth=...)`). A contract needs both halves discovered from the app's source: an environment variable the app reads its credential from (a `BaseSettings` field named like a token or API key, or a literal `os.environ` read) and a presentation scheme (`HTTPBearer`, or `APIKeyHeader(name=...)`); secrets the app keeps for itself (JWT/CSRF/refresh/signing secrets) are not credentials. The conftest MUST set the variable before the app is imported, the `client` MUST carry the header on every request, and `client.anonymous()` MUST be the same app and database with no credential. The scenario prompt MUST state the contract (and the prompt cache family MUST include it), `validate_scenarios` MUST drop an integration scenario that writes its own literal credential header and never expects a 401/403, and the regeneration path MUST read the contract back from the conftest on disk. With no discoverable contract the conftest MUST render as before and the prompt MUST tell the generator not to invent credentials.
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given a `BaseSettings` class with `token` (prefix `X_`) and an `HTTPBearer` scheme, the contract is `X_TOKEN` / `Authorization` / `Bearer `; given only `jwt_secret` and `token_ttl`, there is no contract.
+  - Given a rendered conftest, `client` sends `Authorization: Bearer <credential>` on a request that passes no headers, `client.anonymous()` sends none, and a request passing an explicit wrong header sends that header instead.
+  - Given a scenario with `headers={'Authorization': 'Bearer test-token'}` asserting 200, it is dropped; the same scenario reading its token from `os.environ`, or asserting 401, is kept.
+  - Given an app with no discoverable credential, the rendered conftest contains no authentication constants.
+
+### FR-088: Acceptance Birth Check
+- **Description:** After the first run of freshly generated acceptance scenarios, `acceptance_node` MUST regenerate once (per round) each scenario whose failure itself proves the TEST is at fault, record the failure as scenario feedback the generator sees, and re-run the suite (`harness/acceptance_birth.py`). Evidence is limited to: the classifier's `test-bug`; a `client.seed` rejection naming the real schema; a call to a method the harness's own client lacks (`'_Client' object has no attribute`); and a 401/403 expected from the authenticated client without `client.anonymous()` or an own credential header, where the response was a 2xx. Every other failure, including every ordinary assertion mismatch, MUST be left to repair: an acceptance test is anchored on the spec and the code may simply be behind. A criterion is regenerated at most once per pass; a failing generator, sandbox or suite write MUST leave the original result in force. `acceptance.birth_check_rounds` (default 1, 0 disables) and `acceptance.birth_check_max_criteria` (default 12) bound it; an `acceptance_birth_check` event and an `[acceptance] birth check:` log line report defects by kind, regenerations and recoveries.
+- **Priority:** Should Have
+- **Acceptance Criteria:**
+  - Given a scenario failing with `NameError: name 'uuid' is not defined`, it is regenerated and the re-run replaces the batch result.
+  - Given a scenario failing with `assert 200 == 201`, no regeneration happens.
+  - Given a scenario that is still defective after regeneration and `birth_check_rounds=3`, it is not regenerated a second time.
+  - Given `birth_check_rounds=0`, no generation or sandbox run is added.
+
+### FR-089: HITL Trigger `all_allowlist_rejected` Requires an Allowlist Rejection
+- **Description:** The round-level tripwire `consecutive_all_allowlist_rejected_rounds` (counted in `patching_node` and `repair_node` through `graph._round_all_rejected_by_allowlist`) MUST advance only when no patch landed, at least one patch was refused by the allowlist, and every non-success was an allowlist refusal. A round whose every patch was a resume-safe no-op has no rejection and MUST be counted by `consecutive_zero_patch_rounds` (trigger `zero_patch_loop`) instead.
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given a round of only `no_op` successes, the all-rejected check is false and the router's trigger label, with two such rounds, is `zero_patch_loop`.
+  - Given two patches refused by the allowlist, the check is true; given one refusal plus one ordinary patcher failure, it is false.
+
 ---
 
 ## 3. System Scope
 
 ### In-Scope
 - CLI interface with four primary targets (`build`, `patch`, `deploy`, `test` — FR-072) plus supporting subcommand families (`resume`, `chat`, `status`, `doctor`, `pre-flight`, `audit`, `purge`, `metrics`, `gh {issue, pr-create, pr-comment}`, `index {build, status, clear}`, `schedule {run, list, validate, once, history}`, `dashboard`/`web`, `cache clear`) and `--version`
-- LangGraph-based agent graph with 20+ nodes
+- LangGraph-based agent graph: one `StateGraph` built by `build_graph()` with 39 nodes (41 vertices counting START and END), 16 fixed edges and 24 conditional-edge sources
+- In-build acceptance verification (ADR-0006): per-story scenario generation, an authenticated in-process client fixture, sandbox run, triage and a birth check (FR-087, FR-088)
+- A contain-then-verify repair loop (ADR-0010): blocker parking, a `run_tests` tool, a characterization unit tier, and reviewed test edits (FR-083 to FR-086)
 - Multi-provider LLM gateway (DeepSeek, Anthropic, OpenAI, Ollama)
-- Hierarchical JSON configuration with deep merge + recursive typo detection
+- A single canonical JSON configuration (`config/config.json`) with strict one-pass validation (unknown keys with suggestions, types, required fields, API-key presence)
 - SEARCH/REPLACE patch application with AST-aware fallback
 - Sandboxed build execution (Docker → unshare → bare, in auto-detect priority)
 - Structured diagnostic parsing for Python, Java, TypeScript (React + Tailwind, Vite-built), and a generic fallback
@@ -714,7 +779,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - Pre-flight manifest → spec synthesis with interactive review
 - SQLite checkpoint persistence with WAL mode, 30-day TTL GC, schema-version stamping, strict-deserialize pre-flight on resume, and message redaction on every aput / aput_writes
 - Read-only session status inspector with timestamp and workspace display
-- First-run healthcheck (`teane doctor`) covering six environment preconditions, with the api-keys check matching the runtime resolution policy (env var OR `models["<key>"].api_key`)
+- First-run healthcheck (`teane doctor`) covering the environment preconditions (about twenty checks), with the api-keys check matching the runtime resolution policy (env var OR `models["<key>"].api_key`)
 - Cost-metrics aggregation (`teane metrics`) with human / JSON / Prometheus output, sliding-window burn rate, and projected exhaustion against `token_budget.hard_cap_usd`
 - Per-session JSONL log file with `RotatingFileHandler` (10 MB × 5 backups by default), configurable via `logging.max_bytes` / `logging.backup_count`
 - fcntl-based workspace lock (`.harness_session.lock`) preventing concurrent sessions on the same workspace; `--force-lock` for stale-lock recovery
@@ -738,8 +803,8 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - Discovery JSON trust guards: 1 MB byte-size cap + depth-10 recursion guard in `trust.validate_discovery_json`
 - Sandbox network auto-enable gated by `sandbox.auto_enable_network_for_install` opt-in (default false)
 - Hard cap on the discovery interview loop via `node_throttle.max_discovery_iterations` (default 10)
-- GitHub Actions CI: pytest pack on Linux (Python 3.14, blocking) plus macOS + Windows (Python 3.14, advisory `continue-on-error`); separate `quality` job with `ruff check` blocking
-- MIT `LICENSE` at repo root; `requirements-prod.txt` with exact transitive pins for reproducible pilot installs
+- GitHub Actions CI (currently disabled as `ci.yml.disabled`): pytest pack on Linux (Python 3.14, blocking) plus macOS + Windows (Python 3.14, advisory `continue-on-error`); separate `quality` job with `ruff check` blocking
+- MIT `LICENSE` at repo root
 
 ### Out-of-Scope
 - Interactive IDE plugin or VS Code extension
@@ -772,7 +837,8 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 | tree-sitter | 0.23.0 | AST-aware code manipulation |
 | tree-sitter-language-pack | 1.8.0 | Bundled grammars for the locked stack (Python / Java / JS / TS / TSX). |
 | httpx | 0.28.0 | Async HTTP client for LLM API calls |
-| uuid7 | 0.1.0 | Time-sortable UUID generation |
+| pyyaml | 6.0 | Loads the operator-editable security autofix rule table |
+| pypdf | 4.0.0 | Reads `.pdf` files in `product_spec/` and `change_requests/` |
 | typing-extensions | 4.12.0 | TypedDict and type hint backports |
 
 ### Key Dependencies (dev / test)
@@ -780,6 +846,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 |---------|----------------|---------|
 | pytest | 8.0.0 | Test runner |
 | pytest-asyncio | 0.24.0 | `@pytest.mark.asyncio` support |
+| pytest-cov | 5.0.0 | Coverage reporting (visibility only; no CI gate on the number) |
 | ruff | 0.8.0 | Lint + format |
 | mypy | 1.13.0 | Strict type checking |
 | pre-commit | 3.7.0 | Local commit gate |

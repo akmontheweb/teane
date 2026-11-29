@@ -1,6 +1,6 @@
 # ADR-0010: Contain Failure, Then Verify by Experiment — Rethinking the In-Build Test Loop
 
-**Status:** Accepted. **All four steps shipped, none yet validated live.** Steps 2–4 were built ahead of Step 1's live result at the maintainer's direction, so the first live run exercises all of them and cannot attribute a change in story count to one. Steps 1–3 each have an off switch. Step 4 does not: at the maintainer's direction the tamper guard and the escape ladder it replaces were deleted outright, on the grounds that three months of fixes had not made them work — see Step 4 and Consequences.
+**Status:** Accepted. **All four steps shipped. The first live run (`01a226da`, 2026-11-29) ended at 3/16 stories and exposed three defects around the steps, since fixed — see Live result. The fixed build has not yet been validated live.** Steps 2–4 were built ahead of Step 1's live result at the maintainer's direction, so the first live run exercises all of them and cannot attribute a change in story count to one. Steps 1–3 each have an off switch. Step 4 does not: at the maintainer's direction the tamper guard and the escape ladder it replaces were deleted outright, on the grounds that three months of fixes had not made them work — see Step 4 and Consequences.
 **Date:** 2026-11-28
 **Deciders:** Teane harness maintainers
 **Related:** [[ADR-0001]] (test-author regeneration), [[ADR-0003]] (deterministic test tiers), [[ADR-0005]] (shift-left test quality), [[ADR-0006]] (in-build acceptance — Step 1 extends its `_park_over_cap` containment to the level where runs actually die). Builds on `hitl_menu_loop` (`cli.py`), `acceptance_gen.quarantine_function`, `story_state.record_acceptance_deferral` / `record_defect`.
@@ -25,6 +25,7 @@ each on a *different* mechanism:
 | 16 | 0/16 | harness declared a correct test unsatisfiable after four declines |
 | 20 | 4/16 | harness generated a wrong contract test, guarded it, bent correct code to it |
 | 01a21db1 | 0/18 | evidence flicker; three correct tests declared unsatisfiable |
+| 01a226da | 3/16 | first run with Steps 1–4. Acceptance suite had no authentication contract (23 tests failed `UNAUTHORIZED`); the park refused them because it counted tests, not causes |
 
 Since run 5 the story count reads 4, 0, 0, 4, 0, 0, 0, 4, 0. In the same
 period, of 152 commits, 115 are fixes and 92 touch this loop. Each fix was
@@ -438,11 +439,14 @@ over the repair cap; this widens it to the unit tier and to the HITL level.
 The mitigation is the record — deferral, defect row, event, and a marker that
 clears itself when the test passes — and the bound on how much may be parked.
 
-The cap on tests per park is the judgment call. Too low and a real blocker
-spanning several criteria terminates the run as before; too high and an
-application that barely works is sealed around a wall of quarantined tests.
-Twelve is a starting point taken from run 01a21db1, whose blockers held seven
-to nine failing tests. It should be revisited with data.
+The bound on a park is the judgment call. Too low and a real blocker spanning
+several criteria terminates the run as before; too high and an application that
+barely works is sealed around a wall of quarantined tests. It was first a count
+of TESTS (12, from run 01a21db1, whose blockers held seven to nine). Run
+01a226da showed that is the wrong unit: 23 tests failing with the same
+`UNAUTHORIZED` body are one defect, and a count of tests refused them. The bound
+is now the number of independent failure CAUSES (default 8), with a generous
+ceiling on tests (60). It should still be revisited with data.
 
 ## Consequences
 
@@ -458,6 +462,15 @@ to nine failing tests. It should be revisited with data.
   strips a marker on XPASS today.
 - After the session cap is spent the harness parks on first escalation, which
   gives up on tests one more resume might have fixed.
+
+**From the acceptance birth check:**
+- A scenario broken in a way the failure itself proves is regenerated inside the
+  pass instead of being dropped (`test-bug`) or deferred to a later batch.
+- Cost is one generation dispatch per affected story plus one sandbox run per
+  round, only on passes that contain a defect.
+- It deliberately does not touch ordinary assertion mismatches. A test that
+  asserts a wrong value for a reason the message cannot show still reaches
+  repair.
 
 **From Step 2:**
 - The model can find out whether a fix works in about two seconds and one
@@ -512,6 +525,68 @@ to nine failing tests. It should be revisited with data.
 - Blame attribution itself. Every mechanism that decides test-versus-code is
   untouched; Step 1 only bounds what a wrong decision can cost.
 
+## Live result: run 01a226da (2026-11-29)
+
+The first run with all four steps. Clean greenfield build, specs regenerated,
+$12 cap, started 15:59 IST, exit 1 after 80 minutes.
+
+**Outcome:** 3 of 16 stories `done`, 5 in progress, 8 never attempted. The three
+sealed stories verified 4 of their 20 criteria. $3.86 of $12 spent; budget was
+not the constraint. All four steps were live together, so the result cannot be
+attributed to one.
+
+**What each step did:**
+
+- *Step 1 (park)* fired once in the first batch (one test parked, the batch
+  sealed) and refused once in the second: 23 failing tests exceeded
+  `max_parked_tests_per_blocker` (12), and the run terminated with eight stories
+  untouched.
+- *Step 2 (`run_tests`)* was used once in the whole run, as an observation. No
+  trial.
+- *Step 3 (unit tier)* deferred until after acceptance as designed. The first
+  batch's unit tier then failed with a collection error at birth and went to
+  repair; no birth-gate event was logged. Not investigated.
+- *Step 4 (test-edit review)* produced no events. Repair never proposed a test
+  edit although the defect was on the test side.
+
+**What actually stopped it** was three defects around the steps, not in them:
+
+1. **The generated acceptance suite had no authentication contract.** The spec
+   requires a bearer token on every endpoint and the app implemented it. The
+   conftest provisioned none, and each scenario invented its own credential —
+   an environment lookup with a `test-token` fallback, a hard-coded
+   `Bearer test-token`, or nothing. Twenty-three tests failed with
+   `{"error":{"code":"UNAUTHORIZED"}}`. Repair, unable to touch the tests'
+   side, bent production toward a credential that matched none of them (a
+   hard-coded fallback token in `security.py`).
+2. **`all_allowlist_rejected` fired on rounds with no allowlist rejection.**
+   The check was `len(allowlist_rejections) == non_successes`; a round whose
+   every patch was a resume-safe no-op has both at zero. Thirteen trips charged
+   the wrong class and told the model its paths were outside the layout. This
+   predates ADR-0010 (July).
+3. **The park counted tests, not causes** (above).
+
+**Fixed in `a7f890a` and `9bcf2d8`:**
+
+- The acceptance conftest now owns the credential: it sets the app's token
+  environment variable before the app is imported, the `client` carries the
+  header on every request, and `client.anonymous()` is the same app with none
+  ([[ADR-0006]] addendum). The scenario prompt says so, and validation drops a
+  scenario that writes its own literal credential and expects success.
+- One helper, `_round_all_rejected_by_allowlist`, requires at least one real
+  allowlist rejection. No-op rounds now end as `zero_patch_loop`, the class
+  that describes them. This is a relabel: the underlying loop (repair
+  re-emitting an edit already on disk) is unchanged and still ends on its cap.
+- The park bound is `hitl.max_parked_causes_per_blocker` (default 8) over
+  normalised failure messages; `max_parked_tests_per_blocker` is a 60-test
+  sanity ceiling.
+- The acceptance birth check (Addendum to Step 3).
+
+**Lesson.** Four steps were designed to change how the loop decides blame. The
+run stopped on a fact about the test environment that no blame mechanism could
+have known: who owns the credential. Mechanisms that bound a wrong answer are
+worth having, but a deterministic fixture removed the failure class outright.
+
 ## Action Items
 
 1. [x] **Step 1** — `harness/blocker_parking.py`, wired into `hitl_menu_loop`;
@@ -553,3 +628,15 @@ to nine failing tests. It should be revisited with data.
          if approved edits turn out wrong.
    - [ ] Report approved test edits in the end-of-run summary (with item 3).
    - [ ] Rename `repair.guarded_test_window_*`; nothing is guarded now.
+9. [x] **Fix the three defects run 01a226da exposed** — acceptance credential
+   contract, truthful allowlist trigger, cause-based park bound (`a7f890a`).
+10. [x] **Acceptance birth check** (`9bcf2d8`).
+11. [ ] **Validate the fixed build live** on a clean lumina build. Read stories
+    sealed and criteria verified first; then `acceptance_birth_check` events
+    (defects by kind, how many recovered), `blocker_parked` events (cause
+    groups), and whether `zero_patch_loop` now names the no-op rounds.
+12. [ ] **Investigate the unit tier's collection error at birth** seen in run
+    01a226da's first batch (no `unit_birth_gate` event was logged).
+13. [ ] **The no-op repair loop itself.** Relabelling the trigger did not change
+    what repair does: re-emit an edit already on disk. If it recurs, that is the
+    next defect, not the label.

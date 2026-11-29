@@ -1,6 +1,6 @@
 # ADR-0006: In-Build Acceptance-Criterion Verification
 
-**Status:** Accepted (design ratified 2026-08-21; **Phase 0 in progress** — dual-altitude generators; graph node + later phases pending, see Action Items). Supersedes the build↔test AC boundary set by [[ADR-0005]] and the `flow == "test"`-only AC gate.
+**Status:** Accepted (**amended 2026-11-29** — see the addendum at the end: the generated suite now owns the credential and a birth check regenerates provably broken scenarios; design ratified 2026-08-21; **Phase 0 in progress** — dual-altitude generators; graph node + later phases pending, see Action Items). Supersedes the build↔test AC boundary set by [[ADR-0005]] and the `flow == "test"`-only AC gate.
 **Date:** 2026-08-21
 **Deciders:** Teane harness maintainers
 **Related:** [[ADR-0001]] (test-author regeneration for unsatisfiable tests), [[ADR-0003]] (hybrid deterministic + LLM test generation), [[ADR-0004]] (constraint NFRs → acceptance criteria), [[ADR-0005]] (shift-left test quality to minimize repair)
@@ -365,3 +365,56 @@ first live run" discipline).
 8. [ ] **Measure and decide** — from Phase-1 telemetry (attributable-failure catch
    rate, false-divert rate, deferral shares), decide the default-on flip and whether
    Phase 2 is warranted.
+
+## Addendum (2026-11-29): the suite owns the credential, and scenarios get a birth check
+
+Two additions made after lumina run `01a226da` (3/16 stories; see [[ADR-0010]]
+Live result). Neither changes the dual-altitude design or the triage buckets.
+
+**1. The generated suite owns the credential (`a7f890a`).** The suite had no
+authentication contract. The app required a bearer token on every endpoint; the
+conftest provisioned none; each scenario invented its own. Who owns the
+credential is a fact about the test environment, so the test environment owns
+it:
+
+- `acceptance_gen.discover_auth_contract` reads the app's source for BOTH halves
+  of a contract — an environment variable the app reads its credential from (a
+  `BaseSettings` field named like a token, or a literal `os.environ` read) and a
+  presentation scheme (`HTTPBearer`, or `APIKeyHeader(name=...)`). Secrets the
+  app keeps for itself (`jwt_secret`, `csrf_token_secret`, `refresh_token`,
+  signing keys) and `token_ttl`-style fields are excluded. Half a contract is
+  none: the fixture must not promise an authentication it cannot give.
+- `render_acceptance_conftest(auth=...)` sets that variable to a fixed test
+  credential before the app is imported, so settings read it at import; the
+  `client` carries the matching header on every request; and
+  `client.anonymous()` is the same app and database with no credential, for a
+  missing-credential criterion. An invalid-credential criterion passes a wrong
+  header on that one request, which replaces the fixture's.
+- The scenario prompt states the contract, and the prompt cache family is keyed
+  on it. `validate_scenarios` drops an integration scenario that writes its own
+  credential header with a literal and never expects a 401/403 (a wrong
+  credential followed by an assertion of success cannot pass). A credential read
+  from the environment is left alone: the fixture set it.
+- The regeneration path (`test_regeneration`) reads the contract back from the
+  conftest on disk (`auth_contract_from_conftest`), so a regenerated scenario
+  authenticates the way the rest of its file does.
+- No contract, no change: an app with no discoverable credential renders the
+  conftest it always did, and the prompt says not to invent one.
+
+**2. A birth check (`9bcf2d8`, `harness/acceptance_birth.py`).** Scenarios are
+written by a model that cannot run them. After the first run of freshly
+generated scenarios, `acceptance_node` regenerates once each scenario whose
+failure itself proves the TEST is at fault: the classifier's `test-bug`; a
+`client.seed` rejection (the helper's message names the real schema); a call to
+a method the harness's own `client` lacks; or a 401/403 expected from the
+authenticated client without `client.anonymous()`. The failure is recorded as
+scenario feedback and the suite is re-run. An acceptance test is anchored on the
+spec and the code may be behind, so an ordinary assertion mismatch is never
+presumed to be the test's fault and stays with repair. Config
+`acceptance.birth_check_rounds` (1; 0 disables) and
+`acceptance.birth_check_max_criteria` (12).
+
+**Related corrections made the same day.** The blocker park ([[ADR-0010]]
+Step 1) now bounds distinct failure causes rather than tests, and the
+`all_allowlist_rejected` HITL trigger now requires a real allowlist rejection.
+

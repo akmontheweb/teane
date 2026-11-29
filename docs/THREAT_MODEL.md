@@ -62,6 +62,45 @@ These limit what a compromised or misled agent can actually *do*:
 - **Structured-output trust gates** — discovery/blueprint JSON is size- and
   depth-bounded before parsing (FR-039).
 
+## 3a. Execution surface added by the repair loop (2026-11-29)
+
+[[ADR-0010]] gave the repair model more reach inside the sandbox and over test
+files. None of it widens what the model can do outside the existing guards, but
+each is a new place where the workspace can be wrong, so they are listed here.
+
+- **`run_tests` (FR-084)** lets the model trigger sandboxed test runs. The
+  command is the harness's own build command with the model's selectors
+  appended and runs in the same sandbox as the build, so it inherits that
+  isolation (§3). The model chooses *which tests*, never the command: each
+  selector is shell-quoted, must be a workspace-relative path with an optional
+  `::` node-id tail, is refused if it is outside the workspace, contains `..`
+  or a control character, or starts with `-` (so it cannot reach pytest as an
+  option), and the count per call and runs per repair iteration are capped
+  (`repair.run_tests_max_selectors`, `repair.run_tests_max_per_round`). The tool
+  is withheld unless the build is a pytest build whose last step is pytest with
+  no positional paths.
+- **Trials write to the live workspace** for the length of one sandbox run
+  (lumina is not a git repository, so there is no worktree to use). Prior bytes
+  are journalled outside the workspace before the edit and restored in a
+  `finally`; `compiler_node` also restores from the journal on entry so a
+  killed process cannot leave trial edits to be judged. Absolute
+  paths are relativised before snapshotting, so an edit the patcher accepts is
+  one the restore covers; the patcher allowlist and symlink guard still apply.
+- **Repair may edit tests (FR-086).** The old absolute prohibition (the tamper
+  guard) is replaced by mechanical gates and an independent reviewer that fails
+  closed. The residual risk is a lenient reviewer approving a test rewritten to
+  pass; the reviewer is the same model family as the author unless
+  `code_reviewer_*` is routed to another. `teane test` is the backstop, and
+  approved test edits are emitted as `test_edit_review` events for audit. The
+  reviewer sees only the diff and the criterion text, never the repair
+  conversation, which limits how much a prompt-injected repair turn can steer it.
+- **The acceptance credential is a fixed, obviously non-secret test value**
+  (FR-087). It is set only in the test process's environment by the generated
+  conftest, and never written to the application's own configuration.
+- **Parking (FR-083) can hide a defect.** A story may seal over a quarantined
+  test. Every parked test has a `defects` row and a deferral so the gap is
+  recorded; operators should read parked defects before merging (§5).
+
 ## 4. Prompt injection (instruction side)
 
 **The threat.** Any untrusted text that reaches the model can carry

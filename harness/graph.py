@@ -8822,6 +8822,139 @@ def _surface_salient_errors(raw_output: str) -> str:
 # line into the diagnostic short-circuits the misdiagnosis.
 _UV_EMPTY_VERSION_SET_RE = re.compile(r"you require ([A-Za-z0-9._-]+) ∅")
 
+# uv's resolver failure when a pinned release publishes no wheel for this
+# interpreter/platform. The text wraps across lines, hence ``\s+``:
+#   Because sqlcipher3-binary==0.5.4 has no wheels with a matching
+#   platform tag (e.g., `manylinux_2_35_aarch64`) and you require ...
+#   hint: Wheels are available for `sqlcipher3-binary` (v0.5.4) on the
+#   following platforms: `manylinux_2_17_x86_64`, `manylinux2014_x86_64`
+_UV_NO_PLATFORM_WHEEL_RE = re.compile(
+    r"([A-Za-z0-9._-]+)==([A-Za-z0-9._+!-]+)\s+has\s+no\s+wheels\s+with\s+"
+    r"a\s+matching\s+(?:platform|Python\s+ABI|Python\s+implementation)\s+tag",
+    re.IGNORECASE,
+)
+_UV_SANDBOX_PLATFORM_RE = re.compile(r"\(e\.g\.,\s*`([A-Za-z0-9_]+)`")
+_UV_WHEELS_AVAILABLE_RE = re.compile(
+    r"Wheels\s+are\s+available\s+for\s+`[^`]+`\s+\([^)]*\)\s+on\s+the\s+"
+    r"following\s+platforms?:\s*([^\n]+)",
+    re.IGNORECASE,
+)
+
+
+def _platform_wheel_failure_diagnostic(
+    raw_output: str, workspace_path: Optional[str],
+) -> Optional[dict[str, Any]]:
+    """A diagnostic when a pinned dependency has no wheel for the sandbox.
+
+    Returns a ``DEPENDENCY_NO_PLATFORM_WHEEL`` diagnostic, or None when the
+    output is not that failure. The failure is not a typo or a version
+    range: the release exists and publishes wheels, just not for this CPU.
+    On Apple Silicon the sandbox container is aarch64, and packages that wrap
+    a C library (``sqlcipher3-binary`` among them) often publish x86_64 only.
+    The install then fails, no module imports, and every test is blocked.
+
+    lumina runs 01a22794 and 01a22868: the spec required encryption at rest,
+    the generated app depended on ``sqlcipher3-binary``, and the build could
+    not even start. The model saw uv's message and the platform hint, pinned
+    and re-pinned, and never made the dependency optional — the one change
+    that unblocks it — because nothing told it that is the answer.
+
+    The diagnostic names the package, the platform the sandbox is on and the
+    platforms the release supports, anchors on the manifest line that
+    declares it, and states the remedy (see ``skills/
+    python_native_dependencies.md`` for the pattern the generated code
+    should follow).
+    """
+    if not raw_output:
+        return None
+    m = _UV_NO_PLATFORM_WHEEL_RE.search(raw_output)
+    if not m:
+        return None
+    package, version = m.group(1), m.group(2)
+    sandbox_tag = None
+    t = _UV_SANDBOX_PLATFORM_RE.search(raw_output)
+    if t:
+        sandbox_tag = t.group(1)
+    available = None
+    a = _UV_WHEELS_AVAILABLE_RE.search(raw_output)
+    if a:
+        available = ", ".join(
+            x.strip(" `.") for x in a.group(1).split(",") if x.strip(" `.")
+        )
+    manifest = ""
+    manifest_line = 0
+    normalized = _pep503_normalize(package)
+    if workspace_path and os.path.isdir(workspace_path):
+        for name in ("requirements.txt", "requirements-dev.txt",
+                     "server/requirements.txt", "server/requirements-dev.txt",
+                     "pyproject.toml"):
+            path = os.path.join(workspace_path, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    for lineno, line in enumerate(fh, 1):
+                        stripped = line.strip()
+                        if not stripped or stripped.startswith("#"):
+                            continue
+                        head = re.split(r"[<>=!~;\[\s,'\"]", stripped, maxsplit=1)[0]
+                        if _pep503_normalize(head) == normalized:
+                            manifest, manifest_line = name, lineno
+                            break
+            except OSError:
+                continue
+            if manifest:
+                break
+    where = (
+        f"The sandbox platform is `{sandbox_tag}`" if sandbox_tag
+        else "The sandbox platform is not one this release supports"
+    )
+    supports = f"; it publishes wheels only for: {available}" if available else ""
+    lines = [
+        "[dependency has no wheel for the sandbox platform]",
+        (
+            f"`{package}=={version}` cannot be installed in the build "
+            f"sandbox. {where}{supports}. Because it cannot install, NO "
+            f"module imports and every test is blocked. This is not a "
+            f"version-range problem: pinning another release will not help "
+            f"when no release has a matching wheel."
+        ),
+        (
+            f"Do NOT leave `{package}` as an unconditional requirement. "
+            f"Fix, in this order:\n"
+            f"  1. If a pure-Python or multi-platform package meets the "
+            f"requirement, use that instead.\n"
+            f"  2. Otherwise make `{package}` OPTIONAL: remove it from the "
+            f"unconditional requirements (move it to an optional "
+            f"requirements file or extra, or guard it with a PEP 508 marker "
+            f"such as `; platform_machine == \"x86_64\"`); import it inside "
+            f"`try/except ImportError` at the point of use, never at the "
+            f"top level of a module every route imports; and when it is "
+            f"missing log ONE warning naming the capability that is off and "
+            f"fall back (for example to plain SQLite when the SQLCipher "
+            f"driver is unavailable).\n"
+            f"  3. Make the policy a setting: `auto` (default — use the "
+            f"package if importable, else warn and fall back), `required` "
+            f"(fail startup if missing), `off`. The default must let the "
+            f"app start wherever it is installed. Tests must not require "
+            f"the optional package."
+        ),
+    ]
+    if manifest:
+        lines.append(f"Declared at `{manifest}:{manifest_line}`.")
+    return {
+        "error_code": "DEPENDENCY_NO_PLATFORM_WHEEL",
+        "message": "\n".join(lines),
+        "file": manifest or _detect_python_manifest(workspace_path or ""),
+        "line": manifest_line,
+        "column": 0,
+        "severity": "error",
+        "semantic_context": "",
+        "package": package,
+        "version": version,
+        "sandbox_platform": sandbox_tag or "",
+    }
+
 
 def _pep503_normalize(name: str) -> str:
     """PEP 503 name normalisation: collapse ``-``/``_``/``.`` runs to
@@ -9595,26 +9728,40 @@ async def _run_prod_import_smoke_check(
         # past the truncation boundary — surface ERROR markers up front
         # so the first 1500 chars hit the LLM's prompt.
         raw = result.raw_output or ""
-        uv_hint = _uv_empty_version_set_hint(raw, workspace_path)
-        if uv_hint:
-            # Distinct error_code so the fingerprint doesn't blur with
-            # generic PROD_IMPORT_SMOKE failures — persistence across
-            # rounds then keys off "version-constraint" specifically,
-            # and the reflection LLM sees the same tag if it recurs.
-            error_code = "UV_VERSION_CONSTRAINT_EMPTY"
-            message = f"{uv_hint}\n\n{_surface_salient_errors(raw)}"
+        _wheel = _platform_wheel_failure_diagnostic(raw, workspace_path)
+        if _wheel is not None:
+            # Not a coarse failure: the install named the package and the
+            # platform, and there is one remedy. A distinct code keeps its
+            # fingerprint apart from generic PROD_IMPORT_SMOKE failures.
+            _wheel["message"] += f"\n\n{_surface_salient_errors(raw)}"
+            diagnostics.append(_wheel)
+            logger.warning(
+                "[prod-smoke] %s has no wheel for the sandbox platform (%s). "
+                "Surfacing as DEPENDENCY_NO_PLATFORM_WHEEL with the optional-"
+                "dependency remedy.",
+                _wheel["package"], _wheel["sandbox_platform"] or "unknown",
+            )
         else:
-            error_code = "PROD_IMPORT_SMOKE"
-            message = _surface_salient_errors(raw)
-        diagnostics.append({
-            "error_code": error_code,
-            "message": message,
-            "file": "<prod-import-smoke>",
-            "line": 0,
-            "column": 0,
-            "severity": "error",
-            "semantic_context": "",
-        })
+            uv_hint = _uv_empty_version_set_hint(raw, workspace_path)
+            if uv_hint:
+                # Distinct error_code so the fingerprint doesn't blur with
+                # generic PROD_IMPORT_SMOKE failures — persistence across
+                # rounds then keys off "version-constraint" specifically,
+                # and the reflection LLM sees the same tag if it recurs.
+                error_code = "UV_VERSION_CONSTRAINT_EMPTY"
+                message = f"{uv_hint}\n\n{_surface_salient_errors(raw)}"
+            else:
+                error_code = "PROD_IMPORT_SMOKE"
+                message = _surface_salient_errors(raw)
+            diagnostics.append({
+                "error_code": error_code,
+                "message": message,
+                "file": "<prod-import-smoke>",
+                "line": 0,
+                "column": 0,
+                "severity": "error",
+                "semantic_context": "",
+            })
     if identified_failures:
         logger.warning(
             "[prod-smoke] %d production module(s) failed to import. "

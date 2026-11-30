@@ -200,6 +200,7 @@ harness/
 │   ├── route_after_security_scan() # Conditional: repair / HITL / compiler / end_of_session_regression_node (clean scan); downstream of that: deployment_discovery / deployment_node / installation_doc (no --deploy-dev, FR-044)
 │   ├── route_after_hitl()        # Conditional (by hitl_trigger): compiler / decomposition / traceability / END
 │   ├── _build_patcher_allowlist()# Conservative fallback when source root unclear (FR-041); includes Node-JS allowlist
+│   ├── _platform_wheel_failure_diagnostic()  # uv "no wheels with a matching platform tag" → DEPENDENCY_NO_PLATFORM_WHEEL with the optional-dependency remedy (FR-090)
 │   ├── _apply_toolchain_adaptation() # pip/npm network auto-enable gated by config opt-in (FR-042)
 │   ├── apply_memory_cleanse()    # Compress verbose repair messages
 │   ├── build_graph()             # Assemble full StateGraph
@@ -834,7 +835,7 @@ harness/
 │   ├── review_semantic_coverage()  # DECOMPOSITION_REVIEWER verdict per feature: satisfied / partial / unsatisfied; flags one-sided client-server contracts
 │   └── semantic_coverage_review_node()  # Advisory (log + event); with traceability.semantic_review_enforce sets exit_code=1
 ├── skills/               # Markdown prompt content injected into LLM system prompts (harness defaults; per-project override dirs mirror the layout)
-│   ├── *.md (14 files)          # Stack skills with `applies_to:` frontmatter (python_fastapi, python_django, react, makefile_*, unit_tests_*, postgresql_redis_mysql, java_spring_boot, web-app-assets); agent-standards.md and deployment.md have no frontmatter
+│   ├── *.md (15 files)          # Stack skills with `applies_to:` frontmatter (python_native_dependencies — optional native-wheel dependencies, python_fastapi, python_django, react, makefile_*, unit_tests_*, postgresql_redis_mysql, java_spring_boot, web-app-assets); agent-standards.md and deployment.md have no frontmatter
 │   └── docgen/                  # 7 doc-generation / discovery prompts (requirements_doc, arch_doc, requirements_discovery[_followup|_waterfall], architecture_discovery[_followup])
 ├── spec_constraints.py   # Carry documented field-length constraints from the spec data model into generated models
 │   ├── parse_documented_lengths()  # Data-model table rows with numeric ranges -> min_length / max_length
@@ -2085,6 +2086,15 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 **Decision**: Prompt guidance ships as markdown. Files carry an optional `applies_to: [tags]` frontmatter and load only when it intersects the workspace stack tags; files without frontmatter load unconditionally. Harness defaults live in the package and per-project directories (`{workspace}/skills/`, `{workspace}/style_guides/`) are loaded alongside or in place of them (a same-named style guide replaces the default). `skills/*.md` are loaded by `graph._load_skills_markdown` (8,000-character cap per shipped file, `{{coverage.*}}` placeholders substituted from config); `style_guides/` goes through `style_guides.load_style_guides` into its own prompt section with its own byte budget; `test_guides/` reuses the style-guide loader inside `test_generation`; `skills/docgen/` is read by `docgen_prompts.load` (workspace override first), and `deployment.md` also by `deploy.py`.
 **Rationale**: Stack conventions can be revised without code changes, stay out of the prompt for stacks the workspace does not use, and are overridable per project.
 **Trade-off**: A tag mismatch silently drops guidance, and an unreadable or missing directory degrades to an empty prompt section rather than an error.
+
+
+### 5.105 A Dependency With No Wheel for the Sandbox Is Optional (FR-090)
+
+**Decision**: Two layers. At generation time `harness/skills/python_native_dependencies.md` (loaded for Python workspaces) tells the model to prefer pure-Python or multi-platform packages and, when a native one is unavoidable, to keep it out of the unconditional requirements, import it inside `try/except ImportError`, log one warning and fall back when it is absent, and expose the policy as a setting with three states (`auto` default, `required`, `off`). At repair time the prod-import smoke check turns uv's resolver failure *"has no wheels with a matching platform tag"* into one `DEPENDENCY_NO_PLATFORM_WHEEL` diagnostic that names the package, the sandbox platform and the platforms the release supports, anchors on the manifest line that declares it, and states that remedy (`graph._platform_wheel_failure_diagnostic`).
+
+**Rationale**: lumina runs 01a22794 and 01a22868. The spec required encryption at rest, the generated app depended on `sqlcipher3-binary`, and the sandbox — a Linux container whose architecture is the host's, aarch64 on Apple Silicon — could not install it, so nothing imported and every acceptance criterion was blocked. The repair model saw uv's message and platform hint and re-pinned versions; nothing told it that the answer is not a different version but an optional dependency.
+
+**Trade-off**: where the optional package is absent the capability is off, and the app says so with a warning rather than failing. A requirement such as encryption at rest then holds only where the driver is installed, and `required` mode exists for deployments that must not run unprotected. Acceptance criteria that assert the protected behaviour cannot pass in a sandbox without the driver and end deferred or parked.
 
 ---
 

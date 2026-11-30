@@ -757,6 +757,14 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a round of only `no_op` successes, the all-rejected check is false and the router's trigger label, with two such rounds, is `zero_patch_loop`.
   - Given two patches refused by the allowlist, the check is true; given one refusal plus one ordinary patcher failure, it is false.
 
+### FR-090: A Dependency With No Wheel for the Sandbox Platform Is Optional
+- **Description:** Generated Python code MUST NOT depend unconditionally on a package that has no wheel for the build sandbox's platform (the sandbox architecture is the host's: aarch64 on Apple Silicon). `harness/skills/python_native_dependencies.md` MUST be loaded for Python workspaces and MUST direct the model to prefer pure-Python or multi-platform packages and, otherwise, to make the native package optional: out of the unconditional requirements (optional requirements file, extra, or a PEP 508 marker), imported inside `try/except ImportError`, with one logged warning and a fallback when absent, controlled by a setting with `auto` (default), `required` and `off`. When the prod-import smoke check's install fails with uv's "has no wheels with a matching platform tag", it MUST surface a single `DEPENDENCY_NO_PLATFORM_WHEEL` diagnostic naming the package, the sandbox platform and the platforms the release supports, anchored on the manifest line that declares the package, stating the remedy above, instead of the coarse `PROD_IMPORT_SMOKE` catch-all.
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given uv output reporting `sqlcipher3-binary==0.5.4 has no wheels with a matching platform tag (e.g., manylinux_2_35_aarch64)`, the smoke check returns one `DEPENDENCY_NO_PLATFORM_WHEEL` diagnostic with `file=server/requirements.txt` and the declaring line number.
+  - Given uv's empty-version-set failure, the diagnostic is `UV_VERSION_CONSTRAINT_EMPTY`, not the wheel diagnostic.
+  - Given a Python workspace, the skill text is part of the loaded skills; given a workspace with no Python tag it is not.
+
 ---
 
 ## 3. System Scope

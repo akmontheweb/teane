@@ -3115,6 +3115,40 @@ def _emit_per_stage_spend_summary(token_tracker: dict[str, Any]) -> None:
         logger.info("[budget] Per-stage spend: %s", ", ".join(parts))
 
 
+def _detach_tool_blocks(msg: "MessageDict") -> "MessageDict":
+    """Make a retained assistant turn self-contained.
+
+    A compaction that keeps an assistant turn but drops the user turn holding
+    its ``tool_result`` blocks leaves ``tool_use`` calls nothing answers, and
+    every provider rejects that history (lumina 01a22ceb: DeepSeek HTTP 400 on
+    the first repair dispatch after a successful story). The calls are rendered
+    as text — what the model did is still on record, it is just no longer a
+    structured call awaiting a result.
+    """
+    content = msg.get("content")
+    if msg.get("role") != "assistant" or not isinstance(content, list):
+        return msg
+    if not any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content):
+        return msg
+    parts: list[str] = []
+    for b in content:
+        if not isinstance(b, dict):
+            continue
+        if b.get("type") == "text" and b.get("text"):
+            parts.append(str(b["text"]))
+        elif b.get("type") == "tool_use":
+            args = b.get("input") or {}
+            target = ""
+            if isinstance(args, dict):
+                target = str(args.get("file") or args.get("path") or args.get("file_path") or "")
+            parts.append(f"[tool call: {b.get('name', '?')}{f' on {target}' if target else ''}]")
+    detached = MessageDict(role="assistant", content="\n".join(parts) or "[tool calls]")
+    reasoning = msg.get("reasoning_content")
+    if reasoning:
+        detached["reasoning_content"] = reasoning
+    return detached
+
+
 def apply_repair_iteration_cleanse(state: AgentState) -> dict[str, Any]:
     """Trim mid-loop debugging chatter before a repair iteration ≥ 2.
 
@@ -3165,7 +3199,7 @@ def apply_repair_iteration_cleanse(state: AgentState) -> dict[str, Any]:
         cleansed.append(system_prompt)
     if planning_message is not None and planning_message is not system_prompt:
         cleansed.append(planning_message)
-    cleansed.append(last_assistant)
+    cleansed.append(_detach_tool_blocks(last_assistant))
 
     if len(cleansed) >= len(messages):
         return {}  # No-op — nothing trimmed.
@@ -3280,7 +3314,7 @@ def apply_memory_cleanse(state: AgentState, resolution_kind: str = "compiler_suc
     if planning_message is not None:
         cleansed.append(planning_message)
     if final_patch is not None:
-        cleansed.append(final_patch)
+        cleansed.append(_detach_tool_blocks(final_patch))
     cleansed.append(MessageDict(role="system", content=summary))
 
     logger.info(

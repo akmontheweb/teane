@@ -990,6 +990,90 @@ def _ensure_nonempty_message_content(
     return out
 
 
+_COMPACTED_RESULT = (
+    "[No result was recorded for this call — the conversation history was "
+    "compacted before this turn.]"
+)
+
+
+def _heal_tool_pairing(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Enforce the provider invariant on the canonical (Anthropic-style) history:
+    every assistant ``tool_use`` is answered by a ``tool_result`` in the NEXT
+    message, and every ``tool_result`` answers a ``tool_use`` in the message
+    before it.
+
+    Providers reject a violation outright (DeepSeek: HTTP 400 "An assistant
+    message with 'tool_calls' must be followed by tool messages…"), and the 400
+    is classified as a configuration error, so one stranded tool call ends the
+    run. lumina 01a22ceb died this way: ``apply_memory_cleanse`` kept the last
+    assistant turn (its tool calls) and dropped the results that followed it.
+
+    The source is fixed where history is compacted; this is the boundary guard
+    that makes the invariant true for every caller and for histories already
+    sitting in a checkpoint. Unanswered calls get an explicit placeholder
+    result; results with no matching call are dropped. Idempotent, and returns
+    the input list unchanged when it is already well-formed.
+    """
+    n = len(messages)
+    synth_for: dict[int, list[dict[str, Any]]] = {}
+    answered_ok: dict[int, set[str]] = {}
+    for i, msg in enumerate(messages):
+        content = msg.get("content")
+        if msg.get("role") != "assistant" or not isinstance(content, list):
+            continue
+        ids = [
+            str(b.get("id", "")) for b in content
+            if isinstance(b, dict) and b.get("type") == "tool_use"
+        ]
+        if not ids:
+            continue
+        have: set[str] = set()
+        nxt = messages[i + 1] if i + 1 < n else None
+        if nxt and nxt.get("role") == "user" and isinstance(nxt.get("content"), list):
+            have = {
+                str(b.get("tool_use_id", "")) for b in nxt["content"]
+                if isinstance(b, dict) and b.get("type") == "tool_result"
+            }
+        answered_ok[i + 1] = set(ids)
+        missing = [t for t in ids if t not in have]
+        if missing:
+            synth_for[i + 1] = [
+                {"type": "tool_result", "tool_use_id": t, "content": _COMPACTED_RESULT}
+                for t in missing
+            ]
+
+    changed = bool(synth_for)
+    out: list[dict[str, Any]] = []
+    for i, msg in enumerate(messages):
+        content = msg.get("content")
+        is_results = (
+            msg.get("role") == "user" and isinstance(content, list)
+            and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+        )
+        if is_results:
+            allowed = answered_ok.get(i, set())
+            kept = [
+                b for b in content
+                if not (isinstance(b, dict) and b.get("type") == "tool_result"
+                        and str(b.get("tool_use_id", "")) not in allowed)
+            ]
+            if len(kept) != len(content):
+                changed = True
+                content = kept
+            if i in synth_for:
+                content = [*synth_for[i], *content]
+            if not content:
+                continue
+            out.append({**msg, "content": content} if content is not msg.get("content") else msg)
+            continue
+        if i in synth_for:
+            out.append({"role": "user", "content": list(synth_for[i])})
+        out.append(msg)
+    if n in synth_for:  # the history ends on an assistant turn with unanswered calls
+        out.append({"role": "user", "content": list(synth_for[n])})
+    return out if changed else messages
+
+
 def _normalize_messages_for_openai_tools(
     messages: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -4256,6 +4340,10 @@ class Gateway:
         Raises:
             RuntimeError: If the budget is exhausted.
         """
+        # A history whose tool calls and results do not pair up is rejected by
+        # every provider; heal it at the one boundary all dispatches cross.
+        messages = _heal_tool_pairing(messages)
+
         # Financial guardrail
         if budget_remaining_usd <= 0.0:
             try:

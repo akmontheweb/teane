@@ -2116,6 +2116,16 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 
 ---
 
+### 5.107 Compaction Never Strands a Tool Call, and the Gateway Heals What It Receives (FR-092)
+
+**Decision**: `apply_memory_cleanse` and `apply_repair_iteration_cleanse` keep an assistant turn as context after dropping the turns around it; `_detach_tool_blocks` now renders that turn's `tool_use` blocks as text first, because the `tool_result` turn that answered them is gone. `Gateway.dispatch` additionally runs `_heal_tool_pairing` on every history before anything else: an unanswered call gets a placeholder result, an unmatched result is dropped, a well-formed history is returned as is. The guard is at the one boundary every dispatch crosses, so it also covers histories already in a checkpoint.
+
+**Rationale**: lumina `01a22ceb`. A story's repair succeeded, the cleanse compressed 103 messages to 4 and kept the final assistant turn with its two tool calls, and the next repair dispatch opened with calls nothing answered. DeepSeek returned HTTP 400, the gateway classified a 400 as a configuration error (`HarnessConfigError`), and the run ended on its first repair round. Resuming the checkpoint with the fix continued from the repair node.
+
+**Trade-off**: a retained turn is no longer a structured call, so the model sees what it did as prose, not as a call it can reason about by id; a placeholder result states that the result was not recorded rather than inventing one.
+
+---
+
 ## 6. Data Model Overview
 
 ### 6.1 AgentState (Primary State Object)

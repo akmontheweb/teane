@@ -779,6 +779,14 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a provider call that is open when the wall clock advances by more than `infra.clock_jump_seconds` with no monotonic advance, the call is cancelled and re-sent as a connection failure.
   - Given a LangGraph run that raises `InfrastructureUnavailable` in a node, resuming from the checkpoint re-runs that node and no earlier node.
 
+### FR-092: Tool Calls and Tool Results Always Pair Up in a Dispatched History
+- **Description:** A conversation history sent to any provider MUST have every assistant `tool_use` answered by a `tool_result` in the next message, and no `tool_result` without its call. A compaction that keeps an assistant turn but drops the results that followed it MUST render that turn's tool calls as text (`graph._detach_tool_blocks`). `Gateway.dispatch` MUST heal any history that still violates the invariant (`gateway._heal_tool_pairing`): an unanswered call gets an explicit placeholder result, an unmatched result is dropped, and a well-formed history is returned unchanged.
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given `system, user, assistant(tool_use×2), system, user`, the wire messages sent to the provider have a `tool` message for each call immediately after the assistant turn.
+  - Given a 103-message history ending in an assistant turn with tool calls and its results, `apply_memory_cleanse` and `apply_repair_iteration_cleanse` return no message carrying a `tool_use` block, and the final turn's calls remain on record as text.
+  - Given a history already well-formed, `_heal_tool_pairing` returns the same list object; applied twice it changes nothing further.
+
 ---
 
 ## 3. System Scope

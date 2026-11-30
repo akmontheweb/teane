@@ -762,6 +762,8 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset({
     "acceptance",
     # ADR-0007 decomposition-quality review (deterministic gate + LLM review).
     "decomposition",
+    # ADR-0011 infrastructure failures: probes, in-place wait, suspend/resume.
+    "infra",
     # 2026-07-06 — parallel-agent fan-out defaults promoted from
     # harness/fanout.py constants. See GatewayConfig.fanout_max_concurrency
     # / fanout_timeout_seconds for semantics.
@@ -1085,6 +1087,15 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # Birth check: regenerate a scenario that failed provably as a broken
         # test. See harness/acceptance_birth.py.
         "birth_check_rounds", "birth_check_max_criteria",
+    }),
+    # ADR-0011 — infrastructure failures are not code defects. Detection
+    # probes, the in-place wait window, disk floor, sleep detection, suspend.
+    "infra": frozenset({
+        "enabled", "probe_hosts", "probe_timeout_seconds",
+        "in_place_wait_seconds", "probe_interval_seconds",
+        "probe_interval_max_seconds", "max_in_place_recoveries",
+        "min_free_disk_mb", "clock_jump_seconds", "hold_awake",
+        "suspend_exit_code", "marker_dir",
     }),
     # ADR-0007 decomposition-quality review. Off by default; advisory unless
     # quality_enforce. Phase-2 auto-remediation keys land with that phase.
@@ -1625,6 +1636,19 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "acceptance.birth_check_rounds": (int,),
     "acceptance.birth_check_max_criteria": (int,),
     "acceptance.db_path_env": (str,),
+    # ADR-0011 infrastructure failures.
+    "infra.enabled": (bool,),
+    "infra.probe_hosts": (list,),
+    "infra.probe_timeout_seconds": (int, float),
+    "infra.in_place_wait_seconds": (int, float),
+    "infra.probe_interval_seconds": (int, float),
+    "infra.probe_interval_max_seconds": (int, float),
+    "infra.max_in_place_recoveries": (int,),
+    "infra.min_free_disk_mb": (int,),
+    "infra.clock_jump_seconds": (int, float),
+    "infra.hold_awake": (bool,),
+    "infra.suspend_exit_code": (int,),
+    "infra.marker_dir": (str,),
     # ADR-0007 decomposition-quality review.
     "decomposition.quality_review": (bool,),
     "decomposition.quality_enforce": (bool,),
@@ -8040,6 +8064,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     # we avoid leaving a stale lock file when the operator's config is bad.
     config = discover_config(workspace_path)
     _preflight_config_env_report(config)
+    _init_infra(config, args)
 
     # Opt-in trajectory-level best-of-N. Default off; a child variant sets
     # TEANE_BEST_OF_N_CHILD so it never re-enters (no fork bomb), and the
@@ -8902,7 +8927,21 @@ async def cmd_run(args: argparse.Namespace) -> int:
             # based on core_languages.backend_language.
             full_config=config,
         )
-    except Exception:
+    except _infra_mod_exc() as _infra_exc:
+        return await _suspend_for_infrastructure(
+            _infra_exc, checkpointer=checkpointer, session_id=session_id,
+            workspace_path=workspace_path,
+        )
+    except Exception as _run_exc:
+        from harness import infra as _infra_run
+        _as_infra = _infra_run.as_infrastructure(
+            _run_exc, workspace_path=workspace_path,
+        )
+        if _as_infra is not None:
+            return await _suspend_for_infrastructure(
+                _as_infra, checkpointer=checkpointer, session_id=session_id,
+                workspace_path=workspace_path,
+            )
         logger.exception("Graph execution failed with unhandled exception.")
         git_guardian.rollback()
         git_guardian.pop_stash()
@@ -9074,6 +9113,62 @@ EXIT_INFRASTRUCTURE_FAILURE = 4
 """Sandbox / gateway / provider outage prevented the run from
 progressing. Distinguish from PARTIAL_SUCCESS so CI can retry
 these vs. surface a spec/code problem to the operator."""
+
+
+_INFRA_CAFFEINATE: Any = None
+
+
+def _infra_mod_exc() -> type:
+    from harness.infra import InfrastructureUnavailable
+    return InfrastructureUnavailable
+
+
+def _init_infra(config: dict[str, Any], args: argparse.Namespace) -> None:
+    """Install ``infra.*`` config, ``--wait-for-infra`` and the keep-awake hold."""
+    global _INFRA_CAFFEINATE
+    from harness import infra
+    infra.configure(config.get("infra"))
+    infra.set_wait_forever(bool(getattr(args, "wait_for_infra", False)))
+    if _INFRA_CAFFEINATE is None:
+        _INFRA_CAFFEINATE = infra.hold_awake()
+
+
+async def _suspend_for_infrastructure(
+    exc: Any, *, checkpointer: Any, session_id: str, workspace_path: str,
+) -> int:
+    """Gracefully stop a run whose cause is infrastructure, not code (ADR-0011).
+
+    The checkpoint is committed so ``teane resume`` continues from the last
+    completed node; the workspace is left exactly as the run left it — no
+    rollback, no stash pop, because nothing about the code was wrong; a marker
+    records the cause so resume can probe it; one message names the cause, the
+    fix and the resume command; and the exit code (``infra.suspend_exit_code``)
+    tells a wrapper script this is "try again", not a build failure.
+    """
+    from harness import infra
+    try:
+        await checkpointer.conn.commit()
+    except Exception:  # noqa: BLE001 — best-effort; the close below still runs
+        logger.exception("[infra] checkpoint commit on suspend failed.")
+    try:
+        infra.write_marker(session_id, exc, workspace_path)
+    except OSError as werr:
+        logger.error("[infra] could not write the suspension marker: %s", werr)
+    logger.error("\n%s", infra.format_suspension(exc, session_id, workspace_path))
+    try:
+        from harness.observability import emit_event
+        emit_event(
+            "infra_suspend", kind=exc.kind, detail=exc.detail[:300],
+            node=exc.node, session_id=session_id,
+        )
+    except Exception:  # noqa: BLE001 — telemetry must not block the suspend
+        pass
+    try:
+        await checkpointer.conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+    await _drain_mcp_pools()
+    return infra.get_config().suspend_exit_code
 
 
 def _resolve_cli_exit_code(
@@ -9483,6 +9578,15 @@ async def cmd_resume(args: argparse.Namespace) -> int:
 
     config = discover_config(workspace_path)
     _preflight_config_env_report(config)
+    _init_infra(config, args)
+    from harness import infra as _infra_mod
+    _infra_ok, _infra_msg = await _infra_mod.preflight_resume(
+        args.session_id, workspace_path,
+    )
+    if _infra_msg:
+        (logger.info if _infra_ok else logger.error)("%s", _infra_msg)
+    if not _infra_ok:
+        return _infra_mod.get_config().suspend_exit_code
 
     # Bind the active session_id immediately so any pre-graph dispatches
     # (e.g. checkpoint health-check helpers, future hooks) and the in-graph
@@ -9762,7 +9866,21 @@ async def cmd_resume(args: argparse.Namespace) -> int:
             compiler_config=config.get("compiler", {}),
             llm_dispatch_config=config.get("llm_dispatch", {}),
         )
-    except Exception:
+    except _infra_mod_exc() as _infra_exc:
+        return await _suspend_for_infrastructure(
+            _infra_exc, checkpointer=checkpointer, session_id=args.session_id,
+            workspace_path=workspace_path,
+        )
+    except Exception as _run_exc:
+        from harness import infra as _infra_run
+        _as_infra = _infra_run.as_infrastructure(
+            _run_exc, workspace_path=workspace_path,
+        )
+        if _as_infra is not None:
+            return await _suspend_for_infrastructure(
+                _as_infra, checkpointer=checkpointer, session_id=args.session_id,
+                workspace_path=workspace_path,
+            )
         logger.exception("Resume execution failed.")
         git_guardian.rollback()
         git_guardian.pop_stash()
@@ -9884,6 +10002,15 @@ async def cmd_status(args: argparse.Namespace) -> int:
     print(f"  Created:            {summary.created_at}")
     print(f"  Updated:            {summary.updated_at}")
     print(f"  Workspace:          {summary.workspace_path}")
+    # ADR-0011: say plainly when the session is parked for infrastructure
+    # rather than failed, and what to do about it.
+    from harness import infra as _infra_status
+    _susp = _infra_status.read_marker(args.session_id)
+    if _susp:
+        print(f"  Suspended:          infrastructure — {_susp.get('kind')} "
+              f"(since {_susp.get('since')}); not a build failure")
+        print(f"    {_susp.get('detail', '')[:200]}")
+        print(f"    Resume: {_susp.get('resume')}")
     print("=" * 60)
 
     await checkpointer.conn.close()
@@ -13291,6 +13418,19 @@ def build_parser() -> argparse.ArgumentParser:
             ),
         )
         p.add_argument(
+            "--wait-for-infra",
+            action="store_true",
+            default=False,
+            dest="wait_for_infra",
+            help=(
+                "When the network, disk or Docker daemon fails, wait in place "
+                "until it clears instead of suspending after "
+                "infra.in_place_wait_seconds. Without the flag the run "
+                "checkpoints and exits (code infra.suspend_exit_code) once "
+                "that window closes. See ADR-0011."
+            ),
+        )
+        p.add_argument(
             "--log",
             default=None,
             dest="log_file",
@@ -13604,6 +13744,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--prompt", "-p",
         default=None,
         help="Optional additional prompt to append to the resumed session.",
+    )
+    resume_parser.add_argument(
+        "--wait-for-infra",
+        action="store_true",
+        default=False,
+        dest="wait_for_infra",
+        help=(
+            "If the session was suspended for an infrastructure failure "
+            "(network, disk, Docker) that has not cleared yet, wait until "
+            "it does instead of refusing to resume. See ADR-0011."
+        ),
     )
     resume_parser.add_argument(
         "--allow-network",
@@ -14296,6 +14447,12 @@ def _dispatch_command() -> int:
         # logger would swallow the message in early-startup contexts.
         print(f"\n[harness] {exc}\n", file=sys.stderr)
         return 2
+    except _infra_mod_exc() as exc:
+        # An infrastructure failure outside the graph run (pre-flight, post-run
+        # work). Same contract as the in-run suspend: say what and how to resume.
+        from harness import infra
+        print("\n" + infra.format_suspension(exc, "<session-id>"), file=sys.stderr)
+        return infra.get_config().suspend_exit_code
 
 
 if __name__ == "__main__":

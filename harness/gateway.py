@@ -31,6 +31,8 @@ from typing import Any, Awaitable, Callable, Optional, Union
 
 import httpx
 
+from harness import infra as _infra
+
 logger = logging.getLogger(__name__)
 
 
@@ -3395,6 +3397,10 @@ class Gateway:
         # it learns from any provider, known or not. In-memory only: a
         # restart re-learns at a cost of one downgraded call.
         self._forced_tool_choice_unsupported: set[tuple[str, bool]] = set()
+        # Consecutive in-place infrastructure recoveries (ADR-0011); reset by the
+        # first dispatch that succeeds, so only an outage that keeps coming back
+        # ends in a suspend.
+        self._infra_recoveries = 0
         # Same mechanism for strict-mode tools, keyed by model_key alone —
         # strict support is a property of the model, not of thinking mode.
         self._strict_tools_unsupported: set[str] = set()
@@ -3853,6 +3859,43 @@ class Gateway:
             "or external handling."
         )
 
+    async def _infra_recover(
+        self, *, kind: str, detail: str, provider: Any, role: NodeRole,
+        cause: BaseException, redispatch: Any,
+    ) -> Any:
+        """Wait in place for the infrastructure, then re-send; else suspend.
+
+        ``redispatch`` re-issues the SAME call. The count of consecutive
+        recoveries is reset by the first dispatch that succeeds, so an outage
+        that keeps returning ends in :class:`InfrastructureUnavailable` instead
+        of an endless wait-retry loop.
+        """
+        cfg = _infra.get_config()
+        node = f"llm:{role.value if hasattr(role, 'value') else role}"
+        if not cfg.enabled:
+            raise cause
+        host = _infra.provider_host(provider.spec.provider, provider.spec.api_base_url)
+        required = [host] if host else None
+        if self._infra_recoveries >= cfg.max_in_place_recoveries:
+            _, probes = await _infra.probe_kind(kind, required_hosts=required)
+            raise _infra.InfrastructureUnavailable(
+                kind, detail, node=node, probes=[p.as_dict() for p in probes],
+            ) from cause
+        healthy, probes = await _infra.wait_until_healthy(
+            kind, detail, node=node, required_hosts=required,
+        )
+        if not healthy:
+            raise _infra.InfrastructureUnavailable(
+                kind, detail, node=node, probes=[p.as_dict() for p in probes],
+            ) from cause
+        self._infra_recoveries += 1
+        logger.warning(
+            "[gateway] Infrastructure recovered (%s); re-sending the call "
+            "(recovery %d/%d).", kind, self._infra_recoveries,
+            cfg.max_in_place_recoveries,
+        )
+        return await redispatch()
+
     def _request_timeout_for(self, role: NodeRole) -> "httpx.Timeout":
         """Resolve the per-call HTTP timeout for ``role`` as an ``httpx.Timeout``.
 
@@ -4100,7 +4143,15 @@ class Gateway:
         """
         try:
             async with asyncio.timeout(deadline):
-                return await provider.chat_completion(**kw)
+                try:
+                    return await _infra.run_until_wake(provider.chat_completion(**kw))
+                except _infra.HostWoke as woke:
+                    # The host slept under an open request: its socket is dead
+                    # and would sit until the (long) read timeout. Surface it as
+                    # a connection failure so the existing retry / cool-off /
+                    # wait-in-place path re-sends it on a fresh connection.
+                    # Not charged: a ConnectError is never a billed attempt.
+                    raise httpx.ConnectError(str(woke)) from woke
         except TimeoutError as exc:
             logger.warning(
                 "[gateway] dispatch exceeded its total deadline of "
@@ -4153,9 +4204,11 @@ class Gateway:
                 getattr(self.config, "stall_watchdog_hard_seconds", 0.0) or 0.0
             ),
         ):
-            return await self._dispatch_guarded(
+            result = await self._dispatch_guarded(
                 messages=messages, role=role, **kwargs,
             )
+            self._infra_recoveries = 0
+            return result
 
     async def _dispatch_guarded(
         self,
@@ -4787,6 +4840,23 @@ class Gateway:
                 status = int(exc.response.status_code)
             except Exception:  # noqa: BLE001
                 status = 0
+            if status in (502, 503, 504):
+                # The provider's front door is down after the retries were
+                # spent: nothing about the prompt is wrong. Infrastructure.
+                self._record_rate_limit_failure(_current_provider)
+                return await self._infra_recover(
+                    kind=_infra.KIND_NETWORK,
+                    detail=f"{model_key}: provider answered HTTP {status} after retries",
+                    provider=provider, role=role, cause=exc,
+                    redispatch=lambda: self.dispatch(
+                        messages=messages, role=role,
+                        budget_remaining_usd=budget_remaining_usd,
+                        force_local=force_local, model_override=model_override,
+                        tools=tools, tool_choice=tool_choice,
+                        cache_family=cache_family,
+                        _thinking_override=_thinking_override, **llm_kwargs,
+                    ),
+                )
             if status == 429 or status >= 500:
                 # _record_rate_limit_failure may have already been called
                 # via the observer hook above; one extra record on full
@@ -4821,6 +4891,19 @@ class Gateway:
                     "Response body: %s",
                     provider.spec.provider, status, model_key, body,
                 )
+                # Credentials or balance: the account, not the request, is what
+                # is wrong. Waiting cannot fix it and neither can a repair
+                # round, but the work done so far is worth keeping — suspend so
+                # `teane resume` continues once the key/balance is fixed.
+                if status in (401, 402) or re.search(
+                    r"insufficient[ _]balance|quota exceeded|billing", body, re.I,
+                ):
+                    raise _infra.InfrastructureUnavailable(
+                        _infra.KIND_ACCOUNT,
+                        f"{provider.spec.provider} returned HTTP {status} for "
+                        f"{model_key}: {body[:300]}",
+                        node=f"llm:{role.value}",
+                    ) from exc
                 raise HarnessConfigError(
                     f"Provider {provider.spec.provider!r} returned HTTP {status} "
                     f"for model {model_key!r}. This is a configuration error "
@@ -4863,21 +4946,42 @@ class Gateway:
                     exc = exc2
                     response = None
             if response is None:
-                # Persistent network failure → provider likely unhealthy → fail
-                # over to the fallback model (a different provider), else HITL.
-                # _fallback_dispatch returns dispatch's (response, budget) tuple
-                # (already fully post-processed), so return it directly.
-                if not self.config.fallback_on_timeout:
-                    raise
-                return await self._fallback_dispatch(
-                    reason=(
-                        f"primary unreachable after network cool-off "
-                        f"({type(exc).__name__})"
+                # Persistent network failure that survived the cool-off. A
+                # configured fallback model lives on a different provider and
+                # may still be reachable, so try it first. Otherwise this is
+                # INFRASTRUCTURE, not a model problem: wait for the network in
+                # place, then suspend (ADR-0011). It must never become an empty
+                # response that the repair loop reads as a code defect.
+                _fb_model, _ = self._role_fallback(role)
+                if (
+                    self.config.fallback_on_timeout and model_override is None
+                    and not force_local and _fb_model and _fb_model != model_key
+                ):
+                    return await self._fallback_dispatch(
+                        reason=(
+                            f"primary unreachable after network cool-off "
+                            f"({type(exc).__name__})"
+                        ),
+                        role=role, model_key=model_key, model_override=model_override,
+                        force_local=force_local, messages=messages,
+                        budget_remaining_usd=budget_remaining_usd, accumulated_cost=0.0,
+                        tools=tools, cache_family=cache_family, llm_kwargs=llm_kwargs,
+                    )
+                return await self._infra_recover(
+                    kind=_infra.KIND_NETWORK,
+                    detail=(
+                        f"{model_key}: {type(exc).__name__} after fast retries and "
+                        f"a network cool-off — {exc}"
                     ),
-                    role=role, model_key=model_key, model_override=model_override,
-                    force_local=force_local, messages=messages,
-                    budget_remaining_usd=budget_remaining_usd, accumulated_cost=0.0,
-                    tools=tools, cache_family=cache_family, llm_kwargs=llm_kwargs,
+                    provider=provider, role=role, cause=exc,
+                    redispatch=lambda: self.dispatch(
+                        messages=messages, role=role,
+                        budget_remaining_usd=budget_remaining_usd,
+                        force_local=force_local, model_override=model_override,
+                        tools=tools, tool_choice=tool_choice,
+                        cache_family=cache_family,
+                        _thinking_override=_thinking_override, **llm_kwargs,
+                    ),
                 )
         except (httpx.ReadTimeout, httpx.WriteTimeout) as exc:
             # LLM-RESPONSE failure: the connection is fine but the model
@@ -4885,6 +4989,31 @@ class Gateway:
             # it is stuck on this prompt. Rule 2: LLM issue → use the fallback
             # model for THIS call (reverts to primary next round). Both
             # non-responsive → HITL (handled inside _fallback_dispatch).
+            #
+            # But a read that hangs because the NETWORK is down (lumina
+            # 2026-11-30: one call sat 15 minutes while DNS was dead) is not a
+            # model stuck on a prompt. Probe before blaming the model; when the
+            # network is the cause this is infrastructure (ADR-0011).
+            _host = _infra.provider_host(
+                provider.spec.provider, provider.spec.api_base_url)
+            _net_ok, _ = await _infra.probe_network([_host] if _host else None)
+            if not _net_ok:
+                return await self._infra_recover(
+                    kind=_infra.KIND_NETWORK,
+                    detail=(
+                        f"{model_key}: {type(exc).__name__} and the network probe "
+                        f"also fails — {exc}"
+                    ),
+                    provider=provider, role=role, cause=exc,
+                    redispatch=lambda: self.dispatch(
+                        messages=messages, role=role,
+                        budget_remaining_usd=budget_remaining_usd,
+                        force_local=force_local, model_override=model_override,
+                        tools=tools, tool_choice=tool_choice,
+                        cache_family=cache_family,
+                        _thinking_override=_thinking_override, **llm_kwargs,
+                    ),
+                )
             if not self.config.fallback_on_timeout:
                 raise
             # Returns dispatch's (response, budget) tuple, already fully

@@ -338,6 +338,14 @@ harness/
 │   # `applies_to:` YAML frontmatter on harness/skills/*.md
 │   # files and intersects against the workspace tag set
 │   # before loading skills into the prompt.
+├── infra.py              # Infrastructure failures are not code defects: InfrastructureUnavailable, probes, classifier, wait-in-place, suspend marker, sleep detector (FR-091, ADR-0011)
+│   ├── InfrastructureUnavailable   # BaseException — carries kind/detail/node/probes; never swallowed by node-level `except Exception`
+│   ├── InfraConfig / configure()   # `infra.*` config, clamped; set_wait_forever() backs --wait-for-infra
+│   ├── probe_network / check_disk / docker_ok / probe_kind   # active probes
+│   ├── classify_output()           # strong (machine-only) vs weak (probe-confirmed) signatures; never classifies pytest session output
+│   ├── wait_until_healthy / recover_or_suspend   # bounded in-place wait, then raise
+│   ├── ClockWatch / run_until_wake / hold_awake  # host-sleep detection; caffeinate on macOS
+│   └── write_marker / preflight_resume / format_suspension   # suspend-and-resume contract
 ├── hitl.py               # Pluggable HITL transport (FR-009)
 │   ├── HitlChannel       # ABC: prompt / notes / confirm / wait_for_manual_edit
 │   ├── StdinChannel      # Default — interactive terminal
@@ -2095,6 +2103,16 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 **Rationale**: lumina runs 01a22794 and 01a22868. The spec required encryption at rest, the generated app depended on `sqlcipher3-binary`, and the sandbox — a Linux container whose architecture is the host's, aarch64 on Apple Silicon — could not install it, so nothing imported and every acceptance criterion was blocked. The repair model saw uv's message and platform hint and re-pinned versions; nothing told it that the answer is not a different version but an optional dependency.
 
 **Trade-off**: where the optional package is absent the capability is off, and the app says so with a warning rather than failing. A requirement such as encryption at rest then holds only where the driver is installed, and `required` mode exists for deployments that must not run unprotected. Acceptance criteria that assert the protected behaviour cannot pass in a sandbox without the driver and end deferred or parked.
+
+---
+
+### 5.106 Infrastructure Failures Suspend the Session; They Are Never Repaired (FR-091, ADR-0011)
+
+**Decision**: A failure whose cause is the machine, network or account is classified before it can reach a repair model. `harness/infra.py` defines `InfrastructureUnavailable` (a `BaseException`, so node-level `except Exception` cannot swallow it) and the detection used at three chokepoints: the gateway (a connection failure that survives the cool-off with no reachable fallback; a hung read when the network probe also fails; 502/503/504 after retries; 401/402), `SandboxExecutor.run` (unambiguous machine signatures, or weak ones an active probe confirms, on non-test output), and writes (ENOSPC/EDQUOT/EROFS and SQLite "disk is full" in the patcher's atomic write and, via the cause chain, at the run boundary; a free-space preflight in `compiler_node`). A detected failure waits in place with backoff for `infra.in_place_wait_seconds`, then the same call is re-issued (at most `infra.max_in_place_recoveries` in a row); if it does not clear, `cli._suspend_for_infrastructure` commits the checkpoint, leaves the workspace untouched, writes `~/.harness/suspended/<session>.json`, prints one message with the cause, probe evidence and resume command, and exits `infra.suspend_exit_code` (75). `teane resume` probes the recorded cause first and refuses, or with `--wait-for-infra` waits. A provider call open across a host sleep (wall clock advanced, monotonic did not) is cancelled and re-sent; the harness holds `caffeinate -i` on macOS.
+
+**Rationale**: lumina `lumina-20261130`. DNS died mid-build; the sandbox's `dns error` was filed as `PROD_IMPORT_SMOKE` 13 times, the unreachable repair model's empty answer routed to HITL 6 times, and one call hung 15 minutes on a dead socket — 75 minutes, no code wrong. Pause/resume already existed; the missing piece was telling the machine's failures from the program's.
+
+**Trade-off**: classification is by output signature plus a probe, so an unfamiliar phrasing is treated as a code failure until added; a weak signature on a network that is up for the host but down inside the container is retried a bounded number of times and then suspends. A closed lid on battery still stops the run, but is recovered on wake.
 
 ---
 

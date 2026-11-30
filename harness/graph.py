@@ -17030,6 +17030,12 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     If exit_code == 0, triggers the memory cleanse utility to compress
     verbose debugging turns before the next graph transition.
     """
+    # ADR-0011: a full disk fails writes halfway and then looks like a code
+    # problem. Suspend BEFORE the build when free space is under the floor.
+    from harness import infra as _infra
+    _infra.raise_if_disk_low(
+        str(state.get("workspace_path", "") or ""), node="compiler_node",
+    )
     logger.info("[compiler_node] Running build command in sandbox...")
 
     # Re-derive the harness's own generated contract / property tests from

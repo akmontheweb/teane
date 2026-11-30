@@ -765,6 +765,20 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given uv's empty-version-set failure, the diagnostic is `UV_VERSION_CONSTRAINT_EMPTY`, not the wheel diagnostic.
   - Given a Python workspace, the skill text is part of the loaded skills; given a workspace with no Python tag it is not.
 
+### FR-091: Infrastructure Failures Suspend the Session Instead of Being Repaired
+- **Description:** A failure caused by the machine, the network or the LLM account — DNS/connectivity, a full or read-only disk, a stopped Docker daemon, a provider 401/402, the host sleeping — MUST NOT be presented to the repair model, MUST NOT consume a repair round, and MUST NOT open a HITL menu. It MUST be waited out in place for `infra.in_place_wait_seconds` (probing with backoff) and, if it does not clear, MUST suspend the session: commit the checkpoint, leave the workspace unchanged, write a marker under `infra.marker_dir`, log one message naming the cause, the probe evidence and the exact `teane resume` command, and exit `infra.suspend_exit_code` (default 75). `teane resume` MUST probe the recorded cause first and refuse while it persists, or wait under `--wait-for-infra`. A signature that is only plausibly infrastructure MUST be confirmed by an active probe; a failure the probe does not corroborate (a bad version pin, failing tests) stays an ordinary failure.
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given sandbox output containing `dns error` and a network probe that never succeeds, `SandboxExecutor.run` raises `InfrastructureUnavailable(kind="network")` and no `PROD_IMPORT_SMOKE` diagnostic is produced.
+  - Given the same output and a probe that succeeds on its second attempt, the command is re-run and its result returned.
+  - Given uv output for a nonexistent version pin, or a failing pytest session that mentions `Connection refused`, the failure is returned to repair unchanged.
+  - Given a persistent `ConnectError` from the provider and no reachable fallback, `Gateway.dispatch` raises `InfrastructureUnavailable`; given HTTP 401/402 it raises `InfrastructureUnavailable(kind="provider_account")`; given HTTP 404 it still raises `HarnessConfigError`.
+  - Given a hung read while the network probe fails, the dispatch is infrastructure; given the same read on a healthy network it is not.
+  - Given `ENOSPC` from the patcher's atomic write, or free space below `infra.min_free_disk_mb`, the session suspends with `kind="disk"`.
+  - Given a suspended session, `teane resume` exits with `infra.suspend_exit_code` while the probe fails, clears the marker and proceeds once it passes, and with `--wait-for-infra` waits instead of refusing.
+  - Given a provider call that is open when the wall clock advances by more than `infra.clock_jump_seconds` with no monotonic advance, the call is cancelled and re-sent as a connection failure.
+  - Given a LangGraph run that raises `InfrastructureUnavailable` in a node, resuming from the checkpoint re-runs that node and no earlier node.
+
 ---
 
 ## 3. System Scope

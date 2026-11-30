@@ -2501,14 +2501,39 @@ class SandboxExecutor:
         except Exception:  # noqa: BLE001
             pass
 
-        exit_code, raw_output, timed_out, log_truncated = await self.backend.run(
-            command=build_command,
-            workspace_path=self.workspace_path,
-            timeout_seconds=self.timeout_seconds,
-            allow_network=self.allow_network,
-            readonly_cache_mounts=self.readonly_cache_mounts,
-            extra_env=self.extra_env or None,
-        )
+        # A failure whose cause is the machine (DNS, disk, the Docker daemon) is
+        # not a defect in the code under build and must never reach a repair
+        # model: wait for the infrastructure and re-run, or — when it does not
+        # recover — raise InfrastructureUnavailable so the run suspends
+        # (ADR-0011). Test output is never classified (see infra.classify_output).
+        from harness import infra as _infra
+
+        _recoveries = 0
+        while True:
+            exit_code, raw_output, timed_out, log_truncated = await self.backend.run(
+                command=build_command,
+                workspace_path=self.workspace_path,
+                timeout_seconds=self.timeout_seconds,
+                allow_network=self.allow_network,
+                readonly_cache_mounts=self.readonly_cache_mounts,
+                extra_env=self.extra_env or None,
+            )
+            if exit_code == 0 or timed_out:
+                break
+            _hit = _infra.classify_output(raw_output)
+            if _hit is None:
+                break
+            if not await _infra.recover_or_suspend(
+                _hit, node="sandbox", workspace_path=self.workspace_path,
+                attempt=_recoveries,
+            ):
+                break
+            _recoveries += 1
+            logger.warning(
+                "[sandbox] Infrastructure recovered (%s); re-running the command "
+                "(recovery %d/%d).", _hit.kind, _recoveries,
+                _infra.get_config().max_in_place_recoveries,
+            )
 
         elapsed = time.monotonic() - start_time
 

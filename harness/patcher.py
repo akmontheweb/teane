@@ -1167,11 +1167,17 @@ async def _awrite(filepath: str, content: str) -> None:
     # keeps editor watchers happy without risking ENAMETOOLONG.
     base = os.path.basename(filepath)
     safe_suffix = base[-32:] if len(base) > 32 else base
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=".harness.tmp.",
-        suffix=safe_suffix,
-        dir=directory,
-    )
+    from harness import infra as _infra
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".harness.tmp.",
+            suffix=safe_suffix,
+            dir=directory,
+        )
+    except OSError as exc:
+        # A full or read-only disk is the machine, not the patch (ADR-0011).
+        _infra.raise_if_disk_error(exc, node="patching", workspace_path=directory)
+        raise
     try:
         try:
             import aiofiles
@@ -1190,12 +1196,15 @@ async def _awrite(filepath: str, content: str) -> None:
                 except OSError:
                     pass  # fsync not supported on some filesystems
         os.replace(tmp_path, filepath)
-    except Exception:
+    except Exception as write_exc:
         # Clean up the temp file on any failure so we don't leak it.
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
+        _infra.raise_if_disk_error(
+            write_exc, node="patching", workspace_path=directory,
+        )
         raise
 
 

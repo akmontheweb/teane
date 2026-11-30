@@ -472,6 +472,20 @@
         "birth_check_max_criteria": 12,
         "db_path_env": ""
     },
+    "infra": {
+        "enabled": true,
+        "probe_hosts": ["api.deepseek.com", "pypi.org", "files.pythonhosted.org"],
+        "probe_timeout_seconds": 5.0,
+        "in_place_wait_seconds": 600,
+        "probe_interval_seconds": 15.0,
+        "probe_interval_max_seconds": 60.0,
+        "max_in_place_recoveries": 3,
+        "min_free_disk_mb": 512,
+        "clock_jump_seconds": 60.0,
+        "hold_awake": true,
+        "suspend_exit_code": 75,
+        "marker_dir": "~/.harness/suspended"
+    },
     "decomposition": {
         "quality_review": true,
         "quality_enforce": false,

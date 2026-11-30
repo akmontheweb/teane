@@ -211,6 +211,13 @@ def _monitor_loop() -> None:
 
 
 def _tick() -> None:
+    # Host sleep detection (ADR-0011). Cheap, and the monitor thread is the one
+    # place that ticks regardless of what the event loop is doing.
+    try:
+        from harness import infra
+        infra.poll_clock()
+    except Exception:  # noqa: BLE001 — a broken detector must not stop the watchdog
+        pass
     now = time.monotonic()
     due: list[_Scope] = []
     with _lock:

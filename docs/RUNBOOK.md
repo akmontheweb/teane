@@ -972,6 +972,48 @@ How to read them:
   historical; `observability.classify_incident_cause` still maps the trigger so
   they summarise correctly.
 
+## 22. Session suspended for infrastructure (exit 75)
+
+**Symptom**
+
+```
+INFRASTRUCTURE FAILURE — session suspended, not failed
+  Cause:      network / DNS unavailable
+  ...
+  Resume:     teane resume --session-id <id> -w <workspace>
+```
+
+`teane status --session-id <id>` shows `Suspended: infrastructure — <kind>`. The process exited with code 75 (`infra.suspend_exit_code`). This is **not** a build failure: the checkpoint is committed, the workspace is exactly as the run left it, no repair round was spent and no code was changed in response.
+
+**Diagnose**
+
+The message lists the probes that failed. `kind` is one of: `network` (DNS/connectivity), `disk` (full or read-only), `docker` (daemon not running), `provider_account` (API key rejected or balance exhausted).
+
+```bash
+cat ~/.harness/suspended/<session-id>.json     # cause, node, since, probe evidence
+# network:
+curl -sS -m 8 -o /dev/null -w "%{http_code}\n" https://pypi.org
+# disk:
+df -h . ~/.harness
+# docker:
+docker info
+```
+
+**Fix**
+
+1. Clear the cause — restore connectivity, free disk space, start Docker, or fix the key / top up the balance.
+2. Resume:
+   ```bash
+   teane resume --session-id <id>                    # refuses (exit 75) while it persists
+   teane resume --session-id <id> --wait-for-infra   # waits until it clears
+   ```
+
+To avoid suspending on a long outage, launch with `--wait-for-infra` (waits indefinitely), or raise `infra.in_place_wait_seconds`. A closed laptop lid on battery cannot be prevented from software: the run is detected as having slept on wake and the in-flight call is re-sent.
+
+**Why it happens.** The harness separates failures of the machine from failures of the code. It waits in place (default 10 minutes, probing with backoff) because most outages are short, and suspends rather than feeding an outage to the repair model. See ADR-0011.
+
+---
+
 ## Appendix: Useful one-liners
 
 ```bash

@@ -957,6 +957,13 @@ def _ensure_js_test_env(
             if is_ts:
                 cfg_lines += [
                     "  preset: 'ts-jest',",
+                    # Jest runs CommonJS; the app's tsconfig targets the bundler
+                    # (moduleResolution "bundler" is rejected with CommonJS).
+                    "  transform: { '^.+\\\\.tsx?$': ['ts-jest', { tsconfig: { "
+                    "module: 'commonjs', moduleResolution: 'node10', "
+                    "jsx: 'react-jsx', esModuleInterop: true } }] },",
+                    "  moduleNameMapper: { '^@/(.*)$': '<rootDir>/src/$1', "
+                    "'\\\\.(css|less|scss)$': '<rootDir>/jest.style-stub.cjs' },",
                     "  moduleFileExtensions: ['ts', 'tsx', 'js', 'jsx'],",
                     "  testMatch: ['**/*.test.ts', '**/*.test.tsx', "
                     "'**/*.spec.ts', '**/*.spec.tsx'],",
@@ -971,6 +978,12 @@ def _ensure_js_test_env(
             cfg_lines.append("};")
             cfg_path = os.path.join(pkg_dir, "jest.config.cjs")
             try:
+                if is_ts:
+                    stub = os.path.join(pkg_dir, "jest.style-stub.cjs")
+                    if not os.path.isfile(stub):
+                        with open(stub, "w", encoding="utf-8") as fh:
+                            fh.write("module.exports = {};\n")
+                        changed.append(os.path.relpath(stub, ws).replace(os.sep, "/"))
                 with open(cfg_path, "w", encoding="utf-8") as fh:
                     fh.write("\n".join(cfg_lines) + "\n")
                 changed.append(os.path.relpath(cfg_path, ws).replace(os.sep, "/"))

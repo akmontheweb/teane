@@ -979,10 +979,10 @@ class TestBuildParser:
         parser = build_parser()
         args = parser.parse_args([
             "deploy", "-w", "/tmp/x", "-p", "no sidecars",
-            "--cd-discovery", "true", "--hitl-deployment", "false",
+            "--environment", "prod", "--confirm-promote", "--hitl-deployment", "false",
         ])
         assert args.command == "deploy"
-        assert args.cd_discovery is True
+        assert args.environment == "prod" and args.confirm_promote is True
         assert args.hitl_deployment is False
 
     def test_old_dev_deployment_flag_rejected(self):
@@ -1395,7 +1395,6 @@ class TestRunParserSurface:
     def test_discovery_toggles_default_false(self):
         a = self._args()
         assert a.spec_discovery is False
-        assert a.cd_discovery is False
 
     def test_allow_network_defaults_true_git_defaults_false(self):
         # Two default-flips relative to the legacy surface — locked
@@ -1420,12 +1419,12 @@ class TestRunParserSurface:
         a = self._args(
             "--hitl-requirement", "yes",
             "--hitl-architecture", "no",
-            "--cd-discovery", "1",
+            "--spec-discovery", "1",
             "--allow-network", "off",
         )
         assert a.hitl_requirement is True
         assert a.hitl_architecture is False
-        assert a.cd_discovery is True
+        assert a.spec_discovery is True
         assert a.allow_network is False
 
     def test_bool_flag_rejects_garbage(self):

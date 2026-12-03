@@ -3544,6 +3544,19 @@ class HybridPatcher:
         Returns:
             PatchResult indicating success/failure and details.
         """
+        # ADR-0015 — build and deploy files are the harness's. This is the one
+        # point every model-emitted edit passes through.
+        from harness import appbuild
+
+        for target in (block.file, getattr(block, "dest", "") or ""):
+            refusal = target and appbuild.refusal_for(self.workspace_root, target)
+            if refusal:
+                logger.warning("[patcher] %s", refusal)
+                return PatchResult(
+                    success=False, file=block.file, operation=block.operation,
+                    error=f"[protected] {refusal}",
+                )
+
         patcher = self._select_patcher(block.file)
 
         if block.operation == OperationType.CREATE_FILE:

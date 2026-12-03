@@ -44,6 +44,7 @@ class TestComponentTestScaffold:
         assert set(changed) == {
             "client/package.json", "client/jest.config.cjs",
             "client/jest.setup.ts", "client/tsconfig.json",
+            "client/jest.style-stub.cjs",
         }
         pkg = json.loads((tmp_path / "client/package.json").read_text())
         dev = pkg["devDependencies"]
@@ -57,6 +58,10 @@ class TestComponentTestScaffold:
         assert "ts-jest" in cfg
         assert "testEnvironment: 'jsdom'" in cfg
         assert "setupFilesAfterEnv: ['<rootDir>/jest.setup.ts']" in cfg
+        # Jest runs CommonJS against a tsconfig written for the bundler, so the
+        # transform overrides it; "@/" and CSS imports resolve as in the build.
+        assert "module: 'commonjs'" in cfg and "'^@/(.*)$'" in cfg
+        assert "jest.style-stub.cjs" in cfg
         assert (tmp_path / "client/jest.setup.ts").read_text() == (
             "import '@testing-library/jest-dom';\n"
         )

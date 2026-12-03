@@ -764,6 +764,9 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset({
     "decomposition",
     # ADR-0011 infrastructure failures: probes, in-place wait, suspend/resume.
     "infra",
+    # ADR-0015 deterministic build and deploy: pinned images, locks,
+    # verification and named environments.
+    "build",
     # 2026-07-06 — parallel-agent fan-out defaults promoted from
     # harness/fanout.py constants. See GatewayConfig.fanout_max_concurrency
     # / fanout_timeout_seconds for semantics.
@@ -1091,6 +1094,13 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # generation. See harness/contract_probe.py.
         "contract_probes", "contract_probe_max_routes",
         "contract_probe_max_sites", "contract_probe_repair_rounds",
+    }),
+    # ADR-0015 — deterministic build and deploy (harness/appbuild.py).
+    "build": frozenset({
+        "python_image", "node_image", "postgres_image", "redis_image",
+        "lock_dependencies", "run_tests_in_image", "verify_image",
+        "image_build_timeout_seconds", "verify_timeout_seconds",
+        "lock_timeout_seconds", "environments",
     }),
     # ADR-0011 — infrastructure failures are not code defects. Detection
     # probes, the in-place wait window, disk floor, sleep detection, suspend.
@@ -1650,6 +1660,18 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "acceptance.contract_probe_max_sites": (int,),
     "acceptance.contract_probe_repair_rounds": (int,),
     "acceptance.db_path_env": (str,),
+    # ADR-0015 deterministic build and deploy.
+    "build.python_image": (str,),
+    "build.node_image": (str,),
+    "build.postgres_image": (str,),
+    "build.redis_image": (str,),
+    "build.lock_dependencies": (bool,),
+    "build.run_tests_in_image": (bool,),
+    "build.verify_image": (bool,),
+    "build.image_build_timeout_seconds": (int,),
+    "build.verify_timeout_seconds": (int,),
+    "build.lock_timeout_seconds": (int,),
+    "build.environments": (dict,),
     # ADR-0011 infrastructure failures.
     "infra.enabled": (bool,),
     "infra.probe_hosts": (list,),
@@ -2838,7 +2860,14 @@ def _detect_default_build_command(
     # Brownfield only — see docstring. A Makefile in a greenfield
     # workspace was emitted by the patching LLM and must not be allowed
     # to override the deterministic per-stack baseline.
-    if not is_greenfield and _makefile_has_target(workspace_path, "build"):
+    from harness import appbuild
+
+    # Nor does one the HARNESS wrote (ADR-0015): it installs and runs no tests,
+    # and it is protected, so repair could never fix a build that used it.
+    if (
+        not is_greenfield and not appbuild.is_harness_owned(workspace_path)
+        and _makefile_has_target(workspace_path, "build")
+    ):
         return "make build"
     # Python — pyproject.toml > requirements.txt > any .py file.
     # uv pip install is preferred over plain pip — same manifest semantics,
@@ -3417,12 +3446,6 @@ def human_gatekeeper_node(state: dict[str, Any]) -> dict[str, Any]:
         gate_desc = "Architecture Specification"
         file_label = "SPEC_ARCHITECTURE.md"
         next_phase = "Code Generation & Patching"
-    elif gate == "DEPLOYMENT":
-        spec_path = state.get("deployment_blueprint_path", os.path.join(workspace, "docs", "DEPLOYMENT_BLUEPRINT.md"))
-        gate_label = "DEPLOYMENT"
-        gate_desc = "Deployment Blueprint"
-        file_label = "DEPLOYMENT_BLUEPRINT.md"
-        next_phase = "Container Deployment"
     elif gate == "STORIES":
         # Story decomposition gate. docs/STORIES.md is regenerated from
         # .teane/state.db; the operator approves the breakdown before the
@@ -3452,7 +3475,6 @@ def human_gatekeeper_node(state: dict[str, Any]) -> dict[str, Any]:
     _gate_to_hitl_key = {
         "REQUIREMENTS": "requirement",
         "ARCHITECTURE": "architecture",
-        "DEPLOYMENT":   "deployment",
         "STORIES":      "stories",
     }
     if _gatekeeper_auto_approves(
@@ -3681,7 +3703,7 @@ def discovery_interview_loop(state: dict[str, Any]) -> dict[str, Any]:
     complete = node_state.get("discovery_complete", False)
     round_num = node_state.get("discovery_question_count", 0)
 
-    phase_label = gate if gate in ("REQUIREMENTS", "ARCHITECTURE", "DEPLOYMENT") else "ARCHITECTURE"
+    phase_label = gate if gate in ("REQUIREMENTS", "ARCHITECTURE") else "ARCHITECTURE"
 
     if complete:
         logger.info("[discovery] %s discovery complete. Proceeding.", phase_label)
@@ -7776,12 +7798,19 @@ async def _post_mortem_finalize(
                 str((final_state.get("node_state") or {}).get("hitl_trigger") or "")
                 or f"exit_{exit_code}"
             )
-            note, cost = await post_mortem.generate_post_mortem(
-                final_state,
-                trigger=trigger,
-                escalation_summary=None,
-                config=pm_cfg,
-            )
+            from harness import infra as _infra_pm
+            try:
+                note, cost = await post_mortem.generate_post_mortem(
+                    final_state,
+                    trigger=trigger,
+                    escalation_summary=None,
+                    config=pm_cfg,
+                )
+            except _infra_pm.InfrastructureUnavailable as exc:
+                # The run is over; an outage must not turn its outcome into
+                # "suspended" just because the optional note could not be written.
+                logger.warning("[post-mortem] skipped — %s unavailable.", exc.kind)
+                return ""
             deterministic = cost == 0.0
         if not note:
             return ""
@@ -8508,7 +8537,11 @@ async def cmd_run(args: argparse.Namespace) -> int:
     spec_override: Optional[str] = None
     manifest_path: Optional[str] = None
     reuse_docs = getattr(args, "reuse_docs", False)
-    if not change_request_mode:
+    if getattr(args, "flow", "build") == "deploy":
+        # ADR-0015: deployment involves no model, so it neither reads nor
+        # synthesises a specification.
+        logger.info("[deploy] Specification refinement skipped.")
+    elif not change_request_mode:
         if reuse_docs:
             # Operator opted to reuse the preserved docs/ (see
             # `_resolve_reuse_docs` and `preserve_docs=True` on the
@@ -8840,12 +8873,6 @@ async def cmd_run(args: argparse.Namespace) -> int:
         if getattr(args, "deploy_dev", False)
         else "skipped (pass --deploy-dev true to deploy locally)",
     )
-    logger.info(
-        "  CD discovery: %s",
-        "enabled (--cd-discovery true)"
-        if getattr(args, "cd_discovery", False)
-        else "disabled (deployment skips the LLM interview)",
-    )
     _install_doc_flag = getattr(args, "install_doc", None)
     _install_doc_effective = (
         _install_doc_flag if _install_doc_flag is not None
@@ -8878,18 +8905,16 @@ async def cmd_run(args: argparse.Namespace) -> int:
             # END instead of routing into deployment_discovery_node. See
             # route_after_security_scan in harness/graph.py.
             dev_deployment=getattr(args, "deploy_dev", False),
-            # Container-deployment discovery toggle. When False AND
-            # --deploy-dev is True, the deployment step skips the LLM
-            # interview and synthesises the blueprint from workspace
-            # telemetry alone (using deployment_defaults from config.json
-            # where present). See route_after_security_scan in
-            # harness/graph.py.
-            cd_discovery=getattr(args, "cd_discovery", False),
             # `teane deploy --clean`: tear this workspace's stack down
             # (down --volumes --remove-orphans) before `docker-compose up`
             # so the re-deploy starts from scratch. deployment_node reads it
             # from state. Default False — normal deploys reuse volumes.
             clean_deploy=getattr(args, "clean_deploy", False),
+            # ADR-0015 — which build.environments entry `teane deploy`
+            # promotes to, and the per-deploy yes a remote one requires.
+            deploy_environment=getattr(args, "environment", "") or "",
+            confirm_promote=bool(getattr(args, "confirm_promote", False)),
+            adopt_build_files=bool(getattr(args, "adopt", False)),
             # End-of-run INSTALLATION.md synthesis. When --install-doc is
             # unset on the command line (default), follow --new-build —
             # greenfield runs get an install doc; incremental change
@@ -9129,6 +9154,21 @@ progressing. Distinguish from PARTIAL_SUCCESS so CI can retry
 these vs. surface a spec/code problem to the operator."""
 
 
+def _init_build_config(config: dict[str, Any]) -> None:
+    """Install ``config["build"]``; the published port is the operator's
+    network policy (``deployment_defaults.network.public_http_port``)."""
+    from harness import appbuild
+    import dataclasses
+
+    cfg = appbuild.configure(config.get("build"))
+    if resolve_core_languages(config)["backend_language"] != "Python":
+        cfg = appbuild._config = dataclasses.replace(cfg, managed=False)
+    network = (config.get("deployment_defaults") or {}).get("network") or {}
+    port = network.get("public_http_port")
+    if isinstance(port, int) and 0 < port < 65536:
+        appbuild._config = dataclasses.replace(cfg, host_port=port)
+
+
 _INFRA_CAFFEINATE: Any = None
 
 
@@ -9143,6 +9183,7 @@ def _init_infra(config: dict[str, Any], args: argparse.Namespace) -> None:
     from harness import infra
     infra.configure(config.get("infra"))
     infra.set_wait_forever(bool(getattr(args, "wait_for_infra", False)))
+    _init_build_config(config)
     if _INFRA_CAFFEINATE is None:
         _INFRA_CAFFEINATE = infra.hold_awake()
 
@@ -13525,17 +13566,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     build_parser.add_argument(
-        "--cd-discovery",
-        type=_bool_choice,
-        default=False,
-        metavar="true|false",
-        dest="cd_discovery",
-        help=(
-            "Run deployment discovery and write docs/DEPLOYMENT_DISCOVERY.md. "
-            "Build does NOT deploy — that's `teane deploy`. Defaults to false."
-        ),
-    )
-    build_parser.add_argument(
         "--agile",
         type=_bool_choice,
         default=None,
@@ -13647,17 +13677,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     patch_parser.add_argument(
-        "--cd-discovery",
-        type=_bool_choice,
-        default=False,
-        metavar="true|false",
-        dest="cd_discovery",
-        help=(
-            "Run deployment discovery and write docs/DEPLOYMENT_DISCOVERY.md. "
-            "Patch does NOT deploy — that's `teane deploy`. Defaults to false."
-        ),
-    )
-    patch_parser.add_argument(
         "--install-doc",
         type=_bool_choice,
         default=None,
@@ -13677,21 +13696,39 @@ def build_parser() -> argparse.ArgumentParser:
     deploy_parser = subparsers.add_parser(
         "deploy",
         help=(
-            "Synthesize deployment artifacts (Dockerfile + compose), bring "
-            "up the dev environment, run health checks, update install docs."
+            "Build one image from harness-owned templates, verify it as a "
+            "throwaway stack, promote it (default: this machine), update docs."
         ),
     )
     _add_runlike_common(deploy_parser)
     deploy_parser.add_argument(
-        "--cd-discovery",
-        type=_bool_choice,
-        default=False,
-        metavar="true|false",
-        dest="cd_discovery",
+        "--environment",
+        default="",
+        metavar="NAME",
         help=(
-            "Run the LLM-driven deployment discovery interview before "
-            "synthesizing DEPLOYMENT_BLUEPRINT.md. When false (default), "
-            "the blueprint is synthesized from workspace telemetry alone."
+            "Which build.environments entry to promote the verified image to. "
+            "Defaults to 'local' (docker compose on this machine)."
+        ),
+    )
+    deploy_parser.add_argument(
+        "--adopt",
+        action="store_true",
+        default=False,
+        help=(
+            "Let teane take over the build files of a workspace it did not "
+            "build (writes Dockerfile, Makefile, client configs; edits the "
+            "manifests). Not needed for workspaces teane built."
+        ),
+    )
+    deploy_parser.add_argument(
+        "--confirm-promote",
+        action="store_true",
+        default=False,
+        dest="confirm_promote",
+        help=(
+            "Confirm THIS deploy to a remote environment (one with a registry "
+            "or docker_context) without an interactive prompt. CI and "
+            "auto-approve variables do not stand in for it."
         ),
     )
     deploy_parser.add_argument(
@@ -13701,9 +13738,9 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="true|false",
         dest="hitl_deployment",
         help=(
-            "Prompt the operator at the DEPLOYMENT gate before the dev "
-            "deploy fires. Falls back to config.json hitl.deployment, "
-            "then to true."
+            "Prompt before starting the verified image locally. Falls back "
+            "to config.json hitl.deployment, then to true. A remote "
+            "environment always needs --confirm-promote or a typed yes."
         ),
     )
     deploy_parser.add_argument(
@@ -14352,6 +14389,29 @@ def _main_dispatch() -> int:
     return code
 
 
+#: Flags that no longer do anything but are still stored in saved dashboard
+#: presets and schedules; dropped with a warning instead of failing the run.
+_RETIRED_FLAGS: dict[str, str] = {
+    "--cd-discovery": "deployment no longer interviews a model (ADR-0015)",
+}
+
+
+def _drop_retired_flags(argv: list[str]) -> list[str]:
+    out: list[str] = []
+    skip_value = False
+    for i, token in enumerate(argv):
+        if skip_value:
+            skip_value = False
+            continue
+        name, eq, _value = token.partition("=")
+        if name in _RETIRED_FLAGS:
+            print(f"[harness] {name} is ignored: {_RETIRED_FLAGS[name]}.", file=sys.stderr)
+            skip_value = not eq and i + 1 < len(argv) and not argv[i + 1].startswith("-")
+            continue
+        out.append(token)
+    return out
+
+
 def _dispatch_command() -> int:
     """
     Primary CLI entry point. Dispatches to the correct subcommand handler.
@@ -14369,7 +14429,7 @@ def _dispatch_command() -> int:
     """
     _install_aiosqlite_shutdown_filter()
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(_drop_retired_flags(sys.argv[1:]))
 
     if not args.command:
         parser.print_help()

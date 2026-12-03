@@ -35,7 +35,7 @@ def test_run_presets_page_lists_saved_preset(tmp_path):
         name="nightly-rebuild",
         workspace="/srv/teane/nightly",
         prompt="rebuild from latest spec",
-        harness_args=["build", "--git=true", "--cd-discovery=true"],
+        harness_args=["build", "--git=true", "--spec-discovery=true"],
     )
 
     cfg = DashboardConfig(

@@ -308,7 +308,6 @@ def test_run_flags_covers_run_parser_bools():
     assert names == {
         "git",
         "spec_discovery",
-        "cd_discovery",
         "agile",
         "generate_specs",
         "install_doc",
@@ -387,11 +386,11 @@ def test_build_run_argv_select_emits_flag_equals_value():
     from harness.web_forms import build_run_argv_from_form
     argv, errors = build_run_argv_from_form({
         "flag.git": "true",
-        "flag.cd_discovery": "true",
+        "flag.spec_discovery": "true",
     })
     assert errors == []
     assert "--git=true" in argv
-    assert "--cd-discovery=true" in argv
+    assert "--spec-discovery=true" in argv
 
 
 def test_build_run_argv_hitl_flags_at_default_emit_nothing():
@@ -433,11 +432,11 @@ def test_build_run_argv_deploy_hitl_deployment_emits_on_deploy_subcommand():
     from harness.web_forms import build_subcommand_argv_from_form
     argv, errors = build_subcommand_argv_from_form({
         "flag.hitl_deployment": "false",
-        "flag.cd_discovery": "true",
+        "flag.git": "true",
     }, subcommand="deploy")
     assert errors == []
     assert "--hitl-deployment=false" in argv
-    assert "--cd-discovery=true" in argv
+    assert "--git=true" in argv
 
 
 def test_build_run_argv_test_scope_and_retries():

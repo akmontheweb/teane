@@ -476,16 +476,6 @@ _RUN_FLAGS: tuple[RunFlag, ...] = (
         subcommands=("build", "patch"),
     ),
     RunFlag(
-        name="cd_discovery",
-        label="Deployment discovery",
-        description="When true, run deployment discovery and write DEPLOYMENT_BLUEPRINT.md. Build/patch only writes the doc — `teane deploy` synthesises artifacts and brings the dev container up. Defaults to false.",
-        kind=FORM_KIND_SELECT,
-        flag="--cd-discovery",
-        default="false",
-        choices=("false", "true"),
-        subcommands=("build", "patch", "deploy"),
-    ),
-    RunFlag(
         name="agile",
         label="Agile mode",
         description="Engage Agile-style story decomposition + per-story TDD. Build: explicit choice (default false). Patch: '(default)' = auto-detect from .teane/state.db (non-empty → agile). Per-knob tuning (batch_size, commit_on_story, repair_cap) lives in config.json's agile_defaults block.",

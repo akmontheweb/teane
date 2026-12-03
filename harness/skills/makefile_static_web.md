@@ -4,6 +4,8 @@ applies_to: [html]
 
 ## Build — Static Web App Makefile
 
+> **Harness-built workspaces** (`.teane/protected.json` exists): the `Makefile` is generated and owned by the harness. Do NOT create or edit it. Everything below applies only to an existing repository the harness did not create.
+
 ### When this skill applies
 The workspace ships static HTML/CSS/JS that the operator opens in a browser — no Node bundler, no build step. Detected when `index.html` (or any `.html`) sits at the workspace root AND no frontend framework is present (React/Vue/Angular bring their own Makefile / package.json conventions).
 

@@ -1,23 +1,14 @@
 """
-Inference-Driven Provisioner — Dynamic Containerization from Codebase Telemetry.
+Deployment of a built application (ADR-0015).
 
-This module implements:
-    Phase 1 (scan_workspace_telemetry): Deterministic, token-free directory scanning
-        using pathlib to detect package manifests, framework signatures, database/service
-        anchors, and port bindings across the workspace.
-    Phase 2 (synthesize_architecture): Routes telemetry + SPEC_ARCHITECTURE.md to
-        the planning LLM with strict JSON output enforcement. Returns a typed
-        architecture blueprint dict.
-    Phase 3 (generate_assets_from_blueprint): Programmatically constructs multi-stage
-        Dockerfiles, docker-compose.yml, and proxy routing configs (Caddyfile) from
-        the LLM's JSON blueprint — zero LLM tokens used.
-    Phase 4 (deployment_node): Orchestrates Phases 1-3, then builds and monitors
-        containers with health-check polling. On failure, captures logs and populates
-        compiler_errors for automated repair.
+No model is involved. :func:`deployment_node` brings the harness-owned build
+files up to date (:mod:`harness.appbuild`), builds one image, verifies it as a
+throwaway stack and promotes that same image (:mod:`harness.appdeploy`). A
+repository that brings its own Dockerfile / compose file is run as written.
 
-Integration:
-    - Wired after security_scan_node in the graph. On success → END, on failure → repair_node.
-    - Uses existing gateway injection, patcher engine, and sandbox executor.
+Also here: the workspace telemetry scanner used by reverse-engineering and
+planning, health checks and teardown for compose stacks, the deploy approval
+prompt and the post-deploy access hints.
 """
 
 from __future__ import annotations
@@ -38,18 +29,10 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
-# LLM-output validators — delegated to harness/trust.py
-# ---------------------------------------------------------------------------
-# Identifier validators and blueprint validation live in the central trust
-# module. Local aliases are kept so call sites in this file don't change.
-from harness.trust import (  # noqa: E402
-    validate_blueprint as _validate_blueprint,
-)
 
 
 # Files we always show in the deploy preview (in this order).
-_PREVIEW_FILES = ("docker-compose.yml", "Dockerfile", "Caddyfile")
+_PREVIEW_FILES = ("docker-compose.yml", "Dockerfile")
 # Max chars per file to display so the preview stays scannable.
 _PREVIEW_MAX_CHARS = 4000
 
@@ -363,871 +346,6 @@ def scan_workspace_telemetry(workspace_path: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Phase 2: Architectural Synthesis (LLM Composer)
-# ---------------------------------------------------------------------------
-
-# Strict JSON schema for the LLM response
-_ARCHITECTURE_JSON_SCHEMA = """
-{
-  "services": {
-    "<service_name>": {
-      "base_image": "python:3.12-slim",
-      "build_context": "./api",
-      "ports": ["8000:8000"],
-      "environment_keys_needed": ["DB_HOST", "REDIS_URL"],
-      "depends_on_services": ["postgres"],
-      "requires_healthcheck_cmd": "curl -f http://localhost:8000/health || exit 1",
-      "volumes": ["./api:/app"],
-      "dockerfile": "FROM python:3.12-slim\\nWORKDIR /app\\n... complete Dockerfile for THIS service following the Deployment skill; COPY paths are workspace-root-relative; omit for pull-only images (no build_context)"
-    }
-  },
-  "volumes": {
-    "<volume_name>": { "driver": "local" }
-  },
-  "networks": {
-    "<network_name>": { "driver": "bridge" }
-  },
-  "proxy_service": "caddy" or null
-}
-"""
-
-
-def _build_synthesis_change_request_addendum(
-    change_request_files: Optional[list[dict[str, Any]]],
-) -> tuple[str, str]:
-    """Render the change-request delta instructions and schema extension
-    for ``synthesize_architecture``.
-
-    Returns ``(rules_addendum, schema_addendum)``. Both empty when not
-    in change-request mode. ``rules_addendum`` extends the prompt's
-    Rules section with delta-shaped guidance; ``schema_addendum`` adds
-    the top-level ``cr_attribution`` field to the JSON shape so the
-    LLM produces it as part of the blueprint and the existing
-    ``generate_assets_from_blueprint`` fallback at
-    ``blueprint.get("cr_attribution")`` picks it up unchanged.
-    """
-    if not change_request_files:
-        return "", ""
-    cr_lines = "\n".join(
-        f"  - CR-{r['cr_id']}: {r.get('original_name', '?')}"
-        for r in change_request_files
-    )
-    rules = (
-        "\n\n### Change-Request Mode — Deployment Delta\n"
-        f"This is an existing-project session driven by the following "
-        f"change request(s):\n{cr_lines}\n\n"
-        "Determine whether each CR is **deployment-significant** "
-        "(adds/removes a service, changes ports/volumes/env vars, "
-        "alters container limits, changes the reverse-proxy routing, "
-        "or adds a dependency). If **NO** CR is deployment-significant, "
-        "produce a blueprint that keeps the existing services unchanged "
-        "and omit `cr_attribution` (or set it to an empty object).\n\n"
-        "When one or more CRs **are** deployment-significant, populate "
-        "the top-level `cr_attribution` field as a mapping of "
-        "**service name → \"CR-N: <one-line reason>\"** for every "
-        "service the CR introduces or modifies. Example:\n"
-        "```json\n"
-        '"cr_attribution": {\n'
-        '  "redis": "CR-7: added redis service for session caching",\n'
-        '  "auth": "CR-11: install postgres client libs"\n'
-        "}\n"
-        "```\n"
-        "Each entry must start with `CR-N:` (or a comma-separated list "
-        "of CR-N IDs when one service serves multiple requests) so a "
-        "downstream `grep CR-N .` finds the infra change next to the "
-        "source change. Do NOT invent CR IDs that aren't in the list "
-        "above."
-    )
-    schema = (
-        ',\n  "cr_attribution": {\n'
-        '    "<service_name>": "CR-N: <one-line reason>"\n'
-        "  }"
-    )
-    return rules, schema
-
-
-def _load_deployment_skill(workspace_path: str = "") -> str:
-    """Load the deployment skill markdown (Dockerfile/compose patterns).
-
-    Prefers a per-project override at ``{workspace}/skills/deployment.md``,
-    else the shipped ``harness/skills/deployment.md``. Returns "" if neither is
-    readable, so synthesis degrades to schema-only guidance (the deterministic
-    templates remain the fallback in Phase 3).
-    """
-    candidates: list[str] = []
-    if workspace_path:
-        candidates.append(os.path.join(workspace_path, "skills", "deployment.md"))
-    candidates.append(os.path.join(os.path.dirname(__file__), "skills", "deployment.md"))
-    for path in candidates:
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return f.read()
-        except OSError:
-            continue
-    return ""
-
-
-async def synthesize_architecture(
-    telemetry: dict[str, Any],
-    workspace_path: str,
-    spec_arch_path: str = "SPEC_ARCHITECTURE.md",
-    *,
-    change_request_files: Optional[list[dict[str, Any]]] = None,
-) -> dict[str, Any]:
-    """
-    Route telemetry + SPEC_ARCHITECTURE.md content to the planning LLM.
-    Enforces strict JSON output schema describing the container architecture.
-
-    Args:
-        telemetry: Output from scan_workspace_telemetry().
-        workspace_path: Project root path.
-        spec_arch_path: Path to the architecture specification file.
-        change_request_files: When supplied (change-request mode), the
-            synthesis prompt is extended with delta-shaped guidance and
-            the LLM is asked to populate ``blueprint.cr_attribution``
-            mapping service names to ``"CR-N: <reason>"`` summaries.
-            ``None`` or empty → greenfield prompt and schema unchanged.
-
-    Returns:
-        Parsed architecture blueprint dict matching the JSON schema.
-    """
-    from harness.graph import get_gateway
-
-    gateway = get_gateway()
-    if gateway is None:
-        logger.error("[deploy:compose] No gateway configured. Cannot synthesize architecture.")
-        return _fallback_blueprint(telemetry)
-
-    # Read SPEC_ARCHITECTURE.md
-    spec_path = Path(workspace_path) / spec_arch_path
-    spec_content = ""
-    if spec_path.is_file():
-        try:
-            spec_content = spec_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            spec_content = "(could not read SPEC_ARCHITECTURE.md)"
-
-    cr_rules, cr_schema = _build_synthesis_change_request_addendum(
-        change_request_files,
-    )
-    # Insert the cr_attribution field before the closing brace of the
-    # JSON schema literal. The literal already ends with a trailing
-    # newline and brace, so we splice just before the final closing.
-    schema_for_prompt = _ARCHITECTURE_JSON_SCHEMA
-    if cr_schema:
-        schema_for_prompt = _ARCHITECTURE_JSON_SCHEMA.rstrip().rstrip("}") + cr_schema + "\n}"
-
-    deployment_skill = _load_deployment_skill(workspace_path)
-    skill_block = (
-        f"\n## Deployment Skill (author each service's `dockerfile` per these patterns)\n{deployment_skill}\n"
-        if deployment_skill else ""
-    )
-    dockerfile_rule = (
-        "\n9. For EVERY service that has a `build_context`, author a complete, "
-        "correct `dockerfile` string following the Deployment Skill above — "
-        "tailored to that service's real stack and file layout (inspect the "
-        "telemetry). Use `\\n` for newlines. Omit `dockerfile` only for "
-        "pull-only images with no build_context."
-        if deployment_skill else ""
-    )
-
-    # Build the prompt
-    prompt = f"""You are a Principal DevOps Architect. Analyze the workspace telemetry below
-and the project's SPEC_ARCHITECTURE.md to design the complete container infrastructure.
-
-## Workspace Telemetry
-```json
-{json.dumps(telemetry, indent=2)}
-```
-
-## SPEC_ARCHITECTURE.md
-{spec_content if spec_content else "(no SPEC_ARCHITECTURE.md found)"}
-{skill_block}
-## Your Task
-Design the optimal container architecture. Return ONLY a valid JSON object matching this EXACT schema:
-
-```json
-{schema_for_prompt}
-```
-
-### Rules
-1. Create exactly ONE service per source directory or language sub-project.
-2. If no databases/web servers/auth services are detected, only create app services.
-3. Use slim/alpine base images always.
-4. Configure proper healthchecks for every service.
-5. Link services via depends_on_services where dependencies exist.
-6. If the workspace has a web framework, add a web router/proxy service (Caddy or Nginx).
-7. Use port_hints from telemetry to set correct port mappings.
-8. Do NOT include any text outside the JSON object. Only return valid JSON.{dockerfile_rule}{cr_rules}"""
-
-    logger.info("[deploy:compose] Synthesizing architecture with planning LLM...")
-
-    from harness.gateway import NodeRole
-    messages = [
-        {"role": "system", "content": "You are a DevOps infrastructure architect. You output ONLY valid JSON. No markdown, no explanation, no code blocks around the JSON."},
-        {"role": "user", "content": prompt},
-    ]
-
-    try:
-        from harness.gateway import DEFAULT_SYNTHESIS_ENVELOPE_USD
-        _synth_budget = float(getattr(
-            getattr(gateway, "config", None),
-            "synthesis_envelope_usd", DEFAULT_SYNTHESIS_ENVELOPE_USD,
-        ))
-        response, budget = await gateway.dispatch(
-            messages=messages,
-            role=NodeRole.PLANNING,
-            cache_family='planning:synthesize_architecture',
-            budget_remaining_usd=_synth_budget,
-        )
-
-        # Parse the JSON response
-        content = response.content.strip()
-        # Strip markdown code fences if present
-        if content.startswith("```"):
-            lines = content.splitlines()
-            content = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
-
-        blueprint = json.loads(content)
-        logger.info("[deploy:compose] Architecture synthesized: %d service(s).", len(blueprint.get("services", {})))
-        return blueprint
-
-    except json.JSONDecodeError as exc:
-        logger.warning("[deploy:compose] LLM returned invalid JSON: %s. Falling back.", exc)
-        return _fallback_blueprint(telemetry)
-    except Exception:
-        logger.exception("[deploy:compose] Architecture synthesis failed.")
-        return _fallback_blueprint(telemetry)
-
-
-def _fallback_blueprint(telemetry: dict[str, Any]) -> dict[str, Any]:
-    """Generate a basic fallback blueprint from telemetry when LLM is unavailable."""
-    services: dict[str, dict[str, Any]] = {}
-    app_name = telemetry.get("app_name", "app")
-
-    # Create one service per source directory
-    src_dirs = telemetry.get("src_directories", [])
-    if not src_dirs:
-        src_dirs = ["."]
-
-    languages = telemetry.get("languages", ["python"])
-
-    for i, src_dir in enumerate(src_dirs):
-        svc_name = f"{app_name}" if len(src_dirs) == 1 else f"{app_name}-{src_dir.replace('/', '-')}"
-        lang = languages[0] if languages else "python"
-
-        base_images = {
-            "python": "python:3.12-slim",
-            "node": "node:20-alpine",
-            "java": "eclipse-temurin:21-jre-alpine",
-        }
-        image = base_images.get(lang, "alpine:3.20")
-
-        services[svc_name] = {
-            "base_image": image,
-            "build_context": f"./{src_dir}" if src_dir != "." else ".",
-            "ports": [f"{8000 + i}:{8000 + i}"],
-            "environment_keys_needed": [],
-            "depends_on_services": [],
-            "requires_healthcheck_cmd": "",
-            "volumes": [],
-        }
-
-    blueprint: dict[str, Any] = {
-        "services": services,
-        "volumes": {},
-        "networks": {"app-network": {"driver": "bridge"}},
-        "proxy_service": None,
-    }
-
-    # Add database services
-    for db in telemetry.get("databases_detected", []):
-        db_configs = {
-            "postgres": {"base_image": "postgres:16-alpine", "ports": ["5432:5432"]},
-            "mysql": {"base_image": "mysql:8.4", "ports": ["3306:3306"]},
-            "redis": {"base_image": "redis:7-alpine", "ports": ["6379:6379"]},
-            "mongodb": {"base_image": "mongo:7", "ports": ["27017:27017"]},
-        }
-        if db in db_configs:
-            services[db] = {
-                "base_image": db_configs[db]["base_image"],
-                "build_context": "",
-                "ports": db_configs[db]["ports"],
-                "environment_keys_needed": [],
-                "depends_on_services": [],
-                "requires_healthcheck_cmd": "",
-                "volumes": [f"{db}-data:/var/lib/{db}"],
-            }
-            # Link app services to DB
-            for svc_name in list(services.keys()):
-                if svc_name != db:
-                    services[svc_name].setdefault("depends_on_services", []).append(db)
-
-    # Add Caddy if web servers detected
-    if telemetry.get("web_servers_detected"):
-        services["caddy"] = {
-            "base_image": "caddy:2-alpine",
-            "build_context": "",
-            "ports": ["80:80", "443:443"],
-            "environment_keys_needed": [],
-            "depends_on_services": [s for s in services if s != "caddy"],
-            "requires_healthcheck_cmd": "",
-            "volumes": ["./Caddyfile:/etc/caddy/Caddyfile:ro"],
-        }
-        blueprint["proxy_service"] = "caddy"
-
-    return blueprint
-
-
-# ---------------------------------------------------------------------------
-# Phase 3: Deterministic Multi-Stage Code Generation
-# ---------------------------------------------------------------------------
-
-# Language-specific Dockerfile templates
-_DOCKERFILE_TEMPLATES = {
-    "python": """# Python service
-FROM python:{python_version}-slim
-WORKDIR /app
-COPY {build_context}/requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
-COPY {build_context}/ .
-ENV PYTHONUNBUFFERED=1
-{healthcheck}
-CMD ["python", "-m", "uvicorn", "{entrypoint}", "--host", "0.0.0.0", "--port", "{port}"]
-""",
-
-    "node": """# Multi-stage Node.js Dockerfile
-FROM node:20-alpine AS builder
-WORKDIR /app
-COPY {build_context}/package.json {build_context}/package-lock.json* ./
-# `npm ci` requires a committed package-lock.json; greenfield apps have only a
-# package.json, so fall back to `npm install`. Install ALL deps (build tools
-# like vite/tsc are devDependencies) so `npm run build` can run.
-RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
-COPY {build_context}/ .
-RUN npm run build 2>/dev/null || true
-
-FROM node:20-alpine
-WORKDIR /app
-RUN npm install -g serve
-COPY --from=builder /app ./
-ENV NODE_ENV=production
-{healthcheck}
-# Serve a built SPA (Vite `dist/`, CRA `build/`) as static files; otherwise run
-# the app's own start script (a Node server on the same port).
-CMD sh -c 'if [ -d dist ]; then serve -s dist -l {port}; elif [ -d build ]; then serve -s build -l {port}; else npm start; fi'
-""",
-
-    "java": """# Multi-stage Java Dockerfile
-FROM eclipse-temurin:21-jdk AS builder
-WORKDIR /app
-COPY {build_context}/ .
-RUN ./gradlew build -x test 2>/dev/null || mvn package -DskipTests
-
-FROM eclipse-temurin:21-jre-alpine
-WORKDIR /app
-COPY --from=builder /app/build/libs/*.jar app.jar 2>/dev/null || \
-COPY --from=builder /app/target/*.jar app.jar 2>/dev/null
-{healthcheck}
-CMD ["java", "-jar", "app.jar"]
-""",
-
-    # Reverse proxies are not language apps: build from the proxy base image
-    # and let the config (Caddyfile / nginx.conf) be bind-mounted at runtime by
-    # compose. Rendering these with a language template (COPY requirements.txt)
-    # was a build failure (lumina 01a02295: caddy → Python template).
-    "caddy": """# Caddy reverse proxy — Caddyfile is bind-mounted by compose.
-FROM caddy:2-alpine
-{healthcheck}
-""",
-
-    "nginx": """# Nginx reverse proxy — nginx.conf is bind-mounted by compose.
-FROM nginx:alpine
-{healthcheck}
-""",
-}
-
-
-# Root .dockerignore for the workspace-root build context. Keeps the context
-# lean (VCS, dependency dirs, venvs, caches, build output, local data) so the
-# daemon transfer is fast and ``COPY`` never captures stale artifacts.
-_DOCKERIGNORE_CONTENT = """.git
-.gitignore
-**/node_modules
-**/.venv
-**/venv
-**/__pycache__
-**/*.pyc
-**/.pytest_cache
-**/.mypy_cache
-**/.ruff_cache
-**/dist
-**/build
-.harness_session.lock
-.teane
-*.db
-*.sqlite
-*.sqlite3
-.DS_Store
-.env
-docs
-product_spec
-"""
-
-
-def _detect_service_language(workspace: Path, build_ctx: str, fallback: str) -> str:
-    """Detect a service's language from the manifest files in its OWN build
-    context, so a multi-stack app renders each service with the right template.
-
-    The previous logic assigned every service the global ``primary_lang`` (the
-    first telemetry language), so lumina 01a02272 rendered its React client with
-    the Python Dockerfile template (COPY requirements.txt → build failure). A
-    filesystem check on the service's context is deterministic and correct.
-    """
-    ctx = workspace if build_ctx in (".", "", None) else workspace / str(build_ctx).strip("/")
-    for lang, manifests in _PACKAGE_MANIFESTS.items():
-        if any((ctx / m).is_file() for m in manifests):
-            return lang
-    return fallback
-
-
-def _detect_python_entrypoint(workspace: Path, build_ctx: str) -> str:
-    """Return the ``module:attr`` for uvicorn to import.
-
-    The build context root is COPYed to ``/app``, so a nested
-    ``server/app/main.py`` is imported as ``app.main:app`` (its path relative to
-    the COPYed root), NOT ``main:app`` — which crashed the container on lumina
-    01a02295. Prefers the file that constructs ``app = FastAPI(...)``; falls
-    back to a ``main.py`` module, then to ``main:app``.
-    """
-    import re as _re
-    ctx = workspace if build_ctx in (".", "", None) else workspace / str(build_ctx).strip("/")
-    app_re = _re.compile(r"^\s*app\s*=\s*(?:FastAPI|Starlette)\s*\(", _re.M)
-    skip = {"__pycache__", ".venv", "venv", "node_modules", "tests", "test", ".git"}
-    fallback: Optional[str] = None
-    try:
-        for py in sorted(ctx.rglob("*.py")):
-            if any(part in skip for part in py.parts):
-                continue
-            try:
-                text = py.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            module = ".".join(py.relative_to(ctx).with_suffix("").parts)
-            if app_re.search(text):
-                return f"{module}:app"
-            if py.name == "main.py" and fallback is None:
-                fallback = f"{module}:app"
-    except OSError:
-        pass
-    return fallback or "main:app"
-
-
-def _generate_dockerfile(
-    service_name: str,
-    service_spec: dict[str, Any],
-    language: str,
-    workspace_path: str,
-    *,
-    cr_attribution: Optional[dict[str, str]] = None,
-) -> str:
-    """Generate a multi-stage Dockerfile for a service.
-
-    ``cr_attribution`` (change-request mode only) maps a service name to a
-    one-line ``"CR-N: <reason>"`` summary; when ``service_name`` is in the
-    dict the resulting Dockerfile is prefixed with ``# CR-N: <reason>`` so
-    a reader can ``grep CR-N`` and find the build artifact for the
-    originating request. ``None`` (the default) yields byte-identical
-    output to pre-change-request behaviour.
-    """
-    tmpl = _DOCKERFILE_TEMPLATES.get(language, _DOCKERFILE_TEMPLATES["python"])
-
-    build_context = service_spec.get("build_context", ".").strip("/")
-    if build_context == ".":
-        build_context = "."
-
-    port = "8080"
-    if service_spec.get("ports"):
-        first_port = service_spec["ports"][0]
-        port = first_port.split(":")[-1] if ":" in first_port else first_port
-
-    python_version = "3.12"
-
-    # ASGI entrypoint for the python template. The build context is COPYed to
-    # /app, so a nested ``server/app/main.py`` is imported as ``app.main:app``,
-    # not ``main:app`` (which crashed the container — lumina 01a02295).
-    entrypoint = "main:app"
-    if language == "python":
-        entrypoint = _detect_python_entrypoint(
-            Path(workspace_path), service_spec.get("build_context", "."),
-        )
-
-    healthcheck_cmd = service_spec.get("requires_healthcheck_cmd", "")
-    if healthcheck_cmd:
-        healthcheck = f'HEALTHCHECK --interval=10s --timeout=5s --retries=3 CMD {healthcheck_cmd}'
-    else:
-        healthcheck = ""
-
-    dockerfile = tmpl.format(
-        python_version=python_version,
-        build_context=build_context,
-        port=port,
-        healthcheck=healthcheck,
-        entrypoint=entrypoint,
-    )
-    if cr_attribution:
-        marker = cr_attribution.get(service_name)
-        if marker:
-            dockerfile = f"# {marker}\n" + dockerfile
-    return dockerfile
-
-
-def _dockerfile_name_for(svc_name: str, services: dict[str, Any]) -> str:
-    """Return the on-disk Dockerfile filename for a service.
-
-    Both ``_generate_compose_file`` (which writes the ``dockerfile:`` field
-    in docker-compose.yml) and ``generate_assets_from_blueprint`` (which
-    writes the file to disk) must agree by construction. Use the same
-    helper to avoid the previous divergence where compose used
-    ``build_context != "."`` and asset generation used "first service vs
-    others" — they could disagree and produce missing-file errors.
-
-    Convention:
-      - The first service with a build_context keeps the plain ``Dockerfile``
-        name so Docker's default lookup works for single-service projects.
-      - Every additional build-context service uses ``Dockerfile.<svc_name>``.
-      - Services without a build_context (e.g. ``postgres`` pulled as an
-        image) return an empty string.
-    """
-    if not services.get(svc_name, {}).get("build_context"):
-        return ""
-    build_services = [n for n, spec in services.items() if spec.get("build_context")]
-    if not build_services:
-        return ""
-    return "Dockerfile" if svc_name == build_services[0] else f"Dockerfile.{svc_name}"
-
-
-def _generate_compose_file(
-    blueprint: dict[str, Any],
-    *,
-    cr_attribution: Optional[dict[str, str]] = None,
-) -> str:
-    """Generate a docker-compose.yml from the architecture blueprint.
-
-    Adds default resource limits to every service (mem_limit, cpus,
-    pids_limit) so a runaway container — leak, fork-bomb, or simply a
-    misconfigured workload — can't OOM the host. Defaults are conservative
-    but can be overridden per-service via blueprint.services.<svc>.limits.
-
-    ``cr_attribution`` (change-request mode only) maps a service name to a
-    one-line ``"CR-N: <reason>"`` summary; each annotated service block is
-    preceded by ``# CR-N: <reason>`` so the request that introduced or
-    changed the service is grep-able in the rendered YAML. ``None``
-    yields byte-identical output to pre-change-request behaviour.
-    """
-    services = blueprint.get("services", {})
-    volumes_cfg = blueprint.get("volumes", {})
-    networks_cfg = blueprint.get("networks", {})
-    default_limits = blueprint.get(
-        "default_limits",
-        {"memory": "512m", "cpus": "1.0", "pids": 200},
-    )
-    lines = ['version: "3.9"', "", "services:"]
-
-    for svc_name, svc_spec in services.items():
-        if cr_attribution:
-            marker = cr_attribution.get(svc_name)
-            if marker:
-                lines.append(f"  # {marker}")
-        lines.append(f"  {svc_name}:")
-
-        has_build_context = bool(svc_spec.get("build_context"))
-        if has_build_context:
-            lines.append("    build:")
-            # Build context is the workspace ROOT, not the service subdir: the
-            # generated Dockerfiles live at the root and their templates COPY
-            # root-relative paths (``COPY ./client/package.json ...``). Compose
-            # resolves ``dockerfile:`` relative to ``context:``, so a per-service
-            # context would look for ``./client/Dockerfile.client`` (which the
-            # generator never writes there) and the COPY paths would double the
-            # prefix — lumina 01a02288 built a stale ``client/Dockerfile.client``
-            # instead of the regenerated root one.
-            lines.append("      context: .")
-            lines.append(f"      dockerfile: {_dockerfile_name_for(svc_name, services)}")
-        else:
-            lines.append(f"    image: {svc_spec.get('base_image', 'alpine:3.20')}")
-
-        # Run build-context services as the host user so bind-mounted
-        # workspace files don't get chowned to root. DB / proxy images
-        # keep their own uid — they use named volumes, not bind mounts.
-        if has_build_context:
-            lines.append('    user: "${UID:-1000}:${GID:-1000}"')
-
-        if svc_spec.get("ports"):
-            lines.append("    ports:")
-            for port_mapping in svc_spec["ports"]:
-                lines.append(f'      - "{port_mapping}"')
-
-        # Suppress bytecode / warning writes that would land on the host
-        # bind-mount. PYTHONDONTWRITEBYTECODE is a no-op for non-Python
-        # services; NODE_NO_WARNINGS likewise for non-Node.
-        env_keys = list(svc_spec.get("environment_keys_needed") or [])
-        if has_build_context or env_keys:
-            lines.append("    environment:")
-            if has_build_context:
-                lines.append("      - PYTHONDONTWRITEBYTECODE=1")
-                lines.append("      - NODE_NO_WARNINGS=1")
-            for key in env_keys:
-                lines.append(f"      - {key}=${{{key}}}")
-
-        if svc_spec.get("depends_on_services"):
-            lines.append("    depends_on:")
-            for dep in svc_spec["depends_on_services"]:
-                lines.append(f"      - {dep}")
-
-        if svc_spec.get("volumes"):
-            lines.append("    volumes:")
-            for vol in svc_spec["volumes"]:
-                lines.append(f"      - {vol}")
-
-        if svc_spec.get("requires_healthcheck_cmd"):
-            health_cmd = svc_spec["requires_healthcheck_cmd"]
-            # Escape backslashes and double-quotes so a command containing its
-            # own quotes (e.g. ``python -c "import ..."``) renders as a valid
-            # YAML double-quoted scalar. Without this the inner ``"`` closed the
-            # flow string early and ``docker compose`` failed to parse the file
-            # (lumina 01a0225f: the server healthcheck broke the whole compose).
-            _esc = health_cmd.replace("\\", "\\\\").replace('"', '\\"')
-            lines.append("    healthcheck:")
-            lines.append(f'      test: ["CMD-SHELL", "{_esc}"]')
-            lines.append("      interval: 10s")
-            lines.append("      timeout: 5s")
-            lines.append("      retries: 3")
-
-        # Resource limits — per-service override wins, else defaults from
-        # blueprint, else hardcoded floor.
-        svc_limits = svc_spec.get("limits", {}) if isinstance(svc_spec.get("limits"), dict) else {}
-        mem = svc_limits.get("memory", default_limits["memory"])
-        cpus = svc_limits.get("cpus", default_limits["cpus"])
-        pids = svc_limits.get("pids", default_limits["pids"])
-        lines.append(f"    mem_limit: {mem}")
-        lines.append(f"    cpus: \"{cpus}\"")
-        lines.append(f"    pids_limit: {pids}")
-
-        lines.append("    networks:")
-        for net_name in networks_cfg:
-            lines.append(f"      - {net_name}")
-
-        lines.append("")
-
-    # Volumes
-    if volumes_cfg:
-        lines.append("volumes:")
-        for vol_name in volumes_cfg:
-            lines.append(f"  {vol_name}:")
-        lines.append("")
-
-    # Networks
-    if networks_cfg:
-        lines.append("networks:")
-        for net_name, net_spec in networks_cfg.items():
-            driver = net_spec.get("driver", "bridge") if isinstance(net_spec, dict) else "bridge"
-            lines.append(f"  {net_name}:")
-            lines.append(f"    driver: {driver}")
-        lines.append("")
-
-    return "\n".join(lines)
-
-
-def _generate_caddyfile(
-    blueprint: dict[str, Any],
-    *,
-    cr_attribution: Optional[dict[str, str]] = None,
-) -> str:
-    """Generate a Caddyfile from the architecture blueprint.
-
-    ``cr_attribution`` (change-request mode only) maps a service name to
-    a one-line ``"CR-N: <reason>"`` summary; each annotated reverse-proxy
-    stanza is preceded by ``# CR-N: <reason>``. ``None`` yields
-    byte-identical output to pre-change-request behaviour.
-    """
-    services = blueprint.get("services", {})
-    lines = ["# Auto-generated Caddyfile", ""]
-
-    for svc_name, svc_spec in services.items():
-        if svc_name == "caddy":
-            continue
-        ports = svc_spec.get("ports", [])
-        if ports:
-            container_port = ports[0].split(":")[-1] if ":" in ports[0] else ports[0]
-            # Derive a domain-like name
-            domain = f"{svc_name}.localhost" if svc_name != services.get("app_name", "app") else "localhost"
-            if cr_attribution:
-                marker = cr_attribution.get(svc_name)
-                if marker:
-                    lines.append(f"# {marker}")
-            lines.append(f"{domain} {{")
-            lines.append(f"    reverse_proxy {svc_name}:{container_port}")
-            lines.append("}")
-            lines.append("")
-
-    if not any("reverse_proxy" in line for line in lines):
-        lines.append(":80 {")
-        lines.append("    respond \"Caddy is running. No services configured.\" 200")
-        lines.append("}")
-
-    return "\n".join(lines)
-
-
-def generate_assets_from_blueprint(
-    blueprint: dict[str, Any],
-    telemetry: dict[str, Any],
-    workspace_path: str,
-    *,
-    cr_attribution: Optional[dict[str, str]] = None,
-) -> dict[str, Any]:
-    """
-    Programmatically construct Dockerfiles, docker-compose.yml, and Caddyfile
-    from the synthesized blueprint. Zero LLM tokens used.
-
-    Args:
-        blueprint: The architecture blueprint from synthesize_architecture().
-        telemetry: The telemetry dict from scan_workspace_telemetry().
-        workspace_path: Path to write generated files.
-        cr_attribution: Optional mapping of service name -> ``"CR-N: <reason>"``
-            summary used in change-request mode. When supplied, the
-            generated Dockerfile, compose, and Caddyfile blocks for each
-            annotated service carry a ``# CR-N: <reason>`` comment so a
-            reader can ``grep CR-N`` and trace deployment artifacts to
-            the originating request. When ``None`` (or when not in
-            change-request mode), the call site falls back to
-            ``blueprint.get("cr_attribution")`` so the deployment
-            synthesizer can carry attribution data inline with the
-            blueprint instead of plumbing a separate channel. Output is
-            byte-identical to pre-change-request behaviour when neither
-            source is set.
-
-    Returns:
-        Dict with list of generated file paths.
-    """
-    if cr_attribution is None:
-        cr_attribution = blueprint.get("cr_attribution")
-    if cr_attribution is not None and not isinstance(cr_attribution, dict):
-        logger.warning(
-            "[deploy:generate] Ignoring non-dict cr_attribution=%r — "
-            "expected {service_name: 'CR-N: <reason>'}.",
-            type(cr_attribution).__name__,
-        )
-        cr_attribution = None
-    # Validate before generating anything — refuse to write files for a
-    # blueprint that would inject newlines/semicolons into Dockerfile or
-    # YAML. The preview gate downstream is the user's last defense; this
-    # is defense in depth.
-    validation_errors = _validate_blueprint(blueprint)
-    if validation_errors:
-        return {
-            "success": False,
-            "generated": [],
-            "message": "Blueprint rejected by validator:\n  - " + "\n  - ".join(validation_errors),
-        }
-
-    generated: list[str] = []
-    services = blueprint.get("services", {})
-    languages = telemetry.get("languages", ["python"])
-    primary_lang = languages[0] if languages else "python"
-    workspace = Path(workspace_path)
-
-    # Generate Dockerfiles per service. Skip services with no build context
-    # (pure image pulls like postgres/redis) — fixed from the previous
-    # `svc_name != svc_name` condition which was always False.
-    for svc_name, svc_spec in services.items():
-        if not svc_spec.get("build_context"):
-            continue
-
-        # Determine language for this service from its own build context's
-        # manifests (package.json → node, requirements.txt → python, …) rather
-        # than the global primary language, which mis-renders every service in
-        # a multi-stack app (lumina 01a02272: React client → Python template).
-        build_ctx = svc_spec.get("build_context", ".")
-        svc_lang = _detect_service_language(workspace, build_ctx, primary_lang)
-        # The reverse-proxy service is not a language app — render it from its
-        # proxy base image (caddy/nginx), never a python/node template, so its
-        # empty build context doesn't fall back to the primary language.
-        if svc_name in ("caddy", "nginx"):
-            svc_lang = svc_name
-        elif svc_name == blueprint.get("proxy_service"):
-            svc_lang = svc_name if svc_name in _DOCKERFILE_TEMPLATES else "caddy"
-
-        # Prefer the skill-guided, LLM-authored Dockerfile when the blueprint
-        # supplies one — it adapts to the app's real layout (module paths, SPA
-        # build, non-root perms) in ways the deterministic templates can't. Fall
-        # back to the templates (a valid, if simpler, artifact) when absent or
-        # blank. The deterministic validation gate guards either path.
-        llm_dockerfile = svc_spec.get("dockerfile")
-        if isinstance(llm_dockerfile, str) and llm_dockerfile.strip():
-            dockerfile_content = llm_dockerfile if llm_dockerfile.endswith("\n") else llm_dockerfile + "\n"
-            if cr_attribution and cr_attribution.get(svc_name):
-                dockerfile_content = f"# {cr_attribution[svc_name]}\n" + dockerfile_content
-            logger.info("[deploy:generate] Using skill-authored Dockerfile for service '%s'.", svc_name)
-        else:
-            dockerfile_content = _generate_dockerfile(
-                svc_name, svc_spec, svc_lang, workspace_path,
-                cr_attribution=cr_attribution,
-            )
-        dockerfile_name = _dockerfile_name_for(svc_name, services)
-        dockerfile_path = workspace / dockerfile_name
-        dockerfile_path.write_text(dockerfile_content, encoding="utf-8")
-        generated.append(str(dockerfile_path.relative_to(workspace)))
-        logger.info("[deploy:generate] Generated %s", dockerfile_name)
-
-    # Generate docker-compose.yml
-    compose_content = _generate_compose_file(
-        blueprint, cr_attribution=cr_attribution,
-    )
-    compose_path = workspace / "docker-compose.yml"
-    compose_path.write_text(compose_content, encoding="utf-8")
-    generated.append("docker-compose.yml")
-    logger.info("[deploy:generate] Generated docker-compose.yml (%d services)", len(services))
-
-    # Generate a root .dockerignore for the workspace-root build context — with
-    # `context: .`, without it the daemon would receive .git / node_modules /
-    # venvs / caches. Never overwrite an operator-authored file.
-    dockerignore_path = workspace / ".dockerignore"
-    if not dockerignore_path.exists():
-        dockerignore_path.write_text(_DOCKERIGNORE_CONTENT, encoding="utf-8")
-        generated.append(".dockerignore")
-        logger.info("[deploy:generate] Generated .dockerignore")
-
-    # Generate .env from the union of services[*].environment_keys_needed
-    # so docker-compose doesn't warn (and DB images don't refuse to start)
-    # on unset required secrets. Never overwrite an operator-authored file.
-    env_path = workspace / ".env"
-    if not env_path.exists():
-        env_content = _generate_env_file(blueprint)
-        if env_content:
-            env_path.write_text(env_content, encoding="utf-8")
-            generated.append(".env")
-            logger.info("[deploy:generate] Generated .env (%d key(s))",
-                        env_content.count("\n") - 3)
-
-    # Generate Caddyfile if proxy service specified
-    if blueprint.get("proxy_service") == "caddy" or "caddy" in services:
-        caddy_path = workspace / "Caddyfile"
-        caddy_content = _generate_caddyfile(
-            blueprint, cr_attribution=cr_attribution,
-        )
-        caddy_path.write_text(caddy_content, encoding="utf-8")
-        generated.append("Caddyfile")
-        logger.info("[deploy:generate] Generated Caddyfile")
-
-    return {
-        "success": True,
-        "generated": generated,
-        "message": f"Generated {len(generated)} infrastructure file(s): {', '.join(generated)}.",
-    }
-
-
-# ---------------------------------------------------------------------------
 # Phase 4: Health Check & Deployment Orchestrator
 # ---------------------------------------------------------------------------
 
@@ -1266,101 +384,6 @@ def _compose_argv() -> tuple[str, ...]:
     # error message is the modern one. The caller's error handling will
     # surface "command not found".
     return ("docker", "compose")
-
-
-def validate_deployment_artifacts(
-    workspace_path: str,
-    compose_file: str,
-    generated_files: list[str],
-) -> list[str]:
-    """Deterministically validate the generated deploy artifacts BEFORE the
-    preview/bring-up. Returns a list of human-readable error strings (empty ==
-    valid). Zero LLM tokens — this is the artifact "review cycle": Phase 3
-    renders Dockerfile/compose/Caddyfile with no validation, so a rendering or
-    blueprint fault (e.g. lumina 01a0225f's unescaped ``python -c "…"``
-    healthcheck, which produced unparseable YAML) otherwise reaches disk and
-    only fails at ``docker compose up`` — after the approval gate.
-
-    Checks, cheapest first, all deterministic and false-positive-free:
-      1. ``yaml.safe_load`` every generated compose file — pure-Python YAML
-         syntax gate, needs no Docker.
-      2. ``docker compose config -q`` — full Compose-schema validation (bad
-         port maps, unknown keys, bad depends_on). Skipped only when Docker is
-         absent, which cannot happen on the deploy path.
-      3. Dockerfile syntax floor — each generated Dockerfile must be non-empty
-         and open with FROM/ARG.
-
-    ``docker build --check`` / hadolint lint are intentionally NOT run here:
-    they load the build context (potentially ``node_modules``) and treat
-    best-practice warnings as failures, which would slow deploys and produce
-    false blocks. Correctness (does it parse / is it schema-valid) is what this
-    gate guarantees.
-    """
-    errors: list[str] = []
-    ws = Path(workspace_path)
-
-    compose_paths: list[Path] = []
-    primary = ws / compose_file
-    if primary.is_file():
-        compose_paths.append(primary)
-    for rel in generated_files or []:
-        p = ws / rel
-        if p.is_file() and p.suffix in (".yml", ".yaml") and p not in compose_paths:
-            compose_paths.append(p)
-
-    # --- 1. pure-Python YAML syntax (floor; no Docker needed) ---
-    try:
-        import yaml  # noqa: PLC0415 — optional, lazily imported
-        for p in compose_paths:
-            try:
-                yaml.safe_load(p.read_text(encoding="utf-8"))
-            except yaml.YAMLError as exc:
-                errors.append(f"{p.name}: invalid YAML — {str(exc).splitlines()[0]}")
-            except OSError as exc:
-                errors.append(f"{p.name}: unreadable — {exc}")
-    except ImportError:
-        pass  # PyYAML absent; `docker compose config` below still parses YAML.
-
-    # --- 2. docker compose config (schema + YAML) ---
-    if primary.is_file() and (shutil.which("docker") or shutil.which("docker-compose")):
-        argv = [*_compose_argv(), "-f", str(primary), "config", "-q"]
-        try:
-            result = subprocess.run(
-                argv, cwd=workspace_path, capture_output=True,
-                text=True, timeout=30.0, check=False,
-            )
-            if result.returncode != 0:
-                msg = (result.stderr or result.stdout or "").strip()
-                errors.append(f"`docker compose config` rejected {compose_file}: {msg[:400]}")
-        except subprocess.TimeoutExpired:
-            errors.append("`docker compose config` timed out after 30s")
-        except OSError as exc:
-            errors.append(f"`docker compose config` could not run: {exc}")
-
-    # --- 3. Dockerfile syntax floor ---
-    for rel in generated_files or []:
-        name = os.path.basename(rel)
-        if not (name == "Dockerfile" or name.startswith("Dockerfile.")):
-            continue
-        dpath = ws / rel
-        try:
-            text = dpath.read_text(encoding="utf-8")
-        except OSError as exc:
-            errors.append(f"{rel}: unreadable — {exc}")
-            continue
-        instructions = [
-            ln.strip() for ln in text.splitlines()
-            if ln.strip() and not ln.strip().startswith("#")
-        ]
-        if not instructions:
-            errors.append(f"{rel}: empty Dockerfile (no instructions)")
-        elif instructions[0].split(None, 1)[0].upper() not in ("FROM", "ARG"):
-            errors.append(
-                f"{rel}: first instruction must be FROM or ARG, got "
-                f"{instructions[0].split(None, 1)[0]!r}"
-            )
-
-    return errors
 
 
 def _compose_project_name(workspace_path: str) -> str:
@@ -1554,323 +577,313 @@ async def health_check_loop(
     }
 
 
-async def deployment_node(state: dict[str, Any]) -> dict[str, Any]:
-    """
-    LangGraph node: Inference-Driven Containerization & Deployment Orchestrator.
+# ---------------------------------------------------------------------------
+# The deployment node (ADR-0015)
+# ---------------------------------------------------------------------------
 
-    Phases:
-        1. Scan workspace telemetry (deterministic, token-free)
-        2. Synthesize architecture blueprint via LLM (telemetry + SPEC_ARCHITECTURE.md)
-        3. Generate Dockerfiles, docker-compose.yml, Caddyfile from blueprint
-        4. Build, launch, and health-check containers
+def _build_hints_blueprint(shape: Any, cfg: Any) -> dict[str, Any]:
+    """The service description :func:`render_access_hints` and the install doc read."""
+    services: dict[str, Any] = {
+        "app": {"build_context": ".", "ports": [f"{cfg.host_port}:8000"]},
+    }
+    if "postgres" in shape.services:
+        services["postgres"] = {"base_image": cfg.postgres_image}
+    if "redis" in shape.services:
+        services["redis"] = {"base_image": cfg.redis_image}
+    return {"services": services}
 
-    On failure: populates compiler_errors, increments loop_counter["deployment"].
-    """
-    # Every failure-path return that populates compiler_errors must
-    # merge _rotate_diag_fingerprints_delta so repair_node's reflection
-    # judge sees a fresh "current" failing set. Skipping the rotation
-    # leaves the last compiler_node's fingerprints in place and the
-    # judge hallucinates PROGRESS. Lazy-imported to avoid circular
-    # module loading (deploy is imported at graph module top).
+
+def _failure(
+    state: dict[str, Any], diags: list[dict[str, Any]], *, phase: str,
+) -> dict[str, Any]:
+    """A failure the application can fix: diagnostics go to repair."""
     from harness.graph import _rotate_diag_fingerprints_delta
-    deploy_cfg = state.get("deployment_config", {}) or {}
-    enabled = deploy_cfg.get("enabled", True)
 
-    if not enabled:
-        _emit_deployment_outcome(
-            outcome="skipped", reason="disabled", phase="entry",
-        )
-        return {"node_state": {"deployment": {"skipped": True, "reason": "disabled"}}}
+    _emit_deployment_outcome(outcome="failed", reason=diags[0]["error_code"].lower(), phase=phase)
+    return {
+        "exit_code": 1,
+        "compiler_errors": diags,
+        "loop_counter": _bump_deployment_counter(state),
+        "node_state": {"deployment": {"success": False, "phase": phase}},
+        **_rotate_diag_fingerprints_delta(state, diags),
+    }
+
+
+def _blocked(
+    state: dict[str, Any], reason: str, *, phase: str, detail: str = "",
+) -> dict[str, Any]:
+    """A failure no model can fix (configuration, consent, environment,
+    credentials). ``blocked`` ends the run: sending it to HITL let a headless
+    auto-resume recompile and "repair" a repository the harness had just
+    declined to touch (it rewrote that repository's package.json)."""
+    _emit_deployment_outcome(outcome="failed", reason=reason, phase=phase, detail=detail[:300])
+    logger.error("[deployment_node] %s: %s", reason, detail)
+    return {
+        "exit_code": 1,
+        "compiler_errors": [],
+        "loop_counter": _bump_deployment_counter(state),
+        "node_state": {"deployment": {
+            "success": False, "blocked": True,
+            "reason": reason, "phase": phase, "detail": detail[:2000],
+        }},
+    }
+
+
+def _skipped(reason: str, *, phase: str, **extra: Any) -> dict[str, Any]:
+    """Nothing to do, or the operator said no."""
+    _emit_deployment_outcome(outcome="skipped", reason=reason, phase=phase)
+    return {
+        "compiler_errors": [],
+        "node_state": {"deployment": {"skipped": True, "reason": reason, "phase": phase, **extra}},
+    }
+
+
+def _deploy_gate_disabled() -> bool:
+    """Has the operator turned the deployment approval off for this run?
+
+    Only the explicit flag counts. Having no terminal is not consent: without
+    the flag or CI opt-in, a non-interactive deploy still fails closed.
+    """
+    try:
+        from harness.cli import _hitl_gate_enabled
+
+        return not _hitl_gate_enabled("deployment")
+    except Exception:  # noqa: BLE001 — when unsure, ask
+        return False
+
+
+async def _confirm_remote_promotion(state: dict[str, Any], env_name: str, image: str) -> bool:
+    """Promoting beyond this machine needs a yes for THIS deploy. The blanket
+    CI / auto-approve variables do not count."""
+    if state.get("confirm_promote"):
+        return True
+    from harness.hitl import get_channel
+
+    channel = get_channel()
+    if not channel.is_interactive():
+        logger.error(
+            "[deployment_node] Environment '%s' is remote and no confirmation was "
+            "given. Re-run with --confirm-promote.", env_name)
+        return False
+    return channel.confirm(f"Promote {image} to environment '{env_name}'?", default=False)
+
+
+async def _deploy_operator_files(
+    state: dict[str, Any], workspace_path: str, files: list[str],
+) -> dict[str, Any]:
+    """A repository that brings its own compose file is run as written."""
+    deploy_cfg = state.get("deployment_config", {}) or {}
+    compose_file = next(
+        (f for f in files if f.endswith((".yml", ".yaml"))),
+        deploy_cfg.get("compose_file", "docker-compose.yml"))
+    if not os.path.isfile(os.path.join(workspace_path, compose_file)):
+        return _blocked(
+            state, "no_compose_file", phase="operator_files",
+            detail=f"{', '.join(files)} present but no compose file to run.")
+    if not await _prompt_deploy_approval(_read_preview(workspace_path, [compose_file, *files])):
+        return _skipped("user_declined_preview", phase="preview_gate")
+    if state.get("clean_deploy", False):
+        await teardown_containers(workspace_path, compose_file, remove_volumes=True)
+
+    from harness import appbuild as ab
+    from harness import appdeploy as ad
+
+    rc, output = await ad.run_cmd(
+        [*_compose_argv_for(workspace_path), "-f", compose_file, "up", "--build", "-d"],
+        cwd=workspace_path, timeout=ab.get_config().image_build_timeout_seconds)
+    if rc != 0:
+        return _failure(state, [{
+            "file": compose_file, "line": 0, "column": 0, "severity": "error",
+            "error_code": "DEPLOYMENT_BUILD_FAILED",
+            "message": f"[DEPLOYMENT FAULT]: `docker compose up --build` failed (exit={rc}).",
+            "semantic_context": output[-4000:],
+        }], phase="docker_build")
+    health = await health_check_loop(
+        workspace_path, compose_file,
+        deploy_cfg.get("health_check_interval_seconds", 2.0),
+        deploy_cfg.get("health_check_timeout_seconds", 30.0))
+    if not health["success"]:
+        return _failure(state, health.get("diagnostics", []) or [{
+            "file": compose_file, "line": 0, "column": 0, "severity": "error",
+            "error_code": "DEPLOYMENT_HEALTHCHECK_TIMEOUT",
+            "message": "[DEPLOYMENT FAULT]: Health check failed.",
+        }], phase="health_check")
+    _emit_deployment_outcome(outcome="success", reason="health_check_passed", phase="health_check")
+    return {
+        "exit_code": 0,
+        "compiler_errors": [],
+        "node_state": {"deployment": {"success": True, "healthy": health["healthy"]}},
+    }
+
+
+async def deployment_node(state: dict[str, Any]) -> dict[str, Any]:
+    """Run :func:`_deploy` and record its outcome where it survives.
+
+    ``deployment_status`` is its own state channel because later nodes replace
+    ``node_state`` wholesale, which silently dropped a failed attempt. Files the
+    harness wrote are reported as modified (so a git run commits them), and a
+    per-deploy remote confirmation is used up.
+    """
+    from harness import appbuild as ab
+
+    out = await _deploy(state)
+    result = (out.get("node_state") or {}).get("deployment") or {}
+    out["deployment_status"] = {
+        k: result[k] for k in ("success", "skipped", "reason", "phase") if k in result
+    }
+    workspace_path = str(state.get("workspace_path", "") or "")
+    if workspace_path and ab.is_harness_owned(workspace_path):
+        out["modified_files"] = sorted(
+            set(state.get("modified_files") or []) | set(ab.owned_files_present(workspace_path)))
+    if state.get("confirm_promote"):
+        out["confirm_promote"] = False
+    return out
+
+
+async def _deploy(state: dict[str, Any]) -> dict[str, Any]:
+    """Build one image, verify it as a stack, promote it (ADR-0015).
+
+    No model is involved. With ``dev_deployment`` false the node stops after
+    verification — the final gate of a build. Application failures return
+    diagnostics for repair; configuration, consent, environment and credential
+    failures are ``blocked`` and end the run with the reason.
+    """
+    from harness import appbuild as ab
+    from harness import appdeploy as ad
+
+    deploy_cfg = state.get("deployment_config", {}) or {}
+    if not deploy_cfg.get("enabled", True):
+        return _skipped("disabled", phase="entry")
 
     workspace_path = state.get("workspace_path", os.getcwd())
-    compose_file = deploy_cfg.get("compose_file", "docker-compose.yml")
-    health_interval = deploy_cfg.get("health_check_interval_seconds", 2.0)
-    health_timeout = deploy_cfg.get("health_check_timeout_seconds", 30.0)
+    cfg = ab.get_config()
+    promote = bool(state.get("dev_deployment", True))
+    greenfield = state.get("flow") == "build"
 
-    logger.info("[deployment_node] Starting inference-driven provisioning...")
+    operator_files = [] if greenfield else ab.operator_owned_deploy_files(workspace_path)
+    if operator_files:
+        if not promote:
+            return _skipped("operator_owned_files", phase="entry")
+        return await _deploy_operator_files(state, workspace_path, operator_files)
 
-    # --- Phase 1: Telemetry ---
-    telemetry = scan_workspace_telemetry(workspace_path)
-    logger.info("[deployment_node] Phase 1 complete: %d language(s), %d DB(s), %d framework(s).",
-                 len(telemetry["languages"]), len(telemetry["databases_detected"]), len(telemetry["frameworks_detected"]))
-
-    # --- Phase 2: Synthesize ---
-    # In change-request mode, hand the synthesizer the active CR records
-    # so the prompt asks the LLM to populate ``blueprint.cr_attribution``
-    # for any deployment-significant requests. ``None`` (greenfield) =
-    # the original prompt and schema.
-    synth_cr_files = (
-        state.get("change_request_files", []) or []
-        if state.get("change_request_mode", False)
-        else None
-    )
-    blueprint = await synthesize_architecture(
-        telemetry, workspace_path, change_request_files=synth_cr_files,
-    )
-    if not blueprint or not blueprint.get("services"):
-        _emit_deployment_outcome(
-            outcome="failed", reason="synthesis_failed", phase="synthesis",
+    if not cfg.managed:
+        why = (
+            "teane writes deploy files only for the FastAPI + React stack. Add your "
+            "own Dockerfile and docker-compose.yml and they are run as written."
         )
-        _diags = [{
-            "file": "deployment", "line": 0, "column": 0, "severity": "error",
-            "error_code": "DEPLOYMENT_SYNTHESIS_FAILED",
-            "message": "[DEPLOYMENT FAULT]: Failed to synthesize architecture blueprint.",
-            "semantic_context": str(blueprint),
-        }]
+        if not promote:
+            return _skipped("unsupported_stack", phase="entry", detail=why)
+        return _blocked(state, "unsupported_stack", phase="entry", detail=why)
+
+    env_name = str(state.get("deploy_environment") or ad.LOCAL) if promote else ad.LOCAL
+    env = ad.environment(env_name, cfg)
+    if env is None:
+        return _blocked(
+            state, "unknown_environment", phase="entry",
+            detail=f"'{env_name}' is not declared in build.environments "
+                   f"(declared: {', '.join(cfg.environments) or 'none'}).")
+
+    # Look before writing: nothing is touched in a workspace of the wrong shape.
+    shape, why = ab.detect_shape(workspace_path)
+    if shape is None:
+        if not promote:
+            logger.warning("[deployment_node] image verification skipped: %s", why)
+            return _skipped("unsupported_shape", phase="shape", detail=why)
+        if greenfield:
+            return _failure(state, [{
+                "file": "server/app/main.py", "line": 0, "column": 0, "severity": "error",
+                "error_code": "DEPLOYMENT_UNSUPPORTED_SHAPE",
+                "message": f"[DEPLOYMENT FAULT] The application cannot be packaged: {why}.",
+            }], phase="shape")
+        return _blocked(
+            state, "unsupported_shape", phase="shape",
+            detail=f"{why}. Or add your own Dockerfile and docker-compose.yml.")
+
+    # Taking over a workspace the harness did not build rewrites files in it,
+    # so it needs to be asked for.
+    if not (greenfield or ab.is_harness_owned(workspace_path) or state.get("adopt_build_files")):
+        return _blocked(
+            state, "not_harness_built", phase="shape",
+            detail=(
+                "This workspace was not built by teane. Deploying it would write the "
+                "Dockerfile, .dockerignore, Makefile and client toolchain configs, "
+                "replace the scripts in client/package.json and add to the manifests. "
+                "Run `teane deploy --adopt` to allow that, or add your own "
+                "Dockerfile and docker-compose.yml."
+            ))
+    changed = ab.sync_build_files(workspace_path, cfg)
+    if changed:
+        logger.info("[deployment_node] harness-owned files updated: %s", ", ".join(changed))
+    shape = ab.detect_shape(workspace_path)[0] or shape
+
+    lock_diags = await ab.ensure_locks(
+        workspace_path, sandbox_config=state.get("sandbox_config"), cfg=cfg)
+    if lock_diags:
+        return _failure(state, lock_diags, phase="lock")
+
+    image = ad.image_tag(workspace_path, env["platform"])
+    logger.info("[deployment_node] building %s.", image)
+    build_diags = await ad.build_image(workspace_path, image, platform=env["platform"], cfg=cfg)
+    if build_diags:
+        return _failure(state, build_diags, phase="image_build")
+
+    evidence = ""
+    if cfg.verify_image:
+        verification = await ad.verify_stack(
+            workspace_path, image, shape, session_id=state.get("session_id", ""), cfg=cfg)
+        evidence = verification.evidence_dir
+        logger.info(
+            "[deployment_node] verification %s: %s (evidence: %s)",
+            "passed" if verification.ok else "FAILED", verification.summary()[:400], evidence)
+        if not verification.ok:
+            return _failure(state, ad.verification_diagnostics(verification), phase="verification")
+
+    blueprint = _build_hints_blueprint(shape, cfg)
+    if not promote:
+        _emit_deployment_outcome(outcome="success", reason="image_verified", phase="verification")
         return {
-            "compiler_errors": _diags,
-            "loop_counter": _bump_deployment_counter(state),
-            "node_state": {"deployment": {"phase": "synthesis_failed"}},
-            **_rotate_diag_fingerprints_delta(state, _diags),
+            "exit_code": 0,
+            "compiler_errors": [],
+            "node_state": {"deployment": {
+                "success": True, "verified_only": True, "image": image,
+                "evidence": evidence, "blueprint": blueprint,
+            }},
         }
 
-    logger.info("[deployment_node] Phase 2 complete: %d service(s) in blueprint.", len(blueprint.get("services", {})))
-
-    # --- Phase 3: Generate ---
-    # In change-request mode, source per-service CR attribution from
-    # either the blueprint (the deployment synthesizer can populate it
-    # inline as part of its delta-aware output) or from a state-level
-    # override the deployment_discovery_node may set. ``None`` (the
-    # default, and the greenfield case) yields byte-identical infra
-    # files to pre-change-request behaviour.
-    cr_attribution: Optional[dict[str, str]] = None
-    if state.get("change_request_mode", False):
-        ns = state.get("node_state", {}) or {}
-        cr_attribution = (
-            ns.get("deployment_cr_attribution")
-            or blueprint.get("cr_attribution")
-        )
-    gen_result = generate_assets_from_blueprint(
-        blueprint, telemetry, workspace_path, cr_attribution=cr_attribution,
-    )
-    if not gen_result.get("success"):
-        _emit_deployment_outcome(
-            outcome="failed", reason="generation_failed", phase="generation",
-            detail=str(gen_result.get("message", ""))[:200],
-        )
-        _diags = [{
-            "file": "deployment", "line": 0, "column": 0, "severity": "error",
-            "error_code": "DEPLOYMENT_GENERATION_FAILED",
-            "message": f"[DEPLOYMENT FAULT]: Failed to generate assets. {gen_result.get('message', '')}",
-            "semantic_context": str(gen_result),
-        }]
-        return {
-            "compiler_errors": _diags,
-            "loop_counter": _bump_deployment_counter(state),
-            "node_state": {"deployment": {"phase": "generation_failed"}},
-            **_rotate_diag_fingerprints_delta(state, _diags),
-        }
-
-    logger.info("[deployment_node] Phase 3 complete: %d file(s) generated.", len(gen_result.get("generated", [])))
-
-    # --- Phase 4: Build & Health Check ---
-    compose_path = os.path.join(workspace_path, compose_file)
-    if not os.path.isfile(compose_path):
-        _emit_deployment_outcome(
-            outcome="failed", reason="no_compose_file", phase="post_generation",
-            compose_file=compose_file,
-        )
-        _diags = [{
-            "file": compose_file, "line": 0, "column": 0, "severity": "error",
-            "error_code": "DEPLOYMENT_NO_COMPOSE_FILE",
-            "message": f"[DEPLOYMENT FAULT]: {compose_file} not found after generation.",
-            "semantic_context": f"Generated files: {gen_result.get('generated', [])}",
-        }]
-        return {
-            "compiler_errors": _diags,
-            "loop_counter": _bump_deployment_counter(state),
-            **_rotate_diag_fingerprints_delta(state, _diags),
-        }
-
-    # --- Phase 3.4: Deterministic artifact validation gate ---
-    # Phase 3 renders the artifacts with no validation, so a rendering or
-    # blueprint fault reaches disk and would only fail at `docker compose up`
-    # (after the approval gate). Validate deterministically here — parse the
-    # compose YAML, run `docker compose config`, and syntax-check Dockerfiles —
-    # and route a failure through the deployment repair loop (same shape as the
-    # generation/no-compose faults above) instead of shipping a broken artifact.
-    _artifact_errors = validate_deployment_artifacts(
-        workspace_path, compose_file, gen_result.get("generated", []),
-    )
-    if _artifact_errors:
-        _emit_deployment_outcome(
-            outcome="failed", reason="artifact_validation", phase="post_generation",
-            detail="; ".join(_artifact_errors)[:200],
-        )
-        logger.error(
-            "[deployment_node] Generated artifacts failed validation:\n  - %s",
-            "\n  - ".join(_artifact_errors),
-        )
-        _diags = [{
-            "file": compose_file, "line": 0, "column": 0, "severity": "error",
-            "error_code": "DEPLOYMENT_ARTIFACT_INVALID",
-            "message": (
-                "[DEPLOYMENT FAULT]: generated deployment artifacts did not "
-                "validate: " + "; ".join(_artifact_errors)
-            ),
-            "semantic_context": "\n".join(_artifact_errors),
-        }]
-        return {
-            "compiler_errors": _diags,
-            "loop_counter": _bump_deployment_counter(state),
-            "node_state": {"deployment": {"phase": "artifact_validation_failed"}},
-            **_rotate_diag_fingerprints_delta(state, _diags),
-        }
-
-    # --- Phase 3.5: Preview gate ---
-    # The Dockerfile/compose/Caddyfile we're about to execute were synthesized
-    # from LLM JSON. A prompt-injected manifest or a confused model can put
-    # arbitrary `RUN curl … | sh` in them. Require explicit consent (with an
-    # env-var bypass for opted-in CI) before `docker-compose up`.
-    preview = _read_preview(workspace_path, gen_result.get("generated", []))
-    approved = await _prompt_deploy_approval(preview)
+    if ad.is_remote(env):
+        approved = await _confirm_remote_promotion(state, env_name, image)
+    elif _deploy_gate_disabled():
+        approved = True  # --hitl-deployment false / hitl.deployment
+    else:
+        approved = await _prompt_deploy_approval(
+            _read_preview(workspace_path, ["Dockerfile"]))
     if not approved:
-        logger.info("[deployment_node] User declined deploy preview; aborting before docker-compose up.")
-        _emit_deployment_outcome(
-            outcome="skipped",
-            reason="user_declined_preview",
-            phase="preview_gate",
-            files_generated=len(gen_result.get("generated", [])),
-        )
-        return {
-            "node_state": {
-                "deployment": {
-                    "skipped": True,
-                    "reason": "user_declined_preview",
-                    "phase": "preview_gate",
-                }
-            },
-        }
+        return _skipped("user_declined_preview", phase="preview_gate", image=image)
 
-    # `teane deploy --clean`: tear this workspace's existing stack down
-    # (down --volumes --remove-orphans) before bringing it back up, so the
-    # re-deploy starts from a clean slate. Runs AFTER the approval gate so a
-    # declined deploy never destroys the operator's running stack or dev
-    # volumes. Best-effort: a teardown miss (e.g. nothing running yet) must
-    # not block the fresh `up` that follows.
-    if state.get("clean_deploy", False):
-        logger.info(
-            "[deployment_node] --clean: tearing down existing stack "
-            "(down --volumes --remove-orphans) before re-deploy."
-        )
-        torn_down = await teardown_containers(
-            workspace_path, compose_file, remove_volumes=True,
-        )
-        logger.info(
-            "[deployment_node] --clean teardown %s.",
-            "completed" if torn_down else "found nothing to remove (or failed; continuing)",
-        )
-
-    # Build — use shared kill-on-timeout + per-workspace project name.
-    # Audit §2.3 / §2.4.
-    try:
-        from harness.sandbox import run_subprocess_kill_on_timeout
-        rc, stdout, stderr, timed_out = await run_subprocess_kill_on_timeout(
-            [*_compose_argv_for(workspace_path), "-f", compose_path, "up", "--build", "-d"],
-            timeout=180.0,
-            cwd=workspace_path,
-        )
-        if timed_out:
-            _emit_deployment_outcome(
-                outcome="failed", reason="build_timeout", phase="docker_build",
-                timeout_seconds=180,
-            )
-            _diags = [{
-                "file": compose_file, "line": 0, "column": 0, "severity": "error",
-                "error_code": "DEPLOYMENT_BUILD_TIMEOUT",
-                "message": "[DEPLOYMENT FAULT]: Build timed out after 180s.",
-            }]
-            return {
-                "compiler_errors": _diags,
-                "loop_counter": _bump_deployment_counter(state),
-                **_rotate_diag_fingerprints_delta(state, _diags),
-            }
-        if rc != 0:
-            _summary = _summarize_compose_failure(stdout, stderr)
-            # Surface the distilled build error in the log — the telemetry
-            # event carries only exit_code, so without this the operator sees
-            # "build_failed exit 1" and none of the actual docker build stderr
-            # (lumina 01a02272: the "package-lock.json not found" / npm ci
-            # failure was invisible until manually reproduced).
-            logger.error(
-                "[deployment_node] `docker compose up --build` failed (exit=%d):\n%s",
-                rc, _summary,
-            )
-            _emit_deployment_outcome(
-                outcome="failed", reason="build_failed", phase="docker_build",
-                exit_code=rc,
-            )
-            _diags = [{
-                "file": compose_file, "line": 0, "column": 0, "severity": "error",
-                "error_code": "DEPLOYMENT_BUILD_FAILED",
-                "message": f"[DEPLOYMENT FAULT]: docker-compose build failed (exit={rc}).",
-                "semantic_context": _summary,
-            }]
-            return {
-                "compiler_errors": _diags,
-                "loop_counter": _bump_deployment_counter(state),
-                **_rotate_diag_fingerprints_delta(state, _diags),
-            }
-        logger.info("[deployment_node] Container build successful.")
-    except FileNotFoundError:
-        _emit_deployment_outcome(
-            outcome="failed", reason="docker_unavailable", phase="docker_build",
-        )
-        _diags = [{
-            "file": compose_file, "line": 0, "column": 0, "severity": "error",
-            "error_code": "DEPLOYMENT_DOCKER_UNAVAILABLE",
-            "message": "[DEPLOYMENT FAULT]: docker-compose not installed.",
-        }]
-        return {
-            "compiler_errors": _diags,
-            "loop_counter": _bump_deployment_counter(state),
-            **_rotate_diag_fingerprints_delta(state, _diags),
-        }
-
-    # Health check
-    health_result = await health_check_loop(workspace_path, compose_file, health_interval, health_timeout)
-
-    if health_result["success"]:
-        messages = list(state.get("messages", []))
-        messages.append({"role": "system", "content": f"[Deployment] All {len(health_result['healthy'])} container(s) healthy."})
-        _emit_deployment_outcome(
-            outcome="success",
-            reason="health_check_passed",
-            phase="health_check",
-            healthy_count=len(health_result["healthy"]),
-            services=len(blueprint.get("services", {})),
-            files_generated=len(gen_result.get("generated", [])),
-        )
-        return {
-            "messages": messages,
-            "node_state": {"deployment": {"success": True, "healthy": health_result["healthy"], "blueprint": blueprint}},
-        }
-
-    # Failure
-    loop_counter = dict(state.get("loop_counter") or {})
-    loop_counter["deployment"] = loop_counter.get("deployment", 0) + 1
-
-    messages = list(state.get("messages", []))
-    status_parts = [f"[Deployment] {len(health_result.get('failed', []))} container(s) failed:"]
-    for diag in health_result.get("diagnostics", [])[:3]:
-        status_parts.append(f"  - {diag['message']}")
-    messages.append({"role": "system", "content": "\n".join(status_parts)})
+    promote_diags, info = await ad.promote(
+        workspace_path, image, shape, env_name, env,
+        clean=bool(state.get("clean_deploy", False)), cfg=cfg)
+    if promote_diags:
+        return _blocked(
+            state, "promotion_failed", phase="promotion", detail=promote_diags[0]["message"])
 
     _emit_deployment_outcome(
-        outcome="failed",
-        reason="health_check_failed",
-        phase="health_check",
-        failed_count=len(health_result.get("failed", [])),
-        diagnostics_count=len(health_result.get("diagnostics", [])),
-        attempt=loop_counter["deployment"],
-    )
-    _diags = health_result.get("diagnostics", [])
+        outcome="success", reason="promoted", phase="promotion",
+        services=len(blueprint["services"]))
+    messages = list(state.get("messages", []))
+    messages.append({
+        "role": "system",
+        "content": f"[Deployment] {info['image']} running in '{env_name}': {info['status']}.",
+    })
+    # A deploy-only run never compiles, so this is what the CLI's exit code reads.
     return {
-        "compiler_errors": _diags,
+        "exit_code": 0,
+        "compiler_errors": [],
         "messages": messages,
-        "loop_counter": loop_counter,
-        "node_state": {"deployment": {"success": False, "failed": health_result.get("failed", []), "attempt": loop_counter["deployment"]}},
-        **_rotate_diag_fingerprints_delta(state, _diags),
+        "node_state": {"deployment": {
+            "success": True, "healthy": list(blueprint["services"]), "image": info["image"],
+            "environment": env_name, "evidence": evidence, "blueprint": blueprint,
+        }},
     }
 
 
@@ -2101,58 +1114,6 @@ def _summarize_compose_failure(
     if len(text) <= max_chars:
         return text
     return "...\n" + text[-max_chars:]
-
-
-def _generate_env_file(blueprint: dict[str, Any]) -> str:
-    """Emit a ``.env`` populated with placeholder values for every
-    ``${KEY}`` the compose file references.
-
-    Why: ``_generate_compose_file`` renders ``${KEY}`` for each
-    ``environment_keys_needed`` entry, but nothing writes the matching
-    ``.env``. Compose warns "KEY is not set, defaulting to blank", and
-    images that require a non-empty value (postgres, mariadb) fail to
-    start — the failure looks like an arbitrary build error to the
-    repair LLM. Placeholders keep the sandbox starting; the preview
-    gate shows them to the operator before anything runs.
-
-    Also writes UID / GID captured from the invoking harness process
-    so the ``user: "${UID:-1000}:${GID:-1000}"`` substitution in each
-    build-context service resolves to the *actual* host user. Without
-    this, compose can't see the shell's UID (bash doesn't export it)
-    and would fall back to 1000 — which is only correct by accident.
-    """
-    services = blueprint.get("services", {}) or {}
-    seen: set[str] = set()
-    keys: list[str] = []
-    for svc_spec in services.values():
-        if not isinstance(svc_spec, dict):
-            continue
-        for key in svc_spec.get("environment_keys_needed", []) or []:
-            if isinstance(key, str) and key not in seen:
-                seen.add(key)
-                keys.append(key)
-    has_build_service = any(
-        isinstance(s, dict) and s.get("build_context")
-        for s in services.values()
-    )
-    if not keys and not has_build_service:
-        return ""
-    lines = [
-        "# Auto-generated by deployment_node. Sandbox placeholders only —",
-        "# replace with real values before using this stack anywhere else.",
-        "",
-    ]
-    if has_build_service:
-        try:
-            uid = os.getuid()
-            gid = os.getgid()
-        except AttributeError:
-            uid, gid = 1000, 1000
-        lines.append(f"UID={uid}")
-        lines.append(f"GID={gid}")
-    for key in keys:
-        lines.append(f"{key}=changeme")
-    return "\n".join(lines) + "\n"
 
 
 async def teardown_containers(

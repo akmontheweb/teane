@@ -47,13 +47,8 @@ def test_gatekeeper_requirements_approve_routes_to_architecture_discovery():
     assert out == "architecture_discovery_node"
 
 
-def test_gatekeeper_deployment_approve_routes_to_deployment_node():
-    out = route_after_gatekeeper(_gate_state("DEPLOYMENT", "approve"))
-    assert out == "deployment_node"
-
-
 def test_gatekeeper_suspend_always_ends():
-    for gate in ("REQUIREMENTS", "ARCHITECTURE", "DEPLOYMENT", "STORIES"):
+    for gate in ("REQUIREMENTS", "ARCHITECTURE", "STORIES"):
         out = route_after_gatekeeper(_gate_state(gate, "suspend"))
         assert out == "__end__"
 

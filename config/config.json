@@ -700,6 +700,19 @@
         "inject_max_bytes": 4000,
         "index_dir": "~/.harness/repo_index"
     },
+    "build": {
+        "python_image": "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+        "node_image": "node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293",
+        "postgres_image": "postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d",
+        "redis_image": "redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
+        "lock_dependencies": true,
+        "run_tests_in_image": true,
+        "verify_image": true,
+        "image_build_timeout_seconds": 900,
+        "verify_timeout_seconds": 180,
+        "lock_timeout_seconds": 600,
+        "environments": {}
+    },
     "deployment_defaults": {
         "network": {
             "reverse_proxy": "none",

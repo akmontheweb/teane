@@ -438,7 +438,6 @@ class TestRouteAfterSecurityScan:
             },
             "compiler_errors": [],
             "dev_deployment": False,
-            "cd_discovery": False,
             "workspace_path": "",
             "node_state": {},
         }
@@ -451,7 +450,7 @@ class TestRouteAfterSecurityScan:
 
     def test_deploy_dev_still_routes_through_deployment(self):
         result = route_after_security_scan(
-            self._clean_state(dev_deployment=True, cd_discovery=False)
+            self._clean_state(dev_deployment=True)
         )
         # Deployment must NOT be replaced by the install doc here; the
         # deploy phase has to run first.

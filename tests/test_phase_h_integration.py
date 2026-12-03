@@ -163,7 +163,6 @@ class TestEndOfSessionWalk:
             "loop_counter": {},  # EoS counter == 0 → first visit
             "node_state": {},
             "dev_deployment": True,
-            "cd_discovery": True,
             "security_scan_config": {},
         }
         assert route_after_security_scan(state) == (
@@ -179,11 +178,10 @@ class TestEndOfSessionWalk:
             "loop_counter": {"end_of_session_regression_repair": 1},
             "node_state": {},
             "dev_deployment": True,
-            "cd_discovery": True,
             "workspace_path": "/tmp/ws-not-flutter",
         }
         assert route_after_end_of_session_regression(state) == (
-            "deployment_discovery_node"
+            "deployment_node"
         )
 
     def test_eos_regression_clean_telemetry_path_to_deployment(
@@ -195,7 +193,6 @@ class TestEndOfSessionWalk:
             "loop_counter": {"end_of_session_regression_repair": 1},
             "node_state": {},
             "dev_deployment": True,
-            "cd_discovery": False,
             "workspace_path": "/tmp/ws-not-flutter",
         }
         assert route_after_end_of_session_regression(state) == (
@@ -242,11 +239,10 @@ class TestEndOfSessionWalk:
             "loop_counter": {"end_of_session_regression_repair": 1},
             "node_state": {},
             "dev_deployment": True,
-            "cd_discovery": True,
             "security_scan_config": {},
         }
         # Should route to deployment_discovery_node (not EoS again).
-        assert route_after_security_scan(state) == "deployment_discovery_node"
+        assert route_after_security_scan(state) == "deployment_node"
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +270,7 @@ class TestTopologySnapshot:
         # End-of-session + deployment tail
         for n in (
             "security_scan_node", "end_of_session_regression_node",
-            "deployment_discovery_node", "deployment_node",
+            "deployment_node", "deployment_node",
             "installation_doc_node", "human_intervention_node",
         ):
             assert n in nodes, f"missing end-of-session/deploy node {n!r}"
@@ -304,16 +300,14 @@ class TestPostEosDestinationParity:
             "workspace_path": "/tmp/ws-not-flutter",
             "node_state": {},
             "dev_deployment": True,
-            "cd_discovery": True,
         }
-        assert _resolve_post_eos_destination(st) == "deployment_discovery_node"
+        assert _resolve_post_eos_destination(st) == "deployment_node"
 
     def test_telemetry_only(self):
         st = {
             "workspace_path": "/tmp/ws-not-flutter",
             "node_state": {},
             "dev_deployment": True,
-            "cd_discovery": False,
         }
         assert _resolve_post_eos_destination(st) == "deployment_node"
 

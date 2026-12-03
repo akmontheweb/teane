@@ -1750,7 +1750,7 @@ class TestRouteAfterSecurityScan:
     """Routing decisions after security_scan_node.
 
     Covers the --deploy-dev opt-in gate that controls whether a clean
-    security scan rolls forward into deployment_discovery_node or stops at
+    security scan rolls forward into deployment_node or stops at
     END. route_after_security_scan imports ``_is_flutter_project`` inside
     the function body, so we monkeypatch the attribute on
     ``harness.impact`` rather than on ``harness.graph``.
@@ -1765,7 +1765,7 @@ class TestRouteAfterSecurityScan:
             # simulates "EoS regression already ran this session", so
             # route_after_security_scan skips the EoS intercept and
             # the tests below can assert the destination routing
-            # (Flutter / no-deploy / cd_discovery / etc.) directly.
+            # (Flutter / no-deploy / etc.) directly.
             # The "first visit → EoS regression" path is covered in
             # tests/test_end_of_session_regression.py.
             "loop_counter": {
@@ -1773,7 +1773,6 @@ class TestRouteAfterSecurityScan:
                 "end_of_session_regression_repair": 1,
             },
             "dev_deployment": False,
-            "cd_discovery": False,
         }
         # Merge loop_counter from overrides so the post-EoS marker
         # always survives even when a test wants to override a few
@@ -1791,27 +1790,9 @@ class TestRouteAfterSecurityScan:
         # terminal path (the doc may be a no-op if install_doc=False).
         assert route_after_security_scan(self._clean_state()) == "installation_doc_node"
 
-    def test_clean_scan_enters_discovery_when_dev_deployment_and_cd_discovery_true(self, monkeypatch):
-        # The classic flow: --deploy-dev true + --cd-discovery true → run
-        # the LLM-driven blueprint pipeline.
-        state = self._clean_state(dev_deployment=True, cd_discovery=True)
-        assert route_after_security_scan(state) == "deployment_discovery_node"
-
-    def test_clean_scan_skips_discovery_when_cd_discovery_false(self, monkeypatch):
-        # The new fast-path: --deploy-dev true + --cd-discovery false →
-        # straight to deployment_node, which synthesises the blueprint
-        # from workspace telemetry alone (plus any deployment_defaults
-        # section of config.json).
-        state = self._clean_state(dev_deployment=True, cd_discovery=False)
+    def test_clean_scan_deploys_when_dev_deployment(self, monkeypatch):
+        state = self._clean_state(dev_deployment=True)
         assert route_after_security_scan(state) == "deployment_node"
-
-    def test_clean_scan_ends_when_cd_discovery_true_but_dev_deployment_false(self, monkeypatch):
-        # cd_discovery alone (no dev_deployment) is meaningless — the
-        # security-scan-clean terminal path still wins because no deploy
-        # was requested. After the installation_doc_node insertion the
-        # terminal hop is via the doc node (which then edges to END).
-        state = self._clean_state(dev_deployment=False, cd_discovery=True)
-        assert route_after_security_scan(state) == "installation_doc_node"
 
     def test_security_findings_route_to_repair(self, monkeypatch):
         state = self._clean_state(
@@ -1871,7 +1852,7 @@ class TestRouteAfterSecurityScan:
     # re-enter the discovery pipeline.
     def test_post_deploy_clean_scan_terminates_when_success(self, monkeypatch):
         state = self._clean_state(
-            dev_deployment=True, cd_discovery=True,
+            dev_deployment=True,
             node_state={"deployment": {"success": True}},
         )
         # Without the F2 guard this would route to deployment_discovery_node
@@ -1880,7 +1861,7 @@ class TestRouteAfterSecurityScan:
 
     def test_post_deploy_clean_scan_terminates_when_skipped(self, monkeypatch):
         state = self._clean_state(
-            dev_deployment=True, cd_discovery=True,
+            dev_deployment=True,
             node_state={
                 "deployment": {
                     "skipped": True, "reason": "user_declined_preview",
@@ -1898,22 +1879,21 @@ class TestRouteAfterSecurityScan:
         # synthesis_failed) — the guard must still fire because
         # node_state.deployment is present as a dict.
         state = self._clean_state(
-            dev_deployment=True, cd_discovery=True,
+            dev_deployment=True,
             node_state={"deployment": {"phase": "synthesis_failed"}},
         )
         assert route_after_security_scan(state) == "installation_doc_node"
 
-    def test_first_clean_scan_without_deployment_still_enters_discovery(
+    def test_first_clean_scan_without_deployment_still_deploys(
         self, monkeypatch,
     ):
         # node_state has no ``deployment`` key — we have NOT been through
-        # deployment_node yet. Existing dev_deployment/cd_discovery
-        # routing must still apply (regression guard).
+        # deployment_node yet. The dev_deployment routing must still apply (regression guard).
         state = self._clean_state(
-            dev_deployment=True, cd_discovery=True,
+            dev_deployment=True,
             node_state={"other_key": "noise"},
         )
-        assert route_after_security_scan(state) == "deployment_discovery_node"
+        assert route_after_security_scan(state) == "deployment_node"
 
 
 class TestRouteAfterDeployment:

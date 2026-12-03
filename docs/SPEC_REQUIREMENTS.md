@@ -121,7 +121,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given build success, changes are committed to the patch branch and the original branch is restored.
 
 ### FR-012: Exhaustive Discovery Pipeline
-- **Description:** Before code generation, the system MUST run a multi-phase discovery pipeline (requirements → architecture → deployment) where the LLM cross-examines the developer across structured sectors, with interactive question/answer loops and critical-unknown tracking.
+- **Description:** Before code generation, the system MUST run a multi-phase discovery pipeline (requirements → architecture) where the LLM cross-examines the developer across structured sectors, with interactive question/answer loops and critical-unknown tracking.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given `--spec-discovery true` is passed (opt-in), requirements discovery runs with an 8-sector cross-examination prompt. Discovery is skipped by default.
@@ -129,12 +129,11 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given critical questions remain unanswered and the user types DONE, the loop refuses to exit.
 
 ### FR-013: Spec File Generation from Discovery
-- **Description:** The discovery pipeline MUST serialize interview Q&A into `SPEC_REQUIREMENTS.md`, `SPEC_ARCHITECTURE.md`, and `DEPLOYMENT_BLUEPRINT.md` in `{workspace}/docs/`.
+- **Description:** The discovery pipeline MUST serialize interview Q&A into `SPEC_REQUIREMENTS.md` and `SPEC_ARCHITECTURE.md` in `{workspace}/docs/`.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given requirements discovery completes, `SPEC_REQUIREMENTS.md` is written with all Q&A compiled.
   - Given architecture discovery completes, `SPEC_ARCHITECTURE.md` is written.
-  - Given deployment discovery completes, `DEPLOYMENT_BLUEPRINT.md` is written.
 
 ### FR-014: Pre-Flight Manifest Refinement
 - **Description:** The system MUST support a `--manifest` flag pointing to a raw notes file. The LLM synthesizes these notes into a structured `SPEC_REQUIREMENTS.md`, presents an interactive review loop (approve/refine/manual), and injects the approved spec as the system prompt. When a pre-flight spec is approved, the graph's discovery pipeline MUST be skipped to prevent overwriting the approved spec.
@@ -194,13 +193,12 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given all variants fail, the system falls back to the original patching flow.
 
 ### FR-021: Container Deployment
-- **Description:** After a successful build and clean security scan AND when the operator has opted in via `--deploy-dev` (see FR-044), the system MUST scan workspace telemetry, synthesize a deployment architecture blueprint, generate Dockerfiles + docker-compose.yml + Caddyfile, build containers, and run health checks. Without `--deploy-dev` the graph ends at the clean-scan boundary and the workspace is handed back with the generated code in place but no Docker artifacts.
+- **Description:** After a successful build and clean security scan AND when the operator has opted in via `--deploy-dev` (see FR-044), or on `teane deploy`, the system MUST build one image from harness-owned templates, verify it, start it and run health checks, with no model involved (see FR-095).
 - **Priority:** Should Have
 - **Acceptance Criteria:**
-  - Given `--deploy-dev` and a Python workspace with `requirements.txt`, a Python Dockerfile is generated.
-  - Given the deployment blueprint, `docker compose up --build -d` is executed (Compose V2 syntax, no hyphen).
-  - Given containers are running, health check polling confirms readiness within 30s.
-  - Given `--deploy-dev` is NOT set, no Dockerfile / compose / `docker compose up` is produced and the graph routes to END after the security scan.
+  - Given a workspace with `server/app/main.py` and `server/requirements.txt`, the harness renders the Dockerfile and compose file; no model call is made.
+  - Given a verified image, `docker compose up -d` starts that image (Compose V2 syntax) and the compose file contains no `build:` section.
+  - Given containers are starting, health polling confirms readiness within `build.verify_timeout_seconds`.
 
 ### FR-022: Security Scanning Gate
 - **Description:** After successful build, the system MUST run gitleaks (secret detection) and bandit/semgrep (SAST) on the workspace. Findings route to patching for fix, with a limit of 2 security fix attempts.
@@ -374,12 +372,13 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a value outside `[1, 30]`, it is clamped at load and logged.
 
 ### FR-044: Opt-In Deployment Phase (`--deploy-dev`)
-- **Description:** The deployment phase (optional deployment discovery → `DEPLOYMENT_BLUEPRINT.md` → gatekeeper approval → `docker compose up`) MUST be off by default. `teane run` MUST accept `--deploy-dev true|false` (default `false`) on `run_parser` and thread it through `run_graph(dev_deployment=...)` into `AgentState["dev_deployment"]`. `route_after_security_scan` MUST consult the flag: with a clean scan and `dev_deployment=False`, the router MUST return `"__end__"`; with `dev_deployment=True` it MUST return `"deployment_discovery_node"` (when `--cd-discovery true`) or `"deployment_node"` (when `--cd-discovery false`, reading `deployment.json` directly). The existing `deployment.enabled` config switch is a NARROWER gate that only short-circuits the docker step inside `deployment_node` once the phase is already running.
+- **Description:** Starting or promoting an application MUST be off by default. `build` and `patch` MUST accept `--deploy-dev true|false` (default `false`). Without it a build still builds and verifies the image (`build.verify_image`) but leaves nothing running. `deployment.enabled: false` MUST turn `deployment_node` off.
 - **Priority:** Must Have
 - **Acceptance Criteria:**
-  - Given `teane run` with no `--deploy-dev`, after a clean security scan the run ends with no Dockerfile / compose / containers produced and `[cli] Code generated at <path>. Deployment phase skipped.` is logged.
-  - Given `teane run --deploy-dev true --cd-discovery true` and a clean security scan, the router enters `deployment_discovery_node`.
-  - Given `--deploy-dev` AND `deployment.enabled: false` in config, the phase enters discovery and writes `DEPLOYMENT_BLUEPRINT.md`, but `deployment_node` skips the docker step with `{"skipped": True, "reason": "disabled"}`.
+  - Given a build with no `--deploy-dev` of a packageable app, the image is built and verified and no application container is left running.
+  - Given `--deploy-dev true` and a clean security scan, the router enters `deployment_node`.
+  - Given `deployment.enabled: false`, `deployment_node` returns `{"skipped": True, "reason": "disabled"}`.
+  - Given a stored `--cd-discovery` flag (a saved preset or schedule), it is ignored with a warning rather than failing the run.
 
 ### FR-045: Change-Request Folder Mode
 - **Description:** The harness MUST support a `change_requests/` folder at the workspace root containing one or more spec files (`.txt`, `.md`, `.pdf`), each a self-contained ask. `cmd_run` MUST detect the folder (or be told via the wizard) and route through `ingest_change_requests_node` instead of the bare-prompt path. The ingest node MUST (1) walk only the top-level spec files, skipping `applied/`; (2) assign monotonic `CR-N` IDs starting at `max(applied/**/CR-*) + 1`; (3) respect operator-supplied IDs in filenames matching `CR-<N>-<rest>.{txt,md,pdf}`, aborting on collisions with archived IDs; (4) extract file contents — `.txt`/`.md` as UTF-8, `.pdf` via `pypdf` — concatenate them under `# === CR-N: <relative-path> ===` separators and inject the result as the first user message. At session end, consumed files MUST be moved into `change_requests/applied/<session-id>/` (extension preserved) with a `manifest.json` recording the status (`success` / `cancelled` / `failed-build`). When both `-p "..."` and a populated folder are supplied, the folder wins and the prompt is dropped with a WARNING.
@@ -406,13 +405,12 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given resume is chosen, the wizard lists checkpointed sessions newest-first and hands off to `teane resume --session-id <chosen>`.
   - Given `teane run -w /tmp/x -p "fix bug"`, the wizard is skipped.
 
-### FR-048: Per-Question Discovery Defaults + Optional Org-Wide `deployment_defaults` Section
-- **Description:** Each discovery question MUST accept a bare Enter (empty input) as "use the default value baked into the prompt." The harness MUST also load an optional org-wide policy from the `deployment_defaults` section of `config/config.json`; when populated, its already-resolved fields MUST be injected into the deployment-discovery LLM prompt as known answers so the planner does not re-ask. The section is OPTIONAL — when absent or `{}`, the full questionnaire is preserved. `config/config.json` MUST document the section's schema and example values inline via its `_deployment_defaults_comment` field.
+### FR-048: Per-Question Discovery Defaults
+- **Description:** Each discovery question MUST accept a bare Enter (empty input) as "use the default value baked into the prompt." (The `deployment_defaults` section of `config/config.json` no longer feeds a deployment interview — removed by FR-095; `network.public_http_port` sets the published port.)
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given a discovery question with a documented default and the operator hits Enter, the default is recorded as the answer and a CONFIRM line is logged.
-  - Given `config.json` includes `deployment_defaults.network.reverse_proxy = "caddy"`, the deployment-discovery LLM is told that field is resolved and asks no question about it.
-  - Given no `deployment_defaults` section is present (or it is `{}`), the full questionnaire runs as before.
+  - Given `deployment_defaults.network.public_http_port = 9100`, the rendered compose publishes port 9100.
 
 ### FR-049: Workspace Git-Awareness Toggle (`--git true|false`)
 - **Description:** `teane run` MUST accept `--git true|false` (default `false`). When `true`, `GitGuardian` performs stash → patch-branch → commit/rollback as today and requires the workspace to be a git repo. When `false`, every git-aware step MUST be skipped (`_make_git_guardian` returns a no-op stub with the same interface) so operators whose target repo isn't under git can still run the harness. File-scanning security tools (gitleaks, bandit, semgrep) MUST still run in either mode — they scan files, not history.
@@ -810,6 +808,20 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given npm `EAI_AGAIN`, the failure is classified as network infrastructure; given npm `E404`, it is a code defect.
   - Given a checkpoint with a saved build command, resume uses it; with none saved and `flow=build`, an LLM-written Makefile is not selected.
 
+### FR-095: Deterministic Build and Deploy — One Verified Image, Promoted
+- **Description:** For a Python build the system MUST own the build and deploy files (`Dockerfile`, compose, `.dockerignore`, `Makefile`, server entrypoint, client toolchain configs, lock files) and refuse model edits to them. Dependencies MUST be locked and base images and test tools pinned. Deployment MUST involve no model: build one image with the tests run inside it, verify it as a disposable stack, and promote that same image. An application failure MUST return to repair and be re-verified; an environment, configuration or credential failure MUST NOT be sent to a model. A remote environment MUST require a confirmation for that deploy. A repository with its own deploy files that the harness did not build MUST be run as written.
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given model edits to `Dockerfile` or `client/vite.config.ts` in a harness-built workspace, they are refused; edits to `package.json`, `requirements.txt` and `tailwind.theme.js` apply.
+  - Given a manifest unchanged since it was locked, no re-lock runs; given an unresolvable dependency, a `DEPENDENCY_LOCK_FAILED` diagnostic names the manifest.
+  - Given a TypeScript error, the image build fails with a diagnostic at that source line.
+  - Given an app that accepts a request with no credential, verification fails, the verification stack and its volumes are removed, and the image is not promoted.
+  - Given a passing verification, the image started or pushed is the one verified.
+  - Given a workspace teane did not build and no `--adopt`, nothing in it is changed and the run ends with the reason, without HITL or repair.
+  - Given an app whose routes are mounted under a prefix and whose only public GET is a health check, verification passes.
+  - Given an environment with a registry, the compose file names the pushed digest; given CI auto-approve alone, a remote promotion is refused without `--confirm-promote` or a typed yes.
+  - Given a failed verification that is then repaired, the image is built and verified again, at most `deployment.max_deployment_attempts` times before HITL.
+
 ---
 
 ## 3. System Scope
@@ -840,7 +852,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - Structured failure-event catalogue (`log_failure(name, **fields)`)
 - Lint gate with auto-detected formatters per language (Python, Java, JS/TS, markdown, YAML, JSON, HTML, CSS)
 - Multi-variant speculative compilation in parallel git worktrees
-- Container deployment pipeline (telemetry → blueprint → Dockerfile → docker compose v2 → health check); **opt-in via `--deploy-dev`** (off by default — clean security scan ends the run otherwise)
+- Container deployment pipeline (harness-owned templates → locked dependencies → one image → disposable verification stack → promotion; no model involved, FR-095); starting the app is **opt-in via `--deploy-dev`**
 - Change-request folder mode (`change_requests/*.{txt,md,pdf}` → monotonic CR-N IDs → marker propagation through specs / source / tests / commits → `applied/<session-id>/` archive with `manifest.json`) for incremental work against existing repos
 - One-shot reverse-engineer of `SPEC_ARCHITECTURE.md` on first contact with a brownfield repo, gated by `change_requests.reverse_engineer_budget_usd` ($0.50 default)
 - Interactive setup wizard on bare `teane run` (new-vs-resume → workspace → prompt → `--git` → `--new-build` → `--spec-discovery`)
@@ -1019,7 +1031,6 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - **Token budget context window threshold:** 85% (truncation trigger)
 - **Disk log buffer max size:** 500MB
 - **Default `--deploy-dev`:** false (deployment phase opt-in)
-- **Default `--cd-discovery`:** false (container-deployment discovery opt-in)
 - **Default `--spec-discovery`:** false (requirements + architecture interviews opt-in)
 - **Default `--git`:** false (GitGuardian opt-in)
 - **Default `--new-build`:** false (steady-state)

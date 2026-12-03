@@ -12,7 +12,7 @@ The operator's `coverage.enforce` setting decides whether under-threshold builds
 - `coverage.enforce=true` (default) — build/patch succeeds only when `pytest --cov-fail-under={{coverage.min_pct}}` exits zero. Under-threshold trips repair_node to write more tests.
 - `coverage.enforce=false` — coverage is still measured (report generated) but under-threshold does NOT fail the build.
 
-The Makefile you emit already resolves the fail-under flag correctly for the current operator setting (see the makefile_python skill). Aim for coverage BEYOND {{coverage.min_pct}}% where reasonable — {{coverage.min_pct}}% is the floor, not the target. Prioritize business logic (services, extractors, validators) over glue code (config loaders, main.py bootstraps).
+A Makefile you own (harness-built workspaces generate it) already resolves the fail-under flag correctly for the current operator setting (see the makefile_python skill). Aim for coverage BEYOND {{coverage.min_pct}}% where reasonable — {{coverage.min_pct}}% is the floor, not the target. Prioritize business logic (services, extractors, validators) over glue code (config loaders, main.py bootstraps).
 
 ### What IS a unit test (and belongs here)
 - A single function / class / method exercised in isolation with real inputs and mocked I/O (DB, HTTP, filesystem, clock, RNG).

@@ -288,7 +288,9 @@ Rules carried from Carbon:
 
 ---
 
-## MODULE 5 — `tailwind.config.js` Extension
+## MODULE 5 — Tailwind Theme Extension
+
+Where `.teane/protected.json` exists, put the extension below in `client/tailwind.theme.js` (`export default { ... }` holding what would go under `theme.extend`); `tailwind.config.js` is generated and cannot be edited.
 
 Drift-free with Modules 1–2 — same hex codes, same scale.
 

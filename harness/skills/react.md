@@ -18,15 +18,13 @@ src/
   lib/              # API client, utils
   routes/           # If using react-router
   index.css         # Tailwind directives (@tailwind base / components / utilities)
-package.json
-vite.config.ts
-tsconfig.json        # strict: true is mandatory
-tailwind.config.ts
-postcss.config.js
+package.json         # your libraries; the harness keeps the toolchain entries
+tailwind.theme.js    # theme extensions (export default { colors: ... })
 ```
+In a harness-built workspace (`.teane/protected.json`) `vite.config.ts`, `tsconfig*.json`, `tailwind.config.js` and `postcss.config.js` are generated: do not create or edit them. In an existing repository, follow its own configs.
 
 ### Conventions to follow
-- **TypeScript strict mode is mandatory.** `tsconfig.json` must set `"strict": true`. Avoid `any`; reach for `unknown` and narrow.
+- **TypeScript strict mode is mandatory** (the generated `tsconfig.json` sets it; in an existing repository set `"strict": true`). Avoid `any`; reach for `unknown` and narrow.
 - **Tailwind utilities for styling.** Don't introduce a second styling system (no styled-components, no Emotion, no global CSS overrides beyond the Tailwind entry file).
 - **Functional components + hooks only.** Class components are legacy; don't introduce them.
 - One component per file. Filename matches the component name (PascalCase).

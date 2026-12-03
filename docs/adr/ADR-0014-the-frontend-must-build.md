@@ -32,3 +32,7 @@ Alongside: `teane resume` now keeps the checkpoint's build command. It had recom
 - This gate proves the client **builds**, not that it behaves; there are still no browser-level tests in the build.
 - The build command itself is unchanged, so `teane test` and deployment are unaffected.
 - Dependency versions remain unpinned (no lockfile), so a build can still differ between runs.
+
+## Since ADR-0015
+
+The image build also builds the frontend, at the end of a run. This gate is kept because it fails a broken frontend at each compile instead.

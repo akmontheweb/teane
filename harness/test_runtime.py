@@ -87,14 +87,21 @@ class PipelineResult:
 BaseUrlInspector = Callable[[str], "asyncio.Future[str]"]
 
 
-async def discover_base_url(workspace_path: str, *, fallback: str = "http://localhost:3000") -> str:
+async def discover_base_url(workspace_path: str, *, fallback: str = "") -> str:
     """Best-effort: read the deploy's INSTALLATION.md for a published URL.
 
     Phase 5 keeps this deliberately lightweight — INSTALLATION.md is the
     artefact the deploy flow already writes with the human-facing URL, and
     reading it doesn't require shelling out to ``docker inspect``. A later
     phase can graduate to actual port discovery via compose if needed.
+
+    With nothing to read, the port is the one the harness publishes (ADR-0015:
+    one image serves the API and the frontend).
     """
+    if not fallback:
+        from harness import appbuild
+
+        fallback = f"http://localhost:{appbuild.get_config().host_port}"
     install = os.path.join(workspace_path, "INSTALLATION.md")
     if not os.path.isfile(install):
         return fallback

@@ -1112,7 +1112,7 @@ def test_run_page_renders_form_when_writes_enabled(tmp_path, monkeypatch):
 def test_run_page_renders_per_flag_inputs(tmp_path, monkeypatch):
     """The Run Harness page surfaces every bool-choice run flag the CLI
     accepts: --git, --new-build, --spec-discovery, --deploy-dev,
-    --cd-discovery, and the four --hitl-* gates. Text/integer flags
+    and the four --hitl-* gates. Text/integer flags
     (build-cmd, session-id, etc.) stay on the terminal."""
     monkeypatch.setenv("FAKE_CSRF", "tok")
     cfg = _make_cfg(
@@ -1133,7 +1133,6 @@ def test_run_page_renders_per_flag_inputs(tmp_path, monkeypatch):
     for fname in (
         "flag.git",
         "flag.spec_discovery",
-        "flag.cd_discovery",
         "flag.agile",
         "flag.hitl_requirement",
         "flag.hitl_architecture",
@@ -1159,7 +1158,7 @@ def test_run_page_renders_per_flag_inputs(tmp_path, monkeypatch):
         assert absent not in body, f"unexpected flag input {absent!r} on Run page"
     # CLI flag names are echoed so operators learn the vocabulary.
     for flag in (
-        "--git", "--spec-discovery", "--cd-discovery", "--agile",
+        "--git", "--spec-discovery", "--agile",
         "--hitl-requirement", "--hitl-architecture", "--hitl-repair",
         "--hitl-layout-divergence",
     ):

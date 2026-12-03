@@ -58,7 +58,6 @@ def _security_state(**overrides: Any) -> dict[str, Any]:
         "loop_counter": {},
         "node_state": {},
         "dev_deployment": True,
-        "cd_discovery": True,
         "security_scan_config": {},
         "workspace_path": "/tmp/not-a-flutter-project",
     }
@@ -89,14 +88,14 @@ class TestSecurityScanRoutingAfterPhaseG:
         # loop runs forever.
         st = _security_state(
             loop_counter={"end_of_session_regression_repair": 1},
-            dev_deployment=True, cd_discovery=True,
+            dev_deployment=True,
         )
-        assert route_after_security_scan(st) == "deployment_discovery_node"
+        assert route_after_security_scan(st) == "deployment_node"
 
-    def test_clean_second_visit_telemetry_path(self, clean_gateway):
+    def test_clean_third_visit_also_goes_to_deployment(self, clean_gateway):
         st = _security_state(
             loop_counter={"end_of_session_regression_repair": 2},
-            dev_deployment=True, cd_discovery=False,
+            dev_deployment=True,
         )
         assert route_after_security_scan(st) == "deployment_node"
 
@@ -135,7 +134,7 @@ class TestRouteAfterEndOfSessionRegression:
             "human_intervention_node"
         )
 
-    def test_clean_with_full_deploy_routes_to_discovery(self, clean_gateway):
+    def test_clean_with_deploy_routes_to_deployment(self, clean_gateway):
         set_gateway(_FakeGateway(max_end_of_session_regression_cycles=3))
         st = {
             "exit_code": 0,
@@ -143,14 +142,13 @@ class TestRouteAfterEndOfSessionRegression:
             "loop_counter": {"end_of_session_regression_repair": 1},
             "node_state": {},
             "dev_deployment": True,
-            "cd_discovery": True,
             "workspace_path": "/tmp/not-a-flutter-project",
         }
         assert route_after_end_of_session_regression(st) == (
-            "deployment_discovery_node"
+            "deployment_node"
         )
 
-    def test_clean_with_telemetry_only_routes_to_deployment(self, clean_gateway):
+    def test_clean_with_deploy_goes_straight_to_the_node(self, clean_gateway):
         set_gateway(_FakeGateway(max_end_of_session_regression_cycles=3))
         st = {
             "exit_code": 0,
@@ -158,7 +156,6 @@ class TestRouteAfterEndOfSessionRegression:
             "loop_counter": {"end_of_session_regression_repair": 1},
             "node_state": {},
             "dev_deployment": True,
-            "cd_discovery": False,
             "workspace_path": "/tmp/not-a-flutter-project",
         }
         assert route_after_end_of_session_regression(st) == "deployment_node"
@@ -229,7 +226,6 @@ class TestResolvePostEosDestination:
             "workspace_path": "/tmp/not-flutter",
             "node_state": {"deployment": {"success": True}},
             "dev_deployment": True,
-            "cd_discovery": True,
         }
         assert _resolve_post_eos_destination(st) == "installation_doc_node"
 
@@ -241,23 +237,21 @@ class TestResolvePostEosDestination:
         }
         assert _resolve_post_eos_destination(st) == "installation_doc_node"
 
-    def test_cd_discovery_false_routes_to_deployment_node(self):
+    def test_dev_deployment_routes_to_deployment_node(self):
         st = {
             "workspace_path": "/tmp/not-flutter",
             "node_state": {},
             "dev_deployment": True,
-            "cd_discovery": False,
         }
         assert _resolve_post_eos_destination(st) == "deployment_node"
 
-    def test_full_flow_routes_to_discovery(self):
+    def test_full_flow_routes_to_deployment(self):
         st = {
             "workspace_path": "/tmp/not-flutter",
             "node_state": {},
             "dev_deployment": True,
-            "cd_discovery": True,
         }
-        assert _resolve_post_eos_destination(st) == "deployment_discovery_node"
+        assert _resolve_post_eos_destination(st) == "deployment_node"
 
 
 # ---------------------------------------------------------------------------

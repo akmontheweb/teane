@@ -170,10 +170,9 @@ class AgentState(TypedDict, total=False):
     session_id: str
     exit_code: int
     node_state: dict[str, Any]
-    current_gate: str  # "REQUIREMENTS" | "ARCHITECTURE" | "DEPLOYMENT" | ""
+    current_gate: str  # "REQUIREMENTS" | "ARCHITECTURE" | "STORIES" | ""
     spec_requirements_path: str
     spec_architecture_path: str
-    deployment_blueprint_path: str
     skip_discovery: bool
     # Paths of test files the test_generation_node has written this session.
     # Telemetry / status display only; the patcher continues to use
@@ -264,22 +263,21 @@ class AgentState(TypedDict, total=False):
     # list_dir / find_symbol / file_outline / semantic_search / git_blame /
     # git_log) and to bound their output. Empty dict = enabled, default caps.
     retrieval_tools_config: dict[str, Any]
-    # Operator-controlled toggle for the entire deployment phase (discovery
-    # → DEPLOYMENT_BLUEPRINT → gatekeeper → docker-compose up). Set by the
-    # `--deploy-dev` CLI flag on `teane run`; default False. When False,
-    # route_after_security_scan short-circuits to END after a clean scan
-    # instead of routing into deployment_discovery_node. Distinct from
-    # `deployment_config["enabled"]`, which only gates the docker step
-    # inside deployment_node once the phase is already running.
+    # Operator-controlled toggle for the deployment phase. Set by
+    # `--deploy-dev`; default False. When False a build still builds and
+    # verifies the image (build.verify_image) but never promotes it. Distinct
+    # from `deployment_config["enabled"]`, which turns deployment_node off.
     dev_deployment: bool
-    # Container-deployment discovery toggle. Only meaningful when
-    # dev_deployment is True. When True, deployment_discovery_node runs
-    # and synthesises DEPLOYMENT_BLUEPRINT.md from the codebase. When
-    # False, the deployment step skips the LLM-driven discovery and
-    # synthesises the blueprint from workspace telemetry alone. Set by
-    # the `--cd-discovery` CLI flag on `teane run`; default False
-    # (matches the new operator-autonomous baseline).
-    cd_discovery: bool
+    # ADR-0015: the build.environments entry to promote to ("local" when
+    # empty), and the per-deploy yes required for a remote one.
+    deploy_environment: str
+    confirm_promote: bool
+    # `teane deploy --adopt`: let the harness take over the build files of a
+    # workspace it did not build.
+    adopt_build_files: bool
+    # deployment_node's last outcome. Its own channel because later nodes
+    # (security_scan) replace ``node_state`` wholesale.
+    deployment_status: dict[str, Any]
     # `teane deploy --clean`: when True, deployment_node tears this
     # workspace's compose stack down (down --volumes --remove-orphans)
     # before `docker-compose up`, so the re-deploy starts from a clean
@@ -301,12 +299,7 @@ class AgentState(TypedDict, total=False):
     # Empty string when install_doc=False or the node failed; consumers
     # (tests, log aggregators) read it as telemetry only.
     installation_doc_path: str
-    # Optional org-wide deployment policy loaded from the
-    # ``deployment_defaults`` section of config.json. When populated,
-    # deployment_discovery_node injects it into the planning LLM's prompt
-    # so already-resolved fields don't produce questions. Empty dict =
-    # no section present = current full-questionnaire behaviour. See
-    # load_deployment_defaults() in cli.py for the schema.
+    # Operator deployment policy from ``deployment_defaults`` in config.json.
     deployment_defaults: dict[str, Any]
     run_prod_import_smoke_check: bool
     # Client↔server route contract check. When True (default), compiler_node
@@ -490,7 +483,9 @@ def create_initial_state(
     archive_target_dir: str = "",
     change_requests_config: Optional[dict[str, Any]] = None,
     dev_deployment: bool = False,
-    cd_discovery: bool = False,
+    deploy_environment: str = "",
+    confirm_promote: bool = False,
+    adopt_build_files: bool = False,
     clean_deploy: bool = False,
     install_doc: bool = False,
     decomposition_enabled: bool = False,
@@ -583,7 +578,10 @@ def create_initial_state(
         archive_target_dir=archive_target_dir,
         change_requests_config=dict(change_requests_config or {}),
         dev_deployment=bool(dev_deployment),
-        cd_discovery=bool(cd_discovery),
+        deploy_environment=str(deploy_environment or ""),
+        confirm_promote=bool(confirm_promote),
+        adopt_build_files=bool(adopt_build_files),
+        deployment_status={},
         clean_deploy=bool(clean_deploy),
         install_doc=bool(install_doc),
         installation_doc_path="",
@@ -1599,20 +1597,20 @@ def _render_core_languages_directive(config: Optional[dict[str, Any]] = None) ->
 
     if backend_choice == "Python":
         backend_block = (
-            "- **Selected backend:** Python (FastAPI or Flask). Spring Boot "
+            "- **Selected backend:** Python with FastAPI. Spring Boot "
             "is the alternative when an operator picks Java in "
             "`core_languages.backend_language`, but THIS run is Python."
         )
     elif backend_choice == "Java":
         backend_block = (
             "- **Selected backend:** Java with Spring Boot. Python "
-            "(FastAPI / Flask) is the alternative when an operator picks "
+            "(FastAPI) is the alternative when an operator picks "
             "Python in `core_languages.backend_language`, but THIS run is "
             "Java."
         )
     else:
         backend_block = (
-            "- **Option A:** Python (FastAPI or Flask).\n"
+            "- **Option A:** Python with FastAPI.\n"
             "- **Option B:** Java with Spring Boot.\n"
             "Pick exactly ONE option per project based on the spec."
         )
@@ -1937,6 +1935,8 @@ the file back to its pre-patch state and reports the block as failed.
 - When REPLACE_BLOCK'ing to add a new import, place it next to the existing import block at the top — NEVER at the bottom of the file, NEVER inside a function/class body, NEVER between `def` and `class` definitions further down.
 - If a symbol is only used inside one function and you're tempted to "import locally" — still put it at the top unless you have a documented reason (circular-import workaround, optional-dependency guard).
 - Bottom-of-file imports cause `NameError` at module import time when the bottom-imported symbol is referenced anywhere above its line. Lint will catch it as F811 or F821, but more importantly the test collector will fail before the repair LLM ever sees the actual root cause.
+
+**Build files in a harness-built workspace** (`.teane/protected.json` exists): `Makefile`, `Dockerfile`, compose, `.dockerignore`, the client `vite`/`tsconfig`/`tailwind`/`postcss` configs and the lock files are generated. Do NOT create or edit them; list libraries in `server/requirements.txt` and `client/package.json`. The Makefile rule below applies only to an existing repository.
 
 **Makefile — MUST declare a `build:` target.** If you CREATE_FILE a `Makefile` (or `makefile` / `GNUmakefile`) at workspace root, it MUST declare a `build:` target. The harness invokes `make build` by default — a Makefile with `install:`, `test:`, `run:`, etc. but no `build:` target crashes the sandbox immediately:
 - The shell can't find `build` → `make` reports "No rule to make target 'build'"; before that, the base `ubuntu:22.04` image doesn't even ship `make` itself → exit 127 in under a second.
@@ -2959,6 +2959,8 @@ async def _maybe_judgment_llm(
         return None, budget_remaining_usd
     if budget_remaining_usd < _budget_knob("min_call_budget_usd"):
         return None, budget_remaining_usd
+    from harness import infra as _infra_mod
+
     try:
         from harness.gateway import NodeRole
         messages = [{"role": "user", "content": prompt}]
@@ -2987,6 +2989,13 @@ async def _maybe_judgment_llm(
         if not content:
             return None, new_budget
         return content, new_budget
+    except _infra_mod.InfrastructureUnavailable as exc:
+        # Advisory calls stay fail-open through an outage too (this exception is
+        # a BaseException, so the clause below would miss it). The next call the
+        # run actually depends on raises it again and suspends the session.
+        logger.warning(
+            "[judgment:%s] skipped — %s unavailable.", purpose, exc.kind)
+        return None, budget_remaining_usd
     except Exception as exc:  # noqa: BLE001 — judgment must never break the loop
         logger.warning(
             "[judgment:%s] LLM call failed (%s); falling back to deterministic path.",
@@ -5769,6 +5778,12 @@ async def patching_node(state: AgentState) -> dict[str, Any]:
 
     Output: Updates `modified_files` with paths of files that were changed.
     """
+    from harness import appbuild as _appbuild
+
+    _ws = str(state.get("workspace_path", "") or "")
+    if _ws and os.path.isdir(_ws) and _appbuild.manages(_ws, str(state.get("flow", ""))):
+        _appbuild.protect(_ws)
+
     logger.info("[patching_node] Generating and applying code patches...")
 
     loop_counter = state.get("loop_counter", {})
@@ -5834,8 +5849,9 @@ async def patching_node(state: AgentState) -> dict[str, Any]:
             "  - DO write a real production implementation: handlers, "
             "    services, models, config, db, main entry point, "
             "    requirements.txt, etc.\n"
-            "  - DO write a Makefile / pyproject.toml as needed for "
-            "    the production build to succeed.\n"
+            "  - Do NOT write build or deploy files in a harness-built "
+            "    workspace (Makefile, Dockerfile, vite/tsconfig configs are "
+            "    generated). Elsewhere, write what the production build needs.\n"
             "Save your test ideas for the dedicated test-generation "
             "phase that runs next.\n\n"
         )
@@ -9130,12 +9146,14 @@ def _uv_venv_prefix() -> str:
     ``whitelist_missing:(test``); the unparenthesised form has the same
     semantics and parses cleanly.
     """
+    from harness.appbuild import TEST_TOOLS
+
+    # Pinned (ADR-0015): the same versions the image's test stage installs.
     return (
         f"test -d {_PROD_SMOKE_VENV_PATH}/bin "
         f"|| uv venv --system-site-packages {_PROD_SMOKE_VENV_PATH} "
         f"&& . {_PROD_SMOKE_VENV_PATH}/bin/activate "
-        f"&& uv pip install --quiet pytest-timeout hypothesis httpx "
-        f"pytest-asyncio pytest-mock freezegun responses"
+        f"&& uv pip install --quiet {' '.join(TEST_TOOLS)}"
     )
 
 
@@ -9160,6 +9178,8 @@ def _compose_prod_smoke_install_step(workspace_path: str) -> Optional[str]:
     """
     if not os.path.isdir(workspace_path):
         return None
+
+    from harness import appbuild
 
     install_cmds: list[str] = []
 
@@ -9191,6 +9211,9 @@ def _compose_prod_smoke_install_step(workspace_path: str) -> Optional[str]:
         sub_req = os.path.join(full, "requirements.txt")
         if os.path.isfile(sub_pyproject):
             install_cmds.append(f"uv pip install -e {entry}")
+        elif entry == "server" and appbuild.python_lock_is_fresh(workspace_path):
+            # ADR-0015 — the sandbox installs exactly what the image will.
+            install_cmds.append("uv pip install -r server/requirements.lock")
         elif os.path.isfile(sub_req):
             install_cmds.append(
                 f"uv pip install -r {entry}/requirements.txt"
@@ -17051,6 +17074,28 @@ def _extract_failure_surface(raw_log: str) -> tuple[str, str]:
     return "tail", _clip(lines[-40:])
 
 
+async def _prepare_build_files(state: AgentState) -> list[dict[str, Any]]:
+    """Sync harness-owned files and regenerate stale locks (ADR-0015).
+
+    Only for a workspace the harness builds or already owns, and only once it
+    has a manifest. Returns diagnostics for dependencies that cannot be locked.
+    """
+    from harness import appbuild
+
+    workspace = str(state.get("workspace_path", "") or "")
+    if not workspace or not appbuild.manages(workspace, str(state.get("flow", ""))):
+        return []
+    if not any(os.path.isfile(os.path.join(workspace, *p)) for p in (
+        ("server", "requirements.txt"), ("client", "package.json"),
+    )):
+        return []
+    changed = appbuild.sync_build_files(workspace)
+    if changed:
+        logger.info("[appbuild] harness-owned files updated: %s", ", ".join(changed))
+    return await appbuild.ensure_locks(
+        workspace, sandbox_config=dict(state.get("sandbox_config", {}) or {}))
+
+
 async def _client_build_gate(
     workspace: str, build_cmd: str, compiler_cfg: dict[str, Any],
     sandbox_cfg: dict[str, Any], node_state: dict[str, Any],
@@ -17161,6 +17206,22 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
 
     loop_counter = state.get("loop_counter", {})
     loop_counter = dict(loop_counter)
+
+    # ADR-0015 — bring the harness-owned build files and dependency locks up
+    # to date before anything is installed or built.
+    lock_diags = await _prepare_build_files(state)
+    if lock_diags:
+        node_state = dict(state.get("node_state", {}) or {})
+        node_state["current_node"] = "compiler"
+        node_state["last_build_output"] = "\n".join(
+            str(d.get("message", "")) for d in lock_diags[:3])
+        return {
+            "exit_code": 1,
+            "compiler_errors": lock_diags,
+            "node_state": node_state,
+            "loop_counter": loop_counter,
+            **_rotate_diag_fingerprints_delta(state, lock_diags),
+        }
     loop_counter["compiler"] = loop_counter.get("compiler", 0) + 1
     # A process killed inside a run_tests trial leaves the trial's edits on
     # disk. Put the prior bytes back before any verdict is taken on them.
@@ -18448,6 +18509,17 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
             if exit_code != 0 else 0
         ),
     }
+
+    # ADR-0015 — files the harness wrote are part of the change: without this a
+    # git run commits the sources but not what builds them.
+    _ws_owned = str(state.get("workspace_path", "") or "")
+    if _ws_owned and os.path.isdir(_ws_owned):
+        from harness import appbuild as _ab_commit
+
+        if _ab_commit.is_harness_owned(_ws_owned):
+            return_dict["modified_files"] = sorted(
+                set(state.get("modified_files") or [])
+                | set(_ab_commit.owned_files_present(_ws_owned)))
 
     # Persist the adapted command so repair_node / patching_node prompts
     # and subsequent compiler invocations see the updated value.
@@ -26351,16 +26423,6 @@ def _build_change_request_preamble(state: AgentState, phase: str) -> str:
             "delta-shaped architecture questions and tag affected "
             "passages with `<!-- BEGIN/END CR-N -->` markers."
         ),
-        "deployment": (
-            "Evaluate whether these CR-N changes are deployment- or "
-            "infrastructure-significant (new service, new env var, new "
-            "reverse-proxy route, container limit change, dependency "
-            "added). If NONE are, return modules=[] and complete=true — "
-            "the deployment review cycle short-circuits and existing "
-            "infra files (compose, Dockerfile, Caddyfile, blueprint) "
-            "stay untouched. If ANY are, ask the delta questions and "
-            "tag affected passages with `<!-- BEGIN/END CR-N -->`."
-        ),
         "patching": (
             "When you patch source files to satisfy these change "
             "requests, add ONE terse comment per modified function/"
@@ -27089,18 +27151,14 @@ def route_after_start(state: AgentState) -> Literal[
     "ingest_change_requests_node",
     "reverse_spec_node",
     "patch_reconcile_node",
-    "deployment_discovery_node",
-    "generate_deployment_spec_node",
+    "deployment_node",
     "test_node",
 ]:
     """START edge router. Module-level so tests can call it directly.
 
     Precedence:
-      1. ``flow == "deploy"`` → straight into the deployment chain. With
-         ``cd_discovery=True`` enter at deployment_discovery_node so the
-         LLM-driven interview synthesises DEPLOYMENT_BLUEPRINT.md; else
-         skip straight to generate_deployment_spec_node which builds
-         the blueprint from workspace telemetry alone.
+      1. ``flow == "deploy"`` → straight to deployment_node, which needs no
+         model (ADR-0015).
       2. ``flow == "patch"`` with ``generate_specs`` resolved active →
          reverse_spec_node first, then through the discovery / spec_review
          pipeline as usual.
@@ -27127,17 +27185,8 @@ def route_after_start(state: AgentState) -> Literal[
         logger.info("[router] flow=test. Routing START → test_node.")
         return "test_node"
     if flow == FLOW_DEPLOY:
-        if state.get("cd_discovery", False):
-            logger.info(
-                "[router] flow=deploy + cd_discovery. "
-                "Routing START → deployment_discovery_node."
-            )
-            return "deployment_discovery_node"
-        logger.info(
-            "[router] flow=deploy. Routing START → generate_deployment_spec_node "
-            "(telemetry-only blueprint)."
-        )
-        return "generate_deployment_spec_node"
+        logger.info("[router] flow=deploy. Routing START → deployment_node.")
+        return "deployment_node"
     if flow == FLOW_PATCH and state.get("generate_specs", False):
         logger.info(
             "[router] flow=patch + generate_specs. "
@@ -27531,272 +27580,18 @@ async def architecture_discovery_node(state: AgentState) -> dict[str, Any]:
         }
 
 
-async def deployment_discovery_node(state: AgentState) -> dict[str, Any]:
-    """
-    Exhaustive deployment infrastructure discovery: calls the planning LLM
-    to cross-examine the user across 4 deployment-specific sectors.
-    Returns grouped questions as JSON. Follow-ups on subsequent passes.
-    """
-    gateway = get_gateway()
-    if gateway is None:
-        logger.error("[deploy_disc] No gateway configured.")
-        return {"node_state": {"discovery_complete": True, "error": "No gateway"}}
-
-    messages = list(state.get("messages", []))
-    question_count = state.get("node_state", {}).get("discovery_question_count", 0)
-    is_followup = question_count > 0
-
-    # Optional org-wide policy from the ``deployment_defaults`` section of
-    # config.json. When non-empty, the planning LLM is told to treat every
-    # populated field as RESOLVED and skip emitting a question for it. When
-    # empty, the prompt block below is omitted and the questionnaire runs
-    # in its current full mode.
-    deployment_defaults = state.get("deployment_defaults", {}) or {}
-    resolved_block = ""
-    if deployment_defaults:
-        resolved_block = (
-            "\n\n## Pre-resolved deployment policies (operator-supplied)\n\n"
-            "The operator has already declared the following deployment "
-            "policies via the ``deployment_defaults`` section of config.json. "
-            "Treat every populated field below as RESOLVED — do NOT emit a "
-            "question whose answer is already given here. Generate "
-            "questions ONLY for sectors / fields not covered and for "
-            "stack-specific details (e.g. per-service ports, volume paths) "
-            "that this policy does not specify. If every sector is fully "
-            'covered, return {"complete": true} on round 1 and skip the '
-            "interview entirely. The values below carry into "
-            "DEPLOYMENT_BLUEPRINT.md verbatim.\n\n"
-            "```json\n"
-            + json.dumps(deployment_defaults, indent=2, sort_keys=True)
-            + "\n```"
-        )
-
-    # Deterministic workspace scan — runs token-free and grounds the LLM's
-    # suggested_answers in actual evidence (detected frameworks, databases,
-    # port hints from .env / compose, presence of Dockerfile / Caddyfile,
-    # …). Without this block the LLM is guessing industry defaults blind,
-    # which is what causes the discovery loop to re-ask the same questions
-    # ("do you want a .env for secrets?" on a project that already has one).
-    telemetry_block = ""
-    try:
-        from harness.deploy import scan_workspace_telemetry
-        workspace = state.get("workspace_path", os.getcwd())
-        telemetry = scan_workspace_telemetry(workspace)
-        telemetry_block = (
-            "\n\n## Detected workspace facts (deterministic scan)\n\n"
-            "The block below is a token-free scan of the actual workspace. "
-            "Treat it as AUTHORITATIVE ground-truth — base every "
-            "``suggested_answer`` on this evidence, not on generic "
-            "industry defaults. Examples: if ``existing_infrastructure.dockerfile`` "
-            "is true, suggest reusing it instead of asking whether to "
-            "create one. If ``port_hints`` are non-empty, suggest those "
-            "ports. If a database is listed under ``databases_detected``, "
-            "the secrets question should presume that database. If a "
-            "sector is fully answered by the evidence below, OMIT its "
-            "questions and reflect the answer in ``summary`` so the "
-            "operator doesn't get asked things the workspace already "
-            "answers.\n\n"
-            "```json\n"
-            + json.dumps(telemetry, indent=2, sort_keys=True, default=str)
-            + "\n```"
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[deploy_disc] Workspace telemetry scan failed: %s", exc)
-
-    if is_followup:
-        prompt = f"""You are a Principal DevSecOps Engineer. FOLLOW-UP round #{question_count + 1}.
-Review the conversation above. Cross-reference deployment answers. Find remaining gaps.
-If all 4 deployment sectors are fully resolved, output {{"complete": true}} and nothing else.
-
-Otherwise, output the EXACT JSON shape below — top-level key MUST be
-literally "modules". Any other key yields zero questions on the
-interview screen.
-
-{{
-  "modules": [
-    {{"name": "NETWORK TOPOLOGY", "questions": [
-      {{"id": "D1.1", "text": "...", "critical": true, "suggested_answer": "..."}}
-    ]}}
-  ],
-  "complete": false,
-  "summary": "Brief status of what's resolved vs remaining"
-}}
-
-Every question MUST include "suggested_answer" — your best, most-probable
-answer given the conversation context, project files, and prior responses.
-Keep it short (1 line, concrete, actionable). The interview presents it as
-a default the operator can press Enter to accept; a vague placeholder
-defeats the purpose. If you have no signal, use the conservative industry
-default and say so. Return ONLY valid JSON. No markdown, no explanation, no
-code fences.{telemetry_block}{resolved_block}"""
-
-    else:
-        prompt = """You are a Principal DevSecOps Systems Engineer and Lead SRE. Perform EXHAUSTIVE deployment infrastructure discovery across ALL 4 sectors below.
-
-## Required Sectors
-
-### 1. NETWORK TOPOLOGY
-- External routing ports (HTTP 80, HTTPS 443, custom ports), reverse proxy paths (Caddy/Nginx rules), internal Docker network bridge mappings, DNS configuration (host resolution, custom domains), port collision parameters on host.
-
-### 2. DATA & STORAGE PERSISTENCE
-- Absolute path volume mounting points, shared database cluster parameters, write permissions (UID/GID mapping), backup paths, tmpfs vs bind mount decisions, NFS/EFS for multi-host setups.
-
-### 3. SECRETS & IDENTITY MANAGEMENT
-- Vault integrations (HashiCorp Vault, Doppler, AWS Secrets Manager), decryption methods, Keycloak realm secrets, database passwords, runtime environment variable configurations, .env file handling, CI/CD secret masking.
-
-### 4. PARTIAL INFRASTRUCTURE SYNC
-- Verify any pre-existing containers running on host, existing databases or shared network clusters, active ports already bound, avoid destruction or duplication of production resources, sidecar dependencies, legacy service compatibility.
-
-Output the EXACT JSON shape below — top-level key MUST be literally
-"modules". Any other key yields zero questions on the interview screen.
-
-{
-  "modules": [
-    {"name": "RUNTIME PLATFORM", "questions": [
-      {"id": "D1.1", "text": "...", "critical": true, "suggested_answer": "..."}
-    ]},
-    ... one entry per deployment sector above ...
-  ],
-  "complete": false,
-  "summary": "Brief status of what's resolved vs remaining"
-}
-
-Mark critical items with "critical": true. Every question MUST include
-"suggested_answer" — your best, most-probable answer given the conversation
-context, project files, and sector intent. Keep it short (1 line, concrete,
-actionable). The interview presents it as a default the operator can press
-Enter to accept; a vague placeholder defeats the purpose. If you have no
-signal, use the conservative industry default and say so. Return ONLY valid
-JSON. No markdown, no explanation, no code blocks.""" + telemetry_block + resolved_block
-
-    # Delta-mode preamble — same shape as the requirements/architecture
-    # nodes. In CR mode the LLM returns modules=[] and complete=true when
-    # none of the pending changes touch infrastructure, so light app-only
-    # tweaks bypass the deployment review cycle entirely.
-    prompt = _build_change_request_preamble(state, "deployment") + prompt
-    messages.append({"role": "user", "content": prompt})
-
-    from harness.gateway import NodeRole
-
-    current_budget = state.get("budget_remaining_usd", 0.0)
-    if current_budget <= 0:
-        logger.warning("[deploy_disc] Budget exhausted ($%.4f); skipping discovery.", current_budget)
-        return {
-            "messages": messages,
-            "node_state": {"discovery_complete": True, "error": "budget exhausted"},
-            "budget_remaining_usd": current_budget,
-        }
-
-    try:
-        response, budget = await gateway.dispatch(
-            messages=list(messages), role=NodeRole.PLANNING,
-            cache_family='planning:deployment_discovery_node',
-            budget_remaining_usd=current_budget,
-        )
-
-        from harness.trust import validate_discovery_json
-        discovery_data, trust_errors = validate_discovery_json(response.content)
-        if trust_errors:
-            logger.info(
-                "[deploy_disc] Discovery response failed trust validation "
-                "(%s) — asking planner to re-emit.", trust_errors,
-            )
-            async def _deploy_repair_dispatch(msgs, bud):
-                return await gateway.dispatch(
-                    messages=list(msgs),
-                    role=NodeRole.PLANNING,
-                    cache_family='planning:deploy_repair_dispatch',
-                    budget_remaining_usd=bud,
-                )
-            _deploy_schema = (
-                "A JSON object with exactly two top-level keys: "
-                "'modules' and 'complete'. 'modules' is an array of "
-                "objects, each with 'name' (string) and 'questions' "
-                "(array of objects with fields 'id' (string), 'text' "
-                "(string), 'critical' (bool)). 'complete' is a boolean. "
-                "Emit no other top-level keys."
-            )
-            repaired, budget = await _repair_malformed_json(
-                raw_text=response.content or "",
-                schema_hint=_deploy_schema,
-                dispatch=_deploy_repair_dispatch,
-                budget_remaining_usd=budget,
-                purpose="deploy_discovery",
-            )
-            if not isinstance(repaired, dict):
-                logger.warning(
-                    "[deploy_disc] Repair pass did not yield a JSON "
-                    "object — terminating discovery.",
-                )
-                return {
-                    "messages": messages,
-                    "node_state": {"discovery_complete": True, "error": f"trust validation: {trust_errors}"},
-                    "budget_remaining_usd": budget,
-                }
-            discovery_data = repaired
-
-        complete = discovery_data.get("complete", False)
-        modules = discovery_data.get("modules", [])
-        total_q = sum(len(m.get("questions", [])) for m in modules)
-        critical_count = sum(1 for m in modules for q in m.get("questions", []) if q.get("critical"))
-
-        messages.append({"role": "assistant", "content": json.dumps(discovery_data, sort_keys=True)})
-
-        # LLM-judgment saturation check (#3). See requirements_discovery_node
-        # for the rationale; same helper, scoped to DEPLOYMENT. Especially
-        # high-leverage here because deployment_discovery already grounds
-        # suggested_answers in workspace telemetry — when the scan answers
-        # everything, the saturation check converts that signal into a
-        # round-skip instead of another follow-up pass.
-        complete, budget = await _maybe_discovery_saturation_check(
-            gate="DEPLOYMENT",
-            question_count=question_count,
-            complete=complete,
-            discovery_data=discovery_data,
-            messages=messages,
-            budget=budget,
-        )
-
-        logger.info("[deploy_disc] Round %d: %d questions (%d critical). Complete=%s budget=$%.4f",
-                     question_count + 1, total_q, critical_count, complete, budget)
-
-        return {
-            "messages": messages,
-            "discovery_questions": discovery_data,
-            "current_gate": "DEPLOYMENT",
-            "budget_remaining_usd": budget,
-            "node_state": {
-                "current_node": "deployment_discovery",
-                "discovery_complete": complete,
-                "discovery_question_count": question_count + 1,
-                "discovery_critical_remaining": critical_count if not complete else 0,
-            },
-        }
-    except Exception as exc:
-        logger.exception("[deploy_disc] Discovery failed: %s", exc)
-        return {
-            "messages": messages,
-            "node_state": {"discovery_complete": True, "error": str(exc)},
-            "budget_remaining_usd": current_budget,
-        }
-
-
 async def write_spec_node(state: AgentState) -> dict[str, Any]:
     """
-    Serializes the full discovery transcript into SPEC_REQUIREMENTS.md,
-    SPEC_ARCHITECTURE.md, or DEPLOYMENT_BLUEPRINT.md based on current_gate.
+    Serializes the full discovery transcript into SPEC_REQUIREMENTS.md or
+    SPEC_ARCHITECTURE.md based on current_gate.
     Compiles all Q&A from the conversation history into a comprehensive Markdown document.
     """
     gate = state.get("current_gate", "REQUIREMENTS")
     workspace = state.get("workspace_path", os.getcwd())
     output_dir = os.path.join(workspace, "docs")
 
-    if gate == "REQUIREMENTS":
-        path_key = "spec_requirements_path"
-    elif gate == "ARCHITECTURE":
-        path_key = "spec_architecture_path"
-    else:
-        path_key = "deployment_blueprint_path"
+    path_key = (
+        "spec_requirements_path" if gate == "REQUIREMENTS" else "spec_architecture_path")
 
     try:
         os.makedirs(output_dir, exist_ok=True)
@@ -27845,12 +27640,9 @@ async def write_spec_node(state: AgentState) -> dict[str, Any]:
 
     spec_content = "\n".join(sections)
 
-    if gate == "REQUIREMENTS":
-        spec_path = os.path.join(output_dir, "SPEC_REQUIREMENTS.md")
-    elif gate == "ARCHITECTURE":
-        spec_path = os.path.join(output_dir, "SPEC_ARCHITECTURE.md")
-    else:
-        spec_path = os.path.join(output_dir, "DEPLOYMENT_BLUEPRINT.md")
+    spec_path = os.path.join(
+        output_dir,
+        "SPEC_REQUIREMENTS.md" if gate == "REQUIREMENTS" else "SPEC_ARCHITECTURE.md")
 
     # Change-request mode: prepend a revision header listing the active
     # CR IDs and preserve the prior content below. This stops the
@@ -29035,92 +28827,6 @@ Generate the patches that address every finding below. Output only the blocks �
     }
 
 
-async def generate_deployment_spec_node(state: AgentState) -> dict[str, Any]:
-    """
-    Runs workspace telemetry + architecture spec through the deployment
-    synthesizer to produce DEPLOYMENT_BLUEPRINT.md. Sets current_gate = "DEPLOYMENT".
-    """
-    workspace = state.get("workspace_path", os.getcwd())
-    output_dir = os.path.join(workspace, "docs")
-    os.makedirs(output_dir, exist_ok=True)
-
-    blueprint_path = os.path.join(output_dir, "DEPLOYMENT_BLUEPRINT.md")
-
-    # Use the deploy module's telemetry + synthesis
-    try:
-        from harness.deploy import scan_workspace_telemetry
-
-        telemetry = scan_workspace_telemetry(workspace)
-
-        gateway = get_gateway()
-        if gateway:
-            arch_path = state.get("spec_architecture_path", os.path.join(output_dir, "SPEC_ARCHITECTURE.md"))
-            arch_content = ""
-            if os.path.isfile(arch_path):
-                with open(arch_path, "r", encoding="utf-8") as f:
-                    arch_content = f.read()[:5000]
-
-            from harness.gateway import NodeRole
-            prompt = f"""You are a DevOps Architect. Produce a DEPLOYMENT_BLUEPRINT.md based on the telemetry and architecture below.
-
-## Workspace Telemetry
-```json
-{json.dumps(telemetry, indent=2, default=str, sort_keys=True)}
-```
-
-## Architecture Spec
-{arch_content if arch_content else "(no SPEC_ARCHITECTURE.md)"}
-
-## Output Sections
-1. Container Inventory (services, base images, build contexts)
-2. Network Topology (bridge networks, exposed ports)
-3. Volume Configuration (named volumes, bind mounts)
-4. Environment Variables (per service)
-5. Health Check Configuration
-6. Scaling & Resource Limits
-7. Deployment Sequence (order of container startup)
-
-Output as clean Markdown. Do NOT wrap the document in an outer
-```markdown … ``` fence — emit the body directly, starting with the
-first heading. Fences are reserved for code blocks INSIDE the document."""
-
-            messages = [
-                {"role": "system", "content": "You are a DevOps architect. Output clean Markdown — no outer code fences around the document."},
-                {"role": "user", "content": prompt},
-            ]
-            current_budget = state.get("budget_remaining_usd", 0.0)
-            if current_budget <= 0:
-                logger.warning("[deployment_spec] Budget exhausted; falling back to deterministic blueprint.")
-                content = f"# DEPLOYMENT_BLUEPRINT.md\n\nWorkspace: {workspace}\n\nTelemetry: {json.dumps(telemetry, indent=2, default=str)}\n\n(LLM blueprint skipped — budget exhausted.)"
-                budget = current_budget
-            else:
-                response, budget = await gateway.dispatch(
-                    messages=messages, role=NodeRole.PLANNING,
-                    cache_family='planning:generate_deployment_spec_node',
-                    budget_remaining_usd=current_budget,
-                )
-                content = response.content.strip()
-        else:
-            content = f"# DEPLOYMENT_BLUEPRINT.md\n\nWorkspace: {workspace}\n\nTelemetry: {json.dumps(telemetry, indent=2, default=str)}"
-            budget = state.get("budget_remaining_usd", 0.0)
-
-        with open(blueprint_path, "w", encoding="utf-8") as f:
-            f.write(content)
-        logger.info("[deployment_spec] DEPLOYMENT_BLUEPRINT.md written (%d chars).", len(content))
-    except Exception as exc:
-        logger.warning("[deployment_spec] Failed: %s", exc)
-        budget = state.get("budget_remaining_usd", 0.0)
-        with open(blueprint_path, "w", encoding="utf-8") as f:
-            f.write(f"# DEPLOYMENT_BLUEPRINT.md\n\nError: {exc}")
-
-    return {
-        "deployment_blueprint_path": blueprint_path,
-        "current_gate": "DEPLOYMENT",
-        "budget_remaining_usd": budget,
-        "node_state": {"current_node": "generate_deployment_spec"},
-    }
-
-
 # ---------------------------------------------------------------------------
 # 6cc. Installation Doc Synthesis (end-of-run, greenfield builds)
 # ---------------------------------------------------------------------------
@@ -29170,6 +28876,7 @@ async def installation_doc_node(state: AgentState) -> dict[str, Any]:
         )
         return {}
 
+    from harness import infra as _infra
     from harness.cli import synthesize_installation
 
     try:
@@ -29189,6 +28896,15 @@ async def installation_doc_node(state: AgentState) -> dict[str, Any]:
                 _budget_knob("installation_doc_floor_usd"),
             ),
         )
+    except _infra.InfrastructureUnavailable as exc:
+        # The one place an outage must NOT suspend: the run's work is already
+        # finished (the application may be running) and this document is
+        # optional. Suspending here would report a completed deploy as parked.
+        logger.warning(
+            "[installation_doc] INSTALLATION.md not written — %s unavailable: %s",
+            exc.kind, exc.detail[:200],
+        )
+        install_path = None
     except Exception as exc:  # noqa: BLE001 — never fail the run on a doc miss
         logger.warning(
             "[installation_doc] Synthesis failed; INSTALLATION.md not written: %s",
@@ -29482,7 +29198,10 @@ async def _emit_application_usage_guide(
         if isinstance(h, list):
             healthy_services = [str(x) for x in h if isinstance(x, str)]
 
-    hints = render_access_hints(
+    # A verified-only build built and tested the image but left nothing
+    # running, so there is no URL to announce.
+    verified_only = isinstance(deployment_state, dict) and deployment_state.get("verified_only")
+    hints = "" if verified_only else render_access_hints(
         blueprint=blueprint, healthy=healthy_services,
     )
 
@@ -29626,9 +29345,7 @@ def route_after_discovery(state: AgentState) -> str:
 
     if node_state.get("user_done_with_critical"):
         # User tried to exit with critical unknowns — route back to the correct discovery node
-        if gate == "DEPLOYMENT":
-            return "deployment_discovery_node"
-        elif gate == "ARCHITECTURE":
+        if gate == "ARCHITECTURE":
             return "architecture_discovery_node"
         else:
             return "discovery_interview_loop"
@@ -29642,7 +29359,7 @@ def route_after_discovery(state: AgentState) -> str:
     elif gate == "ARCHITECTURE":
         return "architecture_discovery_node"
     else:
-        return "deployment_discovery_node"
+        return "write_spec_node"
 
 
 # ---------------------------------------------------------------------------
@@ -29672,8 +29389,6 @@ def route_after_gatekeeper(state: AgentState) -> str:
             return "requirements_discovery_node"
         elif gate == "ARCHITECTURE":
             return "architecture_discovery_node"
-        elif gate == "DEPLOYMENT":
-            return "generate_deployment_spec_node"
         elif gate == "STORIES":
             # Refine STORIES by re-running decomposition. The existing
             # rows stay in the DB (so STORY-N numbering keeps growing
@@ -29705,8 +29420,6 @@ def route_after_gatekeeper(state: AgentState) -> str:
         return "patching_node"
     elif gate == "STORIES":
         return "batch_planner_node"
-    elif gate == "DEPLOYMENT":
-        return "deployment_node"
 
     return "__end__"
 
@@ -29745,7 +29458,7 @@ def _workspace_has_done_stories(state: AgentState) -> bool:
 # ---------------------------------------------------------------------------
 
 def route_after_security_scan(state: AgentState) -> Literal[
-    "repair_node", "human_intervention_node", "deployment_discovery_node",
+    "repair_node", "human_intervention_node",
     "deployment_node", "installation_doc_node", "compiler_node",
     "end_of_session_regression_node", "__end__",
 ]:
@@ -29753,18 +29466,8 @@ def route_after_security_scan(state: AgentState) -> Literal[
     Conditional edge router executed after security_scan_node completes.
 
     Decision matrix:
-        No security findings AND dev_deployment=False  → END (operator opt-in gate)
-        No security findings AND dev_deployment=True
-          AND cd_discovery=True                        → deployment_discovery_node
-                                                          (synthesise blueprint
-                                                          via LLM interview)
-        No security findings AND dev_deployment=True
-          AND cd_discovery=False                       → deployment_node
-                                                          (skip discovery; the
-                                                          deploy step synthesises
-                                                          the blueprint from
-                                                          workspace telemetry
-                                                          alone)
+        No security findings                           → see
+                                                          _resolve_post_eos_destination
         Security findings AND sec_attempts < 2         → repair_node
         Security findings AND sec_attempts >= 2        → human_intervention_node
         budget_remaining <= 0                          → human_intervention_node
@@ -29887,59 +29590,9 @@ def route_after_security_scan(state: AgentState) -> Literal[
             )
             return "end_of_session_regression_node"
 
-        # Post-deployment clean scan: do NOT re-enter discovery. The deploy
-        # pipeline is one-shot per session — ``deployment_node`` having
-        # returned at least once means we are PAST that gate. Without this
-        # guard, route_after_security_scan kept rotating clean scans back
-        # into ``deployment_discovery_node → write_spec_node → gatekeeper →
-        # deployment_node``, producing the infinite loop observed in session
-        # 951f102f (three full discovery+deploy passes in 6 minutes before
-        # the repair budget was exhausted). The marker is
-        # ``node_state.deployment`` — set by every terminal return path in
-        # ``deployment_node`` (success / skipped / errored).
-        ns = state.get("node_state") or {}
-        if isinstance(ns, dict) and isinstance(ns.get("deployment"), dict):
-            dep_state = ns["deployment"]
-            logger.info(
-                "[router] Security scan clean AND deployment_node has "
-                "already run this session (deployment=%s). Routing to "
-                "installation_doc_node — NOT re-entering deployment "
-                "discovery.",
-                dep_state.get(
-                    "success",
-                    dep_state.get("skipped", dep_state.get("phase", "unknown")),
-                ),
-            )
-            return "installation_doc_node"
-
-        # Operator opt-in gate (--deploy-dev). When the flag is false the
-        # harness stops after a clean security scan; the operator can
-        # inspect the generated code, then re-run with --deploy-dev true
-        # to enter the deployment phase. Stop via installation_doc_node so
-        # greenfield runs still get their docs/INSTALLATION.md.
-        if not state.get("dev_deployment", False):
-            logger.info(
-                "[router] Security scan clean. --deploy-dev not set; "
-                "skipping deployment phase. Routing to installation_doc_node "
-                "before END."
-            )
-            return "installation_doc_node"
-        # --cd-discovery picks between the LLM-driven blueprint pipeline
-        # (deployment_discovery_node → interview → gatekeeper →
-        # deployment_node) and the telemetry-only fast path (straight to
-        # deployment_node, which synthesises the blueprint from workspace
-        # telemetry — and the deployment_defaults section of config.json
-        # where present — without an LLM interview). Both end in
-        # deployment_node.
-        if not state.get("cd_discovery", False):
-            logger.info(
-                "[router] Security scan clean. --cd-discovery=false; "
-                "skipping deployment discovery interview and routing "
-                "straight to deployment_node (telemetry-only blueprint)."
-            )
-            return "deployment_node"
-        logger.info("[router] Security scan clean. Routing to deployment discovery.")
-        return "deployment_discovery_node"
+        destination = _resolve_post_eos_destination(state)
+        logger.info("[router] Security scan clean. Routing to %s.", destination)
+        return destination  # type: ignore[return-value]
 
     # Security findings exist — first check the HARD ceiling. Past this
     # point the HITL ping-pong is thrashing (most often: the LLM keeps
@@ -30032,34 +29685,56 @@ async def end_of_session_regression_node(state: AgentState) -> dict[str, Any]:
     return result
 
 
+def _deploy_attempts_cap(state: AgentState) -> int:
+    cfg = state.get("deployment_config", {}) or {}
+    return int(cfg.get("max_deployment_attempts", 3))
+
+
 def _resolve_post_eos_destination(state: AgentState) -> str:
-    """Where to go when both security_scan AND end-of-session regression
-    pass clean.
+    """Where a clean security scan / regression run goes next (ADR-0015).
 
-    Replicates the clean-path decision tree from
-    ``route_after_security_scan`` so the deployment-vs-doc routing is
-    consistent regardless of which gate cleared last. Same precedence:
-
-    1. ``deployment_node`` has already run this session → ``installation_doc_node``
-       (guard against the 951f102f re-entry loop — kept for parity even
-       though regression-then-deploy ordering makes a second deploy hop
-       very unlikely).
-    2. ``dev_deployment`` is False → ``installation_doc_node``.
-    3. ``cd_discovery`` is False → ``deployment_node`` (telemetry-only blueprint).
-    4. otherwise → ``deployment_discovery_node`` (LLM-driven blueprint).
+    1. ``deployment_node`` already succeeded or was skipped → the install doc.
+       Never run it twice (session 951f102f looped on exactly that).
+    2. It failed and the code has since been repaired → run it again: an image
+       that failed verification must not be left unverified by a run that then
+       reports success. Bounded by ``deployment.max_deployment_attempts``; past it, HITL.
+    3. Not run yet and ``dev_deployment`` → deploy.
+    4. Not run yet, a build (``flow == "build"``) of a packageable app with
+       ``build.verify_image`` → ``deployment_node`` builds and verifies the
+       image without promoting it.
+    5. Otherwise → the install doc.
     """
+    from harness import appbuild
+
     ns = state.get("node_state") or {}
-    if isinstance(ns, dict) and isinstance(ns.get("deployment"), dict):
-        return "installation_doc_node"
-    if not state.get("dev_deployment", False):
-        return "installation_doc_node"
-    if not state.get("cd_discovery", False):
+    previous = state.get("deployment_status") or (
+        ns.get("deployment") if isinstance(ns, dict) else None)
+    if isinstance(previous, dict) and previous:
+        if previous.get("success") is not False:
+            return "installation_doc_node"
+        attempts = int((state.get("loop_counter") or {}).get("deployment", 0))
+        if attempts >= _deploy_attempts_cap(state):
+            logger.error(
+                "[router] Deployment failed %d time(s) — not retrying.", attempts)
+            return "human_intervention_node"
         return "deployment_node"
-    return "deployment_discovery_node"
+    if state.get("dev_deployment", False):
+        return "deployment_node"
+    cfg = appbuild.get_config()
+    if (
+        state.get("flow") == FLOW_BUILD and cfg.verify_image and cfg.managed
+        # Only for a Python web application (one that does not yet have the
+        # packageable shape is told so and repaired); anything else ends as before.
+        and any(
+            os.path.isfile(os.path.join(str(state.get("workspace_path", "") or ""), "server", *p))
+            for p in (("requirements.txt",), ("app", "main.py"))
+        )
+    ):
+        return "deployment_node"
+    return "installation_doc_node"
 
 
 def route_after_end_of_session_regression(state: AgentState) -> Literal[
-    "deployment_discovery_node",
     "deployment_node",
     "installation_doc_node",
     "repair_node",
@@ -30128,6 +29803,7 @@ def route_after_deployment(state: AgentState) -> Literal[
     "installation_doc_node",
     "repair_node",
     "human_intervention_node",
+    "__end__",
 ]:
     """Route after deployment_node terminates.
 
@@ -30158,6 +29834,15 @@ def route_after_deployment(state: AgentState) -> Literal[
     ns = state.get("node_state") or {}
     deployment = ns.get("deployment") if isinstance(ns, dict) else None
     compiler_errors = state.get("compiler_errors") or []
+
+    # Nothing a model or a recompile can change (ADR-0015): stop here. HITL
+    # would auto-resume headless into compile → repair on this workspace.
+    if isinstance(deployment, dict) and deployment.get("blocked"):
+        logger.error(
+            "[router] Deployment cannot proceed (%s): %s",
+            deployment.get("reason", "unknown"), deployment.get("detail", ""),
+        )
+        return "__end__"
 
     if isinstance(deployment, dict) and deployment.get("success") is True:
         logger.info(
@@ -30471,9 +30156,6 @@ def build_graph() -> Any:
     graph.add_node("batch_commit_node", _batch_commit_node)  # type: ignore[type-var]
     graph.add_node("traceability_node", _traceability_node)  # type: ignore[type-var]
 
-    # Register deployment spec node
-    graph.add_node("generate_deployment_spec_node", generate_deployment_spec_node)
-
     # `teane test` entry node — verifies prereqs (clean deploy + build|patch
     # markers via harness/flow_state.py) then exits straight to END. Phases
     # 2-6 will expand the body to generate scenarios + run them + emit CRs.
@@ -30521,8 +30203,7 @@ def build_graph() -> Any:
             "patch_reconcile_node": "patch_reconcile_node",
             # flow=deploy entry edges: skip discovery / planning / patching
             # entirely and enter the deployment chain directly.
-            "deployment_discovery_node": "deployment_discovery_node",
-            "generate_deployment_spec_node": "generate_deployment_spec_node",
+            "deployment_node": "deployment_node",
             # flow=test entry edge: prereq-gated no-op (Phase 1); later
             # phases bolt the e2e pipeline behind this same edge.
             "test_node": "test_node",
@@ -30567,7 +30248,6 @@ def build_graph() -> Any:
         {
             "requirements_discovery_node": "requirements_discovery_node",
             "architecture_discovery_node": "architecture_discovery_node",
-            "deployment_discovery_node": "deployment_discovery_node",
             "write_spec_node": "write_spec_node",
             # Self-loop: user typed DONE with critical unknowns → re-display menu
             "discovery_interview_loop": "discovery_interview_loop",
@@ -30618,9 +30298,7 @@ def build_graph() -> Any:
         {
             "requirements_discovery_node": "requirements_discovery_node",
             "architecture_discovery_node": "architecture_discovery_node",
-            "generate_deployment_spec_node": "generate_deployment_spec_node",
             "patching_node": "patching_node",
-            "deployment_node": "deployment_node",
             # Story-mode targets — inert when decomposition_enabled=False.
             "decomposition_node": "decomposition_node",
             "batch_planner_node": "batch_planner_node",
@@ -31087,19 +30765,6 @@ def build_graph() -> Any:
     # to compiler_node unconditionally.
     graph.add_edge("repair_node", "diagnostics_node")
 
-    # =====================================================================
-    # Deployment discovery pipeline (after security scan clean):
-    # security_scan → deployment_discovery_node → discovery_interview_loop
-    #   loop: discovery_interview ← route_after_discovery → deployment_discovery (if incomplete)
-    #   done: discovery_interview → route_after_discovery → write_spec_node
-    #   write_spec_node → human_gatekeeper_node (DEPLOYMENT final review)
-    #   gatekeeper: approve → deployment_node → END
-    #   gatekeeper: refine → deployment_discovery_node
-    # =====================================================================
-
-    # Register deployment discovery node
-    graph.add_node("deployment_discovery_node", deployment_discovery_node)
-
     # Register installation_doc_node — best-effort end-of-run docs that
     # writes <workspace>/docs/INSTALLATION.md from telemetry + manifests
     # + the Build & Run section of SPEC_ARCHITECTURE.md (+ the deployment
@@ -31121,20 +30786,14 @@ def build_graph() -> Any:
         },
     )
 
-    # Route security_scan clean → deployment discovery (or installation_doc
-    # for --deploy-dev=false success exits); findings → repair_node
+    # Route security_scan clean → deployment_node or installation_doc_node
+    # (see _resolve_post_eos_destination); findings → repair_node
     # so security fixes go through the same _format_diagnostics_for_repair +
     # escalation path as compile errors.
     graph.add_conditional_edges(
         "security_scan_node",
         route_after_security_scan,
         {
-            "deployment_discovery_node": "deployment_discovery_node",
-            # Fast-path for --deploy-dev=true + --cd-discovery=false:
-            # the router routes straight to deployment_node, which
-            # synthesises the blueprint from workspace telemetry alone
-            # (with state.deployment_defaults pulled from the
-            # ``deployment_defaults`` section of config.json where set).
             "deployment_node": "deployment_node",
             "repair_node": "repair_node",
             "human_intervention_node": "human_intervention_node",
@@ -31158,19 +30817,12 @@ def build_graph() -> Any:
         "end_of_session_regression_node",
         route_after_end_of_session_regression,
         {
-            "deployment_discovery_node": "deployment_discovery_node",
             "deployment_node": "deployment_node",
             "installation_doc_node": "installation_doc_node",
             "repair_node": "repair_node",
             "human_intervention_node": "human_intervention_node",
         },
     )
-
-    # Deployment discovery → interview loop
-    graph.add_edge("deployment_discovery_node", "discovery_interview_loop")
-
-    # After generating deployment spec, route back to gatekeeper for approval/refine
-    graph.add_edge("generate_deployment_spec_node", "human_gatekeeper_node")
 
     # Register deployment node
     from harness.deploy import deployment_node as _deployment_node
@@ -31184,6 +30836,7 @@ def build_graph() -> Any:
         "deployment_node",
         route_after_deployment,
         {
+            "__end__": END,
             "installation_doc_node": "installation_doc_node",
             "repair_node": "repair_node",
             "human_intervention_node": "human_intervention_node",
@@ -31702,7 +31355,7 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
         cur_node = node_state.get("current_node", "")
         gate = values.get("current_gate", "")
         if (
-            gate in ("REQUIREMENTS", "ARCHITECTURE", "DEPLOYMENT")
+            gate in ("REQUIREMENTS", "ARCHITECTURE")
             and isinstance(cur_node, str)
             and cur_node.endswith("_discovery")
         ):
@@ -31721,9 +31374,8 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
         gate_to_node = {
             "REQUIREMENTS": "requirements_discovery_node",
             "ARCHITECTURE": "architecture_discovery_node",
-            "DEPLOYMENT": "deployment_discovery_node",
         }
-        rewind_node = gate_to_node.get(gate, "deployment_discovery_node")
+        rewind_node = gate_to_node.get(gate, "requirements_discovery_node")
         cleared = dict(node_state)
         cleared["hitl_suspend"] = False
         cleared.pop("suspended_from", None)
@@ -31765,7 +31417,6 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
         gate_to_predecessor = {
             "REQUIREMENTS": "spec_review_node",
             "ARCHITECTURE": "spec_review_node",
-            "DEPLOYMENT": "generate_deployment_spec_node",
             "STORIES": "decomposition_node",
         }
         predecessor = gate_to_predecessor.get(gate)
@@ -31947,7 +31598,9 @@ async def run_graph(
     archive_target_dir: str = "",
     change_requests_config: Optional[dict[str, Any]] = None,
     dev_deployment: bool = False,
-    cd_discovery: bool = False,
+    deploy_environment: str = "",
+    confirm_promote: bool = False,
+    adopt_build_files: bool = False,
     clean_deploy: bool = False,
     install_doc: bool = False,
     decomposition_enabled: bool = False,
@@ -32007,7 +31660,9 @@ async def run_graph(
         archive_target_dir=archive_target_dir,
         change_requests_config=change_requests_config,
         dev_deployment=dev_deployment,
-        cd_discovery=cd_discovery,
+        deploy_environment=deploy_environment,
+        confirm_promote=confirm_promote,
+        adopt_build_files=adopt_build_files,
         clean_deploy=clean_deploy,
         install_doc=install_doc,
         decomposition_enabled=decomposition_enabled,

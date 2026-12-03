@@ -1014,6 +1014,34 @@ To avoid suspending on a long outage, launch with `--wait-for-infra` (waits inde
 
 ---
 
+## 23. Build or deploy fails in the image pipeline
+
+**Symptom** — `DEPLOYMENT_BUILD_FAILED`, `DEPENDENCY_LOCK_FAILED`, `DEPLOYMENT_VERIFICATION_FAILED`, or the run ends with `Deployment cannot proceed (<reason>)`.
+
+**Diagnose**
+
+```bash
+teane status --session-id <id>
+ls ~/.harness/deploy/<session-id>/*/            # checks.json and logs.txt per image
+docker build --progress plain --target test .   # in the workspace: reproduces the image build
+docker compose ps && docker compose logs --tail=60
+```
+
+**Fix**
+
+- The first three are application faults and go to repair automatically. The Dockerfile, compose file and client configs are generated: do not edit them — change the application, or `config.json`'s `build` section.
+- `[protected] … is generated and owned by the build harness` in a log means a model tried to edit an owned file and was refused.
+- `promotion_failed`: your registry, Docker context or env file. Fix it and run `teane deploy --environment <name> --confirm-promote` again.
+- `not_harness_built`: teane did not build this workspace and will not rewrite it unasked. `teane deploy --adopt`, or add your own Dockerfile and compose file.
+- `unsupported_stack`: no templates for this stack (Java and other non-FastAPI stacks). Add your own Dockerfile and docker-compose.yml.
+- These four end the run at once (no HITL, no repair).
+- `unsupported_shape`: the harness packages `server/app/main.py` (with `create_app()` or `app = FastAPI()`) plus an optional `client/`. A repository with its own Dockerfile and compose file is run as written instead.
+- To take a newer base image: `docker buildx imagetools inspect python:3.12-slim`, put the new digest in `build.python_image`.
+
+**Why it happens.** Build and deploy are deterministic (ADR-0015): one image is built, verified as a throwaway stack and promoted. A failure is the application's, the declared dependencies', or the environment's — never a generated build script's to patch.
+
+---
+
 ## Appendix: Useful one-liners
 
 ```bash

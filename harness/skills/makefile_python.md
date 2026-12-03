@@ -4,6 +4,8 @@ applies_to: [python]
 
 ## Build — Python Makefile
 
+> **Harness-built workspaces** (`.teane/protected.json` exists): the `Makefile` is generated and owned by the harness. Do NOT create or edit it. Everything below applies only to an existing repository the harness did not create.
+
 ### When this skill applies
 The workspace is a Python project — detected via `requirements.txt`, `pyproject.toml`, `setup.py`, or any top-level `.py` file. Applies to FastAPI, Django, Flask, library, and CLI projects alike. The harness runs `make build` by default; without a Makefile it falls back to noisy command-adaptation logic that's harder to reproduce locally.
 

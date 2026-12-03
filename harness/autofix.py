@@ -217,6 +217,15 @@ async def _apply_block(patcher: TextPatcher, block: PatchBlock) -> PatchResult:
     ``success=False, error="unknown operation: …"`` and the security
     finding survived to escalate to the operator.
     """
+    # Same ownership rule as HybridPatcher (ADR-0015).
+    from harness import appbuild
+
+    refusal = appbuild.refusal_for(patcher.workspace_root, block.file)
+    if refusal:
+        return PatchResult(
+            success=False, file=block.file, operation=block.operation,
+            error=f"[protected] {refusal}",
+        )
     if block.operation == OperationType.CREATE_FILE:
         return await patcher.create_file(block.file, block.content)
     if block.operation == OperationType.REWRITE_FILE:

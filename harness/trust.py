@@ -2,17 +2,16 @@
 Central LLM-output trust boundary.
 
 Every place the harness consumes a string produced by an LLM — patch blocks,
-architecture blueprints, discovery JSON, synthesised specs, subprocess
+discovery JSON, synthesised specs, subprocess
 environments — should be validated here before the output touches the
 filesystem, containers, or configuration.
 
 This module consolidates:
   - Path traversal guards (moved from patcher.py)
-  - Blueprint / identifier validators (moved from deploy.py)
   - New validators for discovery JSON and synthesised spec content
   - Subprocess environment scrubbing (moved from sandbox.py)
 
-Re-exports are provided so existing callers (patcher, deploy, sandbox) can
+Re-exports are provided so existing callers (patcher, sandbox) can
 continue to import from their original locations without change — they just
 delegate to this module internally.
 """
@@ -157,78 +156,6 @@ def is_path_allowed(
 
 
 # ---------------------------------------------------------------------------
-# 2. Docker / Compose / Caddyfile Identifier Validators
-# ---------------------------------------------------------------------------
-
-_VALID_DOCKER_IMAGE_RE = re.compile(
-    r"^[a-z0-9]+(?:[._-][a-z0-9]+)*"
-    r"(?::\d+)?"
-    r"(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
-    r"(?::[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127})?"
-    r"(?:@sha256:[a-f0-9]{64})?$"
-)
-_VALID_SERVICE_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,62}$")
-_VALID_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
-_VALID_PORT_MAPPING_RE = re.compile(r"^(?:\d+:)?\d+(?:/(?:tcp|udp))?$")
-
-
-def is_valid_docker_image(name: Any) -> bool:
-    return isinstance(name, str) and bool(_VALID_DOCKER_IMAGE_RE.match(name))
-
-
-def is_valid_service_name(name: Any) -> bool:
-    return isinstance(name, str) and bool(_VALID_SERVICE_NAME_RE.match(name))
-
-
-def is_valid_env_var_name(name: Any) -> bool:
-    return isinstance(name, str) and bool(_VALID_ENV_VAR_NAME_RE.match(name))
-
-
-def is_valid_port_mapping(port: Any) -> bool:
-    if isinstance(port, int):
-        return 0 < port < 65536
-    return isinstance(port, str) and bool(_VALID_PORT_MAPPING_RE.match(port))
-
-
-def validate_blueprint(blueprint: dict[str, Any]) -> list[str]:
-    """
-    Walk an architecture blueprint dict and return a list of validation errors.
-    Empty list means the blueprint is safe to render into Dockerfile / compose /
-    Caddyfile templates.
-    """
-    errors: list[str] = []
-    services = blueprint.get("services", {})
-    if not isinstance(services, dict):
-        errors.append("services must be a dict")
-        return errors
-
-    for svc_name, svc_spec in services.items():
-        if not is_valid_service_name(svc_name):
-            errors.append(f"invalid service name: {svc_name!r}")
-            continue
-        if not isinstance(svc_spec, dict):
-            errors.append(f"service {svc_name!r}: spec must be a dict")
-            continue
-
-        if svc_spec.get("base_image") and not is_valid_docker_image(svc_spec["base_image"]):
-            errors.append(f"service {svc_name!r}: invalid base_image {svc_spec['base_image']!r}")
-
-        for port in svc_spec.get("ports", []) or []:
-            if not is_valid_port_mapping(port):
-                errors.append(f"service {svc_name!r}: invalid port mapping {port!r}")
-
-        for env_key in svc_spec.get("environment_keys_needed", []) or []:
-            if not is_valid_env_var_name(env_key):
-                errors.append(f"service {svc_name!r}: invalid env var name {env_key!r}")
-
-        for dep in svc_spec.get("depends_on_services", []) or []:
-            if not is_valid_service_name(dep):
-                errors.append(f"service {svc_name!r}: invalid depends_on entry {dep!r}")
-
-    return errors
-
-
-# ---------------------------------------------------------------------------
 # 3. Discovery JSON Validator
 # ---------------------------------------------------------------------------
 
@@ -355,39 +282,6 @@ def validate_discovery_json(content: str) -> tuple[dict[str, Any], list[str]]:
                         f"modules[{i}].questions[{j}].{key} contains NUL byte"
                     )
 
-    return data, errors
-
-
-# ---------------------------------------------------------------------------
-# 4. Blueprint JSON Validator
-# ---------------------------------------------------------------------------
-
-def validate_blueprint_json(content: str) -> tuple[dict[str, Any], list[str]]:
-    """
-    Parse a blueprint JSON string, strip code fences, then run
-    validate_blueprint over the parsed dict.
-
-    Returns:
-        (blueprint_dict, errors) — errors is empty on success.
-    """
-    errors: list[str] = []
-    stripped = _strip_code_fences(content)
-    if not stripped.strip():
-        errors.append("blueprint response is empty")
-        return {}, errors
-
-    try:
-        data = json.loads(stripped)
-    except json.JSONDecodeError as e:
-        errors.append(f"blueprint is not valid JSON: {e}")
-        return {}, errors
-
-    if not isinstance(data, dict):
-        errors.append("blueprint must be a JSON object")
-        return {}, errors
-
-    validation_errors = validate_blueprint(data)
-    errors.extend(validation_errors)
     return data, errors
 
 

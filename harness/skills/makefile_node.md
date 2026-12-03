@@ -4,6 +4,8 @@ applies_to: [node, typescript]
 
 ## Build — Node.js / TypeScript Makefile
 
+> **Harness-built workspaces** (`.teane/protected.json` exists): the `Makefile` is generated and owned by the harness. Do NOT create or edit it. Everything below applies only to an existing repository the harness did not create.
+
 ### When this skill applies
 The workspace has `package.json` (any Node project) or `tsconfig.json` (TypeScript). Covers Express, Nest, Fastify, Next.js, Vite, plain Node CLIs, and library packages. The harness runs `make build` by default; without a Makefile it falls back to noisy command-adaptation logic.
 

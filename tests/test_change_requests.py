@@ -24,13 +24,6 @@ from harness.cli import (
     _resolve_change_requests_dir,
     _run_requires_pending_change_request,
 )
-from harness.deploy import (
-    _build_synthesis_change_request_addendum,
-    _generate_caddyfile,
-    _generate_compose_file,
-    _generate_dockerfile,
-    generate_assets_from_blueprint,
-)
 from harness.graph import (
     _assign_change_request_ids,
     _build_change_request_preamble,
@@ -533,16 +526,14 @@ class TestChangeRequestPreamble:
         state = _state_with_active_crs([{"cr_id": 1, "original_name": "x.txt"}])
         req = _build_change_request_preamble(state, "requirements")
         arch = _build_change_request_preamble(state, "architecture")
-        depl = _build_change_request_preamble(state, "deployment")
         patch = _build_change_request_preamble(state, "patching")
         tests = _build_change_request_preamble(state, "tests")
 
         # Spec phases mention BEGIN/END markers for inline tagging.
         assert "BEGIN CR-N" in req or "BEGIN/END CR-N" in req
         assert "BEGIN/END CR-N" in arch
-        # Architecture and deployment must tell the LLM how to short-circuit.
+        # Architecture must tell the LLM how to short-circuit.
         assert "modules=[]" in arch and "complete=true" in arch
-        assert "modules=[]" in depl and "complete=true" in depl
         # Code phases mention the inline `# CR-N:` / `// CR-N:` comments.
         assert "CR-N:" in patch
         assert "test_cr_N" in tests
@@ -651,88 +642,6 @@ class TestIngestSetsDiscoveryActive:
         # gatekeeper without the interview loop. PR-2 contract: ingest
         # forces it to False.
         assert result["skip_discovery"] is False
-
-
-# ---------------------------------------------------------------------------
-# deploy.py cr_attribution
-# ---------------------------------------------------------------------------
-
-class TestDeployCrAttribution:
-
-    def _blueprint(self) -> dict:
-        return {
-            "services": {
-                "auth": {
-                    "build_context": "auth",
-                    "ports": ["8080:8080"],
-                },
-                "redis": {
-                    "base_image": "redis:7-alpine",
-                    "ports": ["6379:6379"],
-                },
-            },
-            "volumes": {},
-            "networks": {"app-net": {"driver": "bridge"}},
-        }
-
-    def test_compose_byte_identical_when_no_attribution(self):
-        blueprint = self._blueprint()
-        plain = _generate_compose_file(blueprint)
-        explicit_none = _generate_compose_file(blueprint, cr_attribution=None)
-        assert plain == explicit_none
-        # And no CR markers appear in either rendering.
-        assert "CR-" not in plain
-
-    def test_compose_emits_marker_on_annotated_service(self):
-        out = _generate_compose_file(
-            self._blueprint(),
-            cr_attribution={"redis": "CR-7: added redis service for sessions"},
-        )
-        # The marker comment must appear in the YAML, immediately above
-        # the `redis:` service block.
-        idx_marker = out.find("# CR-7: added redis service for sessions")
-        idx_redis = out.find("  redis:")
-        assert idx_marker != -1 and idx_redis != -1, out
-        assert idx_marker < idx_redis, (
-            "marker must precede the redis service block"
-        )
-        # Non-annotated service stays unmarked.
-        assert "# CR-" not in out[:out.find("  auth:")]
-
-    def test_caddyfile_byte_identical_when_no_attribution(self):
-        blueprint = self._blueprint()
-        plain = _generate_caddyfile(blueprint)
-        explicit_none = _generate_caddyfile(blueprint, cr_attribution=None)
-        assert plain == explicit_none
-        assert "CR-" not in plain
-
-    def test_caddyfile_emits_marker_on_annotated_stanza(self):
-        out = _generate_caddyfile(
-            self._blueprint(),
-            cr_attribution={"auth": "CR-9: rate-limited /login endpoint"},
-        )
-        idx_marker = out.find("# CR-9: rate-limited /login endpoint")
-        idx_auth_stanza = out.find("auth.localhost {")
-        assert idx_marker != -1 and idx_auth_stanza != -1
-        assert idx_marker < idx_auth_stanza
-
-    def test_dockerfile_byte_identical_when_no_attribution(self, tmp_path):
-        svc_spec = {"build_context": "auth", "ports": ["8080:8080"]}
-        plain = _generate_dockerfile("auth", svc_spec, "python", str(tmp_path))
-        explicit_none = _generate_dockerfile(
-            "auth", svc_spec, "python", str(tmp_path), cr_attribution=None,
-        )
-        assert plain == explicit_none
-        assert "CR-" not in plain
-
-    def test_dockerfile_emits_marker_on_annotated_service(self, tmp_path):
-        svc_spec = {"build_context": "auth", "ports": ["8080:8080"]}
-        out = _generate_dockerfile(
-            "auth", svc_spec, "python", str(tmp_path),
-            cr_attribution={"auth": "CR-11: install postgres client libs"},
-        )
-        # Marker on the very first line so it survives multi-stage builds.
-        assert out.startswith("# CR-11: install postgres client libs\n")
 
 
 # ===========================================================================
@@ -904,175 +813,3 @@ class TestReverseEngineerArchitectureNode:
         )
         assert result == {}
         assert gw.dispatched == []
-
-
-# ---------------------------------------------------------------------------
-# generate_assets_from_blueprint flow-through
-# ---------------------------------------------------------------------------
-
-class TestGenerateAssetsCrAttributionFlow:
-
-    def _blueprint(self) -> dict:
-        return {
-            "services": {
-                "auth": {
-                    "build_context": "auth",
-                    "ports": ["8080:8080"],
-                },
-                "redis": {
-                    "base_image": "redis:7-alpine",
-                    "ports": ["6379:6379"],
-                },
-            },
-            "volumes": {},
-            "networks": {"app-net": {"driver": "bridge"}},
-            "proxy_service": "caddy",
-        }
-
-    def _telemetry(self) -> dict:
-        return {"languages": ["python"], "databases_detected": [], "frameworks_detected": []}
-
-    def test_byte_identical_when_no_attribution(self, tmp_path):
-        bp = self._blueprint()
-        plain = generate_assets_from_blueprint(bp, self._telemetry(), str(tmp_path))
-        assert plain["success"] is True
-        compose = (tmp_path / "docker-compose.yml").read_text()
-        caddy = (tmp_path / "Caddyfile").read_text()
-        assert "CR-" not in compose
-        assert "CR-" not in caddy
-
-    def test_attribution_propagates_via_explicit_kwarg(self, tmp_path):
-        attribution = {"redis": "CR-7: added redis service for sessions"}
-        generate_assets_from_blueprint(
-            self._blueprint(), self._telemetry(), str(tmp_path),
-            cr_attribution=attribution,
-        )
-        compose = (tmp_path / "docker-compose.yml").read_text()
-        assert "# CR-7: added redis service for sessions" in compose
-
-    def test_attribution_propagates_via_blueprint_field(self, tmp_path):
-        # When the kwarg is omitted, the function falls back to
-        # blueprint['cr_attribution'] — so the deployment synthesizer can
-        # carry the attribution data inline with the blueprint.
-        bp = self._blueprint()
-        bp["cr_attribution"] = {"auth": "CR-9: rate-limited /login"}
-        generate_assets_from_blueprint(bp, self._telemetry(), str(tmp_path))
-        compose = (tmp_path / "docker-compose.yml").read_text()
-        caddy = (tmp_path / "Caddyfile").read_text()
-        assert "# CR-9: rate-limited /login" in compose
-        assert "# CR-9: rate-limited /login" in caddy
-        # Dockerfile for auth carries the marker on its first line.
-        dockerfile_path = tmp_path / "Dockerfile"
-        assert dockerfile_path.exists()
-        assert dockerfile_path.read_text().startswith(
-            "# CR-9: rate-limited /login\n"
-        )
-
-    def test_invalid_attribution_type_logged_and_ignored(self, tmp_path):
-        bp = self._blueprint()
-        bp["cr_attribution"] = ["not-a-dict"]   # operator error
-        result = generate_assets_from_blueprint(
-            bp, self._telemetry(), str(tmp_path),
-        )
-        assert result["success"] is True
-        compose = (tmp_path / "docker-compose.yml").read_text()
-        # The malformed input is ignored, not crashed on.
-        assert "CR-" not in compose
-
-
-# ---------------------------------------------------------------------------
-# synthesize_architecture cr_attribution addendum
-# ---------------------------------------------------------------------------
-
-class TestSynthesisChangeRequestAddendum:
-    """The deployment synthesizer's prompt is extended in change-request
-    mode to ask the LLM to populate ``blueprint.cr_attribution``. The
-    generate_assets fallback at ``blueprint.get("cr_attribution")``
-    picks it up unchanged — no separate plumbing channel."""
-
-    def test_empty_addendum_when_no_change_requests(self):
-        rules, schema = _build_synthesis_change_request_addendum(None)
-        assert rules == ""
-        assert schema == ""
-
-    def test_empty_addendum_when_empty_list(self):
-        rules, schema = _build_synthesis_change_request_addendum([])
-        assert rules == ""
-        assert schema == ""
-
-    def test_addendum_names_active_cr_ids(self):
-        records = [
-            {"cr_id": 7, "original_name": "rewrite-auth.txt"},
-            {"cr_id": 8, "original_name": "add-rate-limit.txt"},
-        ]
-        rules, schema = _build_synthesis_change_request_addendum(records)
-        assert "CR-7" in rules and "rewrite-auth.txt" in rules
-        assert "CR-8" in rules and "add-rate-limit.txt" in rules
-        # Schema fragment introduces cr_attribution so the JSON shape the
-        # LLM is asked to follow includes it at the top level.
-        assert '"cr_attribution"' in schema
-
-    def test_addendum_instructs_short_circuit_when_no_significance(self):
-        records = [{"cr_id": 1, "original_name": "tiny.txt"}]
-        rules, _ = _build_synthesis_change_request_addendum(records)
-        # The deployment delta is allowed to be empty when nothing about
-        # the CR moves infra — that's the whole point of "deployment-
-        # significance" gating.
-        assert "deployment-significant" in rules
-        # And the LLM is told explicitly how to signal "nothing changed".
-        assert "empty object" in rules.lower() or "omit" in rules.lower()
-
-
-class TestSynthesizeArchitectureChangeRequestMode:
-    """End-to-end check that synthesize_architecture passes the CR
-    addendum into the LLM prompt when change_request_files is supplied,
-    and produces a byte-identical prompt when it isn't. Uses the
-    _StubGateway to avoid network."""
-
-    def _telemetry(self) -> dict:
-        return {
-            "languages": ["python"],
-            "databases_detected": [],
-            "frameworks_detected": [],
-            "src_directories": ["app"],
-            "web_servers_detected": [],
-            "port_hints": {},
-            "app_name": "myapp",
-        }
-
-    def test_prompt_does_not_mention_cr_when_no_records(self, tmp_path, stub_gateway):
-        from harness.deploy import synthesize_architecture
-        gw = stub_gateway('{"services": {}, "volumes": {}, "networks": {}, "proxy_service": null}')
-        asyncio.run(synthesize_architecture(self._telemetry(), str(tmp_path)))
-        assert len(gw.dispatched) == 1
-        prompt_body = "\n".join(
-            m["content"] for m in gw.dispatched[0]["messages"]
-            if m["role"] == "user"
-        )
-        # Greenfield prompt: no CR references, no cr_attribution schema.
-        assert "CR-" not in prompt_body
-        assert "cr_attribution" not in prompt_body
-
-    def test_prompt_includes_cr_addendum_when_records_supplied(
-        self, tmp_path, stub_gateway,
-    ):
-        from harness.deploy import synthesize_architecture
-        gw = stub_gateway(
-            '{"services": {}, "volumes": {}, "networks": {}, '
-            '"proxy_service": null, "cr_attribution": {}}'
-        )
-        records = [{"cr_id": 11, "original_name": "scale-up.txt"}]
-        asyncio.run(synthesize_architecture(
-            self._telemetry(), str(tmp_path),
-            change_request_files=records,
-        ))
-        assert len(gw.dispatched) == 1
-        prompt_body = "\n".join(
-            m["content"] for m in gw.dispatched[0]["messages"]
-            if m["role"] == "user"
-        )
-        # The active CR is named, and the schema fragment introduces
-        # cr_attribution so the LLM knows where to put its mapping.
-        assert "CR-11" in prompt_body
-        assert "scale-up.txt" in prompt_body
-        assert "cr_attribution" in prompt_body

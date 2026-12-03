@@ -188,16 +188,14 @@ harness/
 │   ├── human_intervention_node() # Set HITL flags
 │   ├── requirements_discovery_node() # LLM: 8-sector requirements discovery (delta-mode in CR sessions)
 │   ├── architecture_discovery_node() # LLM: 8-sector architecture discovery (delta-mode in CR sessions)
-│   ├── deployment_discovery_node()   # LLM: 4-sector deployment discovery (deployment_defaults section of config.json injected)
 │   ├── ingest_change_requests_node() # Parse change_requests/*.txt, assign CR-N IDs (FR-045)
 │   ├── reverse_engineer_architecture_node() # One-shot SPEC_ARCHITECTURE.md synthesis on first contact (FR-046)
 │   ├── write_spec_node() # Serialize discovery to .md files (delta-merge in CR sessions)
-│   ├── generate_deployment_spec_node() # Produce DEPLOYMENT_BLUEPRINT.md + cr_attribution
 │   ├── route_after_start()       # Conditional (8 ordered outcomes): deploy chain / reverse_spec / ingest_change_requests / patch_reconcile / decomposition / patching / requirements_discovery
 │   ├── route_after_compiler()    # Conditional: green → acceptance_node (the legacy "security_scan_node" key is remapped) ; red → repair / HITL (budget, env_misconfig, llm_silent, zero-patch and repair caps) / test_generation (no tests collected)
 │   ├── route_after_discovery()   # Conditional: write_spec / discovery loop (capped at max_discovery_iterations, FR-043)
 │   ├── route_after_gatekeeper()  # Conditional: next phase / refinement loop
-│   ├── route_after_security_scan() # Conditional: repair / HITL / compiler / end_of_session_regression_node (clean scan); downstream of that: deployment_discovery / deployment_node / installation_doc (no --deploy-dev, FR-044)
+│   ├── route_after_security_scan() # Conditional: repair / HITL / compiler / end_of_session_regression_node (clean scan); downstream of that: deployment_node / installation_doc (no --deploy-dev, FR-044)
 │   ├── route_after_hitl()        # Conditional (by hitl_trigger): compiler / decomposition / traceability / END
 │   ├── _build_patcher_allowlist()# Conservative fallback when source root unclear (FR-041); includes Node-JS allowlist
 │   ├── _platform_wheel_failure_diagnostic()  # uv "no wheels with a matching platform tag" → DEPENDENCY_NO_PLATFORM_WHEEL with the optional-dependency remedy (FR-090)
@@ -213,7 +211,7 @@ harness/
 │   ├── installation_doc_node()   # End-of-run docs/INSTALLATION.md synthesis (best-effort)
 │   ├── route_after_installation_doc()  # Conditional: HITL (traceability gate, enforce=true) / END
 │   ├── end_of_session_regression_node()  # One final full build/test run after security_scan, before deployment
-│   ├── route_after_end_of_session_regression()  # Conditional: repair / HITL / deployment_discovery / deployment / installation_doc
+│   ├── route_after_end_of_session_regression()  # Conditional: repair / HITL / deployment_node / installation_doc
 │   ├── route_after_deployment()  # Conditional: installation_doc / repair / HITL (terminal, never re-enters security_scan)
 │   ├── hitl_next_node()          # Map hitl_trigger → node the router re-enters on resume (shared with CLI auto-resume log)
 │   ├── _review_test_edits()      # ADR-0010 step 4: mechanical gates + independent review for repair edits to test files
@@ -290,13 +288,19 @@ harness/
 │   ├── create_checkpointer()     # Factory for the checkpointer backend
 │   └── purge_checkpoints()       # Delete ALL checkpoint rows (teane purge)
 │   └── list_all_sessions()
+├── appbuild.py           # Harness-owned build files for the frozen stack: templates, ownership, toolchain merge, hashed locks (FR-095, ADR-0015)
+│   ├── BuildConfig / configure()        # `build.*`: images by digest, timeouts, environments
+│   ├── detect_shape / sync_build_files  # server/ + client/ shape; render owned files
+│   ├── protect / refusal_for            # .teane/protected.json, enforced by the patcher and autofix
+│   └── ensure_locks                     # requirements.lock (hashed) and package-lock.json, only when a manifest changes
+├── appdeploy.py          # Build one image, verify it as a throwaway stack with evidence, promote that image (FR-095)
+│   ├── build_image / build_diagnostics  # test stage + runtime; failures anchored on app files
+│   ├── verify_stack / http_checks / scan_logs   # disposable compose project; evidence under ~/.harness/deploy/
+│   └── promote / ensure_env_file        # local, Docker context, or registry (by digest)
 ├── deploy.py             # Containerization & deployment
 │   ├── scan_workspace_telemetry() # Deterministic workspace scanner
-│   ├── synthesize_architecture()  # LLM: JSON blueprint → compose
-│   ├── generate_assets_from_blueprint() # Dockerfile, compose, Caddyfile
 │   ├── health_check_loop() # docker inspect polling
-│   ├── validate_deployment_artifacts()  # Deterministic Dockerfile/compose/Caddyfile validation before bring-up (zero tokens)
-│   ├── render_access_hints()     # Deterministic "how to use the running app" text from the blueprint
+│   ├── render_access_hints()     # Deterministic "how to use the running app" text
 │   └── teardown_containers()     # Stop/remove this workspace's stack (optionally volumes)
 │   └── deployment_node() # Phase orchestrator
 ├── lintgate.py           # Deterministic format verification
@@ -371,10 +375,7 @@ harness/
 ├── trust.py              # Workspace boundary enforcement + structured-output trust + outbound-URL (SSRF) and MCP-command validation
 │   ├── safe_resolve()           # Block path traversal outside workspace_root
 │   ├── is_path_allowed()
-│   ├── is_valid_docker_image / service_name / env_var_name / port_mapping
-│   ├── validate_blueprint()     # Deploy blueprint schema check
 │   ├── validate_discovery_json()# Discovery-LLM trust gate: 1 MB byte cap + depth-10 walk (FR-039)
-│   ├── validate_blueprint_json()# Deploy-LLM output trust gate
 │   ├── validate_synthesized_spec()  # Manifest-synthesis trust gate (Bug 7 closure)
 │   ├── validate_outbound_url()   # SSRF gate for LLM-supplied URLs (private/metadata hosts)
 │   ├── validate_mcp_server_command()  # Allowlist/denylist for MCP server launch commands
@@ -848,7 +849,7 @@ harness/
 │   ├── review_semantic_coverage()  # DECOMPOSITION_REVIEWER verdict per feature: satisfied / partial / unsatisfied; flags one-sided client-server contracts
 │   └── semantic_coverage_review_node()  # Advisory (log + event); with traceability.semantic_review_enforce sets exit_code=1
 ├── skills/               # Markdown prompt content injected into LLM system prompts (harness defaults; per-project override dirs mirror the layout)
-│   ├── *.md (19 files)          # Stack skills with `applies_to:` frontmatter (contract_auth / contract_database / contract_time / contract_app_shape — the app-contract conventions, python_native_dependencies — optional native-wheel dependencies, python_fastapi, python_django, react, makefile_*, unit_tests_*, postgresql_redis_mysql, java_spring_boot, web-app-assets); agent-standards.md and deployment.md have no frontmatter
+│   ├── *.md (19 files)          # Stack skills with `applies_to:` frontmatter (build_files_owned — harness-owned build files, contract_auth / contract_database / contract_time / contract_app_shape — the app-contract conventions, python_native_dependencies — optional native-wheel dependencies, python_fastapi, python_django, react, makefile_*, unit_tests_*, postgresql_redis_mysql, java_spring_boot, web-app-assets); agent-standards.md and deployment.md have no frontmatter
 │   └── docgen/                  # 7 doc-generation / discovery prompts (requirements_doc, arch_doc, requirements_discovery[_followup|_waterfall], architecture_discovery[_followup])
 ├── spec_constraints.py   # Carry documented field-length constraints from the spec data model into generated models
 │   ├── parse_documented_lengths()  # Data-model table rows with numeric ranges -> min_length / max_length
@@ -1018,8 +1019,7 @@ harness/
 ```
 route_after_start (START, first match wins)
   flow=test ............................... test_node ──────────────► END
-  flow=deploy + cd_discovery .............. deployment_discovery_node ─┐
-  flow=deploy (no cd_discovery) ........... generate_deployment_spec ─┤
+  flow=deploy ............................. deployment_node ─► installation_doc_node ─► END
   flow=patch + generate_specs ............. reverse_spec_node ────────┐│
   change_request_mode ..................... ingest_change_requests ──┐││
   flow=patch (no CR, specs exist) ......... patch_reconcile_node     │││
@@ -1028,25 +1028,25 @@ route_after_start (START, first match wins)
   skip_discovery .......................... patching_node ───────────┼┼┼─┼─┐
   default (build) ......................... requirements_discovery ◄──┴┴┘ │ │
                                                   │                      │ │
-   ┌─ DISCOVERY (REQUIREMENTS → ARCHITECTURE [→ DEPLOYMENT]) ─────────┐  │ │
+   ┌─ DISCOVERY (REQUIREMENTS → ARCHITECTURE) ──────────────── ─────────┐  │ │
    │ *_discovery_node ─► discovery_interview_loop ⟲ (route_after_discovery)│ │
    │        ▲                    │ done/cap                            │  │ │
    │        └─ critical unknowns ┘ ▼                                   │  │ │
    │                      write_spec_node ─► spec_review_node (no-op w/o │  │ │
-   │                      doc_reviewer_primary; DEPLOYMENT skips it)     │  │ │
+   │                      doc_reviewer_primary)                         │  │ │
    │                                 └─► human_gatekeeper_node ◄───────┘  │ │
-   │      refine → *_discovery (or generate_deployment_spec / decomposition)│ │
+   │      refine → *_discovery (or decomposition)                            │ │
    └──────────────────────────────────────────────────────────────────────┘ │
      approve: REQ → architecture_discovery                                  │ │
               ARCH → agile? [story_reopen →] decomposition_node ────────────┘ │
                      else  patching_node ◄──────────────────────────────────────┘
-              STORIES → batch_planner_node        DEPLOYMENT → deployment_node
+              STORIES → batch_planner_node
 
  monolithic spine (non-agile):
  patching_node → speculative_node(pass-through unless enabled) → test_generation_node
    → lintgate_node → diagnostics_node → compiler_node ─exit 0─► acceptance_node (no-op, no batch)
    → code_review_node(no-op w/o reviewer) → security_scan_node ─clean─►
-   end_of_session_regression_node → [--deploy-dev?] deployment_discovery_node | deployment_node
+   end_of_session_regression_node → deployment_node | installation_doc_node
    → installation_doc_node(no-op unless install_doc) → END
  failures anywhere on the spine → repair_node → diagnostics_node → compiler_node (loop)
  HITL (human_intervention_node) → compiler_node | END | decomposition_node | traceability_node
@@ -1101,10 +1101,12 @@ tail (batch_planner: nothing left):
   end_of_session_regression_node ─fail─► repair_node (cap 3) ─► HITL
         │ clean (second security visit skips this gate)
         ▼
-  --deploy-dev? no ► installation_doc_node ─► END      (traceability_blocked ► HITL, cap 2)
-              yes ► [cd_discovery] deployment_discovery_node ► interview ► write_spec ► gatekeeper
-                    ► deployment_node ─► installation_doc_node ─► END
-                    (deployment diagnostics ► repair_node; at cap ► HITL)
+  destination (graph._resolve_post_eos_destination):
+     --deploy-dev ................................ deployment_node (build, verify, promote)
+     build of a packageable app, verify_image .... deployment_node (build and verify only)
+     otherwise ................................... installation_doc_node
+     failed deploy since repaired ................ deployment_node again, up to deployment.max_deployment_attempts, then HITL
+  deployment_node: application failures ► repair_node; refused/environment/config/credential (blocked) ► END
 ```
 
 #### Edge reference
@@ -1120,7 +1122,6 @@ ingest_change_requests_node         -> reverse_engineer_architecture_node
 reverse_engineer_architecture_node  -> requirements_discovery_node
 requirements_discovery_node         -> discovery_interview_loop
 architecture_discovery_node         -> discovery_interview_loop
-deployment_discovery_node           -> discovery_interview_loop
 write_spec_node                     -> spec_review_node
 story_reopen_node                   -> decomposition_node
 requirement_gap_fill_node           -> spec_reconciler_node
@@ -1128,7 +1129,6 @@ traceability_node                   -> security_scan_node
 speculative_node                    -> test_generation_node
 lintgate_node                       -> diagnostics_node
 repair_node                         -> diagnostics_node          (never directly to compiler_node)
-generate_deployment_spec_node       -> human_gatekeeper_node
 planning_node                       -> (none declared) => implicit END   [dead end]
 ```
 
@@ -1137,7 +1137,7 @@ Conditional edges (router → target: condition):
 
 **START** — `route_after_start` (module-level; precedence is first-match, top to bottom)
 1. `flow == test` -> `test_node`
-2. `flow == deploy` and `cd_discovery` -> `deployment_discovery_node`; else -> `generate_deployment_spec_node` (telemetry-only blueprint)
+2. `flow == deploy` -> `deployment_node`
 3. `flow == patch` and `generate_specs` -> `reverse_spec_node`
 4. `change_request_mode` -> `ingest_change_requests_node`
 5. `flow == patch` (no CRs, no generate_specs) -> `patch_reconcile_node` (then `planning_node`, then END)
@@ -1149,16 +1149,16 @@ Conditional edges (router → target: condition):
 **discovery_interview_loop** — `route_after_discovery`
 - `hitl_suspend` -> END
 - `discovery_question_count >= max_discovery_iterations` (default 10) -> `write_spec_node`
-- `user_done_with_critical` -> gate-matched discovery node (DEPLOYMENT -> `deployment_discovery_node`, ARCHITECTURE -> `architecture_discovery_node`, else self-loop `discovery_interview_loop`)
+- `user_done_with_critical` -> gate-matched discovery node (ARCHITECTURE -> `architecture_discovery_node`, else self-loop `discovery_interview_loop`)
 - `discovery_complete` or (incomplete but 0 critical remaining) -> `write_spec_node`
-- incomplete with critical unknowns -> gate-matched discovery node (REQUIREMENTS / ARCHITECTURE / DEPLOYMENT)
+- incomplete with critical unknowns -> gate-matched discovery node (REQUIREMENTS / ARCHITECTURE)
 
 **spec_review_node** — `route_after_spec_review`: `skip_discovery` or `node_state.skipped` -> `human_gatekeeper_node`; non-empty `reviewer_followups` -> `discovery_interview_loop`; else -> `human_gatekeeper_node`.
 
 **human_gatekeeper_node** — `route_after_gatekeeper` (by `current_gate` x `gatekeeper_action`)
 - `suspend` -> END
-- `refine`: REQUIREMENTS -> `requirements_discovery_node`; ARCHITECTURE -> `architecture_discovery_node`; DEPLOYMENT -> `generate_deployment_spec_node`; STORIES -> `decomposition_node`
-- approve/manual: REQUIREMENTS -> `architecture_discovery_node`; ARCHITECTURE -> (`decomposition_enabled`: `story_reopen_node` if flow==patch and DONE stories exist, else `decomposition_node`; not agile: `patching_node`); STORIES -> `batch_planner_node`; DEPLOYMENT -> `deployment_node`; anything else -> END
+- `refine`: REQUIREMENTS -> `requirements_discovery_node`; ARCHITECTURE -> `architecture_discovery_node`; STORIES -> `decomposition_node`
+- approve/manual: REQUIREMENTS -> `architecture_discovery_node`; ARCHITECTURE -> (`decomposition_enabled`: `story_reopen_node` if flow==patch and DONE stories exist, else `decomposition_node`; not agile: `patching_node`); STORIES -> `batch_planner_node`; anything else -> END
 
 **decomposition_node** — `route_after_decomposition`: `decomposition_failed` -> `human_intervention_node`; else -> `spec_reconciler_node`.
 
@@ -1203,7 +1203,7 @@ Conditional edges (router → target: condition):
 **security_scan_node** — `route_after_security_scan`
 - budget <= 0 -> `human_intervention_node`
 - findings present: `sec_attempts >= hard ceiling` (`max_security_fix_attempts` x `hard_ceiling_multiplier`, default 2x3) -> HITL; `sec_attempts >= max_security_fix_attempts` (2) -> HITL; else -> `repair_node`
-- clean: `autofix_needs_reverify` -> `compiler_node`; `compiler.pre_exit_verify` and `pending_mutations` and not yet verified -> `compiler_node`; `end_of_session_regression_repair == 0` (first clean visit) -> `end_of_session_regression_node`; else (`_resolve_post_eos_destination`-equivalent): deployment already ran -> `installation_doc_node`; not `dev_deployment` -> `installation_doc_node`; `cd_discovery` false -> `deployment_node`; else -> `deployment_discovery_node`
+- clean: `autofix_needs_reverify` -> `compiler_node`; `compiler.pre_exit_verify` and `pending_mutations` and not yet verified -> `compiler_node`; `end_of_session_regression_repair == 0` (first clean visit) -> `end_of_session_regression_node`; else (`_resolve_post_eos_destination`-equivalent): see §5.110 — deployment succeeded or skipped -> `installation_doc_node`; failed and repaired -> `deployment_node` (cap `deployment.max_deployment_attempts`, then HITL); `dev_deployment`, or a build of a packageable app with `build.verify_image` -> `deployment_node`; else `installation_doc_node`
 - (END is in the dict; router never returns it)
 
 **end_of_session_regression_node** — `route_after_end_of_session_regression`: budget <= 0 -> HITL; `exit_code == 0` -> `_resolve_post_eos_destination` (same deployment/`installation_doc_node` decision as above); failing and counter >= `max_end_of_session_regression_cycles` (3) -> HITL; failing -> `repair_node`.
@@ -1222,7 +1222,7 @@ Edges present only in some modes/flows:
 - `acceptance_node` is on the compile-green edge in EVERY mode, but does real work only in batch mode with `acceptance.enabled`; monolithic runs pass straight through to `code_review_node`.
 - `test_generation_node` re-entry from `acceptance_node`: only batch mode + `acceptance.enabled` + `test_generation.characterization_unit_tier`.
 - `story_complete_node`: legacy; reached only if `current_batch_id == 0` and `current_story_id` set.
-- Deploy flow: START -> (`deployment_discovery_node` -> interview -> `write_spec_node` -> `spec_review_node` [short-circuits for DEPLOYMENT] -> gatekeeper) or (`generate_deployment_spec_node` -> gatekeeper) -> `deployment_node` -> `installation_doc_node` -> END; failures branch to `repair_node` -> `diagnostics_node` -> `compiler_node` -> ... which re-enters the post-compile tail (`acceptance_node` -> `code_review_node` -> `security_scan_node`).
+- Deploy flow: START -> `deployment_node` -> `installation_doc_node` -> END; application failures branch to `repair_node` -> `diagnostics_node` -> `compiler_node` -> ... which re-enters the post-compile tail, ending in `deployment_node` again.
 - Test flow: START -> `test_node` -> END (nothing else).
 
 > **As wired:** `planning_node` has no outgoing edge. It is reachable only via `patch_reconcile_node` (flow=patch, no change requests, specs present), so such a run ends after the plan. This was confirmed by compiling the graph; whether that is the intended end state of a patch run has not been confirmed with the maintainers. The `story_reopen_node` branch inside `route_after_start` step 6 is unreachable as written (step 5 already returned for every patch flow); the node is reached through the gatekeeper's ARCHITECTURE approval.
@@ -1249,12 +1249,10 @@ Keys written by each node, extracted from each node's returned state fragment. `
 |---|---|---|---|
 | `requirements_discovery_node` | graph.requirements_discovery_node | Planning-LLM cross-examination (8 sectors) → grouped questions JSON; follow-ups on later passes | `messages`, `budget_remaining_usd`, `discovery_questions`, `current_gate`="REQUIREMENTS", ns{discovery_complete, discovery_question_count, discovery_critical_remaining, current_node, error} |
 | `architecture_discovery_node` | graph.architecture_discovery_node | Same, for architecture (8 sectors) | same keys, `current_gate`="ARCHITECTURE" |
-| `deployment_discovery_node` | graph.deployment_discovery_node | Same, for deployment (4 sectors) | same keys, `current_gate`="DEPLOYMENT" |
 | `discovery_interview_loop` | cli.discovery_interview_loop | Interactive stdin Q&A (Enter accepts suggested answer; DONE / SKIP / SUSPEND). Self-loops via router | `messages`, ns{discovery_complete, user_done_with_critical, discovery_critical_remaining, hitl_suspend/suspended_from on SUSPEND} |
-| `write_spec_node` | graph.write_spec_node | Serialises the Q&A transcript to `docs/SPEC_REQUIREMENTS.md` / `SPEC_ARCHITECTURE.md` / `DEPLOYMENT_BLUEPRINT.md` by `current_gate` | `current_gate`, ONE of `spec_requirements_path` / `spec_architecture_path` / `deployment_blueprint_path` (chosen by gate), ns{current_node, spec_written, spec_write_error} |
+| `write_spec_node` | graph.write_spec_node | Serialises the Q&A transcript to `docs/SPEC_REQUIREMENTS.md` / `SPEC_ARCHITECTURE.md` by `current_gate` | `current_gate`, ONE of `spec_requirements_path` / `spec_architecture_path` (chosen by gate), ns{current_node, spec_written, spec_write_error} |
 | `spec_review_node` | graph.spec_review_node | Doc-reviewer LLM critiques the spec, planning model revises. PASS-THROUGH when `doc_reviewer_primary` is unset; DEPLOYMENT gate always short-circuits; only REQUIREMENTS/ARCHITECTURE reviewed | `reviewer_comments_requirements`, `reviewer_followups`, `discovery_questions`, `messages`, `token_tracker`, `budget_remaining_usd`, lc{review_spec}, ns{current_node, skipped} |
 | `human_gatekeeper_node` | cli.human_gatekeeper_node | Per-gate HITL review menu (REQUIREMENTS / ARCHITECTURE / STORIES / DEPLOYMENT): approve / refine / manual / suspend | `messages` (refine feedback), `loop_counter` (resets patching/repair/compiler/total_repairs), `current_gate`, ns{gatekeeper_action, hitl_suspend, suspended_from} |
-| `generate_deployment_spec_node` | graph.generate_deployment_spec_node | Telemetry + SPEC_ARCHITECTURE → synthesiser → `DEPLOYMENT_BLUEPRINT.md`; sets gate DEPLOYMENT | `deployment_blueprint_path`, `current_gate`="DEPLOYMENT", `budget_remaining_usd`, ns{current_node, ...} |
 
 ### Agile decomposition / story / batch nodes
 
@@ -1292,7 +1290,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 
 | node | function | responsibility | state keys written |
 |---|---|---|---|
-| `deployment_node` | deploy.deployment_node | Telemetry scan → blueprint synthesis → generate Dockerfiles/compose/Caddyfile → build, launch, health-check | `compiler_errors` (DEPLOYMENT_* diagnostics), `messages`, `prior_diag_*`/`last_diag_*`, lc{deployment}, ns{deployment:{success|skipped|phase|blueprint,...}} |
+| `deployment_node` | deploy.deployment_node | No model. Sync owned files → locks → build image → verify as a throwaway stack → (if `dev_deployment`) approval → promote (FR-095) | `compiler_errors` (application failures only), `messages`, lc{deployment}, ns{deployment:{success|skipped, phase, image, evidence, blueprint,...}} |
 | `installation_doc_node` | graph.installation_doc_node | Synthesises `docs/INSTALLATION.md`; then runs the v5 traceability audit and sets `traceability_blocked`. **PASS-THROUGH (`{}`) unless `state["install_doc"]` is true** (= `--install-doc`, else `--new-build`, forced on for agile `teane patch`). NB the traceability audit lives inside this node, so it is skipped too when `install_doc` is false | `installation_doc_path`, `budget_remaining_usd`, `exit_code` (on audit block), `loop_counter`{traceability_block_cycles}, ns{traceability_blocked, ...} |
 
 **Fields not tied to one node.** `run_graph()` / `create_initial_state()` seed the configuration snapshots (`sandbox_config`, `lintgate_config`, `deployment_config`, `diagnostics_config`, `post_mortem_config`, `test_generation_config`, `acceptance_config`, `decomposition_config`, `speculative_config`, `compiler_config`, `repo_memory_config`, `repo_index_config`, `llm_dispatch_config`, `harness_config`, `full_config`, `change_requests_config`, `deployment_defaults`) and the run flags (`flow`, `generate_specs`, `decomposition_enabled`, `commit_on_story`, `story_batch_size`, `story_repair_cap`, `dev_deployment`, `change_request_mode`, `change_requests_dir_abs`, `archive_target_dir`, `install_doc`). `compiler_node` also overwrites `build_command`, `sandbox_config` and `allow_network` when it adapts the toolchain or image. `loop_counter` is written by most nodes (not by `lintgate_node`, `speculative_node`, `decomposition_node`, `spec_reconciler_node`, `traceability_node`, `batch_planner_node`, the discovery nodes or `test_node`); `node_state` by nearly all.
@@ -1589,7 +1587,7 @@ Package data shipped in the wheel (`[tool.setuptools.package-data]`): `model_pri
 
 ### 5.31 Opt-In Deployment Phase (`--deploy-dev`)
 
-**Decision**: The deployment phase is gated by the CLI flag `--deploy-dev true|false` (default `false`). The flag is threaded into `AgentState["dev_deployment"]` via `run_graph(dev_deployment=...)` and `create_initial_state(dev_deployment=...)`. `route_after_security_scan` reads `state.get("dev_deployment", False)` after a clean scan; without it the router returns `"__end__"`. When set, a companion flag `--cd-discovery true|false` (default `false`) chooses between the LLM-driven discovery path (`deployment_discovery_node` → blueprint synthesis) and the deployment.json-driven fast path (straight to `deployment_node`). The narrower `deployment.enabled` config switch still exists and gates only the docker step inside `deployment_node`.
+**Decision**: The deployment phase is gated by the CLI flag `--deploy-dev true|false` (default `false`), threaded into `AgentState["dev_deployment"]`. Without it a build still builds and verifies the image when `build.verify_image` is on, and never starts or promotes it (FR-095, §5.110). `deployment.enabled` in config turns `deployment_node` off altogether. The former `--cd-discovery` interview was removed; a stored occurrence of the flag is ignored with a warning.
 
 **Rationale**: Users split cleanly into two camps — "generate code and ship via my own pipeline" and "bring it up locally." The old auto-deploy default surprised the first camp by mutating the workspace with Dockerfiles and starting containers. Making the phase opt-in respects both intents, and keeping `deployment.enabled` as an independent narrower gate avoids forcing the operator to choose between "no phase at all" and "phase including docker run."
 
@@ -1605,7 +1603,7 @@ Package data shipped in the wheel (`[tool.setuptools.package-data]`): `model_pri
 
 ### 5.33 Optional Org-Wide `deployment_defaults` Section + Enter-to-Accept Discovery (FR-048)
 
-**Decision**: Discovery prompts now bake a default value into each question, and a bare Enter records the default as the answer. An optional `deployment_defaults` section in `config/config.json` (schema documented inline in the same file via `_deployment_defaults_comment`) declares pre-resolved deployment-discovery fields (`network.reverse_proxy`, `secrets.manager`, `storage.volume_root`, `infra_sync.conflict_policy`, …) across four sub-sections: `network`, `storage`, `secrets`, `infra_sync`. `load_deployment_defaults(cfg)` pulls the section out of the parsed config at startup and `deployment_discovery_node` injects the resolved fields into the planner prompt so no question fires for them. Absent section (or `{}`) = full questionnaire as before.
+**Decision**: Discovery prompts bake a default value into each question, and a bare Enter records the default as the answer. (The `deployment_defaults` section no longer feeds a deployment interview, which was removed by ADR-0015: of it, `network.public_http_port` sets the published port.)
 
 **Rationale**: Most teams have a fixed deployment story (same target env, same reverse proxy, same secret store across all projects). Re-answering the same questions on every project was friction with no signal. Consolidating the policy into `config.json` (rather than a second standalone file) honors the harness's "single SOLE config source" principle — one strict validator covers everything, the dashboard's generic config-tree editor renders the section for free, and operators never have to wonder which file owns which knob.
 
@@ -1759,7 +1757,7 @@ batch_planner_node
                             ↓ (clean, first visit)
   → end_of_session_regression_node
        ↓ (clean)
-  → deployment_discovery_node / deployment_node / installation_doc_node
+  → deployment_node / installation_doc_node
 ```
 
 A new `batch_modified_files: list[str]` state field is populated by `patching_node` / `repair_node` returns. Consumer nodes (`code_review_node`, `test_generation_node`, `lintgate_node`) read their inputs through `_scope_files_for_consumer(state)` which returns `batch_modified_files` when `current_batch_id > 0` and the list is non-empty, else falls back to the cumulative `modified_files`. The session-wide list stays the source of truth for git staging and traceability.
@@ -2096,7 +2094,7 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 **Trade-off**: The recorder needs Python 3.12+ `sys.monitoring` and silently does nothing without it. Every renderer swallows its own errors so the plugin cannot break a test run, at the cost of silent gaps.
 
 ### 5.104 Two-Tier, Tag-Filtered Markdown Prompt Assets (`skills/`, `style_guides/`, `test_guides/`)
-**Decision**: Prompt guidance ships as markdown. Files carry an optional `applies_to: [tags]` frontmatter and load only when it intersects the workspace stack tags; files without frontmatter load unconditionally. Harness defaults live in the package and per-project directories (`{workspace}/skills/`, `{workspace}/style_guides/`) are loaded alongside or in place of them (a same-named style guide replaces the default). `skills/*.md` are loaded by `graph._load_skills_markdown` (8,000-character cap per shipped file, `{{coverage.*}}` placeholders substituted from config); `style_guides/` goes through `style_guides.load_style_guides` into its own prompt section with its own byte budget; `test_guides/` reuses the style-guide loader inside `test_generation`; `skills/docgen/` is read by `docgen_prompts.load` (workspace override first), and `deployment.md` also by `deploy.py`.
+**Decision**: Prompt guidance ships as markdown. Files carry an optional `applies_to: [tags]` frontmatter and load only when it intersects the workspace stack tags; files without frontmatter load unconditionally. Harness defaults live in the package and per-project directories (`{workspace}/skills/`, `{workspace}/style_guides/`) are loaded alongside or in place of them (a same-named style guide replaces the default). `skills/*.md` are loaded by `graph._load_skills_markdown` (8,000-character cap per shipped file, `{{coverage.*}}` placeholders substituted from config); `style_guides/` goes through `style_guides.load_style_guides` into its own prompt section with its own byte budget; `test_guides/` reuses the style-guide loader inside `test_generation`; `skills/docgen/` is read by `docgen_prompts.load` (workspace override first).
 **Rationale**: Stack conventions can be revised without code changes, stay out of the prompt for stacks the workspace does not use, and are overridable per project.
 **Trade-off**: A tag mismatch silently drops guidance, and an unreadable or missing directory degrades to an empty prompt section rather than an error.
 
@@ -2148,6 +2146,16 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 **Rationale**: command detection stops at the first backend manifest, so with `server/` beside `client/` the React app was never built. lumina's did not build (`postcss.config.js` loads `tailwindcss`, never declared in `package.json`) and every gate passed it. A separate gate rather than a longer build command, because the command is fixed when the workspace is still empty and is also used outside the compile.
 
 **Trade-off**: a minute or more per changed frontend; it proves the client builds, not that it behaves; versions are still unpinned.
+
+---
+
+### 5.110 Build and Deploy Are the Harness's: One Image, Verified, Promoted (FR-095, ADR-0015)
+
+**Decision**: For the frozen stack (FastAPI in `server/`, Vite + React + TypeScript + Tailwind in `client/`) no model produces a build or deploy file. `appbuild` renders `Dockerfile`, `.dockerignore`, `Makefile`, the server entrypoint and the client toolchain configs, forces the toolchain entries in `package.json`, and records owned paths in `.teane/protected.json`, which the patcher and autofix refuse to edit. The model's inputs are the libraries it lists, its settings class, its sources and `client/tailwind.theme.js`. Dependencies are locked (hashed `requirements.lock`, `package-lock.json`) when a manifest changes; base images are pinned by digest in `build.*`; the harness's test tools are pinned. `deployment_node` builds one image (running the tests inside it), verifies it as a disposable compose project — frontend served, client-route fallback, auth enforced, no `ERROR` or traceback in its logs, evidence saved — and only then promotes that same image: `up` locally, load into a Docker context, or push to a registry and run by digest. A remote environment needs a per-deploy confirmation. A repository with its own Dockerfile/compose that the harness did not build is run as written; one with neither is only touched with `teane deploy --adopt`. Verification takes the routes that need a credential from the running app's `/openapi.json`. The outcome is recorded in its own `deployment_status` channel (`security_scan_node` replaces `node_state`), and a failure nothing can repair (`blocked`) ends the run rather than reaching HITL, whose headless auto-resume had compiled and 'repaired' a refused repository. The client build type-checks via `tsconfig.build.json`, which excludes tests.
+
+**Rationale**: the model wrote the Dockerfile that was preferred over the templates, the Node template ran `npm run build || true`, nothing was pinned, and the image deployed was not what had been tested. lumina's frontend did not build and its own Makefile was never run.
+
+**Trade-off**: one application shape (no Flask or Java templates; those are not built into images), no generated reverse proxy or TLS, and `deployment_defaults` beyond the published port is no longer applied. Rebuilds are not byte-identical — promoting one image makes that unnecessary. The per-compile client build gate (§5.109) is kept: the image build happens only at the end of a run.
 
 ---
 
@@ -2204,7 +2212,6 @@ AgentState                            (TypedDict, total=False — 77 fields)
 ├── current_gate: str                # "REQUIREMENTS"|"ARCHITECTURE"|"DEPLOYMENT"|""
 ├── spec_requirements_path: str
 ├── spec_architecture_path: str
-├── deployment_blueprint_path: str
 ├── skip_discovery: bool             # Forced True when a pre-approved product_spec/ spec_override exists
 ├── discovery_questions: dict[str, Any]  # Latest discovery JSON {modules:[{name,questions}], complete, summary}
 ├── reviewer_comments_requirements: str  # Doc-reviewer artifact (absent if reviewer slot unset)
@@ -2241,7 +2248,10 @@ AgentState                            (TypedDict, total=False — 77 fields)
 ├── flow: str                        # "build"|"patch"|"deploy"|"test" — pinned by the CLI target; first thing route_after_start reads; used by resume (FR-072)
 ├── generate_specs: bool             # patch flow: reverse-engineer SPEC_*.md before reconciling (inert elsewhere)
 ├── dev_deployment: bool             # Opt-in deployment phase gate (FR-044), set by --deploy-dev / `teane deploy`
-├── cd_discovery: bool               # Run LLM-driven deployment discovery (--cd-discovery); only meaningful with dev_deployment
+├── deploy_environment: str          # build.environments entry to promote to (--environment); local when empty
+├── confirm_promote: bool            # per-deploy yes for a remote environment (--confirm-promote); cleared once used
+├── adopt_build_files: bool          # `teane deploy --adopt`: take over build files of a workspace teane did not build
+├── deployment_status: dict          # deployment_node's last outcome; own channel because security_scan replaces node_state
 ├── clean_deploy: bool               # `teane deploy --clean`: tear compose stack down (volumes + orphans) before up
 ├── install_doc: bool                # End-of-run docs/INSTALLATION.md synthesis (build always sets it)
 ├── installation_doc_path: str       # Path installation_doc_node wrote; "" if skipped/failed (telemetry)
@@ -2727,12 +2737,11 @@ Workspace files (`<workspace>/…`):
 | Path | Written by |
 |---|---|
 | `docs/SPEC_REQUIREMENTS.md`, `docs/SPEC_ARCHITECTURE.md` | spec consolidation / write_spec / reverse-spec / `spec_reconciler` (SPEC_REQUIREMENTS is authoritative for requirement IDs) |
-| `docs/DEPLOYMENT_BLUEPRINT.md` | deployment discovery/blueprint node (`--deploy-dev`) |
 | `docs/STORIES.md`, `docs/TRACEABILITY.md` | `story_state.regenerate_markdown_views` — regenerated from `state.db`; never hand-edited |
 | `docs/INSTALLATION.md` | `installation_doc_node` (end of run when `install_doc`; always for `teane build`) |
 | `docs/DECOMPOSITION_REVIEW.md` | `decomposition_review` (ADR-0007) |
-| `Dockerfile` / `Dockerfile.<service>`, `docker-compose.yml`, `Caddyfile` | deployment node, only with `--deploy-dev` / `teane deploy` (FR-044) |
-| `Makefile` and generated code, tests, `.gitignore` etc. | patching / repair / test_generation nodes (LLM-authored, applied by the patcher) |
+| `Dockerfile`, `.dockerignore`, `Makefile`, `.teane/serve.py`, `client/{vite,tsconfig,tailwind,postcss}` configs, `server/requirements.lock`, `client/package-lock.json`, `docker-compose.yml`, `.env`(`.example`) | harness templates (`appbuild`, `appdeploy`); never model-edited (FR-095) |
+| Generated code, tests, `.gitignore` etc. | patching / repair / test_generation nodes (LLM-authored, applied by the patcher) |
 | `tests/acceptance/` (`conftest.py` + per-story scenario tests) | `acceptance_node` (ADR-0006; dir is `acceptance.integration_dir`) |
 | `<workspace>/.harness_session.lock` | single-writer lock (`fcntl`/`msvcrt`); holder pid line, truncated on exit |
 | `<workspace>/.teane/last_build.json`, `last_patch.json`, `last_deploy.json` | `flow_state.record_flow_completion` (success markers only; absence == not completed) |

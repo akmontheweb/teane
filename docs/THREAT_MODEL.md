@@ -29,7 +29,7 @@ rough priority order:
 |------|-------|----------|
 | Harness code + config | Trusted | `harness/*.py`, `config/config.json`, the system prompt, skill files shipped in-repo |
 | Operator input | Trusted-ish | the CLI prompt, `product_spec/`, locally-authored `change_requests/` |
-| **Model output** | **Untrusted** | patches, tool calls, blueprints — validated before they take effect |
+| **Model output** | **Untrusted** | patches, tool calls — validated before they take effect; model output never becomes a Dockerfile or compose file (ADR-0015) |
 | **External content pulled into context** | **Untrusted** | web pages (`web_fetch`/`web_search`), MCP tool results, GitHub issue bodies (`teane gh issue`), and — to a lesser degree — files in a brownfield repo |
 | LLM providers / MCP servers / web hosts | Untrusted | can return anything, including injection payloads |
 
@@ -59,7 +59,14 @@ These limit what a compromised or misled agent can actually *do*:
   into provider logs or the checkpoint DB.
 - **Budget guardrails** — pre-flight refusal + circuit breaker cap spend
   (FR-035, FR-037).
-- **Structured-output trust gates** — discovery/blueprint JSON is size- and
+- **Harness-owned build and deploy files** (ADR-0015) — the Dockerfile, compose
+  file and client toolchain configs are templates; the patcher refuses model
+  edits to them. The application's own code and the libraries it lists still run
+  during the image build and in the verification stack, so a hostile dependency
+  executes there: locks and hashes fix *which* artifact runs, not that it is safe.
+  Promotion to a remote environment requires a per-deploy confirmation and uses
+  only the operator's own Docker / SSH credentials.
+- **Structured-output trust gates** — discovery JSON is size- and
   depth-bounded before parsing (FR-039).
 
 ## 3a. Execution surface added by the repair loop (2026-11-29)

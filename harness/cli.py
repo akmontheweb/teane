@@ -1087,6 +1087,10 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # Birth check: regenerate a scenario that failed provably as a broken
         # test. See harness/acceptance_birth.py.
         "birth_check_rounds", "birth_check_max_criteria",
+        # ADR-0013 contract probes: conventions + checks run before scenario
+        # generation. See harness/contract_probe.py.
+        "contract_probes", "contract_probe_max_routes",
+        "contract_probe_max_sites", "contract_probe_repair_rounds",
     }),
     # ADR-0011 — infrastructure failures are not code defects. Detection
     # probes, the in-place wait window, disk floor, sleep detection, suspend.
@@ -1278,6 +1282,9 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # pytest selectors before the full suite (default True). See
         # compiler_node's targeted-tests-first block.
         "targeted_tests_first",
+        # ADR-0014: the frontend must build too (harness/client_build.py).
+        "client_build_check", "client_build_timeout_seconds",
+        "client_build_memory_limit",
     }),
     # Coverage gate for generated apps (FR-080).
     # min_pct — integer 0-100, default 70. Substituted into every Makefile
@@ -1486,6 +1493,9 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "security.diff_approval_required": (bool,),
     "compiler.run_prod_import_smoke_check": (bool,),
     "compiler.targeted_tests_first": (bool,),
+    "compiler.client_build_check": (bool,),
+    "compiler.client_build_timeout_seconds": (int,),
+    "compiler.client_build_memory_limit": (str,),
     "change_requests.reverse_engineer_budget_usd": (int, float),
     "hitl.requirement": (bool,),
     "hitl.architecture": (bool,),
@@ -1635,6 +1645,10 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "acceptance.scenario_gen_concurrency": (int,),
     "acceptance.birth_check_rounds": (int,),
     "acceptance.birth_check_max_criteria": (int,),
+    "acceptance.contract_probes": (bool,),
+    "acceptance.contract_probe_max_routes": (int,),
+    "acceptance.contract_probe_max_sites": (int,),
+    "acceptance.contract_probe_repair_rounds": (int,),
     "acceptance.db_path_env": (str,),
     # ADR-0011 infrastructure failures.
     "infra.enabled": (bool,),
@@ -9516,6 +9530,29 @@ async def cmd_test(args: argparse.Namespace) -> int:
     return await cmd_run(args)
 
 
+def _resume_build_command(
+    checkpoint: Any, config: dict[str, Any], workspace_path: str,
+) -> str:
+    """The build command a resumed session runs with.
+
+    The checkpoint's own command: resume does not overwrite that state channel,
+    so recomputing here changed nothing but the log — and recomputing without
+    the greenfield flag announced ``make build`` (the model's Makefile, which a
+    new build deliberately ignores). Recompute only when the checkpoint has
+    none, and then with the session's own flow.
+    """
+    values: dict[str, Any] = {}
+    if isinstance(checkpoint, dict):
+        values = checkpoint.get("channel_values") or {}
+    saved = str(values.get("build_command") or "")
+    if saved:
+        logger.info("[resume] Keeping the session's build command: %s", saved)
+        return saved
+    return resolve_build_command(
+        config, workspace_path, is_greenfield=values.get("flow") == "build",
+    )
+
+
 async def cmd_resume(args: argparse.Namespace) -> int:
     """
     Execute the `teane resume` subcommand.
@@ -9646,7 +9683,7 @@ async def cmd_resume(args: argparse.Namespace) -> int:
         await checkpointer.conn.close()
         return 1
 
-    build_command = resolve_build_command(config, workspace_path)
+    build_command = _resume_build_command(existing, config, workspace_path)
     from harness.gateway import resolve_hard_cap_usd
     token_budget = config.get("token_budget", {})
     budget_usd = resolve_hard_cap_usd(token_budget)

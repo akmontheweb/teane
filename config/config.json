@@ -470,11 +470,15 @@
         "scenario_gen_concurrency": 4,
         "birth_check_rounds": 1,
         "birth_check_max_criteria": 12,
+        "contract_probes": true,
+        "contract_probe_max_routes": 6,
+        "contract_probe_max_sites": 5,
+        "contract_probe_repair_rounds": 2,
         "db_path_env": ""
     },
     "infra": {
         "enabled": true,
-        "probe_hosts": ["api.deepseek.com", "pypi.org", "files.pythonhosted.org"],
+        "probe_hosts": ["api.deepseek.com", "pypi.org", "files.pythonhosted.org", "registry.npmjs.org"],
         "probe_timeout_seconds": 5.0,
         "in_place_wait_seconds": 600,
         "probe_interval_seconds": 15.0,
@@ -515,7 +519,10 @@
     },
     "compiler": {
         "run_prod_import_smoke_check": true,
-        "targeted_tests_first": true
+        "targeted_tests_first": true,
+        "client_build_check": true,
+        "client_build_timeout_seconds": 600,
+        "client_build_memory_limit": "2g"
     },
     "patcher": {
         "enforce_read_before_edit": true,

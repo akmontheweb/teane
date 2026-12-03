@@ -31,6 +31,7 @@ from typing import Any, Optional
 from harness import acceptance_birth as abirth
 from harness import acceptance_gen as ag
 from harness import acceptance_run as ar
+from harness import contract_probe as cp
 from harness import story_state
 
 #: How many per-story scenario-generation dispatches may be in flight at once.
@@ -187,6 +188,65 @@ async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at run
             "[acceptance] no credential mechanism discovered — the client "
             "fixture sends none and scenarios are told not to invent one.",
         )
+
+    # --- 1b. the app's infrastructure contract (ADR-0013) ----------------------
+    # Before a single scenario is generated: does the app keep the contract the
+    # harness's conftest relies on? A violation here would otherwise surface as
+    # a dozen failing acceptance tests that read like product defects.
+    if bool(cfg.get("contract_probes", True)):
+        _contract_findings = _check_app_contract(
+            state, workspace, cfg, integ_dir_rel,
+            db_override=db_override, clock_override=clock_override,
+            auth=auth_contract,
+        )
+        if _contract_findings:
+            _cap = cp.clamp_repair_rounds(cfg.get("contract_probe_repair_rounds"))
+            _c_batch = loop_counter.get("contract_repair_batch")
+            try:
+                _c_batch = int(_c_batch) if _c_batch is not None else None
+            except (TypeError, ValueError):
+                _c_batch = None
+            _c_rounds = (
+                int(loop_counter.get("contract_repair", 0))
+                if _c_batch == batch_id else 0
+            )
+            try:
+                from harness.observability import emit_event
+                emit_event(
+                    "acceptance_contract_probe", batch=batch_id,
+                    round=_c_rounds + 1, cap=_cap,
+                    findings=[f.as_event() for f in _contract_findings],
+                )
+            except Exception:  # noqa: BLE001 — telemetry must not block
+                pass
+            if _c_rounds < _cap:
+                diags = list(state.get("compiler_errors") or [])
+                diags.extend(cp.to_diagnostics(_contract_findings))
+                loop_counter["contract_repair"] = _c_rounds + 1
+                loop_counter["contract_repair_batch"] = batch_id
+                logger.warning(
+                    "[acceptance] app contract violated (%s) — repairing the "
+                    "application before generating scenarios (round %d/%d).",
+                    ", ".join(sorted({f.probe for f in _contract_findings})),
+                    _c_rounds + 1, _cap,
+                )
+                return {
+                    "compiler_errors": diags,
+                    "loop_counter": loop_counter,
+                    "budget_remaining_usd": budget,
+                    "node_state": {
+                        **(state.get("node_state") or {}),
+                        "current_node": "acceptance", "skipped": False,
+                        "acceptance_attributable": True,
+                        "acceptance_contract": True,
+                    },
+                }
+            logger.warning(
+                "[acceptance] app contract still violated after %d repair "
+                "round(s) (%s) — continuing; expect acceptance failures that "
+                "trace back to it.", _cap,
+                ", ".join(sorted({f.probe for f in _contract_findings})),
+            )
 
     scenarios, not_runtime, budget = await _generate_batch_scenarios(
         workspace, story_keys, cfg, gateway=gateway, budget=budget,
@@ -698,6 +758,19 @@ async def _generate_seed(
 # ---------------------------------------------------------------------------
 
 
+def _write_conftest(
+    out_dir: str, discovery: dict[str, str], *, db_env_var: Optional[str],
+    db_value_kind: str, seed: bool, clock: Optional[dict[str, Any]],
+    auth: Optional[ag.AuthContract],
+) -> None:
+    """Render the acceptance conftest into ``out_dir`` (shared with the contract probe)."""
+    conftest = ag.render_acceptance_conftest(
+        discovery, db_env_var=db_env_var, db_value_kind=db_value_kind,
+        seed=seed, clock=clock, auth=auth)
+    with open(os.path.join(out_dir, "conftest.py"), "w", encoding="utf-8") as fh:
+        fh.write(conftest)
+
+
 def _write_integration_suite(
     workspace: str, integ_dir_rel: str, runnable: list[ag.AcceptanceScenario],
     cfg: dict[str, Any], *, seed: Optional[dict[str, Any]] = None,
@@ -730,11 +803,10 @@ def _write_integration_suite(
     out_dir = os.path.join(workspace, integ_dir_rel)
     try:
         os.makedirs(out_dir, exist_ok=True)
-        conftest = ag.render_acceptance_conftest(
-            discovery, db_env_var=db_env_var, db_value_kind=db_value_kind,
-            seed=apply_seed, clock=clock_override, auth=auth)
-        with open(os.path.join(out_dir, "conftest.py"), "w", encoding="utf-8") as fh:
-            fh.write(conftest)
+        _write_conftest(
+            out_dir, discovery, db_env_var=db_env_var,
+            db_value_kind=db_value_kind, seed=apply_seed,
+            clock=clock_override, auth=auth)
         if apply_seed:
             import json as _json
             with open(os.path.join(out_dir, "seed.json"), "w", encoding="utf-8") as fh:
@@ -777,6 +849,151 @@ _INSTALL_OK_MARKER = "__ACCEPTANCE_INSTALL_OK__"
 _IMPORT_OK_MARKER = "__ACCEPTANCE_APP_IMPORT_OK__"
 
 
+def _auth_anchor_file(workspace: str) -> str:
+    for cand in ("server/app/api/deps.py", "server/app/security.py",
+                 "app/api/deps.py", "app/security.py", "api/deps.py", "security.py"):
+        if os.path.isfile(os.path.join(workspace, cand)):
+            return cand
+    return ""
+
+
+def _check_app_contract(
+    state: dict, workspace: str, cfg: dict[str, Any], integ_dir_rel: str, *,
+    db_override: Optional[ag.DbOverride], clock_override: Optional[dict[str, Any]],
+    auth: Optional[ag.AuthContract],
+) -> list[cp.Finding]:
+    """Static checks always; the behavioural auth probe when the app declares a credential."""
+    try:
+        findings = cp.run_static_checks(
+            workspace, db_override=db_override, clock=clock_override,
+            tables=ag.discover_db_tables(workspace),
+            max_sites=cp.clamp_max_sites(cfg.get("contract_probe_max_sites")),
+            auth=auth,
+        )
+    except Exception as exc:  # noqa: BLE001 — a probe bug must never fail a batch
+        logger.warning("[acceptance] contract static checks skipped: %s", exc)
+        findings = []
+    if auth is not None:
+        findings.extend(_run_auth_probe(
+            state, workspace, cfg, db_override=db_override,
+            clock_override=clock_override, auth=auth,
+        ))
+    return findings
+
+
+def _run_auth_probe(
+    state: dict, workspace: str, cfg: dict[str, Any], *,
+    db_override: Optional[ag.DbOverride], clock_override: Optional[dict[str, Any]],
+    auth: ag.AuthContract,
+) -> list[cp.Finding]:
+    """Real requests against the real app, through the real acceptance ``client``.
+
+    Written to an ephemeral directory, run in the sandbox and deleted: the
+    probe is the harness's, never part of the product's tests. Best effort — a
+    sandbox, install or import problem is the acceptance run's own to report,
+    so it yields no finding here.
+    """
+    import shutil
+
+    discovery = ag.discover_app_factory(workspace)
+    if discovery is None:
+        return []
+    routes = cp.choose_probe_routes(
+        ag.discover_routes(workspace),
+        max_routes=cp.clamp_max_routes(cfg.get("contract_probe_max_routes")),
+    )
+    if not routes:
+        return []
+    rel = os.path.join("tests", "_contract_probe")
+    probe_dir = os.path.join(workspace, rel)
+    try:
+        os.makedirs(probe_dir, exist_ok=True)
+        _write_conftest(
+            probe_dir, discovery,
+            db_env_var=db_override.env_var if db_override else None,
+            db_value_kind=db_override.kind if db_override else ag.DB_VALUE_PATH,
+            seed=False, clock=clock_override, auth=auth,
+        )
+        with open(os.path.join(probe_dir, "test_contract_auth.py"), "w", encoding="utf-8") as fh:
+            fh.write(cp.render_auth_probe(routes, auth))
+
+        from harness.sandbox import SandboxExecutor
+
+        prov = _provision(state, workspace)
+        cmd = prov.command(
+            f"python -m pytest {rel} -rA --tb=short -p no:cacheprovider -q")
+        executor = SandboxExecutor(
+            workspace_path=workspace, allow_network=prov.allow_network,
+            sandbox_config=dict(state.get("sandbox_config", {}) or {}),
+        )
+        result = _await(executor.run(cmd))
+        raw = getattr(result, "full_output", "") or getattr(result, "raw_output", "") or ""
+        if (prov.install_step and _INSTALL_OK_MARKER not in raw) or (
+            prov.app_module and prov.app_symbol and _IMPORT_OK_MARKER not in raw
+        ):
+            logger.info(
+                "[acceptance] contract probe could not provision the app — "
+                "left to the acceptance run to report.")
+            return []
+        return cp.findings_from_outcomes(
+            ar.parse_pytest_outcomes(raw),
+            security_file=_auth_anchor_file(workspace),
+        )
+    except Exception as exc:  # noqa: BLE001 — an outage is BaseException (ADR-0011) and passes through
+        logger.warning("[acceptance] contract auth probe skipped: %s", exc)
+        return []
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
+class _Provision:
+    """The sandbox provisioning every acceptance-side pytest run shares."""
+
+    def __init__(
+        self, install_step: Optional[str], app_module: Optional[str],
+        app_symbol: Optional[str], allow_network: bool,
+    ) -> None:
+        self.install_step = install_step
+        self.app_module = app_module
+        self.app_symbol = app_symbol
+        self.allow_network = allow_network
+
+    def command(self, pytest_cmd: str) -> str:
+        parts: list[str] = []
+        if self.install_step:
+            parts.append(self.install_step)
+            parts.append(f"echo {_INSTALL_OK_MARKER}")
+        if self.app_module and self.app_symbol:
+            parts.append(f'python -c "from {self.app_module} import {self.app_symbol}"')
+            parts.append(f"echo {_IMPORT_OK_MARKER}")
+        parts.append(pytest_cmd)
+        return " && ".join(parts)
+
+
+def _provision(state: dict, workspace: str) -> _Provision:
+    """Install step + app-import preflight, as the acceptance runner composes them.
+
+    Fix B1 — each sandbox invocation is an ephemeral container, so an install
+    activated during compile does NOT persist here: without re-installing,
+    pytest collection-errors on the conftest's imports even though the same
+    import was green seconds earlier. Reuse the prod-import smoke check's
+    install composer and force network on for it. Fix B2/B4 — replicate the
+    conftest's app import exactly so a probe failure is a real collection
+    failure, and a wrong or unbuilt entrypoint is reported as such.
+    """
+    install_step: Optional[str] = None
+    try:
+        from harness.graph import _compose_prod_smoke_install_step
+        install_step = _compose_prod_smoke_install_step(workspace)
+    except Exception as exc:  # noqa: BLE001 — provisioning is best-effort
+        logger.debug("[acceptance] install-step compose skipped: %s", exc)
+    discovery = ag.discover_app_factory(workspace)
+    app_module = discovery.get("module") if discovery else None
+    app_symbol = discovery.get("symbol") if discovery else None
+    allow_network = True if install_step else bool(state.get("allow_network", False))
+    return _Provision(install_step, app_module, app_symbol, allow_network)
+
+
 def _make_sandbox_runner(state: dict, integ_dir_rel: str) -> ar.AcceptanceRunner:
     """Build the sandbox runner closure the engine calls to execute the suite.
 
@@ -803,46 +1020,11 @@ def _make_sandbox_runner(state: dict, integ_dir_rel: str) -> ar.AcceptanceRunner
             "-rA --tb=short -p no:cacheprovider -q"
         )
 
-        # Fix B1 — provision the acceptance sandbox to match the environment
-        # the compiler proved importable. Each sandbox invocation is an
-        # ephemeral container, so an install activated during compile does
-        # NOT persist here: without re-installing, pytest collection-errors
-        # on the conftest's ``from fastapi.testclient import TestClient`` /
-        # ``from <app> import create_app`` even though the identical import
-        # was green seconds earlier. Reuse the prod-import smoke check's
-        # install composer (root + first-level Python manifests) and force
-        # network on for that install. Falls back to the bare pytest command
-        # if the composer is unavailable or there's no Python manifest.
-        install_step: Optional[str] = None
-        try:
-            from harness.graph import _compose_prod_smoke_install_step
-            install_step = _compose_prod_smoke_install_step(workspace)
-        except Exception as exc:  # noqa: BLE001 — provisioning is best-effort
-            logger.debug("[acceptance] install-step compose skipped: %s", exc)
-
-        # Fix B2/B4 — import preflight. Replicate the conftest's app import
-        # EXACTLY (``from <module> import <symbol>``, from the same regex
-        # discovery the conftest was rendered from), so a probe failure ⟺ a
-        # real collection failure — no false negatives — and a wrong/unbuilt
-        # entrypoint is reported as such rather than as a generic collection
-        # error. ``&&`` short-circuits the (seeded) pytest run when the app
-        # can't import, so the expensive path is skipped on the failure case.
-        discovery = ag.discover_app_factory(workspace)
-        app_module = discovery.get("module") if discovery else None
-        app_symbol = discovery.get("symbol") if discovery else None
-
-        parts: list[str] = []
-        if install_step:
-            parts.append(install_step)
-            parts.append(f"echo {_INSTALL_OK_MARKER}")
-            allow_network = True  # the composed `uv pip install` needs PyPI
-        else:
-            allow_network = bool(state.get("allow_network", False))
-        if app_module and app_symbol:
-            parts.append(f'python -c "from {app_module} import {app_symbol}"')
-            parts.append(f"echo {_IMPORT_OK_MARKER}")
-        parts.append(pytest_cmd)
-        cmd = " && ".join(parts)
+        prov = _provision(state, workspace)
+        install_step, app_module, app_symbol = (
+            prov.install_step, prov.app_module, prov.app_symbol)
+        allow_network = prov.allow_network
+        cmd = prov.command(pytest_cmd)
 
         executor = SandboxExecutor(
             workspace_path=workspace,

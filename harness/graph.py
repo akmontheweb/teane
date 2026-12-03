@@ -17051,6 +17051,60 @@ def _extract_failure_surface(raw_log: str) -> tuple[str, str]:
     return "tail", _clip(lines[-40:])
 
 
+async def _client_build_gate(
+    workspace: str, build_cmd: str, compiler_cfg: dict[str, Any],
+    sandbox_cfg: dict[str, Any], node_state: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Build every Node package the build command skipped (ADR-0014).
+
+    Returns diagnostics when one does not build. A package the harness could not
+    check (timeout, sandbox error) is recorded on ``node_state`` and logged — it
+    is neither a pass nor the code's fault.
+    """
+    if not compiler_cfg.get("client_build_check", True):
+        return []
+    from harness import client_build as _cb
+
+    packages = _cb.find_client_packages(workspace, build_cmd)
+    if not packages:
+        return []
+    digest = _cb.source_hash(workspace, packages)
+    if node_state.get("client_build_ok_hash") == digest:
+        logger.info("[client-build] frontend unchanged since it last built — skipping.")
+        return []
+    logger.info(
+        "[client-build] building %s (not covered by the build command).",
+        ", ".join(p.manifest for p in packages),
+    )
+    result = await _cb.run_client_build(
+        workspace, packages, sandbox_config=sandbox_cfg,
+        timeout_seconds=_cb.clamp_timeout(
+            compiler_cfg.get("client_build_timeout_seconds")),
+        memory_limit=str(compiler_cfg.get(
+            "client_build_memory_limit", _cb.DEFAULT_MEMORY_LIMIT)),
+    )
+    node_state["client_build_unverified"] = list(result.unverified)
+    if result.ok:
+        node_state["client_build_ok_hash"] = digest
+        logger.info("[client-build] frontend built: %s", ", ".join(result.built))
+    else:
+        node_state.pop("client_build_ok_hash", None)
+    try:
+        from harness.observability import emit_event
+        emit_event(
+            "client_build", built=result.built, unverified=result.unverified,
+            errors=len(result.diagnostics),
+        )
+    except Exception:  # noqa: BLE001 — telemetry must not block
+        pass
+    if result.diagnostics:
+        logger.warning(
+            "[client-build] frontend did NOT build: %d diagnostic(s) → repair.",
+            len(result.diagnostics),
+        )
+    return result.diagnostics
+
+
 async def compiler_node(state: AgentState) -> dict[str, Any]:
     """
     Node 3: The Verifier.
@@ -18360,6 +18414,19 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     # detect which groups survived between two compile rounds. Cleared
     # to [] on success. Warnings are excluded — they don't drive the
     # repair loop, so survival of a warning is irrelevant.
+
+    # ADR-0014 — the frontend must build too. Command detection stops at the
+    # first backend manifest, so a server/ + client/ app was green with a
+    # frontend that never compiled. Only after the backend is green.
+    if exit_code == 0:
+        _client_diags = await _client_build_gate(
+            workspace, build_cmd, compiler_cfg, sandbox_cfg, node_state,
+        )
+        if _client_diags:
+            exit_code = 1
+            compiler_errors = _client_diags
+            node_state["last_build_output"] = "\n".join(
+                str(d.get("message", "")) for d in _client_diags[:5])
 
     _retire_stale_contradiction(loop_counter, compiler_errors, exit_code)
 

@@ -76,6 +76,7 @@ class InfraConfig:
     enabled: bool = True
     probe_hosts: tuple[str, ...] = (
         "api.deepseek.com", "pypi.org", "files.pythonhosted.org",
+        "registry.npmjs.org",
     )
     probe_timeout_seconds: float = 5.0
     in_place_wait_seconds: float = 600.0
@@ -357,7 +358,8 @@ _STRONG: list[tuple[str, re.Pattern[str]]] = [
         r"dns error|failed to lookup address information|temporary failure in name resolution"
         r"|could not resolve host|name or service not known|nodename nor servname provided"
         r"|network is unreachable|no route to host|getaddrinfo failed"
-        r"|failed to establish a new connection: \[errno -?[23]\]", re.I)),
+        r"|failed to establish a new connection: \[errno -?[23]\]"
+        r"|getaddrinfo eai_again|npm (?:err!|error) code (?:eai_again|enotfound)", re.I)),
     (KIND_DISK, re.compile(
         r"no space left on device|disk quota exceeded|\bENOSPC\b|database or disk is full"
         r"|read-only file system|disk i/o error", re.I)),
@@ -372,7 +374,8 @@ _WEAK_NETWORK = re.compile(
     r"failed to fetch|connection refused|connection timed out|connection reset by peer"
     r"|error sending request|max retries exceeded|readtimeouterror|ssl(?:error|: )"
     r"|tls handshake|temporary error in name|connecttimeout|connecterror"
-    r"|request failed after \d+ retries", re.I)
+    r"|request failed after \d+ retries"
+    r"|npm (?:err!|error) (?:code (?:etimedout|econnreset|econnrefused)|network)", re.I)
 
 # Output of a real test session is the program speaking, not the toolchain.
 _TEST_SESSION = re.compile(r"(?m)^=+ test session starts =+|^collected \d+ items?\b")

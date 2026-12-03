@@ -554,6 +554,11 @@ harness/
 │   ├── _park_over_cap()            # Over-cap attributable residue: deferral + tagged xfail quarantine, batch proceeds
 │   └── _regenerate_birth_defects() # Feeds acceptance_birth
 ├── acceptance_birth.py   # Regenerate a scenario once when its failure PROVES the test is at fault (FR-088)
+├── client_build.py       # The frontend must build: install, type-check and build every Node package the build command skipped, on a copy in the sandbox (FR-094, ADR-0014)
+├── contract_probe.py     # App-contract checks run before scenario generation: test-mode branching, env-suppliable credential, configurable DB, direct clock reads, behavioural auth probe (FR-093, ADR-0013)
+│   ├── scan_test_mode_branching / check_auth_configurable / check_db_configurable / scan_direct_time_reads   # static
+│   ├── choose_probe_routes / render_auth_probe / findings_from_outcomes   # behavioural probe (run by acceptance_node in the sandbox)
+│   └── to_diagnostics()      # findings → repair-loop diagnostics (CONTRACT_* error codes)
 │   ├── find_birth_defects()     # test-bug / seed-schema / fixture-capability / auth-misuse, evidence in the failure only
 │   ├── BirthDefect / BirthReport
 │   └── clamp_birth_rounds / clamp_birth_max_criteria
@@ -843,7 +848,7 @@ harness/
 │   ├── review_semantic_coverage()  # DECOMPOSITION_REVIEWER verdict per feature: satisfied / partial / unsatisfied; flags one-sided client-server contracts
 │   └── semantic_coverage_review_node()  # Advisory (log + event); with traceability.semantic_review_enforce sets exit_code=1
 ├── skills/               # Markdown prompt content injected into LLM system prompts (harness defaults; per-project override dirs mirror the layout)
-│   ├── *.md (15 files)          # Stack skills with `applies_to:` frontmatter (python_native_dependencies — optional native-wheel dependencies, python_fastapi, python_django, react, makefile_*, unit_tests_*, postgresql_redis_mysql, java_spring_boot, web-app-assets); agent-standards.md and deployment.md have no frontmatter
+│   ├── *.md (19 files)          # Stack skills with `applies_to:` frontmatter (contract_auth / contract_database / contract_time / contract_app_shape — the app-contract conventions, python_native_dependencies — optional native-wheel dependencies, python_fastapi, python_django, react, makefile_*, unit_tests_*, postgresql_redis_mysql, java_spring_boot, web-app-assets); agent-standards.md and deployment.md have no frontmatter
 │   └── docgen/                  # 7 doc-generation / discovery prompts (requirements_doc, arch_doc, requirements_discovery[_followup|_waterfall], architecture_discovery[_followup])
 ├── spec_constraints.py   # Carry documented field-length constraints from the spec data model into generated models
 │   ├── parse_documented_lengths()  # Data-model table rows with numeric ranges -> min_length / max_length
@@ -2123,6 +2128,26 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 **Rationale**: lumina `01a22ceb`. A story's repair succeeded, the cleanse compressed 103 messages to 4 and kept the final assistant turn with its two tool calls, and the next repair dispatch opened with calls nothing answered. DeepSeek returned HTTP 400, the gateway classified a 400 as a configuration error (`HarnessConfigError`), and the run ended on its first repair round. Resuming the checkpoint with the fix continued from the repair node.
 
 **Trade-off**: a retained turn is no longer a structured call, so the model sees what it did as prose, not as a call it can reason about by id; a placeholder result states that the result was not recorded rather than inventing one.
+
+---
+
+### 5.108 The App Contract: Conventions the Model Is Told, Probes the Harness Runs (FR-093, ADR-0013)
+
+**Decision**: Four skills (`contract_auth`, `contract_database`, `contract_time`, `contract_app_shape`; `applies_to: [fastapi]`) state the infrastructure conventions the acceptance conftest relies on, each written to match what `acceptance_gen`'s discovery recognises. `acceptance_node` then runs `contract_probe` once per pass, before any scenario is generated: static checks for production code that branches on being under test, authentication with no environment-suppliable credential, a database the environment cannot relocate, and direct clock reads in the business-logic layer; and, when an auth contract is discoverable, a behavioural probe (an ephemeral module plus the real acceptance conftest in `tests/_contract_probe/`, run in the sandbox and deleted) asserting that a request with no credential and one with a wrong credential are rejected. A violation returns to the repair loop as a `CONTRACT_*` diagnostic naming file and line and the remedy; the pass returns before scenario generation. Contract repair has its own per-batch cap (`acceptance.contract_probe_repair_rounds`); once spent the batch continues with a warning.
+
+**Rationale**: lumina's generated `security.py` and `api/deps.py` accepted a missing or any token whenever the database path looked like an acceptance temp file — repair had bent production code to make a failing test pass — and a test run cannot see that, because it runs in the mode the bypass is keyed on. More broadly, the harness and the app disagreed about auth, database and clock on every build, reconciled by ~1,080 lines of discovery. The lighter alternative to stack profiles (ADR-0012): the conventions and probes are the contract, without shipping a scaffold.
+
+**Trade-off**: the model still writes auth and the database each build, so variance remains and is caught, not removed. The behavioural probe proves some probed route rejects an anonymous request, not that all do (which routes are public is a spec decision); the time check covers only the business-logic layer. If infrastructure-class defects do not fall to near zero after two clean runs, ADR-0012 is the fallback.
+
+---
+
+### 5.109 The Frontend Must Build (FR-094, ADR-0014)
+
+**Decision**: After a green backend build, `compiler_node` builds every Node package the build command did not already build (`harness/client_build.py`): copied to `/tmp` inside the sandbox without `node_modules`, then `npm install`, `tsc --noEmit` when the build script does not run it, and `npm run build` or `vite build`. Failures are repair diagnostics and turn the compile red; an unchanged frontend that already built is skipped; a registry outage is infrastructure (§5.106); a timeout or sandbox error is recorded as unverified and neither passes nor fails. `teane resume` keeps the checkpoint's build command instead of recomputing one.
+
+**Rationale**: command detection stops at the first backend manifest, so with `server/` beside `client/` the React app was never built. lumina's did not build (`postcss.config.js` loads `tailwindcss`, never declared in `package.json`) and every gate passed it. A separate gate rather than a longer build command, because the command is fixed when the workspace is still empty and is also used outside the compile.
+
+**Trade-off**: a minute or more per changed frontend; it proves the client builds, not that it behaves; versions are still unpinned.
 
 ---
 

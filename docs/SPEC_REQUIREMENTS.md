@@ -787,6 +787,29 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a 103-message history ending in an assistant turn with tool calls and its results, `apply_memory_cleanse` and `apply_repair_iteration_cleanse` return no message carrying a `tool_use` block, and the final turn's calls remain on record as text.
   - Given a history already well-formed, `_heal_tool_pairing` returns the same list object; applied twice it changes nothing further.
 
+### FR-093: The Generated App Keeps the Infrastructure Contract the Acceptance Harness Relies On
+- **Description:** Before any acceptance scenario is generated for a batch, the harness MUST check that the app (a) does not branch on whether it is running under test, (b) can be given its credential through the environment when it authenticates, (c) has a database location the environment can set, and (d) does not read the wall clock directly in its business-logic layer; and, when an auth contract is discoverable, MUST verify with real requests that a request carrying no credential and one carrying a wrong credential are rejected. A violation MUST return to the repair loop as a diagnostic naming the file, line and remedy, and the pass MUST NOT generate scenarios against the violating app. Contract repair MUST be capped per batch (`acceptance.contract_probe_repair_rounds`) separately from acceptance repair; once spent the batch continues with a warning. A probe failure that is not a finding (sandbox crash, provisioning failure, probe bug) MUST NOT fail the batch. The conventions are taught by `skills/contract_auth.md`, `contract_database.md`, `contract_time.md` and `contract_app_shape.md`.
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given production code containing `_is_test_environment()` or `PYTEST_CURRENT_TEST`, the check reports `CONTRACT_TEST_MODE_BRANCH` with the file and line; given a docstring that merely mentions testing, it does not.
+  - Given authentication code (`HTTPBearer`, `APIKeyHeader`, `startswith("Bearer ")`) and no discoverable credential setting, it reports `CONTRACT_AUTH_NOT_CONFIGURABLE`.
+  - Given tables and no `db_path` / `database_url` settings field, it reports `CONTRACT_DB_NOT_CONFIGURABLE`.
+  - Given `date.today()` / `datetime.now()` in `services/` or `api/`, it reports `CONTRACT_TIME_DIRECT_READ` listing at most `contract_probe_max_sites` sites; the clock helper's own module is exempt.
+  - Given an app that accepts a request with no credential, the behavioural probe reports `CONTRACT_AUTH_NOT_ENFORCED`; given one that accepts any present credential, `CONTRACT_AUTH_ACCEPTS_ANY_CREDENTIAL`; given a correct app it reports nothing.
+  - Given a finding with repair rounds remaining, `acceptance_node` returns `compiler_errors` carrying it and routes to repair without invoking scenario generation; given the cap spent, it continues to generation.
+  - Given `acceptance.contract_probes=false`, none of the checks run.
+  - The probe directory `tests/_contract_probe/` does not exist after the probe, including when the sandbox raises.
+
+### FR-094: Every Frontend Package Builds Before a Compile Is Green
+- **Description:** After the backend build succeeds, every Node package (workspace root or first-level directory) that the build command did not already build MUST be installed and built in the sandbox, on a copy that leaves no `node_modules` in the workspace. A failure MUST fail the compile with diagnostics for repair. A registry outage MUST be treated as infrastructure (FR-091). A timeout or sandbox error MUST be recorded as unverified and MUST NOT be reported as a pass. An unchanged package that already built MAY be skipped. `teane resume` MUST run with the checkpoint's build command.
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given `server/` and `client/` and a backend-only build command, the client package is built; given a command that already runs `cd client && npm run build`, it is not built twice.
+  - Given `tsc` errors, one diagnostic per error is returned with workspace-relative paths; given a failed `npm install`, a `CLIENT_INSTALL_FAILED` on `client/package.json`.
+  - Given lumina's missing-`tailwindcss` output, a `CLIENT_BUILD_FAILED` naming the module.
+  - Given npm `EAI_AGAIN`, the failure is classified as network infrastructure; given npm `E404`, it is a code defect.
+  - Given a checkpoint with a saved build command, resume uses it; with none saved and `flow=build`, an LLM-written Makefile is not selected.
+
 ---
 
 ## 3. System Scope

@@ -1092,6 +1092,11 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # generation. See harness/contract_probe.py.
         "contract_probes", "contract_probe_max_routes",
         "contract_probe_max_sites", "contract_probe_repair_rounds",
+        # ADR-0016 page probes: every screen opened in a browser, no model.
+        # See harness/screen_probe.py.
+        "screen_probes", "screen_repair_rounds_per_batch",
+        "screen_timeout_seconds", "screen_memory_limit", "screen_pids_limit",
+        "screen_probe_max_pages", "screen_page_timeout_seconds",
     }),
     # ADR-0015 — deterministic build and deploy (harness/appbuild.py).
     "build": frozenset({
@@ -1665,6 +1670,13 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "acceptance.contract_probe_max_routes": (int,),
     "acceptance.contract_probe_max_sites": (int,),
     "acceptance.contract_probe_repair_rounds": (int,),
+    "acceptance.screen_probes": (bool,),
+    "acceptance.screen_repair_rounds_per_batch": (int,),
+    "acceptance.screen_timeout_seconds": (int,),
+    "acceptance.screen_memory_limit": (str,),
+    "acceptance.screen_pids_limit": (int,),
+    "acceptance.screen_probe_max_pages": (int,),
+    "acceptance.screen_page_timeout_seconds": (int,),
     "acceptance.db_path_env": (str,),
     # ADR-0015 deterministic build and deploy.
     "build.python_image": (str,),
@@ -9205,6 +9217,26 @@ async def cmd_run(args: argparse.Namespace) -> int:
     )
 
 
+def _report_screen_probe(final_state: dict[str, Any], workspace_path: str) -> None:
+    """Say which screens this run left broken, and mark it partial (ADR-0016)."""
+    from harness import screen_probe
+
+    last = screen_probe.load_state(workspace_path)
+    session_id = str(final_state.get("session_id") or "")
+    if not session_id or last.get("session_id") != session_id:
+        return  # no screen was probed by this run
+    if last.get("status") == screen_probe.STATUS_UNVERIFIED:
+        print(f"\nScreens were not checked in a browser ({last.get('stage')}).")
+        return
+    if last.get("status") not in screen_probe.FAULT_STATUSES:
+        return
+    print(f"\nBROKEN SCREENS: {last.get('faults')}")
+    logger.warning("[cli] screens still fail in a browser — the run is partial.")
+    final_state["node_state"] = {
+        **(final_state.get("node_state") or {}), "screens_broken": True,
+    }
+
+
 def _report_screen_criteria(
     final_state: dict[str, Any], workspace_path: str, flow: str,
 ) -> None:
@@ -9220,6 +9252,8 @@ def _report_screen_criteria(
     node_state = final_state.get("node_state") or {}
     if node_state.get("hitl_abandon"):
         return  # the work was thrown away
+    _report_screen_probe(final_state, workspace_path)
+    node_state = final_state.get("node_state") or {}
     from harness import screen_criteria
 
     rows = screen_criteria.unverified(workspace_path)
@@ -9351,7 +9385,8 @@ def _resolve_cli_exit_code(
         * ``budget_terminated`` on node_state → EXIT_BUDGET_EXHAUSTED
         * ``env_misconfig`` / ``build_command_cd_missing`` /
           ``llm_silent`` / connectivity flags → EXIT_INFRASTRUCTURE_FAILURE
-        * ``traceability_blocked`` or ``screen_unverified`` on node_state
+        * ``traceability_blocked``, ``screen_unverified`` or ``screens_broken``
+          on node_state
           → EXIT_PARTIAL_SUCCESS
         * ``hitl_abandon`` or ``hitl_suspend`` on node_state →
           EXIT_PARTIAL_SUCCESS
@@ -9387,7 +9422,8 @@ def _resolve_cli_exit_code(
     )
     if any(node_state.get(f) for f in infra_flags):
         return EXIT_INFRASTRUCTURE_FAILURE
-    if node_state.get("traceability_blocked") or node_state.get("screen_unverified"):
+    if (node_state.get("traceability_blocked") or node_state.get("screen_unverified")
+            or node_state.get("screens_broken")):
         return EXIT_PARTIAL_SUCCESS
     if node_state.get("hitl_abandon") or node_state.get("hitl_suspend"):
         return EXIT_PARTIAL_SUCCESS

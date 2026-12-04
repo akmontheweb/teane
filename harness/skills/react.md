@@ -32,6 +32,7 @@ In a harness-built workspace (`.teane/protected.json`) `vite.config.ts`, `tsconf
 - TypeScript prop interfaces should mirror the JSON shapes returned by the Python or Java backend. When a backend response schema changes, the frontend interface MUST change in the same patch.
 - State management: `useState` for local, `useReducer` for complex local, Context for cross-component, then reach for Zustand only when truly needed.
 - Memoization (`useMemo`, `useCallback`, `React.memo`) only when a profiler shows a real problem — premature memoization adds noise.
+- Every screen must open on an empty database, with no uncaught error and no failing API call: the harness checks each one in a real browser. If the API needs a credential, get it the way the authentication contract describes; never assume something else set it.
 - Communicate with the backend exclusively via RESTful APIs (typed via the generated interfaces). No backend-rendered HTML, no GraphQL by default.
 
 ### Common patches the LLM gets wrong

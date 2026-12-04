@@ -829,13 +829,22 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a failed verification that is then repaired, the image is built and verified again, at most `deployment.max_deployment_attempts` times before HITL.
 
 ### FR-096: A Screen Criterion Is Verified on a Screen (ADR-0016 phase 1)
-- **Description:** Each acceptance criterion MUST record whether it needs an API check, a screen check or both, and MUST count as verified only when every check it needs has passed. A criterion whose own words name something seen or done on a page needs a screen check whatever the scenario writer answered; a recorded check is never removed unless the criterion's text changes. `build` and `patch` MUST NOT report such a criterion as verified on an API pass, MUST list every unverified one at the end of the run, and MUST exit `1` (partial) without rolling the work back. A planned client file that was never written MUST be asked for once per story and MUST NOT block. No screen test runs yet (phases 2-4).
+- **Description:** Each acceptance criterion MUST record whether it needs an API check, a screen check or both, and MUST count as verified only when every check it needs has passed. A criterion whose own words name something seen or done on a page needs a screen check whatever the scenario writer answered; a recorded check is never removed unless the criterion's text changes. `build` and `patch` MUST NOT report such a criterion as verified on an API pass, MUST list every unverified one at the end of the run, and MUST exit `1` (partial) without rolling the work back. A planned client file that was never written MUST be asked for once per story and MUST NOT block. No screen test runs yet (phases 3-4); FR-097 opens each screen without one.
 - **Priority:** Must Have
 - **Acceptance Criteria:**
   - Given a screen criterion whose API scenario passes, the batch summary and `STORIES.md` show it unverified and the run exits `1`.
   - Given a criterion that names no screen and is answered `api`, a passing scenario verifies it.
   - Given an application with no UI, no criterion requires a screen check.
   - Given a story whose planned client files were not created, one directive names them and the story advances after one further turn.
+
+### FR-097: Every Screen Is Opened in a Browser, With No Model (ADR-0016 phase 2)
+- **Description:** After a batch's API acceptance, for a harness-built app with a frontend, the harness MUST build the client, serve the app on loopback inside one sandbox container laid out as the deployed image is, and open `/`, every fixed route the client router declares and every same-origin link those pages show. It MUST give the page no credential. A screen that cannot be opened, shows nothing, throws an uncaught error, cannot load one of its files or makes a failing API call is an application fault and MUST go to repair, at most `acceptance.screen_repair_rounds_per_batch` times per batch. A probe the harness could not run MUST be reported unverified and MUST NOT be blamed on the code. A run that leaves a screen broken MUST exit `1` (partial).
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given a page whose API call is refused for lack of a credential, the probe reports it and repair receives a `SCREEN_API_CALL_FAILED` diagnostic.
+  - Given a page that throws while rendering, the probe reports it with no model call.
+  - Given a client build or browser failure, the result is unverified and no diagnostic is produced.
+  - Given a sign-in page with a password field, a 401 for a request carrying no credential is not a fault.
 
 ---
 

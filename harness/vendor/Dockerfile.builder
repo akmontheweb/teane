@@ -6,7 +6,7 @@
 # mode, which is the default).
 #
 # Covers: Python 3.12 (uv-managed CPython) + pip + venv + uv, Node 20 LTS
-# + npm + yarn + pnpm + tsc, SQLite, Playwright + Chromium. Plus make,
+# + npm + yarn + pnpm + tsc, SQLite, Python Playwright + Chromium. Plus make,
 # gcc, git, curl as the universal glue.
 #
 # Deliberately NO Java toolchain (no JDK / Maven / Gradle): the supported
@@ -85,7 +85,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       nodejs \
       sqlite3 libsqlite3-dev \
       make gcc git \
- && npm install -g yarn pnpm typescript playwright jest ts-jest @types/jest \
+ && npm install -g yarn pnpm typescript jest ts-jest @types/jest \
  && uv python install "${PYTHON_VERSION}" \
  && PY="$(uv python find "${PYTHON_VERSION}")" \
  && ln -sf "$PY" /usr/local/bin/python3 \
@@ -103,13 +103,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       pytest-asyncio anyio pytest-mock freezegun responses \
  && chmod -R a+rwX /opt/uv-python \
  && chmod a+rwX /usr/local/bin \
- && PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers \
-      npx --yes playwright install --with-deps chromium \
- && chmod -R a+rX /opt/playwright-browsers \
  && mkdir -p /cache/pip /cache/uv /cache/npm \
  && chmod -R a+rwX /cache \
  && rm -rf /var/lib/apt/lists/* \
  && python3 --version && python3 -m pip --version && python3 -m pytest --version
+
+# Screen checks (ADR-0016): Python Playwright, pinned, with the Chromium it
+# was released against. The sandbox venv is --system-site-packages, so these
+# are visible to the harness's page probe and screen tests. A separate layer,
+# so bumping it does not rebuild the toolchains above. This is the image's only
+# browser. Changing a version here is a rebuild and a new digest in
+# harness/sandbox.py.
+ARG PY_PLAYWRIGHT_VERSION=1.62.0
+ARG PYTEST_PLAYWRIGHT_VERSION=0.10.0
+RUN python3 -m pip install --no-cache-dir --break-system-packages \
+      "playwright==${PY_PLAYWRIGHT_VERSION}" \
+      "pytest-playwright==${PYTEST_PLAYWRIGHT_VERSION}" \
+ && PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers \
+      python3 -m playwright install --with-deps chromium \
+ && chmod -R a+rX /opt/playwright-browsers \
+ && chmod -R a+rwX /opt/uv-python \
+ && rm -rf /var/lib/apt/lists/* \
+ && python3 -c "import playwright, pytest_playwright"
 
 ENV PIP_ROOT_USER_ACTION=ignore \
     PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers \

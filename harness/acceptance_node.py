@@ -13,6 +13,10 @@ Spliced between a green compile and code review. Per batch, it:
      and — for *attributable* failures under a per-batch cap — feeds the repair
      loop; over-cap residue parks as a deferral and the batch proceeds.
 
+Then, unless a repair is already pending, every screen of the built app is
+opened in a browser with no model (:mod:`harness.screen_probe`, ADR-0016);
+what fails there goes to repair under its own per-batch cap.
+
 Safety invariants (ADR-0006 + the finsearch-156032347 lesson):
   * ``acceptance.enabled=false`` → the node is a pure pass-through no-op; the
     graph behaves exactly as before this node existed.
@@ -36,6 +40,7 @@ from harness import acceptance_gen as ag
 from harness import acceptance_run as ar
 from harness import contract_probe as cp
 from harness import screen_criteria
+from harness import screen_probe as sp
 from harness import story_state
 
 #: How many per-story scenario-generation dispatches may be in flight at once.
@@ -78,6 +83,104 @@ def _passthrough(
 
 
 async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at runtime
+    result = await _verify_criteria(state)
+    return await _probe_screens(state, result)
+
+
+async def _probe_screens(state: dict, result: dict[str, Any]) -> dict[str, Any]:
+    """Open the app's screens after the API checks (ADR-0016 decision 5).
+
+    A fault is the application's and goes to repair, at most
+    ``screen_repair_rounds_per_batch`` times; after that it is recorded for the
+    end-of-build report and the batch moves on. Anything the harness could not
+    check is recorded as unverified and blamed on nothing.
+    """
+    cfg = state.get("acceptance_config", {}) or {}
+    node_state = result.get("node_state") or {}
+    if not cfg.get("enabled", False) or node_state.get("acceptance_attributable"):
+        return result
+    settings = sp.ProbeSettings.from_config(cfg)
+    if not settings.enabled:
+        return result
+    workspace = state.get("workspace_path", os.getcwd())
+    try:
+        shape, why = sp.applicability(workspace)
+        if shape is None:
+            logger.info("[screen-probe] skipped: %s.", why)
+            return result
+        digest = sp.source_hash(workspace)
+        last = sp.load_state(workspace)
+        if last.get("source_hash") == digest and last.get("status") == sp.STATUS_PASSED:
+            logger.info("[screen-probe] app unchanged since its screens passed — skipping.")
+            return result
+        install_step = _provision(state, workspace).install_step
+        if not install_step:
+            logger.info("[screen-probe] skipped: no Python manifest to install.")
+            return result
+        probe = await sp.run_screen_probe(
+            workspace, shape, install_step=install_step, settings=settings,
+            sandbox_config=dict(state.get("sandbox_config", {}) or {}),
+        )
+    except Exception as exc:  # noqa: BLE001 — a probe bug must never fail a batch
+        logger.warning("[screen-probe] skipped: %s", exc)
+        return result
+    session_id = str(state.get("session_id", ""))
+    sp.save_state(workspace, session_id, digest, probe)
+
+    batch_id = int(state.get("current_batch_id") or 0)
+    loop_counter = dict(result.get("loop_counter") or state.get("loop_counter") or {})
+    rounds = (
+        int(loop_counter.get("screen_repair", 0))
+        if loop_counter.get("screen_repair_batch") == batch_id else 0
+    )
+    try:
+        from harness.observability import emit_event
+        emit_event("screen_probe", batch=batch_id, round=rounds, **probe.as_event())
+    except Exception:  # noqa: BLE001 — telemetry must not block
+        pass
+    node_state = {**node_state, "screen_probe_status": probe.status}
+    out = {**result, "node_state": node_state}
+
+    if probe.status == sp.STATUS_UNVERIFIED:
+        logger.warning(
+            "[screen-probe] screens NOT checked (%s): %s",
+            probe.stage, probe.detail[-600:])
+        return out
+    logger.info(
+        "[screen-probe] %s: %d screen(s) opened (%s), peak %d MB / %d processes.",
+        probe.status, len(probe.screens), ", ".join(probe.screens) or "none",
+        probe.peak_memory_mb, probe.peak_pids)
+    if probe.skipped:
+        logger.warning(
+            "[screen-probe] %d screen(s) not opened — over "
+            "acceptance.screen_probe_max_pages: %s",
+            len(probe.skipped), ", ".join(probe.skipped))
+    if probe.status not in sp.FAULT_STATUSES:
+        return out
+    if rounds >= settings.repair_rounds:
+        logger.warning(
+            "[screen-probe] still failing after %d repair round(s) — recorded, "
+            "moving on: %s", rounds, sp.describe(probe))
+        return out
+    loop_counter["screen_repair"] = rounds + 1
+    loop_counter["screen_repair_batch"] = batch_id
+    logger.warning(
+        "[screen-probe] broken screen(s) → repair (round %d/%d): %s",
+        rounds + 1, settings.repair_rounds, sp.describe(probe))
+    diagnostics = list(result.get("compiler_errors", state.get("compiler_errors")) or [])
+    diagnostics.extend(sp.to_diagnostics(workspace, probe))
+    return {
+        **out,
+        "compiler_errors": diagnostics,
+        "loop_counter": loop_counter,
+        "node_state": {
+            **node_state, "current_node": "acceptance",
+            "skipped": False, "acceptance_attributable": True,
+        },
+    }
+
+
+async def _verify_criteria(state: dict) -> dict[str, Any]:
     cfg = state.get("acceptance_config", {}) or {}
     if not cfg.get("enabled", False):
         return _passthrough(state, reason="acceptance.enabled is false")

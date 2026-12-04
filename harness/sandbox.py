@@ -127,7 +127,7 @@ def _apply_teane_diagnostics_env(
 # The harness's kitchen-sink builder image. One image with every toolchain
 # the supported stacks need (Python 3.12 uv-managed + pip + venv + uv + pytest +
 # pytest-cov + pytest-xdist, Node 20 LTS + npm + yarn + pnpm + tsc + jest
-# + ts-jest, SQLite, Playwright + Chromium, plus make/gcc/git/curl).
+# + ts-jest, SQLite, Python Playwright + Chromium, plus make/gcc/git/curl).
 # No Java toolchain: the supported stacks are Python back ends and
 # React/TypeScript front ends only, so the image is based on plain
 # ubuntu:22.04 rather than a JDK base. Built from
@@ -149,7 +149,7 @@ def _apply_teane_diagnostics_env(
 # and only required for multi-host fleets.
 BUILDER_IMAGE = (
     "harness-builder"
-    "@sha256:2a33e7a71a2ec57f3f3bc51a99bce16fac6b79f0d8d3e95c878a7020c3c6af60"
+    "@sha256:5b842ac8da682bdcd48143bea6225e106abd0ef805bc5b12818e04881d99b329"
 )
 
 # Tag to fall back to when the pinned digest above is not present locally.

@@ -553,6 +553,8 @@ harness/
 │   ├── AcceptanceRunResult / ACOutcome / TestOutcome / AcceptanceCollectionError
 │   └── select_runnable() / unverifiable_outcomes() / hold_for_screen() / summarize()
 ├── screen_criteria.py    # Which criteria need a screen, which are unverified, and planned screen files never written (FR-096, ADR-0016)
+├── screen_probe.py       # Open every screen in a browser with no model; faults to repair (FR-097, ADR-0016)
+├── screen_probe_runner.py # Runs inside the sandbox: build the client, serve the app, drive Chromium
 │   ├── names_screen() / criterion_block() / app_has_screens()   # the deterministic floor
 │   ├── sync_checks() / unverified() / format_unverified()       # store checks (only ever added); the end-of-run list
 │   └── missing_screen_files() / missing_files_directive()       # one directive per story (patching_node)
@@ -1004,7 +1006,7 @@ harness/
 │   ├── neutralize_control_tokens()  # Split <<< / >>> and the fence banner phrase with zero-width spaces so injected text cannot forge a tool call or close the fence
 │   └── CHANGE_REQUEST_PROVENANCE_NOTE  # Framing line for ingested change requests (task, but externally authorable)
 ├── vendor/
-│   └── Dockerfile.builder       # Source of the pinned "kitchen-sink" sandbox builder image (ubuntu:22.04 + uv-managed Python 3.12, Node 20, pytest/jest toolchains, Playwright + Chromium; no JDK)
+│   └── Dockerfile.builder       # Source of the pinned "kitchen-sink" sandbox builder image (ubuntu:22.04 + uv-managed Python 3.12, Node 20, pytest/jest toolchains, Python Playwright + Chromium; no JDK)
 ├── web_asset_scan.py     # Static asset-reference scanner for web apps
 │   ├── AssetRefDiagnostic         # Unresolved reference, with a suggested path and compiler-style formatting
 │   ├── scan_web_asset_references()# HTML (link/script/img/source/video/audio/a), CSS url()/@import, JS relative imports; skips remote/data/anchor refs
@@ -2189,6 +2191,14 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 **Rationale**: lumina 01a23d2a recorded "Quick actions are hidden when contact channels are absent" and "Notification badge shows today and next 7 days count" as passed, with neither in the app.
 
 **Trade-off**: No screen test runs yet, so a UI app's build cannot exit clean until ADR-0016 phases 2-4. The floor is a word list: an API rule that mentions the dashboard is also held. A wrong "screen" costs one later test; a wrong "API only" is a false pass.
+
+### 5.116 Every Screen Is Opened in a Browser, With No Model (FR-097, ADR-0016 phase 2)
+
+**Decision**: `acceptance_node` is `_verify_criteria` (the API checks) followed by `_probe_screens`, which is skipped while a repair is pending. `screen_probe` decides whether it applies (`.teane/serve.py`, a frontend, no PostgreSQL/Redis), copies `screen_probe_runner.py` and its config to `.teane/screen_probe/`, and runs it in one sandbox container after the usual dependency install, with its own memory and process limits. The runner builds the client, lays `server/`, `.teane/serve.py` and `client/dist` out in `/tmp` as the image does, starts uvicorn on loopback against an empty database with generated secrets, and drives Chromium with a fresh context per screen and no credential. Faults become `SCREEN_*` diagnostics routed to `repair_node` under a per-batch cap of their own; anything the harness could not check is `unverified`. The last result is kept in `.teane/screen_probe.json`, which skips an unchanged app that passed and lets `cli._report_screen_probe` make the run partial through `node_state.screens_broken`.
+
+**Rationale**: API tests drive the app in-process, so a page that never receives its credential, or throws while rendering, passed every check. Opening the page costs no model call.
+
+**Trade-off**: The probe does not know what a screen should show (screen tests, ADR-0016 phase 3, will). Screens reached only through buttons or parameterized routes are not opened. A screen that calls an endpoint a later story builds is reported broken until then, bounded by the repair cap. Each changed batch repeats the client install and build.
 
 ## 6. Data Model Overview
 

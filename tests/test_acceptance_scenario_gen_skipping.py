@@ -259,7 +259,7 @@ class TestTheWiring:
     def test_the_node_passes_the_verified_set_through(self):
         import inspect
 
-        src = inspect.getsource(an.acceptance_node)
+        src = inspect.getsource(an._verify_criteria)
         assert "already_passed=already_passed," in src
         at = src.index("_generate_batch_scenarios(")
         assert "already_passed=already_passed," in src[at:at + 800]
@@ -269,7 +269,7 @@ class TestTheWiring:
         filtering after is the defect."""
         import inspect
 
-        src = inspect.getsource(an.acceptance_node)
+        src = inspect.getsource(an._verify_criteria)
         assert src.index("already_passed = story_state") < src.index(
             "_generate_batch_scenarios("
         )

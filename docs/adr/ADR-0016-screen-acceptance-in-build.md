@@ -1,6 +1,6 @@
 # ADR-0016: A Screen Criterion Is Verified on a Screen, Inside the Build
 
-**Status:** Accepted 2026-12-04, with the three questions below decided as recommended. Phase 1 implemented 2026-12-04, not yet proven by a live build; phases 2-4 not started.
+**Status:** Accepted 2026-12-04, with the three questions below decided as recommended. Phase 1 implemented 2026-12-04, not yet proven by a live build; phase 2 implemented the same day and checked against real Docker, also not yet proven by a live build; phases 3-4 not started.
 **Date:** 2026-12-04
 **Related:** [[ADR-0006]] (in-build acceptance; this reverses its decision 1 for screen criteria), [[ADR-0010]] (contain and park), [[ADR-0011]] (infrastructure failures), [[ADR-0013]] (app-contract conventions), [[ADR-0014]] (client build gate), [[ADR-0015]] (one built image).
 
@@ -125,9 +125,43 @@ New settings, all under `acceptance`: screen repair rounds per batch, test retri
 - Criteria exist only for story (agile) builds; a monolithic build has none to hold.
 - Replayed on a copy of the lumina story database: 49 of 103 criteria need a screen, and 18 of the 22 previously recorded passes are now unverified. Three of the 18 are one API rule about timezone headers that mentions the dashboard.
 
+## As implemented: phase 2 (2026-12-04)
+
+- Builder image rebuilt and re-pinned (`sandbox.BUILDER_IMAGE`): Python `playwright` 1.62.0 and `pytest-playwright` 0.10.0 with their Chromium. The Node Playwright and its Chromium are removed, so the image has one browser (3.41 GB, was 3.17 GB).
+- `harness/screen_probe.py` + `screen_probe_runner.py`, called by `acceptance_node` after the API checks; FR-097, SPEC_ARCHITECTURE §5.116. Settings: `acceptance.screen_*`.
+- Decision 5 is wired into the build in this phase, including repair. The per-batch screen *tests* of decision 4 are phase 3.
+- Screens opened: `/`, the router's fixed absolute routes, and same-origin links. Parameterized routes and views reached only by buttons are not opened.
+- A 401/403 for a request with no credential is not a fault on a page with a password field.
+- The page-credential convention is in `skills/contract_auth.md` ([[ADR-0013]]).
+- A run that leaves a screen broken exits partial. A probe that could not run is reported and does not by itself make the run partial.
+- The probe needs a harness-built app; apps needing PostgreSQL or Redis are not probed.
+
+### Measured on a lumina copy (arm64, Docker 29.6.1)
+
+| Case | Result |
+|---|---|
+| As built (client expects a token the server never sends) | failed: 401 on `/api/v1/birthdays/upcoming` |
+| With the page route from the convention | passed |
+| Page that throws while rendering | failed: blank, uncaught error |
+| Link to a second screen calling a missing endpoint | failed: 404 on `/settings` |
+| App raising at startup | app did not start, with the traceback |
+| Client that does not build | unverified, not blamed on the app |
+
+- Time: 36 s with cold download caches, about 8 s warm.
+- Memory: peak 470-620 MB including reclaimable file cache. It still passed limited to 384 MB; at 192 MB it was reported unverified (out of memory).
+- Processes: peak about 80 for a one-screen app, close to the sandbox default of 100. At 40-72 the browser failed or hung; a stall watchdog ends a hung browser step as unverified.
+- Defaults chosen: 2 GB and 512 processes, leaving room for larger apps.
+
+### For phase 3
+
+- The sandbox venv sees the system site-packages, so `pytest-playwright` now loads in every sandbox pytest run. lumina's own tests gave identical results on the old and new image.
+- The image's test stage ([[ADR-0015]]) runs all of `pytest` and has no Playwright: screen tests must be excluded there.
+- Client routes other than `/` are served by the static fallback, without any page credential, unless the app declares them.
+
 ## Risks
 
-- **Memory and processes.** The sandbox allows 512 MB and 100 processes; Chromium plus a server will probably need more. Phase 2 measures it.
+- **Memory and processes.** Measured in phase 2 (above): the probe has its own limits.
+- **A page that carries its credential** can be read by anyone who can load it. The deployed compose file publishes the port on all interfaces, which suits a sign-in screen but not a single-user token page.
 - **Flaky tests.** Bounded by retries, accessible selectors, fresh data and parking.
 - **Cost and time.** Extra model calls to write and repair tests. Limited to criteria that need a screen; probes are free.
 - **Tests that agree with the code.** The writer sees the source. The criterion stays the only source of expected results, and the test-edit review applies.

@@ -24,6 +24,8 @@ Four skills (`harness/skills/contract_auth.md`, `contract_database.md`, `contrac
 - **Time:** one clock helper (`today()` / `now()`, or a `get_clock` dependency); the business-logic layer never reads the wall clock directly.
 - **App shape:** `create_app()`, no import-time side effects, `include_router`, one error envelope, dependencies that install on the sandbox platform.
 
+- **Page credential** (added 2026-12-04 by [[ADR-0016]], apps with a frontend): a page is given no credential by the harness. It either shows a sign-in form with a password field, or — for a single-user local app only — `create_app()` serves the page route itself, putting the credential into the built `index.html`; that route takes precedence over the static mount of [[ADR-0015]]. Checked by the screen probe (§5.116), not by the probes below.
+
 ### 2. Probes — checks the harness runs before generating scenarios
 
 `harness/contract_probe.py`, called from `acceptance_node` once per pass **before any scenario is generated** (`acceptance.contract_probes`, default on):

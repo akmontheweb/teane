@@ -472,6 +472,13 @@
         "contract_probe_max_routes": 6,
         "contract_probe_max_sites": 5,
         "contract_probe_repair_rounds": 2,
+        "screen_probes": true,
+        "screen_repair_rounds_per_batch": 2,
+        "screen_timeout_seconds": 600,
+        "screen_memory_limit": "2g",
+        "screen_pids_limit": 512,
+        "screen_probe_max_pages": 20,
+        "screen_page_timeout_seconds": 20,
         "db_path_env": ""
     },
     "infra": {

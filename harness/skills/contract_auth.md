@@ -28,3 +28,22 @@ def require_auth(creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
         raise UnauthorizedError("Missing or invalid credential")
 ```
 The harness checks, with real requests, that a request with no credential and one with a wrong credential are both rejected.
+
+### How a page gets the credential (only when there is a frontend)
+The harness opens every screen in a real browser and gives it **no** credential. A screen whose API calls are refused is a broken screen. Do what the specification says, in one of these two ways:
+
+- **Sign-in screen** (users have their own credential): the page asks for it in an `<input type="password">` and sends it from then on.
+- **The server hands it to the page** (a single-user local app with no sign-in): `create_app()` serves the page itself. Its route takes precedence over the harness's static files. Declare it public, for `/` and for every client-side route the app has, and only when the built page exists:
+
+```python
+_PAGE = Path(__file__).resolve().parents[2] / "client" / "dist" / "index.html"
+
+if _PAGE.is_file():
+    @app.get("/", include_in_schema=False)
+    def page() -> HTMLResponse:
+        value = json.dumps(load_or_create_token()).replace("<", "\\u003c")
+        tag = f"<script>window.__APP_TOKEN__={value}</script>"
+        html = _PAGE.read_text(encoding="utf-8").replace("</head>", tag + "</head>", 1)
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+```
+The client reads that same global. Anyone who can load this page holds the credential, so never use this way for an app with more than one user.

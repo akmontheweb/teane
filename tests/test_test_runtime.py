@@ -30,13 +30,20 @@ from harness.playwright_gen import Scenario, SpecFile
 
 
 def _make_workspace(tmp_path: Path) -> Path:
-    """Minimal workspace with one SPEC heading so the fallback generator
-    produces a scenario."""
+    """Minimal workspace with one SPEC heading."""
     workspace = tmp_path / "ws"
     docs = workspace / "docs"
     docs.mkdir(parents=True)
     (docs / "SPEC_REQUIREMENTS.md").write_text("# FR-001 login\n\nlog in works.\n")
     return workspace
+
+
+def _stub_scenarios(context) -> list[SpecFile]:
+    """Stands in for a screen-test writer; teane has none (ADR-0016)."""
+    return [SpecFile(filename="smoke.spec.ts", scenarios=[Scenario(
+        name="FR-001 login", verifies="SPEC_REQUIREMENTS.md#fr-001-login",
+        body="  // body\n",
+    )])]
 
 
 def _ok_playwright_json(passed_count: int = 1) -> dict:
@@ -112,6 +119,7 @@ def test_discover_base_url_extracts_from_installation(tmp_path: Path) -> None:
 def test_pipeline_clean_run_returns_exit_ok(tmp_path: Path) -> None:
     workspace = _make_workspace(tmp_path)
     overrides = PipelineOverrides(
+        scenario_generator=_stub_scenarios,
         base_url="http://app",
         chromium_runner=lambda cmd: 0,
         playwright_runner=_stub_runner(_ok_playwright_json(passed_count=3)),
@@ -127,6 +135,7 @@ def test_pipeline_clean_run_returns_exit_ok(tmp_path: Path) -> None:
 def test_pipeline_writes_last_test_marker(tmp_path: Path) -> None:
     workspace = _make_workspace(tmp_path)
     overrides = PipelineOverrides(
+        scenario_generator=_stub_scenarios,
         base_url="http://app",
         chromium_runner=lambda cmd: 0,
         playwright_runner=_stub_runner(_ok_playwright_json()),
@@ -144,11 +153,13 @@ def test_pipeline_writes_last_test_marker(tmp_path: Path) -> None:
 def test_pipeline_seeds_test_db(tmp_path: Path) -> None:
     workspace = _make_workspace(tmp_path)
     overrides = PipelineOverrides(
+        scenario_generator=_stub_scenarios,
         base_url="http://app",
         chromium_runner=lambda cmd: 0,
         playwright_runner=_stub_runner(_ok_playwright_json()),
         no_cleanup=False,  # default — DB is truncated post-run
     ) if False else PipelineOverrides(
+        scenario_generator=_stub_scenarios,
         base_url="http://app",
         chromium_runner=lambda cmd: 0,
         playwright_runner=_stub_runner(_ok_playwright_json()),
@@ -167,6 +178,7 @@ def test_pipeline_seeds_test_db(tmp_path: Path) -> None:
 def test_pipeline_emits_cr_on_failure(tmp_path: Path) -> None:
     workspace = _make_workspace(tmp_path)
     overrides = PipelineOverrides(
+        scenario_generator=_stub_scenarios,
         base_url="http://app",
         chromium_runner=lambda cmd: 0,
         playwright_runner=_stub_runner(_failing_playwright_json()),
@@ -186,6 +198,33 @@ def test_pipeline_emits_cr_on_failure(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Pipeline — infra failures
 # ---------------------------------------------------------------------------
+
+
+def test_pipeline_without_a_screen_test_writer_runs_nothing(tmp_path: Path) -> None:
+    """Even with specs cached by an earlier placeholder run."""
+    workspace = _make_workspace(tmp_path)
+    ran: list = []
+
+    def runner(cmd, cwd):
+        ran.append(cmd)
+        return 0, json.dumps(_ok_playwright_json()), ""
+
+    seeded = PipelineOverrides(
+        base_url="http://app", chromium_runner=lambda cmd: 0,
+        playwright_runner=runner, skip_reachability=True,
+        scenario_generator=_stub_scenarios,
+    )
+    asyncio.run(run_test_pipeline(str(workspace), overrides=seeded))
+    ran.clear()
+
+    result = asyncio.run(run_test_pipeline(str(workspace), overrides=PipelineOverrides(
+        base_url="http://app", playwright_runner=runner, skip_reachability=True,
+    )))
+
+    assert result.exit_code == EXIT_INFRA
+    assert result.reason == "no_screen_tests"
+    assert result.passed == 0
+    assert ran == []
 
 
 def test_pipeline_infra_no_scenarios(tmp_path: Path) -> None:
@@ -213,6 +252,7 @@ def test_pipeline_infra_chromium_failed(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
     workspace = _make_workspace(tmp_path)
     overrides = PipelineOverrides(
+        scenario_generator=_stub_scenarios,
         base_url="http://app",
         chromium_runner=lambda cmd: 17,  # nonzero rc
         playwright_runner=_stub_runner(_ok_playwright_json()),
@@ -230,6 +270,7 @@ def test_pipeline_infra_runner_returned_no_json(tmp_path: Path) -> None:
         return 1, "junk that is not JSON", "boom"
 
     overrides = PipelineOverrides(
+        scenario_generator=_stub_scenarios,
         base_url="http://app",
         chromium_runner=lambda cmd: 0,
         playwright_runner=runner,
@@ -286,6 +327,7 @@ def test_pipeline_scope_touched_runs_without_crash(tmp_path: Path) -> None:
         "completed_at": "2026-06-30T00:00:00+00:00",
     }))
     overrides = PipelineOverrides(
+        scenario_generator=_stub_scenarios,
         base_url="http://app",
         chromium_runner=lambda cmd: 0,
         playwright_runner=_stub_runner(_ok_playwright_json()),

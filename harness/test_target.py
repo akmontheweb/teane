@@ -11,8 +11,8 @@ LangGraph entry node for the ``test`` flow. The node:
   3. Sets ``node_state.test`` with structured outcome data and
      propagates ``exit_code`` so cmd_run returns the right shell code:
        0 — all scenarios passed
-       1 — prereq failed or infra problem (chromium missing, no
-           scenarios, runner exited non-zero with no JSON)
+       1 — prereq failed or infra problem (no screen tests to run,
+           chromium missing, runner exited non-zero with no JSON)
        2 — defects emitted (CI-friendly "tests ran but failed" signal)
 
 The target intentionally does NOT auto-invoke ``teane patch``. Operators
@@ -117,11 +117,6 @@ async def test_node(state: dict[str, Any]) -> dict[str, Any]:
                     len(uncovered_ac_keys), ", ".join(uncovered_ac_keys[:8]),
                     " …" if len(uncovered_ac_keys) > 8 else "",
                 )
-                if scope != "full":
-                    logger.warning(
-                        "[test_node] Run `teane test --scope full` to generate "
-                        "and run a scenario for EVERY acceptance criterion."
-                    )
             else:
                 logger.info(
                     "[test_node] AC coverage %d/%d (100%%) — every acceptance "

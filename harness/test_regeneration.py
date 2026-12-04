@@ -1122,9 +1122,10 @@ async def _regenerate_acceptance_suite(
     the suite, so every later generation of those criteria sees it too.
     Each new test replaces its predecessor in place; tests for other
     criteria are untouched. A criterion the generator now classifies
-    not-runtime or ui-only loses its integration test and is deferred.
+    not-runtime or screen-only loses its API test and is deferred.
     """
     from harness import acceptance_gen as ag
+    from harness import screen_criteria
 
     workspace = str(state.get("workspace_path", "") or "")
     suite_dir = os.path.dirname(abs_path)
@@ -1209,6 +1210,7 @@ async def _regenerate_acceptance_suite(
 
     replacements: dict[str, Any] = {}
     not_runtime: dict[str, str] = {}
+    to_screen: dict[str, set[str]] = {}
     for story in sorted({k.rsplit(".AC", 1)[0] for k in failing}):
         ctx = ag.gather_story_acceptance_context(
             workspace, story, stack={"backend": "fastapi"}, suite_dir=suite_dir,
@@ -1227,16 +1229,16 @@ async def _regenerate_acceptance_suite(
         budget = res.budget_remaining_usd
         not_runtime.update(res.not_runtime)
         for ac_key in ctx.ac_keys():
-            integ = next((
-                sc for sc in res.scenarios
-                if sc.verifies == ac_key and sc.altitude == ag.ALTITUDE_INTEGRATION
-            ), None)
-            ui_only = any(sc.verifies == ac_key and sc.classification == ag.CLASS_UI
-                          for sc in res.scenarios)
+            integ = next(
+                (sc for sc in res.scenarios if sc.verifies == ac_key), None,
+            )
+            screen_only = res.checks.get(ac_key) == {screen_criteria.CHECK_SCREEN}
             if integ is not None:
                 replacements[ac_key] = integ
-            elif ac_key in res.not_runtime or ui_only:
+            elif ac_key in res.not_runtime or screen_only:
                 replacements[ac_key] = None
+                if screen_only:
+                    to_screen[ac_key] = {screen_criteria.CHECK_SCREEN}
     if not replacements:
         # FIX 1 — nothing was written, so this was a failed DISPATCH and not a
         # failed fix. Charging it spends a scarce attempt (cap 2) on zero
@@ -1271,11 +1273,21 @@ async def _regenerate_acceptance_suite(
         from harness.story_state import app_name_for_workspace
         _persist_not_runtime_deferrals(
             workspace, app_name_for_workspace(workspace), not_runtime)
+    if to_screen:
+        from harness.acceptance_node import _persist_screen_deferrals
+        from harness.story_state import app_name_for_workspace
+        screen_criteria.sync_checks(
+            workspace,
+            story_keys={k.rsplit(".AC", 1)[0] for k in to_screen},
+            declared=to_screen,
+        )
+        _persist_screen_deferrals(
+            workspace, app_name_for_workspace(workspace), set(to_screen))
 
     logger.warning(
         "[test_regeneration_node] Regenerated acceptance scenario(s) %s in %s "
-        "from their criteria (%d replaced, %d removed as not runtime-"
-        "verifiable). Routing to compiler to re-verify.",
+        "from their criteria (%d replaced, %d removed as no API test can "
+        "verify them). Routing to compiler to re-verify.",
         sorted(replacements), rel,
         sum(1 for v in replacements.values() if v is not None),
         sum(1 for v in replacements.values() if v is None),

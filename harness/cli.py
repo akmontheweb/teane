@@ -758,7 +758,7 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset({
     "redaction", "security", "skills", "deployment",
     "speculative", "impact", "lintgate", "logging", "languages",
     "test_generation", "test_regeneration", "metrics", "llm_dispatch",
-    # ADR-0006 build-time acceptance verification (Phase 0: generators).
+    # ADR-0006 build-time acceptance verification.
     "acceptance",
     # ADR-0007 decomposition-quality review (deterministic gate + LLM review).
     "decomposition",
@@ -1078,12 +1078,10 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # before the router escalates instead of looping.
         "max_noop_rounds",
     }),
-    # ADR-0006 — build-time acceptance-criterion verification. Phase 0 ships the
-    # dual-altitude (integration + e2e) LLM scenario/seed generators; the graph
-    # node and enforcement land in later phases. Off by default until output is
-    # eyeballed on a real story.
+    # ADR-0006 / ADR-0016 — build-time acceptance-criterion verification: the
+    # API scenario and seed generators and the in-build acceptance node.
     "acceptance": frozenset({
-        "enabled", "scenario_source", "seed_source", "altitudes",
+        "enabled", "scenario_source", "seed_source",
         "max_scenarios_per_story", "max_seed_rows_per_table", "integration_dir",
         "max_repair_rounds_per_batch", "db_path_env",
         "scenario_gen_concurrency",
@@ -1652,11 +1650,10 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "test_regeneration.max_noop_rounds": (int,),
     "test_regeneration.require_code_linkage": (bool,),
     "test_regeneration.coverage_nonregression": (bool,),
-    # ADR-0006 build-time acceptance verification (Phase 0: generators).
+    # ADR-0006 build-time acceptance verification.
     "acceptance.enabled": (bool,),
     "acceptance.scenario_source": (str,),
     "acceptance.seed_source": (str,),
-    "acceptance.altitudes": (list,),
     "acceptance.max_scenarios_per_story": (int,),
     "acceptance.max_seed_rows_per_table": (int,),
     "acceptance.integration_dir": (str,),
@@ -4257,12 +4254,12 @@ def _build_outside_harness_actions(
                 "requirement."
             )
         actions.append(
-            "Untested acceptance criterion: run `teane test` so the "
-            "functional pack generates AC-linked coverage (it owns the "
-            "`# @verifies: STORY-N.AC-N` markers), or write such a test "
-            "by hand. Build/patch unit tests link to code via `@tests:` "
-            "and never close AC gaps. Re-run `teane audit -w "
-            "<workspace>` to verify."
+            "Untested acceptance criterion: the build's acceptance run "
+            "records API checks; criteria that need the screen stay open "
+            "because teane does not run screen tests yet (ADR-0016). "
+            "Build/patch unit tests link to code via `@tests:` and never "
+            "close AC gaps. Re-run `teane audit -w <workspace>` to "
+            "verify."
         )
         actions.append(
             "Emergency bypass: set `traceability.enforce = false` in "
@@ -9142,6 +9139,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
     logger.info("  Token Cost:     $%.6f", total_cost)
     logger.info("  Session ID:     %s", session_id)
     logger.info("=" * 60)
+    _report_screen_criteria(
+        final_state, workspace_path, getattr(args, "flow", "build"),
+    )
 
     # Archive consumed change-request files (.txt / .md / .pdf) into
     # <change_requests_dir>/applied/<session-id>/ along with a manifest.json.
@@ -9205,6 +9205,43 @@ async def cmd_run(args: argparse.Namespace) -> int:
     )
 
 
+def _report_screen_criteria(
+    final_state: dict[str, Any], workspace_path: str, flow: str,
+) -> None:
+    """List the criteria no screen check has passed and mark the run partial
+    (ADR-0016).
+
+    Carried as a node_state flag, not a failing graph exit code, which would
+    roll the work back under ``--git true``. Asked here, after the graph, so a
+    run that ended early is reported as truthfully as one that finished.
+    """
+    if flow not in ("build", "patch"):
+        return
+    node_state = final_state.get("node_state") or {}
+    if node_state.get("hitl_abandon"):
+        return  # the work was thrown away
+    from harness import screen_criteria
+
+    rows = screen_criteria.unverified(workspace_path)
+    if not rows:
+        return
+    print()
+    print(screen_criteria.format_unverified(rows))
+    logger.warning(
+        "[cli] %d screen criteria unverified — the run is partial.", len(rows),
+    )
+    final_state["node_state"] = {**node_state, "screen_unverified": len(rows)}
+    try:
+        from harness.observability import emit_event
+
+        emit_event(
+            "screen_criteria_unverified",
+            criteria=[row["ac_key"] for row in rows],
+        )
+    except Exception:  # noqa: BLE001 — telemetry must not block
+        pass
+
+
 # Deterministic CLI exit codes — reserved for automation / CI
 # consumers. Prior to 2026-07-04 the CLI returned 0 or 1
 # indiscriminately, which meant a ``teane build && teane deploy``
@@ -9216,7 +9253,8 @@ EXIT_CLEAN = 0
 """All requested work completed, all guards clean."""
 EXIT_PARTIAL_SUCCESS = 1
 """Some batches sealed, but one or more guards fired (traceability
-gap, HITL suspend/abandon, security warnings). Deploy-blocking."""
+gap, unverified screen criteria, HITL suspend/abandon, security warnings).
+Deploy-blocking."""
 EXIT_CONFIG_ERROR = 2
 """Config or spec drift blocked the run before it could start.
 Same as argparse conventions and the current preflight validators."""
@@ -9313,7 +9351,8 @@ def _resolve_cli_exit_code(
         * ``budget_terminated`` on node_state → EXIT_BUDGET_EXHAUSTED
         * ``env_misconfig`` / ``build_command_cd_missing`` /
           ``llm_silent`` / connectivity flags → EXIT_INFRASTRUCTURE_FAILURE
-        * ``traceability_blocked`` on node_state → EXIT_PARTIAL_SUCCESS
+        * ``traceability_blocked`` or ``screen_unverified`` on node_state
+          → EXIT_PARTIAL_SUCCESS
         * ``hitl_abandon`` or ``hitl_suspend`` on node_state →
           EXIT_PARTIAL_SUCCESS
         * graph exit_code != 0 → EXIT_PARTIAL_SUCCESS
@@ -9348,7 +9387,7 @@ def _resolve_cli_exit_code(
     )
     if any(node_state.get(f) for f in infra_flags):
         return EXIT_INFRASTRUCTURE_FAILURE
-    if node_state.get("traceability_blocked"):
+    if node_state.get("traceability_blocked") or node_state.get("screen_unverified"):
         return EXIT_PARTIAL_SUCCESS
     if node_state.get("hitl_abandon") or node_state.get("hitl_suspend"):
         return EXIT_PARTIAL_SUCCESS
@@ -10066,6 +10105,9 @@ async def cmd_resume(args: argparse.Namespace) -> int:
         git_guardian.pop_stash()
 
     logger.info("[resume] Session '%s' completed with exit code %d.", args.session_id, exit_code)
+    _report_screen_criteria(
+        final_state, workspace_path, str(final_state.get("flow") or ""),
+    )
 
     await checkpointer.conn.close()
     await _drain_mcp_pools()
@@ -13843,8 +13885,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Run the e2e verification pack against the dev compose stack. "
             "Requires a clean prior `teane deploy` and `teane build|patch`. "
-            "Generates Playwright scenarios + synthetic data, executes, and "
-            "emits failing scenarios as CR-DEFECT-* in change_requests/."
+            "Teane has no screen tests to run yet (ADR-0016): the command "
+            "says so and exits 1."
         ),
     )
     _add_runlike_common(test_parser)

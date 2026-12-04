@@ -1,18 +1,11 @@
-"""LLM-backed dual-altitude acceptance-scenario generator (ADR-0006, Phase 0).
+"""LLM-backed acceptance-scenario generator (ADR-0006, ADR-0016).
 
-Given a story and its acceptance criteria, this produces *runnable* acceptance
-scenarios at two altitudes:
-
-  * ``integration`` — an in-process HTTP test (pytest + the app's test client,
-    real collaborators, seeded DB) that the build loop can run without a browser
-    or a deploy. This is the altitude ADR-0006 runs *inside* the build.
-  * ``e2e`` — a browser Playwright scenario for the post-deploy ``teane test``
-    pass, one per AC.
-
-Each AC is also *classified* ``backend-verifiable`` vs ``ui-only``. Only
-backend-verifiable ACs get an ``integration`` scenario; every AC gets an ``e2e``
-scenario so the post-deploy pass stays complete. ``ui-only`` ACs are the ones
-ADR-0006 defers to the browser pass.
+Given a story and its acceptance criteria, this says which checks each criterion
+needs — ``api``, ``screen``, both, or ``not-runtime`` — and writes the API
+scenario: an in-process HTTP test (pytest + the app's test client, real
+collaborators, seeded DB) that the build loop runs without a browser or a
+deploy. No screen test is written here: one written before its screen exists
+would have to guess the buttons and labels (ADR-0016).
 
 Design notes:
   * The generator core (:func:`generate_acceptance_scenarios`) is async and takes
@@ -25,9 +18,8 @@ Design notes:
     tautology. It exists so the layout/validation/rendering is exercisable
     without hitting the LLM, not as a substitute for it.
   * :func:`validate_scenarios` rejects the failure modes that make a scenario a
-    rubber stamp: a missing/weak assertion, the ``toHaveTitle(/.+/)`` placeholder,
-    an ``assert True``-style tautology, or a ``verifies`` that doesn't map to a
-    real AC.
+    rubber stamp: a missing/weak assertion, an ``assert True``-style tautology,
+    or a ``verifies`` that doesn't map to a real AC.
 
 Nothing here is wired as a default; ADR-0006 keeps ``acceptance.*`` off until the
 output is eyeballed on a real story (the Phase-0 "measure before wiring" gate).
@@ -50,26 +42,18 @@ logger = logging.getLogger(__name__)
 # Vocabulary
 # ---------------------------------------------------------------------------
 
-ALTITUDE_INTEGRATION = "integration"
-ALTITUDE_E2E = "e2e"
-_ALTITUDES = frozenset({ALTITUDE_INTEGRATION, ALTITUDE_E2E})
-
-CLASS_BACKEND = "backend-verifiable"
-CLASS_UI = "ui-only"
 # The repository or process, not the running app: "Given the project runs CI,
 # dependency scanning fails on high vulnerabilities". lumina-run24-20260929-2327
-# had only the two classes above, so that criterion became an integration test
+# could only say API or screen, so that criterion became an integration test
 # reading .github/workflows/ci.yml from the working directory. Repair may not
 # write .github/, so it created a three-line pyproject.toml holding the string
 # the test looked for, and broke the app's editable install.
-CLASS_NOT_RUNTIME = "not-runtime"
-_CLASSES = frozenset({CLASS_BACKEND, CLASS_UI, CLASS_NOT_RUNTIME})
+CHECK_NOT_RUNTIME = "not-runtime"
 
 # Config defaults — every cap is config-driven (see config/config.json
 # ``acceptance``); these are the fall-throughs when a key is absent.
 _DEFAULT_MAX_SCENARIOS_PER_STORY = 24
 _DEFAULT_INTEGRATION_DIR = os.path.join("tests", "acceptance")
-_DEFAULT_ALTITUDES = (ALTITUDE_INTEGRATION, ALTITUDE_E2E)
 # Loopback base URL (with a port) the generated conftest hands the TestClient, so
 # apps enforcing a loopback+port Host policy accept in-process requests.
 _ACCEPTANCE_BASE_URL = "http://127.0.0.1:8000"
@@ -83,13 +67,11 @@ GENERATED_CONFTEST_MARKER = "AUTO-GENERATED acceptance conftest (ADR-0006)"
 # The exact placeholder the Phase-4 scaffold emitted — a scenario whose only
 # assertion is "the page has a non-empty title" is not a verification of
 # anything, so we reject it outright.
-_PLACEHOLDER_E2E_RE = re.compile(r"toHaveTitle\(\s*/\.\+/\s*\)")
 # Tautological assertions that pass regardless of behaviour.
 _TAUTOLOGY_RES = (
     re.compile(r"\bassert\s+True\b"),
     re.compile(r"\bassert\s+1\b(?!\d)"),
     re.compile(r"\bassert\s+(\w+)\s*==\s*\1\b"),  # assert x == x
-    re.compile(r"expect\(\s*true\s*\)\.toBe\(\s*true\s*\)"),
 )
 
 
@@ -181,21 +163,17 @@ class StoryAcceptanceContext:
 
 @dataclass
 class AcceptanceScenario:
-    """One generated scenario at a single altitude."""
+    """One generated API scenario."""
 
     verifies: str          # STORY-001.AC-3
     name: str
-    altitude: str          # integration | e2e
-    classification: str    # backend-verifiable | ui-only
-    body: str              # rendered test body (pytest for integration; TS for e2e)
-    rationale: str = ""    # short note: what it checks / why this classification
+    body: str              # pytest test body
+    rationale: str = ""    # short note: what it checks
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "verifies": self.verifies,
             "name": self.name,
-            "altitude": self.altitude,
-            "classification": self.classification,
             "body": self.body,
             "rationale": self.rationale,
         }
@@ -209,17 +187,13 @@ class AcceptanceGenResult:
     scenarios: list[AcceptanceScenario] = field(default_factory=list)
     budget_remaining_usd: float = 0.0
     dropped: list[dict[str, str]] = field(default_factory=list)
-    """Rejected candidates: ``{"verifies": ..., "altitude": ..., "reason": ...}``."""
+    """Rejected candidates: ``{"verifies": ..., "reason": ...}``."""
     source: str = "llm"    # "llm" | "fallback"
     not_runtime: dict[str, str] = field(default_factory=dict)
     """AC key → the model's rationale, for criteria classified not-runtime.
     They have no scenarios, so this is the only place the verdict survives."""
-
-    def integration(self) -> list[AcceptanceScenario]:
-        return [s for s in self.scenarios if s.altitude == ALTITUDE_INTEGRATION]
-
-    def e2e(self) -> list[AcceptanceScenario]:
-        return [s for s in self.scenarios if s.altitude == ALTITUDE_E2E]
+    checks: dict[str, set[str]] = field(default_factory=dict)
+    """AC key → the checks the model says the criterion needs (ADR-0016)."""
 
 
 # ---------------------------------------------------------------------------
@@ -248,33 +222,34 @@ _DB_SHARED_RULE = """\
     generated value, filter the response down to those rows, then assert on the \
     filtered subset — including ordering, which you assert as the RELATIVE order \
     of your own rows.
-  * An "empty state" criterion CANNOT be verified here. Assert the behaviour you \
-    can prove from your own rows instead, or classify the criterion "ui-only"."""
+  * An "empty state" criterion CANNOT be verified through the API here. Assert \
+    the behaviour you can prove from your own rows instead, or set "integration" \
+    to null and say why in "rationale"."""
 
 _SYSTEM_PROMPT_TEMPLATE = """\
 You are a senior test engineer writing ACCEPTANCE tests for one user story.
 
-For each acceptance criterion you MUST decide a classification and emit runnable \
-scenarios:
+For each acceptance criterion you MUST say which checks it needs, in "checks":
 
-- classification "backend-verifiable": the criterion can be proven by calling the \
-  HTTP API in-process (status codes, response bodies, persisted state). Emit BOTH \
-  an "integration" scenario (pytest using the app's test client) AND an "e2e" \
-  scenario (Playwright).
-- classification "ui-only": the criterion is about rendered UI/interaction that \
-  cannot be proven from the API alone (a modal opens, a toast appears, focus \
-  moves). Emit ONLY an "e2e" scenario; set "integration" to null.
-- classification "not-runtime": the criterion is about the repository or the \
-  delivery process, not the running application — CI runs a scanner, a \
-  deployment step, a dependency policy, documentation. Neither the API nor \
-  a browser can prove it, and a test that reads config files from disk is \
-  not an acceptance test. Set BOTH "integration" and "e2e" to null and say \
-  in "rationale" what would verify it.
+- "api": it can be proven by calling the HTTP API in-process (status codes, \
+  response bodies, persisted state). Emit an "integration" scenario (pytest \
+  using the app's test client).
+- "screen": it is about what a user sees or does on a page — something is \
+  displayed, hidden, labelled, grouped, clicked, opened or focused. An API \
+  response holding the right data does not show that anyone can see it, so such \
+  a criterion needs "screen". Do NOT write a screen test: that happens later, \
+  against the real screen.
+- Use BOTH when the criterion has a data rule and something visible: ["api", \
+  "screen"], with an "integration" scenario for the data rule.
+- ["not-runtime"]: it is about the repository or the delivery process, not the \
+  running application — CI runs a scanner, a deployment step, a dependency \
+  policy, documentation. Neither the API nor a browser can prove it, and a test \
+  that reads config files from disk is not an acceptance test. Set \
+  "integration" to null and say in "rationale" what would verify it.
 
 Hard requirements — a scenario with any of these is useless and will be rejected:
 - Every scenario MUST contain at least one SUBSTANTIVE assertion tied to the \
-  criterion's behaviour. Never emit `assert True`, `assert x == x`, or a bare \
-  `expect(page).toHaveTitle(/.+/)`.
+  criterion's behaviour. Never emit `assert True` or `assert x == x`.
 - integration bodies: use the injected `client` fixture (an in-process test \
   client). Assert real status codes AND response/persisted content. Do NOT import \
   the app, spin a server, or use a live URL — the harness provides `client`.
@@ -288,8 +263,6 @@ Hard requirements — a scenario with any of these is useless and will be reject
 {db_isolation_rule}
 {clock_rule}
 {auth_rule}
-- e2e bodies: use `page` and real selectors/roles + `await expect(...)`. Assume \
-  the app is served at the configured base URL.
 - Do NOT mock internal modules (db, repositories, services). Exercise real \
   collaborators.
 - Do NOT set `Host` or `Origin` request headers — the harness configures the \
@@ -303,10 +276,9 @@ Return STRICT JSON, no prose, no markdown fences, exactly:
   "scenarios": [
     {
       "verifies": "STORY-001.AC-3",
-      "classification": "backend-verifiable" | "ui-only" | "not-runtime",
-      "rationale": "one sentence on what is checked / why this classification",
-      "integration": { "name": "test_...", "body": "<pytest body, no def line>" } | null,
-      "e2e": { "name": "human readable", "body": "<playwright body, no test() line>" }
+      "checks": ["api"] | ["screen"] | ["api", "screen"] | ["not-runtime"],
+      "rationale": "one sentence on what is checked / why these checks",
+      "integration": { "name": "test_...", "body": "<pytest body, no def line>" } | null
     }
   ]
 }
@@ -591,7 +563,7 @@ async def generate_acceptance_scenarios(
     clock_available: bool = False,
     auth: Optional["AuthContract"] = None,
 ) -> AcceptanceGenResult:
-    """Generate + validate dual-altitude scenarios for one story via the LLM.
+    """Generate + validate the API scenarios for one story via the LLM.
 
     ``gateway`` is dependency-injected (the global one in production, a fake in
     tests). ``db_isolated`` must mirror what the rendered conftest provides — it
@@ -601,7 +573,6 @@ async def generate_acceptance_scenarios(
     """
     config = config or {}
     max_scenarios = int(config.get("max_scenarios_per_story", _DEFAULT_MAX_SCENARIOS_PER_STORY))
-    altitudes = _resolve_altitudes(config)
 
     from harness.gateway import NodeRole  # lazy — avoid import cycle
     from harness.trust import strip_code_fences
@@ -642,7 +613,7 @@ async def generate_acceptance_scenarios(
             story_key=ctx.story_key, budget_remaining_usd=new_budget, source="llm",
         )
 
-    candidates = _parse_candidates(data, altitudes)
+    candidates = _parse_candidates(data)
     scenarios, dropped = validate_scenarios(candidates, ctx, auth=auth)
     return AcceptanceGenResult(
         story_key=ctx.story_key,
@@ -653,6 +624,7 @@ async def generate_acceptance_scenarios(
         not_runtime=_not_runtime_acs(
             data, ctx, clock_available=clock_available,
         ),
+        checks=_declared_checks(data, ctx),
     )
 
 
@@ -713,21 +685,15 @@ def _not_runtime_acs(
     Read off the raw objects, not the scenarios: a not-runtime criterion has
     none, so ``_parse_candidates`` never sees it.
 
-    A ``not-runtime`` label is the one classification that costs the criterion
-    all of its verification — no integration scenario, no e2e scenario, just a
-    deferral record. The model is given a precise definition (the repository or
-    the delivery process, not the running application) and it still
-    misclassified both of the criteria it labelled this way on lumina
-    01a15562. So the label is checked against the criterion's own prose: with
-    no repo/process evidence in the text, the deferral is still recorded — the
-    alternative is a criterion with no scenario AND no record, which is
-    strictly worse — but it is logged, annotated and emitted as an event so it
-    is auditable instead of silent.
-
-    This surfaces the misclassification rather than repairing it. Restoring
-    the lost coverage needs the ``ui-only`` question settled too (that tier
-    routes to an e2e suite which ADR-0006 Phase 2 has not built yet), which is
-    a separate decision.
+    A ``not-runtime`` label is the one answer that costs the criterion all of
+    its verification: no scenario, just a deferral record. The model is given a
+    precise definition (the repository or the delivery process, not the running
+    application) and it still misclassified both of the criteria it labelled
+    this way on lumina 01a15562. So the label is checked against the
+    criterion's own prose: with no repo/process evidence in the text, the
+    deferral is still recorded — the alternative is a criterion with no
+    scenario AND no record, which is strictly worse — but it is logged,
+    annotated and emitted as an event so it is auditable instead of silent.
     """
     known = ctx.ac_keys()
     texts = {
@@ -741,7 +707,7 @@ def _not_runtime_acs(
     for obj in scen if isinstance(scen, list) else []:
         if not isinstance(obj, dict):
             continue
-        if str(obj.get("classification", "")).strip() != CLASS_NOT_RUNTIME:
+        if CHECK_NOT_RUNTIME not in _checks_of(obj):
             continue
         key = str(obj.get("verifies", "")).strip()
         if not key or (known and key not in known):
@@ -802,49 +768,62 @@ def _not_runtime_acs(
     return out
 
 
-def _resolve_altitudes(config: dict[str, Any]) -> frozenset[str]:
-    raw = config.get("altitudes") or list(_DEFAULT_ALTITUDES)
-    picked = frozenset(a for a in raw if a in _ALTITUDES)
-    return picked or frozenset(_DEFAULT_ALTITUDES)
+def _checks_of(obj: dict[str, Any]) -> set[str]:
+    raw = obj.get("checks")
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return set()
+    return {str(c).strip().lower() for c in raw}
 
 
-def _parse_candidates(
-    data: dict[str, Any], altitudes: frozenset[str],
-) -> list[AcceptanceScenario]:
-    """Flatten the model's per-AC objects into per-altitude scenarios.
+def _declared_checks(
+    data: Any, ctx: "StoryAcceptanceContext",
+) -> dict[str, set[str]]:
+    """AC key → the runtime checks the model asked for."""
+    from harness.screen_criteria import CHECK_API, CHECK_SCREEN
+
+    known = ctx.ac_keys()
+    out: dict[str, set[str]] = {}
+    scen = data.get("scenarios") if isinstance(data, dict) else None
+    for obj in scen if isinstance(scen, list) else []:
+        if not isinstance(obj, dict):
+            continue
+        key = str(obj.get("verifies", "")).strip()
+        if not key or (known and key not in known):
+            continue
+        checks = _checks_of(obj) & {CHECK_API, CHECK_SCREEN}
+        if checks:
+            out[key] = out.get(key, set()) | checks
+    return out
+
+
+def _parse_candidates(data: dict[str, Any]) -> list[AcceptanceScenario]:
+    """The API scenarios in the model's per-AC objects.
 
     Pure/structural — no validation of assertion quality here (that's
-    :func:`validate_scenarios`); this only unpacks the JSON shape and drops
-    altitudes the config didn't ask for.
+    :func:`validate_scenarios`). A not-runtime criterion has none.
     """
     out: list[AcceptanceScenario] = []
     scen = data.get("scenarios") if isinstance(data, dict) else None
     if not isinstance(scen, list):
         return out
     for obj in scen:
-        if not isinstance(obj, dict):
+        if not isinstance(obj, dict) or CHECK_NOT_RUNTIME in _checks_of(obj):
+            continue
+        block = obj.get("integration")
+        if not isinstance(block, dict):
+            continue
+        body = str(block.get("body", "") or "")
+        if not body.strip():
             continue
         verifies = str(obj.get("verifies", "")).strip()
-        classification = str(obj.get("classification", "")).strip()
-        rationale = str(obj.get("rationale", "")).strip()
-        for altitude in (ALTITUDE_INTEGRATION, ALTITUDE_E2E):
-            if altitude not in altitudes:
-                continue
-            block = obj.get(altitude)
-            if not isinstance(block, dict):
-                continue
-            body = str(block.get("body", "") or "")
-            name = str(block.get("name", "") or "").strip() or f"{verifies} {altitude}"
-            if not body.strip():
-                continue
-            out.append(AcceptanceScenario(
-                verifies=verifies,
-                name=name,
-                altitude=altitude,
-                classification=classification,
-                body=body,
-                rationale=rationale,
-            ))
+        out.append(AcceptanceScenario(
+            verifies=verifies,
+            name=str(block.get("name", "") or "").strip() or f"test {verifies}",
+            body=body,
+            rationale=str(obj.get("rationale", "")).strip(),
+        ))
     return out
 
 
@@ -860,35 +839,22 @@ def validate_scenarios(
     """Split candidates into (kept, dropped-with-reason).
 
     Drops anything that would let a scenario pass without verifying its
-    criterion: bad enum, unknown ``verifies``, missing/weak/tautological
-    assertion, or the Phase-4 title-check placeholder.
+    criterion: unknown ``verifies``, or a missing/weak/tautological
+    assertion.
     """
     kept: list[AcceptanceScenario] = []
     dropped: list[dict[str, str]] = []
     known = ctx.ac_keys()
 
     def drop(sc: AcceptanceScenario, reason: str) -> None:
-        dropped.append({"verifies": sc.verifies, "altitude": sc.altitude, "reason": reason})
+        dropped.append({"verifies": sc.verifies, "reason": reason})
 
     for sc in candidates:
-        if sc.altitude not in _ALTITUDES:
-            drop(sc, f"unknown altitude {sc.altitude!r}")
-            continue
-        if sc.classification not in _CLASSES:
-            drop(sc, f"unknown classification {sc.classification!r}")
-            continue
         if not sc.verifies:
             drop(sc, "missing verifies")
             continue
         if known and sc.verifies not in known:
             drop(sc, f"verifies {sc.verifies!r} not an AC of {ctx.story_key}")
-            continue
-        if sc.classification == CLASS_NOT_RUNTIME:
-            drop(sc, "not-runtime criterion has no runtime scenario")
-            continue
-        # ui-only criteria have no integration altitude by construction.
-        if sc.classification == CLASS_UI and sc.altitude == ALTITUDE_INTEGRATION:
-            drop(sc, "ui-only criterion cannot have an integration scenario")
             continue
         reason = _assertion_weakness(sc)
         if reason:
@@ -927,7 +893,7 @@ def _own_credential_reason(
     is correct) or expects a rejection (an invalid-credential criterion is
     supposed to send a wrong value).
     """
-    if auth is None or sc.altitude != ALTITUDE_INTEGRATION:
+    if auth is None:
         return None
     body = sc.body or ""
     if not re.search(
@@ -968,7 +934,7 @@ def _ambiguous_freeze_reason(sc: AcceptanceScenario) -> Optional[str]:
     expectation is unsatisfiable by a correct app whenever the guess is wrong.
     lumina 01a23d2a spent its largest share of repair on such tests.
     """
-    if sc.altitude != ALTITUDE_INTEGRATION or "freeze_today" not in (sc.body or ""):
+    if "freeze_today" not in (sc.body or ""):
         return None
     import ast
 
@@ -1001,26 +967,19 @@ def _assertion_weakness(sc: AcceptanceScenario) -> Optional[str]:
     for taut in _TAUTOLOGY_RES:
         if taut.search(body):
             return "tautological assertion"
-    if sc.altitude == ALTITUDE_INTEGRATION:
-        if "assert" not in body:
-            return "integration body has no assert"
-        # A single status-code check with no content is weak but acceptable;
-        # a body that never references the client/response is not a test.
-        if not re.search(r"\bclient\b|\bresponse\b|\bresp\b", body):
-            return "integration body never calls the client"
-        # The body must form a valid function once indented — otherwise it would
-        # break collection for the WHOLE file (all ACs in it), so drop just this
-        # one. Compiling the rendered `def` catches model syntax slips early.
-        try:
-            compile(f"def _f(client):\n{_indent_body(body)}\n", "<acceptance>", "exec")
-        except SyntaxError:
-            return "integration body is not valid python"
-        return None
-    # e2e
-    if _PLACEHOLDER_E2E_RE.search(body):
-        return "placeholder toHaveTitle(/.+/)"
-    if "expect(" not in body:
-        return "e2e body has no expect() assertion"
+    if "assert" not in body:
+        return "integration body has no assert"
+    # A single status-code check with no content is weak but acceptable;
+    # a body that never references the client/response is not a test.
+    if not re.search(r"\bclient\b|\bresponse\b|\bresp\b", body):
+        return "integration body never calls the client"
+    # The body must form a valid function once indented — otherwise it would
+    # break collection for the WHOLE file (all ACs in it), so drop just this
+    # one. Compiling the rendered `def` catches model syntax slips early.
+    try:
+        compile(f"def _f(client):\n{_indent_body(body)}\n", "<acceptance>", "exec")
+    except SyntaxError:
+        return "integration body is not valid python"
     return None
 
 
@@ -1028,56 +987,41 @@ def _assertion_weakness(sc: AcceptanceScenario) -> Optional[str]:
 # Offline fallback (no gateway) — honest scaffolds, never green tautologies
 # ---------------------------------------------------------------------------
 
-_UI_HINT_RE = re.compile(
-    r"\b(modal|button|click|screen|page|dashboard|render|display|toast|focus|"
-    r"UI|form|dropdown|close|open|refresh)\b",
-    re.IGNORECASE,
-)
-
-
 def fallback_acceptance_scenarios(ctx: StoryAcceptanceContext) -> AcceptanceGenResult:
     """Deterministic offline generator: honest TODO scaffolds per AC.
 
-    Classifies heuristically (UI-ish wording → ui-only) and emits bodies that
-    are explicitly marked as needing real assertions and are DESIGNED to fail
-    (``pytest.fail`` / ``expect(false)``) so a fallback can never masquerade as a
-    passing verification.
+    A criterion that only names things on a page gets a screen check and no
+    scenario. The scaffolds are explicitly marked as needing real assertions
+    and are DESIGNED to fail (``pytest.fail``) so a fallback can never
+    masquerade as a passing verification.
     """
+    from harness.screen_criteria import CHECK_API, CHECK_SCREEN, names_screen
+
     scenarios: list[AcceptanceScenario] = []
+    checks: dict[str, set[str]] = {}
     for a in ctx.acceptance_criteria:
         ac_key = a.get("ac_key", "")
         text = (a.get("text", "") or "").strip()
         if not ac_key:
             continue
-        ui_only = bool(_UI_HINT_RE.search(text)) and not _looks_backend(text)
-        classification = CLASS_UI if ui_only else CLASS_BACKEND
-        if not ui_only:
-            scenarios.append(AcceptanceScenario(
-                verifies=ac_key,
-                name=f"test_{_ident(ac_key)}",
-                altitude=ALTITUDE_INTEGRATION,
-                classification=classification,
-                body=(
-                    f"    # TODO(ADR-0006): real integration assertions for: {text}\n"
-                    f"    response = client.get('/')\n"
-                    f"    pytest.fail('acceptance scenario not yet generated (fallback)')"
-                ),
-                rationale="offline fallback scaffold",
-            ))
+        screen = names_screen(text)
+        checks[ac_key] = {CHECK_SCREEN} if screen else {CHECK_API}
+        if screen and not _looks_backend(text):
+            continue
+        checks[ac_key].add(CHECK_API)
         scenarios.append(AcceptanceScenario(
             verifies=ac_key,
-            name=f"{ac_key} {text[:60]}",
-            altitude=ALTITUDE_E2E,
-            classification=classification,
+            name=f"test_{_ident(ac_key)}",
             body=(
-                f"  // TODO(ADR-0006): real e2e assertions for: {text}\n"
-                f"  await page.goto('/');\n"
-                f"  expect(false).toBe(true); // fallback: not yet generated"
+                f"    # TODO(ADR-0006): real integration assertions for: {text}\n"
+                f"    response = client.get('/')\n"
+                f"    pytest.fail('acceptance scenario not yet generated (fallback)')"
             ),
             rationale="offline fallback scaffold",
         ))
     return AcceptanceGenResult(
         story_key=ctx.story_key, scenarios=scenarios, source="fallback",
+        checks=checks,
     )
 
 
@@ -1132,7 +1076,7 @@ def render_integration_file(story_key: str, scenarios: list[AcceptanceScenario])
     in-process test client). Each test carries a ``# @verifies:`` marker so the
     traceability layer can link it to its AC.
     """
-    integ = [s for s in scenarios if s.altitude == ALTITUDE_INTEGRATION]
+    integ = list(scenarios)
     lines = [
         f'"""Acceptance tests for {story_key} (ADR-0006 integration altitude).',
         "",
@@ -1410,26 +1354,6 @@ def _ensure_pytest_import(text: str) -> str:
             _at = idx
             break
     lines.insert(_at, "import pytest")
-    return "\n".join(lines)
-
-
-def render_e2e_spec(story_key: str, scenarios: list[AcceptanceScenario]) -> str:
-    """Render e2e scenarios into one Playwright ``.spec.ts`` string.
-
-    Reuses the ``@verifies`` convention the Phase-2 defect emitter reads.
-    """
-    e2e = [s for s in scenarios if s.altitude == ALTITUDE_E2E]
-    lines = [
-        f"// Acceptance E2E for {story_key} (ADR-0006 e2e altitude). AUTO-GENERATED.",
-        "import { test, expect } from '@playwright/test';",
-        "",
-    ]
-    for sc in e2e:
-        lines.append(f"// @verifies: {sc.verifies}")
-        lines.append(f"test({json.dumps(sc.name)}, async ({{ page }}) => {{")
-        lines.append(sc.body.rstrip("\n"))
-        lines.append("});")
-        lines.append("")
     return "\n".join(lines)
 
 
@@ -3811,12 +3735,11 @@ def gather_seed_context(
 
 
 __all__ = [
-    "ALTITUDE_INTEGRATION", "ALTITUDE_E2E", "CLASS_BACKEND", "CLASS_UI",
-    "CLASS_NOT_RUNTIME",
+    "CHECK_NOT_RUNTIME",
     "StoryAcceptanceContext", "AcceptanceScenario", "AcceptanceGenResult",
     "generate_acceptance_scenarios", "fallback_acceptance_scenarios",
     "validate_scenarios", "build_user_prompt", "build_system_prompt",
-    "render_integration_file", "render_e2e_spec", "integration_function_name",
+    "render_integration_file", "integration_function_name",
     "discover_routes", "discover_response_models",
     "gather_story_acceptance_context",
     "discover_app_factory", "render_acceptance_conftest", "discover_db_env_var",

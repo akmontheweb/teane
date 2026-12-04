@@ -1,6 +1,6 @@
 # ADR-0016: A Screen Criterion Is Verified on a Screen, Inside the Build
 
-**Status:** Accepted 2026-12-04, with the three questions below decided as recommended. Not yet implemented.
+**Status:** Accepted 2026-12-04, with the three questions below decided as recommended. Phase 1 implemented 2026-12-04, not yet proven by a live build; phases 2-4 not started.
 **Date:** 2026-12-04
 **Related:** [[ADR-0006]] (in-build acceptance; this reverses its decision 1 for screen criteria), [[ADR-0010]] (contain and park), [[ADR-0011]] (infrastructure failures), [[ADR-0013]] (app-contract conventions), [[ADR-0014]] (client build gate), [[ADR-0015]] (one built image).
 
@@ -115,6 +115,15 @@ It runs the suite the build wrote against the deployed stack. `playwright_gen`, 
 Phase 1 alone will make builds report **more** unverified work than before. That is the true state.
 
 New settings, all under `acceptance`: screen repair rounds per batch, test retries, timeout, sandbox memory and process limits. `acceptance.altitudes` is removed.
+
+## As implemented: phase 1 (2026-12-04)
+
+- `harness/screen_criteria.py`, state schema v7 (`acceptance_criteria.checks`), FR-096, SPEC_ARCHITECTURE §5.115.
+- Earlier than planned: the TypeScript scenario altitude, `render_e2e_spec`, `acceptance.altitudes`, the `needs-browser` status and `teane test`'s placeholder generator are already deleted. `playwright_gen`'s remaining plumbing goes in phase 4.
+- The deterministic floor also overrides a `not-runtime` answer.
+- A build with `acceptance.enabled=false` still lists its screen criteria as unverified.
+- Criteria exist only for story (agile) builds; a monolithic build has none to hold.
+- Replayed on a copy of the lumina story database: 49 of 103 criteria need a screen, and 18 of the 22 previously recorded passes are now unverified. Three of the 18 are one API rule about timezone headers that mentions the dashboard.
 
 ## Risks
 

@@ -3,11 +3,13 @@
 Spliced between a green compile and code review. Per batch, it:
 
   1. gathers the batch's stories + acceptance criteria,
-  2. generates integration-altitude scenarios (Phase-0 generator; LLM or fallback),
+  2. generates API scenarios and records which checks each criterion needs
+     (Phase-0 generator; LLM or fallback; ADR-0016),
   3. writes them + a ``client`` conftest into the workspace,
   4. runs them in the sandbox and triages each failure
      (:mod:`harness.acceptance_run`),
-  5. records passes with ``build`` provenance, persists deferrals for re-queue,
+  5. records passes with ``build`` provenance (a criterion that also needs the
+     screen stays unverified), persists deferrals for re-queue,
      and — for *attributable* failures under a per-batch cap — feeds the repair
      loop; over-cap residue parks as a deferral and the batch proceeds.
 
@@ -33,6 +35,7 @@ from harness import acceptance_birth as abirth
 from harness import acceptance_gen as ag
 from harness import acceptance_run as ar
 from harness import contract_probe as cp
+from harness import screen_criteria
 from harness import story_state
 
 #: How many per-story scenario-generation dispatches may be in flight at once.
@@ -109,7 +112,7 @@ async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at run
     scenario_source = str(cfg.get("scenario_source", "fallback"))
     integ_dir_rel = str(cfg.get("integration_dir", "tests/acceptance"))
 
-    # --- 1. resolve the batch's stories + their integration scenarios ----------
+    # --- 1. resolve the batch's stories + their API scenarios ------------------
     try:
         app_name = story_state.app_name_for_workspace(workspace)
         conn = story_state.open_story_db(workspace_path=workspace)
@@ -249,7 +252,7 @@ async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at run
                 ", ".join(sorted({f.probe for f in _contract_findings})),
             )
 
-    scenarios, not_runtime, budget = await _generate_batch_scenarios(
+    scenarios, not_runtime, declared, budget = await _generate_batch_scenarios(
         workspace, story_keys, cfg, gateway=gateway, budget=budget,
         db_isolated=db_override is not None,
         clock_available=clock_override is not None,
@@ -260,10 +263,27 @@ async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at run
         # clock. See _generate_batch_scenarios.
         already_passed=already_passed,
     )
-    # ui-only ACs (no integration scenario) are recorded as needs-browser deferrals.
-    _persist_ui_only_deferrals(workspace, app_name, scenarios)
+    # A criterion that needs the screen stays unverified whatever its API
+    # scenario reports. Those with no scenario at all — screen only, or already
+    # passed through the API — are parked here (ADR-0016).
+    screen_acs = screen_criteria.sync_checks(
+        workspace, story_keys=story_keys, declared=declared,
+    )
+    # The screen requirement holds whatever the model answered, including
+    # "not-runtime" for a criterion that describes a page.
+    for ac_key in sorted(screen_acs & set(not_runtime)):
+        logger.warning(
+            "[acceptance] %s was called not-runtime but describes the screen "
+            "— kept as a screen criterion.", ac_key,
+        )
+    not_runtime = {k: v for k, v in not_runtime.items() if k not in screen_acs}
+    _with_scenario = {s.verifies for s in scenarios}
+    _screen_only = screen_acs - _with_scenario - already_passed
+    _persist_screen_deferrals(
+        workspace, app_name, screen_acs - (_with_scenario - already_passed),
+    )
     _persist_not_runtime_deferrals(workspace, app_name, not_runtime)
-    _unverifiable = _unverifiable_in_build(scenarios, not_runtime)
+    _unverifiable = _unverifiable_in_build(_screen_only, not_runtime)
 
     runnable = ar.select_runnable(scenarios, already_passed=already_passed)
     # Include re-queued dependency-blocked ACs whose scenario is in this set.
@@ -271,7 +291,7 @@ async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at run
         # A batch of nothing but ui criteria is not a batch with nothing in
         # it, and this path used to report exactly that.
         return _passthrough(
-            state, reason="no runnable integration ACs this batch",
+            state, reason="no runnable API scenarios this batch",
             unverifiable=_unverifiable,
         )
 
@@ -293,7 +313,10 @@ async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at run
         runnable, written, workspace, runner=runner, story_keys=story_keys,
         already_passed=already_passed, unverifiable=_unverifiable,
     )
-    logger.info("[acceptance] batch %s: %s", batch_id, ar.summarize(result))
+    def _report(r: ar.AcceptanceRunResult) -> dict[str, Any]:
+        return ar.summarize(ar.hold_for_screen(r, screen_acs))
+
+    logger.info("[acceptance] batch %s: %s", batch_id, _report(result))
 
     # --- 3b. birth check -------------------------------------------------------
     # These scenarios were written by a model that could not run them and have
@@ -353,7 +376,7 @@ async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at run
                 (f"; {len(_birth.skipped)} left alone over "
                  "acceptance.birth_check_max_criteria"
                  if _birth.skipped else ""),
-                ar.summarize(result),
+                _report(result),
             )
             try:
                 from harness.observability import emit_event
@@ -372,7 +395,7 @@ async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at run
 
     # --- 4. record outcomes ----------------------------------------------------
     _record_outcomes(workspace, app_name, result, integ_dir_rel, runnable,
-                     deferred_before=deferred_before)
+                     deferred_before=deferred_before, screen_acs=screen_acs)
     _unquarantine_passed(result, written)
 
     # --- 5. route --------------------------------------------------------------
@@ -381,7 +404,7 @@ async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at run
         **(state.get("node_state") or {}),
         "current_node": "acceptance",
         "skipped": False,
-        "acceptance_summary": ar.summarize(result),
+        "acceptance_summary": _report(result),
     }
 
     if attributable and repair_rounds < max_repair:
@@ -441,7 +464,7 @@ async def _regenerate_birth_defects(
     (and so does every later generation of that criterion). One dispatch per
     story, bounded by ``acceptance.scenario_gen_concurrency`` exactly like the
     first generation. Returns replacements by criterion key and the budget
-    left; a criterion the generator now calls ui-only or not-runtime, or
+    left; a criterion the generator now calls screen-only or not-runtime, or
     returns nothing for, is simply absent and keeps its original scenario.
     """
     wanted = {d.ac_key for d in defects}
@@ -491,7 +514,7 @@ async def _regenerate_birth_defects(
             continue
         spent += max(0.0, budget - float(res.budget_remaining_usd))
         for sc in res.scenarios:
-            if sc.altitude == ag.ALTITUDE_INTEGRATION and sc.verifies in wanted:
+            if sc.verifies in wanted:
                 replacements[sc.verifies] = sc
     return replacements, max(0.0, budget - spent)
 
@@ -598,11 +621,14 @@ async def _generate_batch_scenarios(
     clock_available: bool = False,
     auth: Optional[ag.AuthContract] = None,
     already_passed: Optional[set[str]] = None,
-) -> tuple[list[ag.AcceptanceScenario], dict[str, str], float]:
+) -> tuple[
+    list[ag.AcceptanceScenario], dict[str, str], dict[str, set[str]], float,
+]:
     """Generate scenarios for the criteria in this batch that still need one.
 
     Also returns the not-runtime criteria (AC key → rationale), which have
-    no scenarios to carry their classification.
+    no scenarios to carry that answer, and the checks the model says each
+    criterion needs (AC key → ``api`` / ``screen``).
 
     ``already_passed`` names criteria verified in an earlier pass. They are
     SKIPPED, and a story with nothing left to verify costs no dispatch at
@@ -624,6 +650,7 @@ async def _generate_batch_scenarios(
     """
     all_scen: list[ag.AcceptanceScenario] = []
     not_runtime: dict[str, str] = {}
+    declared: dict[str, set[str]] = {}
     _passed = set(already_passed or ())
     use_llm = str(cfg.get("scenario_source", "fallback")) == "llm" and gateway is not None
     _skipped_stories = 0
@@ -716,6 +743,10 @@ async def _generate_batch_scenarios(
             continue
         all_scen.extend(res.scenarios)
         not_runtime.update(res.not_runtime)
+        for ac_key, checks in res.checks.items():
+            declared.setdefault(ac_key, set()).update(checks)
+        for sc in res.scenarios:
+            declared.setdefault(sc.verifies, set()).add(screen_criteria.CHECK_API)
         _spent += max(0.0, budget - float(res.budget_remaining_usd))
     budget = max(0.0, budget - _spent)
     if _skipped_criteria or _skipped_stories:
@@ -733,7 +764,7 @@ async def _generate_batch_scenarios(
             )
         except Exception:  # noqa: BLE001 — telemetry must not block
             pass
-    return all_scen, not_runtime, budget
+    return all_scen, not_runtime, declared, budget
 
 
 async def _generate_seed(
@@ -1113,8 +1144,13 @@ def _record_outcomes(
     runnable: list[ag.AcceptanceScenario],
     *,
     deferred_before: dict[str, int],
+    screen_acs: Optional[set[str]] = None,
 ) -> None:
-    """Persist passes (build provenance) + deferrals; clear resolved deferrals."""
+    """Persist passes (build provenance) + deferrals; clear resolved deferrals.
+
+    A pass on a criterion in ``screen_acs`` is recorded, so it is not run
+    again, and the criterion stays parked until its screen is checked.
+    """
     func_by_ac = {s.verifies: ag.integration_function_name(s) for s in runnable}
     try:
         conn = story_state.open_story_db(workspace_path=workspace)
@@ -1136,7 +1172,12 @@ def _record_outcomes(
                     test_function_name=func_by_ac.get(o.ac_key, ""),
                     provenance="build",
                 )
-                story_state.clear_acceptance_deferral(conn, app_name, ac_id)
+                if o.ac_key in (screen_acs or ()):
+                    story_state.record_acceptance_deferral(
+                        conn, app_name, ac_id, ar.STATUS_DEFERRED_SCREEN,
+                        _SCREEN_UNCHECKED)
+                else:
+                    story_state.clear_acceptance_deferral(conn, app_name, ac_id)
             elif o.is_deferred:
                 story_state.record_acceptance_deferral(
                     conn, app_name, ac_id, o.status, o.detail)
@@ -1144,43 +1185,25 @@ def _record_outcomes(
         _close(conn)
 
 
-def _ui_only_acs(scenarios: list[ag.AcceptanceScenario]) -> set[str]:
-    """ACs with an e2e/ui scenario and no integration one.
-
-    Extracted so the reporting path and the deferral-recording path cannot
-    disagree about which criteria these are — they did, silently, for as long
-    as only the latter existed.
-    """
-    ui_acs = {
-        s.verifies for s in scenarios
-        if s.classification == ag.CLASS_UI and s.altitude == ag.ALTITUDE_E2E
-    }
-    has_integration = {
-        s.verifies for s in scenarios
-        if s.altitude == ag.ALTITUDE_INTEGRATION
-    }
-    return ui_acs - has_integration
+_SCREEN_UNCHECKED = "needs a screen check; teane does not run screen tests yet"
 
 
 def _unverifiable_in_build(
-    scenarios: list[ag.AcceptanceScenario], not_runtime: dict[str, str],
+    screen_only: set[str], not_runtime: dict[str, str],
 ) -> dict[str, tuple[str, str]]:
     """``{ac_key: (status, detail)}`` for every criterion in this batch's
     scope that no in-build test can decide.
 
-    ui-only criteria need a browser against the app running on Docker, which
-    is ``teane test``'s job; not-runtime criteria are about the repository or
-    process. Deferring both is right. Leaving them out of the run result —
-    which is where ``summarize`` and node_state's ``acceptance_summary`` come
-    from — is what made batch 88 report ``total:10`` for 17 criteria and let
-    STORY-003 seal ``done`` with 0 of 4 verified, silently.
+    Screen-only criteria have no API scenario; not-runtime criteria are about
+    the repository or process. Deferring both is right. Leaving them out of the
+    run result — which is where ``summarize`` and node_state's
+    ``acceptance_summary`` come from — is what made batch 88 report
+    ``total:10`` for 17 criteria and let STORY-003 seal ``done`` with 0 of 4
+    verified, silently.
     """
     out: dict[str, tuple[str, str]] = {}
-    for ac_key in sorted(_ui_only_acs(scenarios)):
-        out[ac_key] = (
-            ar.STATUS_DEFERRED_UI,
-            "ui-only: deferred to post-deploy teane test",
-        )
+    for ac_key in sorted(screen_only):
+        out[ac_key] = (ar.STATUS_DEFERRED_SCREEN, _SCREEN_UNCHECKED)
     for ac_key, why in sorted(not_runtime.items()):
         out[ac_key] = (
             ar.STATUS_DEFERRED_NOT_RUNTIME,
@@ -1189,24 +1212,28 @@ def _unverifiable_in_build(
     return out
 
 
-def _persist_ui_only_deferrals(
-    workspace: str, app_name: str, scenarios: list[ag.AcceptanceScenario],
+def _persist_screen_deferrals(
+    workspace: str, app_name: str, ac_keys: set[str],
 ) -> None:
-    """Record ui-only ACs (e2e only, no integration) as needs-browser deferrals."""
-    ui_only = _ui_only_acs(scenarios)
-    if not ui_only:
+    """Park criteria awaiting a screen check."""
+    if not ac_keys:
         return
+    logger.info(
+        "[acceptance] %d criterion/criteria need a screen check, which the "
+        "build does not run yet — recorded unverified: %s",
+        len(ac_keys), sorted(ac_keys),
+    )
     try:
         conn = story_state.open_story_db(workspace_path=workspace)
     except Exception:  # noqa: BLE001
         return
     try:
-        for ac_key in ui_only:
+        for ac_key in sorted(ac_keys):
             ac = story_state.get_ac_by_key(conn, app_name, ac_key)
             if ac is not None:
                 story_state.record_acceptance_deferral(
                     conn, app_name, int(ac["id"]),
-                    ar.STATUS_DEFERRED_UI, "ui-only: deferred to post-deploy teane test")
+                    ar.STATUS_DEFERRED_SCREEN, _SCREEN_UNCHECKED)
     finally:
         _close(conn)
 

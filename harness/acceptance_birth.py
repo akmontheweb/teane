@@ -45,7 +45,6 @@ from typing import Any, Awaitable, Callable, Optional
 
 from harness import acceptance_run as ar
 from harness.acceptance_gen import (
-    ALTITUDE_INTEGRATION,
     AcceptanceScenario,
     AuthContract,
 )
@@ -148,9 +147,7 @@ def find_birth_defects(
     auth: Optional[AuthContract] = None,
 ) -> list[BirthDefect]:
     """The failures in ``result`` that the failure itself proves are the test's."""
-    by_ac = {
-        s.verifies: s for s in scenarios if s.altitude == ALTITUDE_INTEGRATION
-    }
+    by_ac = {s.verifies: s for s in scenarios}
     found: list[BirthDefect] = []
     for out in result.outcomes:
         sc = by_ac.get(out.ac_key)

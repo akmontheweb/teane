@@ -297,6 +297,7 @@ class TestTheRealNodeExecutes:
             def __init__(self):
                 self.scenarios = list(scenarios)
                 self.not_runtime = {}
+                self.checks = {}
                 self.budget_remaining_usd = 5.0
 
         def _gather(*_a, **_k):
@@ -384,7 +385,6 @@ class TestTheRealNodeExecutes:
         asked = self._stub_generator(monkeypatch, scenarios=[
             ag.AcceptanceScenario(
                 ac, f"test_regenerated_{ac.replace('.', '_').lower()}",
-                ag.ALTITUDE_INTEGRATION, ag.CLASS_BACKEND,
                 "assert client.get('/api/v1/birthdays/dashboard')"
                 ".status_code == 200",
             )

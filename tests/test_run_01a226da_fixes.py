@@ -503,7 +503,7 @@ def _flat(text: str) -> str:
 
 def _scenario(body: str) -> ag.AcceptanceScenario:
     return ag.AcceptanceScenario(
-        "STORY-001.AC-1", "test_x", ag.ALTITUDE_INTEGRATION, ag.CLASS_BACKEND,
+        "STORY-001.AC-1", "test_x", 
         body,
     )
 
@@ -572,13 +572,6 @@ class TestAScenarioMayNotSupplyItsOwnCredential:
         )
         assert not _kept(body, auth=api)
         assert _kept(body, auth=CONTRACT)
-
-    def test_e2e_scenarios_are_not_judged_by_it(self):
-        sc = ag.AcceptanceScenario(
-            "STORY-001.AC-1", "x", ag.ALTITUDE_E2E, ag.CLASS_UI,
-            "await expect(page).toHaveURL('/x')  // 'Authorization': 'a'",
-        )
-        assert ag._own_credential_reason(sc, CONTRACT) is None
 
 
 class TestTheContractReachesTheSuite:

@@ -23,6 +23,7 @@ import json
 from pathlib import Path
 
 from harness import flow_state, test_runtime
+from harness.playwright_gen import Scenario, SpecFile
 from harness.test_runtime import PipelineOverrides
 from harness.test_target import test_node as _test_node_impl
 
@@ -54,6 +55,14 @@ def _seed_workspace(tmp_path: Path, *, with_spec: bool = True) -> Path:
     return workspace
 
 
+def _stub_scenarios(context) -> list[SpecFile]:
+    """Stands in for a screen-test writer; teane has none (ADR-0016)."""
+    return [SpecFile(filename="smoke.spec.ts", scenarios=[Scenario(
+        name="FR-001 login", verifies="SPEC_REQUIREMENTS.md#fr-001-login",
+        body="  // body\n",
+    )])]
+
+
 def _ok_playwright_blob() -> str:
     return json.dumps({
         "suites": [{"specs": [{
@@ -72,6 +81,7 @@ def _ok_playwright_blob() -> str:
 def test_e2e_clean_run_node_returns_exit_0(tmp_path: Path) -> None:
     workspace = _seed_workspace(tmp_path)
     overrides = PipelineOverrides(
+        scenario_generator=_stub_scenarios,
         chromium_runner=lambda cmd: 0,
         skip_reachability=True,
         playwright_runner=lambda cmd, cwd: (0, _ok_playwright_blob(), ""),
@@ -105,6 +115,7 @@ def test_e2e_clean_run_node_returns_exit_0(tmp_path: Path) -> None:
 def test_e2e_unreachable_app_emits_infra_failure(tmp_path: Path) -> None:
     workspace = _seed_workspace(tmp_path)
     overrides = PipelineOverrides(
+        scenario_generator=_stub_scenarios,
         chromium_runner=lambda cmd: 0,
         reachability_probe=lambda url: False,  # simulate compose down
         playwright_runner=lambda cmd, cwd: (0, _ok_playwright_blob(), ""),
@@ -132,6 +143,7 @@ def test_e2e_reachability_probe_passes_real_responses(tmp_path: Path) -> None:
         return True
 
     overrides = PipelineOverrides(
+        scenario_generator=_stub_scenarios,
         chromium_runner=lambda cmd: 0,
         reachability_probe=probe,
         playwright_runner=lambda cmd, cwd: (0, _ok_playwright_blob(), ""),
@@ -153,6 +165,7 @@ def test_e2e_reachability_probe_passes_real_responses(tmp_path: Path) -> None:
 def test_e2e_empty_workspace_still_runs(tmp_path: Path) -> None:
     workspace = _seed_workspace(tmp_path, with_spec=False)
     overrides = PipelineOverrides(
+        scenario_generator=_stub_scenarios,
         chromium_runner=lambda cmd: 0,
         skip_reachability=True,
         playwright_runner=lambda cmd, cwd: (0, _ok_playwright_blob(), ""),
@@ -162,7 +175,7 @@ def test_e2e_empty_workspace_still_runs(tmp_path: Path) -> None:
         "test_overrides": overrides,
     }
     result = asyncio.run(_test_node_impl(state))
-    # Empty workspace → smoke.spec.ts is auto-emitted → pipeline still completes.
+    # Empty workspace → the written spec is still run to completion.
     assert result["exit_code"] == 0
     assert (workspace / "tests" / "e2e" / "smoke.spec.ts").is_file()
 
@@ -185,6 +198,7 @@ def test_e2e_defects_emit_exit_2_and_last_test_marker(tmp_path: Path) -> None:
         }]}]
     })
     overrides = PipelineOverrides(
+        scenario_generator=_stub_scenarios,
         chromium_runner=lambda cmd: 0,
         skip_reachability=True,
         playwright_runner=lambda cmd, cwd: (0, failing_blob, ""),

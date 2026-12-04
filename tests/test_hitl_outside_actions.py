@@ -194,7 +194,7 @@ class TestPhase7TraceabilityAndNonToolchainSymbols:
         text = "\n".join(actions)
         assert "TRACEABILITY BLOCK" in text
         assert "requirement_keys" in text
-        assert "@verifies" in text
+        assert "acceptance run" in text and "screen" in text
         # Emergency bypass must be mentioned.
         assert "traceability.enforce" in text
         # Must NOT advise "open failing files in IDE".

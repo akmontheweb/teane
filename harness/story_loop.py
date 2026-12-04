@@ -27,7 +27,7 @@ import os
 import subprocess
 from typing import Any, Optional
 
-from harness import story_state
+from harness import screen_criteria, story_state
 from harness.batch_sizing import DETERMINISTIC_BATCH_SIZE as DEFAULT_BATCH_SIZE
 from harness.loop_counter_keys import PER_BATCH_CAP_COUNTERS
 from harness.req_ids import STORY_NFR_ID_RE
@@ -459,13 +459,27 @@ def story_loop_node(state: dict[str, Any]) -> dict[str, Any]:
     # the retry cap just fired, or story_loop was entered without a
     # patching turn (defensive: matches the pre-A1 behaviour for
     # resume/re-entry paths where node_state.patch_success is absent).
-    _should_advance = (
+    #
+    # ADR-0016: a story asked about missing screen files gets exactly one
+    # more turn, and advances after it whatever it produced — it already
+    # landed code, so an empty answer must not count toward the retry cap.
+    _ask_again = bool(cur_story_id and _ns_in.get("screen_files_missing"))
+    _asked = cur_story_id in (loop_counter.get(screen_criteria.DIRECTED_KEY) or [])
+    if _asked and not _ask_again and _had_patching_turn and _patch_success == 0:
+        loop_counter["consecutive_zero_patch_rounds"] = 0
+    _should_advance = not _ask_again and (
         _patch_success > 0
         or not _had_patching_turn
+        or _asked
         or auto_completed_key is not None
     )
     if cur_story_id and cur_story_id not in patched_keys and _should_advance:
         patched_keys.append(cur_story_id)
+    elif _ask_again:
+        logger.info(
+            "[story_loop] %s: one more turn for its missing screen file(s).",
+            cur_story_id,
+        )
     elif cur_story_id and not _should_advance:
         logger.info(
             "[story_loop] %s produced 0 patches this round "
@@ -581,6 +595,9 @@ def story_loop_node(state: dict[str, Any]) -> dict[str, Any]:
     # attribute only the files newly touched during this story to its
     # file_links rows.
     baseline = list(state.get("modified_files", []) or [])
+    if _ask_again and nxt["story_key"] == cur_story_id:
+        # Same story, one more turn: files from its first turn stay its own.
+        baseline = list(state.get("story_modified_baseline", []) or [])
     return {
         "current_story_id": nxt["story_key"],
         "story_scope_files": list(nxt["scope_files"] or []),
@@ -852,15 +869,15 @@ def story_complete_node(state: dict[str, Any]) -> dict[str, Any]:
             # exhausted its repair budget can't be satisfied by the build's
             # code/unit-test acceptance gate: capability NFRs (performance,
             # security posture, availability) have no naturally unit-testable
-            # surface, and the harness's own design puts NFR verification in
-            # the ``teane test`` functional pack, NOT the build (see the
-            # NFR-only-batch guardrail in test_generation). Marking them
+            # surface, so the build's unit tests are not where they are
+            # verified (see the NFR-only-batch guardrail in
+            # test_generation). Marking them
             # ``blocked`` turned every such NFR into an operator-action defect
             # on an otherwise-green build (lumina 019fecd6:
             # STORY-NFR-001/002/003 all blocked on a fully-passing app). Mark
             # done and record a low-severity deferral note so traceability
-            # still shows a human / the functional pack owes real verification
-            # — but the build is not reported as failed.
+            # still shows that real verification is owed — but the build is
+            # not reported as failed.
             story_state.mark_done(conn, workspace, story_key)
             defect_id = story_state.record_defect(
                 conn,
@@ -870,8 +887,8 @@ def story_complete_node(state: dict[str, Any]) -> dict[str, Any]:
                 severity="nfr_deferred_to_functional_pack",
                 summary=(
                     f"{story_key} is a non-functional requirement; build-time "
-                    f"unit-test verification is not applicable — deferred to "
-                    f"`teane test`. exit_code={exit_code}"
+                    f"unit-test verification is not applicable — left "
+                    f"unverified. exit_code={exit_code}"
                 ),
                 diagnostic={
                     "exit_code": exit_code,
@@ -1202,10 +1219,9 @@ def batch_commit_node(state: dict[str, Any]) -> dict[str, Any]:
     # tests whose bodies mentioned a story informally. Both are gone
     # on purpose: unit tests generated during build / patch are linked
     # to the CODE under test (the ``@tests:`` marker), never to stories
-    # or acceptance criteria. AC edges are written exclusively by the
-    # ``teane test`` functional pack (harness/playwright_gen.py), and
-    # the traceability AC gate only fires in that flow
-    # (traceability.has_ac_gap). Session 22471c0c's seal inserted 18
+    # or acceptance criteria. AC edges are written by the acceptance run
+    # (harness/acceptance_node.py), not by unit tests. Session 22471c0c's
+    # seal inserted 18
     # bogus test→AC edges from unit tests this way.
     return {
         "current_batch_id": 0,
@@ -1284,10 +1300,13 @@ def traceability_node(state: dict[str, Any]) -> dict[str, Any]:
 
     # NOTE (unit-test model): the NFR AC skip-stub backfill that ran
     # here is gone. Build / patch unit tests never carry AC linkage,
-    # and the AC-coverage gate only fires during ``teane test``
-    # (traceability.has_ac_gap), so there is no audit block to appease
-    # with placeholder stubs. NFR verification is owned by the
-    # ``teane test`` functional pack.
+    # and the AC-coverage gate does not apply to these flows, so there is
+    # no audit block to appease with placeholder stubs.
+
+    # Record which criteria need a screen before the views are written, so a
+    # story is not shown as done and complete when its screen was never
+    # checked (ADR-0016). Covers runs where the acceptance node did not.
+    screen_pending = screen_criteria.unverified(workspace_path)
 
     conn = story_state.open_story_db()
     try:
@@ -1326,24 +1345,24 @@ def traceability_node(state: dict[str, Any]) -> dict[str, Any]:
             "total_acs": report.total_acs,
             "verified_acs": report.verified_acs,
             "untested_count": len(report.untested_acs),
+            "screen_unverified_count": len(screen_pending),
         }
         if report.has_failures():
-            # AC coverage is closed by ``teane test`` (Playwright pack
-            # generated against ACs), so the batch-level warning says
-            # so — earlier revisions warned that end-of-session would
-            # block on untested_acs, which is no longer accurate for
-            # build/patch flows.
+            # Earlier revisions warned that end-of-session would block on
+            # untested_acs, which is not true for build/patch flows.
             logger.warning(
                 "[traceability] batch gaps — reqs %d/%d (%.0f%%), "
-                "ACs %d/%d (%.0f%%); untraced=%d, untested=%d. "
+                "ACs %d/%d (%.0f%%); untraced=%d, untested=%d "
+                "(%d awaiting a screen check). "
                 "Soft warning at end-of-batch. End-of-session blocks "
-                "only on untraced requirements; AC coverage is closed "
-                "by `teane test` and does not block build/patch.",
+                "only on untraced requirements; unverified screen criteria "
+                "make the run partial.",
                 report.traced_reqs, report.total_reqs,
                 report.req_coverage_pct,
                 report.verified_acs, report.total_acs,
                 report.ac_coverage_pct,
                 len(report.untraced), len(report.untested_acs),
+                len(screen_pending),
             )
 
     return {

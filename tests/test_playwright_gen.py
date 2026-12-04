@@ -3,8 +3,6 @@
 Covers:
 - gather_scenario_context: bundles SchemaContext + base_url; flow_kind threaded
 - compute_scenario_cache_key: stable / sensitive in the right places
-- fallback_scenarios (waterfall): one spec, one scenario per heading anchor
-- fallback_scenarios (agile): one spec per story, one scenario per AC
 - generate_scenarios pluggability + validation
 - write_scenarios: file layout, @verifies annotation present, cache marker
 - cached_scenarios_dir: hit / miss
@@ -18,7 +16,6 @@ from pathlib import Path
 import pytest
 
 from harness.playwright_gen import (
-    FLOW_AGILE,
     FLOW_WATERFALL,
     Scenario,
     ScenarioContext,
@@ -26,7 +23,6 @@ from harness.playwright_gen import (
     cached_scenarios_dir,
     compute_scenario_cache_key,
     ensure_chromium_installed,
-    fallback_scenarios,
     gather_scenario_context,
     generate_scenarios,
     write_scenarios,
@@ -60,78 +56,6 @@ def test_cache_key_changes_with_base_url() -> None:
     ctx_a = ScenarioContext(schema=s, base_url="http://a")
     ctx_b = ScenarioContext(schema=s, base_url="http://b")
     assert compute_scenario_cache_key(ctx_a) != compute_scenario_cache_key(ctx_b)
-
-
-# ---------------------------------------------------------------------------
-# Fallback generator — waterfall
-# ---------------------------------------------------------------------------
-
-
-def test_fallback_waterfall_extracts_headings() -> None:
-    schema = SchemaContext(
-        workspace_path="/x",
-        flow_kind=FLOW_WATERFALL,
-        spec_excerpts={
-            "docs/SPEC_REQUIREMENTS.md": (
-                "# FR-001 user login\n\nblah\n\n## FR-002 logout\n\nblah\n"
-            ),
-        },
-    )
-    ctx = ScenarioContext(schema=schema, base_url="http://x")
-    [spec] = fallback_scenarios(ctx)
-    assert spec.filename == "smoke.spec.ts"
-    anchors = [sc.verifies for sc in spec.scenarios]
-    assert anchors == [
-        "SPEC_REQUIREMENTS.md#fr-001-user-login",
-        "SPEC_REQUIREMENTS.md#fr-002-logout",
-    ]
-
-
-def test_fallback_waterfall_handles_no_specs() -> None:
-    ctx = ScenarioContext(
-        schema=SchemaContext(workspace_path="/x", flow_kind=FLOW_WATERFALL),
-        base_url="http://x",
-    )
-    [spec] = fallback_scenarios(ctx)
-    assert spec.filename == "smoke.spec.ts"
-    assert len(spec.scenarios) == 1
-    assert spec.scenarios[0].verifies.startswith("SPEC_REQUIREMENTS.md#")
-
-
-# ---------------------------------------------------------------------------
-# Fallback generator — agile
-# ---------------------------------------------------------------------------
-
-
-def test_fallback_agile_one_spec_per_story() -> None:
-    schema = SchemaContext(
-        workspace_path="/x",
-        flow_kind=FLOW_AGILE,
-        stories=[
-            {
-                "story_key": "STORY-1",
-                "title": "User Login",
-                "acceptance_criteria_keys": ["STORY-1.AC-1", "STORY-1.AC-2"],
-            },
-            {
-                "story_key": "STORY-2",
-                "title": "Cart Checkout",
-                "acceptance_criteria_keys": ["STORY-2.AC-1"],
-            },
-        ],
-    )
-    ctx = ScenarioContext(schema=schema, base_url="http://app")
-    specs = fallback_scenarios(ctx)
-    assert {s.filename for s in specs} == {"user-login.spec.ts", "cart-checkout.spec.ts"}
-    login = next(s for s in specs if s.filename == "user-login.spec.ts")
-    assert [sc.verifies for sc in login.scenarios] == ["STORY-1.AC-1", "STORY-1.AC-2"]
-
-
-def test_fallback_agile_falls_back_when_no_stories() -> None:
-    schema = SchemaContext(workspace_path="/x", flow_kind=FLOW_AGILE, stories=[])
-    ctx = ScenarioContext(schema=schema, base_url="http://app")
-    specs = fallback_scenarios(ctx)
-    assert specs[0].filename == "smoke.spec.ts"
 
 
 # ---------------------------------------------------------------------------

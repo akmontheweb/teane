@@ -47,7 +47,7 @@ from typing import Any, Iterable, Optional
 logger = logging.getLogger(__name__)
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 """Bump when adding columns. Add a ``_migrate_to_vN`` function and
 register it in ``_MIGRATIONS`` below. Forward-only.
 
@@ -336,6 +336,9 @@ CREATE TABLE IF NOT EXISTS acceptance_criteria (
     ac_key TEXT NOT NULL,            -- 'STORY-003.AC-2'
     text TEXT NOT NULL,
     ordinal INTEGER NOT NULL,
+    -- ADR-0016: which checks verify it, comma-separated ('api', 'screen',
+    -- 'api,screen'); '' = not classified, where any verifying test counts.
+    checks TEXT NOT NULL DEFAULT '',
     UNIQUE(story_id, ac_key)
 );
 CREATE INDEX IF NOT EXISTS idx_ac_workspace ON acceptance_criteria(workspace);
@@ -358,8 +361,8 @@ CREATE TABLE IF NOT EXISTS test_verifies_ac (
     test_function_name TEXT NOT NULL DEFAULT '',
     ac_id INTEGER NOT NULL REFERENCES acceptance_criteria(id) ON DELETE CASCADE,
     -- ADR-0006: how the edge was verified. '' = legacy/unit (build unit-test
-    -- @verifies marker); 'build' = in-build acceptance run (integration
-    -- altitude); 'test' = post-deploy `teane test` browser pass. Added additively
+    -- @verifies marker); 'build' = in-build API acceptance run; 'screen' = a
+    -- screen check (ADR-0016); 'test' = older `teane test` pass. Added additively
     -- in the v5->v6 migration for existing DBs; present in the DDL for fresh ones.
     provenance TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (test_path, test_function_name, ac_id)
@@ -554,10 +557,41 @@ def _migrate_v5_to_v6(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _migrate_v6_to_v7(conn: sqlite3.Connection) -> None:
+    """Additive migration: add ``checks`` to ``acceptance_criteria`` (ADR-0016).
+
+    Criteria parked for a browser under the old name are carried over: they
+    need a screen check and are waiting for one. Idempotent.
+    """
+    try:
+        cols = conn.execute("PRAGMA table_info(acceptance_criteria)").fetchall()
+    except sqlite3.DatabaseError:
+        return
+    if not cols or any(c[1] == "checks" for c in cols):
+        return
+    conn.execute(
+        "ALTER TABLE acceptance_criteria ADD COLUMN checks TEXT NOT NULL DEFAULT ''"
+    )
+    try:
+        conn.execute(
+            "UPDATE acceptance_criteria SET checks = 'screen' WHERE id IN "
+            "(SELECT ac_id FROM acceptance_deferrals "
+            "WHERE status = 'deferred:needs-browser')"
+        )
+        conn.execute(
+            "UPDATE acceptance_deferrals SET status = 'deferred:awaiting-screen' "
+            "WHERE status = 'deferred:needs-browser'"
+        )
+    except sqlite3.OperationalError:
+        pass  # no deferrals table in a database this old
+    conn.commit()
+
+
 _MIGRATIONS: list[tuple[int, Any]] = [
     (4, _migrate_v3_to_v4),
     (5, _migrate_v4_to_v5),
     (6, _migrate_v5_to_v6),
+    (7, _migrate_v6_to_v7),
 ]
 """(target_version, callable(conn) -> None). Append-only; never rewrite
 history. v1 → v2 and v2 → v3 only existed for per-workspace DBs that
@@ -1161,10 +1195,88 @@ def _row_to_ac(row: sqlite3.Row | tuple) -> dict[str, Any]:
         "ac_key": row[2],
         "text": row[3],
         "ordinal": row[4],
+        "checks": _split_checks(row[5]),
     }
 
 
-_AC_COLS = "id, story_id, ac_key, text, ordinal"
+def _split_checks(raw: str) -> set[str]:
+    return {c for c in (raw or "").split(",") if c}
+
+
+def add_ac_checks(
+    conn: sqlite3.Connection, workspace: str, ac_id: int,
+    checks: Iterable[str],
+) -> set[str]:
+    """Add to the checks a criterion needs and return all of them (ADR-0016).
+
+    Only ever adds: a later answer cannot make a criterion easier to pass.
+    """
+    row = conn.execute(
+        "SELECT checks FROM acceptance_criteria WHERE workspace = ? AND id = ?",
+        (workspace, int(ac_id)),
+    ).fetchone()
+    if row is None:
+        return set()
+    stored = _split_checks(row[0])
+    merged = stored | {c for c in checks if c}
+    if merged != stored:
+        conn.execute(
+            "UPDATE acceptance_criteria SET checks = ? WHERE id = ?",
+            (",".join(sorted(merged)), int(ac_id)),
+        )
+        conn.commit()
+    return merged
+
+
+#: SQL over ``acceptance_criteria ac``: has every check this criterion needs
+#: passed? A screen criterion needs a screen pass (and an API one when it asks
+#: for both); any other criterion is satisfied by any verifying test.
+_AC_VERIFIED_SQL = (
+    "CASE WHEN ac.checks LIKE '%screen%' THEN "
+    "  EXISTS (SELECT 1 FROM test_verifies_ac t WHERE t.ac_id = ac.id "
+    "          AND t.provenance = 'screen') "
+    "  AND (ac.checks NOT LIKE '%api%' OR EXISTS ("
+    "       SELECT 1 FROM test_verifies_ac t WHERE t.ac_id = ac.id "
+    "       AND t.provenance IN ('build', 'test'))) "
+    "ELSE EXISTS (SELECT 1 FROM test_verifies_ac t WHERE t.ac_id = ac.id) "
+    "END"
+)
+
+
+def screen_criteria_unverified(
+    conn: sqlite3.Connection, workspace: str,
+) -> list[dict[str, str]]:
+    """Criteria needing a screen check that have not passed all their checks."""
+    rows = conn.execute(
+        "SELECT ac.ac_key, s.story_key, ac.text, ac.checks, d.status, d.detail, "
+        "  EXISTS (SELECT 1 FROM test_verifies_ac t WHERE t.ac_id = ac.id "
+        "          AND t.provenance IN ('build', 'test')) "
+        "FROM acceptance_criteria ac "
+        "JOIN stories s ON s.id = ac.story_id "
+        "LEFT JOIN acceptance_deferrals d "
+        "  ON d.ac_id = ac.id AND d.workspace = ac.workspace "
+        "WHERE ac.workspace = ? AND ac.checks LIKE '%screen%' "
+        f"AND NOT ({_AC_VERIFIED_SQL}) "
+        "ORDER BY s.id, ac.ordinal",
+        (workspace,),
+    ).fetchall()
+    out: list[dict[str, str]] = []
+    for ac_key, story_key, text, checks, status, detail, api_passed in rows:
+        if status and status != "deferred:awaiting-screen":
+            reason = f"{status}: {(detail or '')[:160]}".rstrip(": ")
+        elif "api" in _split_checks(checks):
+            reason = ("API check passed; screen not checked" if api_passed
+                      else "neither the API nor the screen check has passed")
+        else:
+            reason = "screen not checked"
+        out.append({
+            "ac_key": ac_key, "story_key": story_key,
+            "text": text or "", "reason": reason,
+        })
+    return out
+
+
+_AC_COLS = "id, story_id, ac_key, text, ordinal, checks"
 
 
 def create_acceptance_criteria(
@@ -1177,7 +1289,8 @@ def create_acceptance_criteria(
     ``"STORY-003.AC-2"``), ``text``, ``ordinal``. UPSERTs on
     (story_id, ac_key) so re-decomposition rewrites the text without
     a UNIQUE violation; the row id is preserved across upserts so
-    existing ``test_verifies_ac`` edges survive.
+    existing ``test_verifies_ac`` edges survive. Changed text makes it a
+    different criterion, so its ``checks`` are decided afresh.
     """
     created: list[str] = []
     for item in items:
@@ -1202,6 +1315,7 @@ def create_acceptance_criteria(
             "(workspace, story_id, ac_key, text, ordinal) "
             "VALUES(?, ?, ?, ?, ?) "
             "ON CONFLICT(story_id, ac_key) DO UPDATE SET "
+            "checks = CASE WHEN text = excluded.text THEN checks ELSE '' END, "
             "text = excluded.text, ordinal = excluded.ordinal",
             (workspace, int(story_id), ac_key, text, int(ordinal)),
         )
@@ -1429,8 +1543,8 @@ def requirements_without_satisfying_story(
 def acs_without_verifying_test(
     conn: sqlite3.Connection, workspace: str,
 ) -> list[dict[str, Any]]:
-    """Acceptance criteria that no test marker covers — the untested-AC
-    gap set. Each row carries the parent ``story_key`` so the audit
+    """Acceptance criteria not verified by every check they need — the
+    untested-AC gap set. Each row carries the parent ``story_key`` so the audit
     report can group by story without an extra join.
     """
     rows = conn.execute(
@@ -1438,9 +1552,8 @@ def acs_without_verifying_test(
         "s.story_key, s.title "
         "FROM acceptance_criteria ac "
         "JOIN stories s ON s.id = ac.story_id "
-        "WHERE ac.workspace = ? AND NOT EXISTS ("
-        "  SELECT 1 FROM test_verifies_ac tva WHERE tva.ac_id = ac.id"
-        ") ORDER BY s.id, ac.ordinal",
+        f"WHERE ac.workspace = ? AND NOT ({_AC_VERIFIED_SQL}) "
+        "ORDER BY s.id, ac.ordinal",
         (workspace,),
     ).fetchall()
     return [
@@ -2269,10 +2382,9 @@ def seal_batch_atomically(
                 if STORY_NFR_ID_RE.fullmatch(key):
                     # NFR (SAFe enabler) stories legitimately produce no code:
                     # capability NFRs (performance, security posture,
-                    # availability) have no build-time implementable surface,
-                    # and the harness's own design puts their verification in
-                    # the ``teane test`` functional pack, not the build (see the
-                    # NFR-only-batch guardrail in test_generation). An NFR-only
+                    # availability) have no build-time implementable surface
+                    # (see the NFR-only-batch guardrail in
+                    # test_generation). An NFR-only
                     # batch is therefore ``empty_batch`` BY DESIGN, not a
                     # failure. Blocking here turned every capability NFR into
                     # "operator action required" on a fully-green app
@@ -2293,8 +2405,7 @@ def seal_batch_atomically(
                         (workspace, sid, session_id,
                          "nfr_deferred_to_functional_pack",
                          f"{key} is a non-functional requirement; no build-time "
-                         "code/tests expected — verification deferred to "
-                         "`teane test`.", now),
+                         "code/tests expected — left unverified.", now),
                     )
                     done_keys.append(key)
                     continue
@@ -2394,7 +2505,10 @@ def _status_label(status: str) -> str:
     return _STATUS_BADGE.get(status, status)
 
 
-def _render_stories_md(stories: list[dict[str, Any]]) -> str:
+def _render_stories_md(
+    stories: list[dict[str, Any]],
+    unverified_screen: Optional[dict[str, int]] = None,
+) -> str:
     lines = [
         "# Stories",
         "",
@@ -2431,8 +2545,14 @@ def _render_stories_md(stories: list[dict[str, Any]]) -> str:
         for s in fstories:
             deps = ", ".join(s["depends_on"]) or "—"
             ext = s.get("external_ref") or "—"
+            status = _status_label(s["status"])
+            pending = (unverified_screen or {}).get(s["story_key"], 0)
+            if pending:
+                status += (f", {pending} screen "
+                           f"{'criterion' if pending == 1 else 'criteria'} "
+                           "unverified")
             lines.append(
-                f"| {s['story_key']} | {_status_label(s['status'])} | "
+                f"| {s['story_key']} | {status} | "
                 f"{s['title']} | {deps} | {ext} |"
             )
         lines.append("")
@@ -2617,6 +2737,7 @@ def _render_requirements_coverage(
 def _render_ac_coverage(
     acs: list[dict[str, Any]],
     tests_by_ac_key: dict[str, list[str]],
+    screen_pending: Optional[set[str]] = None,
 ) -> list[str]:
     """Render the v5 Acceptance-criteria coverage table.
 
@@ -2649,6 +2770,8 @@ def _render_ac_coverage(
             tests_cell = "— (gap)"
         else:
             tests_cell = ", ".join(f"`{t}`" for t in tests)
+        if ac["ac_key"] in (screen_pending or set()):
+            tests_cell += " — screen not checked (gap)"
         lines.append(
             f"| {ac['story_key']} | `{ac['ac_key']}` | {text_cell} | "
             f"{tests_cell} |"
@@ -2668,6 +2791,7 @@ def _render_traceability_md(
     stories_by_req_key: Optional[dict[str, list[tuple[str, str]]]] = None,
     acs: Optional[list[dict[str, Any]]] = None,
     tests_by_ac_key: Optional[dict[str, list[str]]] = None,
+    screen_pending: Optional[set[str]] = None,
 ) -> str:
     lines = [
         "# Traceability matrix",
@@ -2730,7 +2854,7 @@ def _render_traceability_md(
         requirements or [], stories_by_req_key or {},
     ))
     lines.extend(_render_ac_coverage(
-        acs or [], tests_by_ac_key or {},
+        acs or [], tests_by_ac_key or {}, screen_pending,
     ))
     # Architecture coverage matrix, appended only when SPEC_ARCHITECTURE.md's
     # §11 summary is available. Bytes-identical TRACEABILITY.md output when
@@ -2890,7 +3014,12 @@ def regenerate_markdown_views(
         stories, files_by_story, defects_by_story, commits_by_story,
         requirements, stories_by_req_key, acs, tests_by_ac_key,
     ) = _collect_view_inputs(conn, workspace)
-    stories_md = _render_stories_md(stories)
+    pending_rows = screen_criteria_unverified(conn, workspace)
+    unverified_screen: dict[str, int] = {}
+    for row in pending_rows:
+        unverified_screen[row["story_key"]] = (
+            unverified_screen.get(row["story_key"], 0) + 1)
+    stories_md = _render_stories_md(stories, unverified_screen)
     trace_md = _render_traceability_md(
         stories, files_by_story, defects_by_story, commits_by_story,
         arch_summary=arch_summary,
@@ -2898,6 +3027,7 @@ def regenerate_markdown_views(
         stories_by_req_key=stories_by_req_key,
         acs=acs,
         tests_by_ac_key=tests_by_ac_key,
+        screen_pending={row["ac_key"] for row in pending_rows},
     )
 
     docs_dir = os.path.join(os.path.expanduser(workspace_path), "docs")

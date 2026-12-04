@@ -532,7 +532,7 @@ harness/
 │   ├── reconcile_workspace_from_spec()  # Rewrite features/stories rows with spec-authored IDs, preserving LLM scope_files
 │   └── _match_llm_to_spec()      # story_key then title-similarity match
 │   └── spec_reconciler_node()    # SPEC_REQUIREMENTS.md is authoritative; LLM output = scope_files enrichment only
-├── acceptance_gen.py     # Dual-altitude acceptance-scenario generator + the in-process client conftest (ADR-0006)
+├── acceptance_gen.py     # Acceptance generator: the checks each criterion needs, its API scenario, and the in-process client conftest (ADR-0006, ADR-0016)
 │   ├── generate_acceptance_scenarios()  # one dispatch per story; prompt states the DB / clock / credential contract
 │   ├── discover_db_override / discover_clock_override / discover_auth_contract  # what the conftest can promise
 │   ├── render_acceptance_conftest()     # `client` fixture: isolated DB, optional freeze_today(d, tz) / freeze_now(instant) — pins an instant on every function that reads the clock (one that returned a zoneless datetime still does), never on a helper derived from one — optional credential + anonymous() (FR-087)
@@ -542,7 +542,7 @@ harness/
 │   ├── gather_story_acceptance_context()  # Story + ACs + discovered routes/models/tables
 │   ├── discover_routes / discover_response_models / discover_db_tables / discover_table_schemas / discover_app_factory / discover_db_env_var
 │   ├── fallback_acceptance_scenarios()    # Offline TODO scaffolds (never a green-looking tautology)
-│   ├── render_integration_file() / splice_integration_scenarios() / render_e2e_spec()
+│   ├── render_integration_file() / splice_integration_scenarios()
 │   ├── quarantine_criterion() / unquarantine_criterion()  # Criterion-level counterparts of quarantine_function
 │   ├── gather_seed_context / build_seed_prompt / generate_seed_data_llm / validate_seed  # Seed-data generation
 │   └── load_scenario_feedback() / record_scenario_feedback()
@@ -551,7 +551,11 @@ harness/
 │   ├── run_acceptance()            # Run scenarios once in the sandbox via an injected runner
 │   ├── classify_acceptance_failure() / is_collection_error() / parse_pytest_outcomes()  # Triage: attributable / deferred:* / test-bug
 │   ├── AcceptanceRunResult / ACOutcome / TestOutcome / AcceptanceCollectionError
-│   └── select_runnable() / unverifiable_outcomes() / summarize()
+│   └── select_runnable() / unverifiable_outcomes() / hold_for_screen() / summarize()
+├── screen_criteria.py    # Which criteria need a screen, which are unverified, and planned screen files never written (FR-096, ADR-0016)
+│   ├── names_screen() / criterion_block() / app_has_screens()   # the deterministic floor
+│   ├── sync_checks() / unverified() / format_unverified()       # store checks (only ever added); the end-of-run list
+│   └── missing_screen_files() / missing_files_directive()       # one directive per story (patching_node)
 ├── acceptance_node.py    # Graph node: generate → write suite → sandbox run → birth check → record → route (repair | review | unit tier)
 │   ├── acceptance_node()           # Graph node (pass-through when acceptance.enabled=false)
 │   ├── route_after_acceptance()    # Routes on flags the node set (repair | review); graph wraps it with the unit-tier hop
@@ -603,8 +607,8 @@ harness/
 │   └── coverage_nonregression_ok() / count_test_functions / count_assertion_sites / symbol_coverage / public_symbols / has_code_linkage  # Non-regression guards
 ├── test_target.py        # `teane test` — Playwright e2e vs deployed compose stack (FR-073)
 │   └── test_node()                 # Graph entry for the test flow: prereq gate (flow_state) → test_runtime.run_test_pipeline
-├── playwright_gen.py     # E2E scenario generation for the test target (FR-073)
-│   ├── gather_scenario_context / generate_scenarios / fallback_scenarios / write_scenarios / cached_scenarios_dir
+├── playwright_gen.py     # Playwright spec writer plumbing for the test target (FR-073). No scenario writer exists (ADR-0016); removed when screen tests move into the build
+│   ├── gather_scenario_context / generate_scenarios (generator required) / write_scenarios / cached_scenarios_dir
 │   ├── ScenarioContext / Scenario / SpecFile / compute_scenario_cache_key
 │   └── ensure_chromium_installed()
 ├── test_defects.py       # e2e failures → CR-DEFECT-* change-request files consumable by `teane patch` (FR-073)
@@ -909,11 +913,11 @@ harness/
 │   ├── _recover_batch_files()    # Rebuild a batch's modified files from disk (batches.started_at) after a resume
 │   └── STORY_ZERO_PATCH_CAP      # Default 3; overridable via state['story_zero_patch_cap']
 ├── story_state.py        # SQLite state store for stories, batches, requirements, ACs and their links
-│   ├── SCHEMA_VERSION            # 6; forward-only migrations (_migrate_v3_to_v4, v4_to_v5 are clean-slate; v5_to_v6 is additive)
+│   ├── SCHEMA_VERSION            # 7; forward-only migrations (_migrate_v3_to_v4, v4_to_v5 are clean-slate; v5_to_v6 and v6_to_v7 are additive)
 │   ├── open_story_db() / state_db_path() / app_name_for_workspace()  # Global DB (~/.harness/state.db, TEANE_STATE_DB override); rows scoped by workspace basename
 │   ├── Features / requirements    # create_features, list_features, ensure_feature, create_requirements, list_requirements, ensure_requirement
 │   ├── Stories                    # create_stories, list_stories, get_story, get_planned_stories, mark_in_progress / mark_done / mark_blocked / mark_reopened
-│   ├── Acceptance criteria        # create_acceptance_criteria, list_acceptance_criteria, get_ac_by_key
+│   ├── Acceptance criteria        # create_acceptance_criteria, list_acceptance_criteria, get_ac_by_key, add_ac_checks, screen_criteria_unverified
 │   ├── Link tables                # link_story_to_requirements (story_satisfies_req), link_test_to_ac (test_verifies_ac with provenance), link_file (file_links)
 │   ├── Batches                    # start_batch, complete_batch, story_keys_for_batch, files_for_batch, set_batch_committed_sha
 │   ├── Coverage queries           # requirements_without_satisfying_story (hierarchical roll-up), acs_without_verifying_test
@@ -956,7 +960,7 @@ harness/
 ├── test_runtime.py       # End-to-end orchestration for `teane test` (Playwright)
 │   ├── PipelineResult             # exit_code (EXIT_OK 0 / EXIT_INFRA 1 / EXIT_DEFECTS 2), pass/fail counts, cluster_count, cr_paths, reason
 │   ├── PipelineOverrides          # Injection seams for every external touchpoint
-│   ├── run_test_pipeline()        # base URL -> scenarios (cache-aware) -> seed -> reachability -> chromium -> Playwright -> cluster -> CR-DEFECT emission
+│   ├── run_test_pipeline()        # with no scenario writer: stops, reason no_screen_tests (ADR-0016). Otherwise base URL -> scenarios (cache-aware) -> seed -> reachability -> chromium -> Playwright -> cluster -> CR-DEFECT emission
 │   ├── discover_base_url()        # First localhost-style URL in INSTALLATION.md, else a fallback
 │   ├── run_playwright()           # `npx playwright test --reporter=json --retries=N`; no JSON means infra failure
 │   └── _write_last_test_marker()  # .teane/last_test.json for status/observability; write failure never changes the exit code
@@ -1286,7 +1290,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | `lintgate_node` | lintgate.lintgate_node | Deterministic formatters/linters on the consumer-scoped file set (batch files in batch mode); creates-only formatting unless `lintgate.format_modified_files` | `messages`, ns{lintgate:{checked, formatted, linted, errors}, files_seen_by_llm} |
 | `diagnostics_node` | diagnostics_gate.diagnostics_node | Read-only type-checker gate, HEAD-baseline diffed; NEW errors go into `compiler_errors` (with fingerprint rotation). `ns.diagnostics.status="disabled"` pass-through when `diagnostics.enabled` false (repo config: true) | `compiler_errors`, `diagnostics_baseline`, `prior_diag_*` / `last_diag_*`, lc{diagnostics_rounds_since_compile}, ns{diagnostics:{status,new,total,...}} |
 | `compiler_node` | graph.compiler_node | Deterministic sandboxed build/test run; classifies failures (env_misconfig, build_command_blocked, cd_missing, build_env_timeout, no_tests_collected); on green: memory cleanse, clears `pending_mutations`, stamps `batch_gate_progress[batch].compile_passed`, resets stall tripwires | `exit_code`, `compiler_errors`, `prior_diag_*` / `last_diag_*`, `build_command` / `sandbox_config` / `allow_network` (only when adapted), `pending_mutations`=[] and `batch_gate_progress` (green only), memory-cleanse delta (messages), lc{compiler, diagnostics_rounds_since_compile reset, final_verify, missing_dep_consecutive_same, missing_dep_last_symbol, preemptive_rewire_used + stall-counter resets}, ns{current_node, static_preflight, last_build_output, env_misconfig(+_symbol), build_command_blocked(+_rule), build_command_cd_missing(+_dir), build_env_timeout, first_failure_*, no_tests_collected, no_tests_has_source, tests_not_collected, security_scan} |
-| `acceptance_node` | acceptance_node.acceptance_node wrapped by `graph._acceptance_before_unit_tier` | ADR-0006: generate + run integration scenarios for the batch's ACs against the compiled app, birth-check (regenerate scenarios that fail as broken tests), record outcomes in DB, park over-cap failures. **PASS-THROUGH unless `acceptance.enabled`** (repo config: true); also passes through when no stories in scope (batch 0), no runnable ACs, or no app client. Wrapper passes through without re-running when the unit tier was just born green and no repair ran since; stamps `acceptance_seen_batch` | `compiler_errors` (attributable failures appended, only in repair-round case), `loop_counter`{acceptance_repair, acceptance_repair_batch, acceptance_seen_batch}, `budget_remaining_usd`, ns{current_node, skipped, acceptance_attributable, acceptance_summary} |
+| `acceptance_node` | acceptance_node.acceptance_node wrapped by `graph._acceptance_before_unit_tier` | ADR-0006/0016: record the checks each criterion needs, generate + run API scenarios for the batch's ACs against the compiled app (a pass on a screen criterion is recorded but the criterion stays `deferred:awaiting-screen`), birth-check (regenerate scenarios that fail as broken tests), record outcomes in DB, park over-cap failures. **PASS-THROUGH unless `acceptance.enabled`** (repo config: true); also passes through when no stories in scope (batch 0), no runnable ACs, or no app client. Wrapper passes through without re-running when the unit tier was just born green and no repair ran since; stamps `acceptance_seen_batch` | `compiler_errors` (attributable failures appended, only in repair-round case), `loop_counter`{acceptance_repair, acceptance_repair_batch, acceptance_seen_batch}, `budget_remaining_usd`, ns{current_node, skipped, acceptance_attributable, acceptance_summary} |
 | `repair_node` | graph.repair_node | Repair LLM with authority over code AND tests (test edits reviewed by `test_edit_review`); can call `run_tests`; deterministic autofix rules; reflection judge; REWRITE_FILE recovery | `messages`, `modified_files`, `batch_modified_files`, `token_tracker`, `budget_remaining_usd`, `promoted_codes_next_round`, `sticky_create_rejections`, `stuck_rewrite_signal_paths`, lc{repair, total_repairs, no_progress_repairs, consecutive_zero_patch_rounds, consecutive_all_allowlist_rejected_rounds, consecutive_distraction_rounds, consecutive_low_signal_rounds, replace_block_misses_per_file, stuck_rewrite_recovery_attempted, + ~30 judge/triage/hypothesis counters}, ns{current_node, repair_context, repair_success, repair_fail, autofix, allowlist_rejections, patch_failures, allowed_paths, files_seen_by_llm, llm_silent, hitl_trigger, budget_exhausted, error} |
 | `code_review_node` | graph.code_review_node | Independent reviewer LLM critiques the batch-scoped files; patcher may re-patch. **PASS-THROUGH (`ns.skipped=True`) when `code_reviewer_primary` is unset, no gateway, cycle cap (`max_code_review_cycles`, default 1) reached, budget below `low_budget_skip_usd`, or no modified files in scope** | `modified_files`, `batch_modified_files`, `pending_mutations`, `reviewer_comments_code`, `token_tracker`, `budget_remaining_usd`, `batch_gate_progress` (`review_passed`, ONLY on the zero-findings path; skip paths do not stamp it), lc{review_code}, ns{current_node, skipped, repatched, findings_count, repatch_success, repatch_real_success, repatch_no_ops, repatch_total, code_review_revert_snapshot} |
 | `security_scan_node` | security.security_scan_node | SAST + secrets (gitleaks/bandit/semgrep/trivy) + deterministic autofix; block-severity findings become `compiler_errors`. **Returns `{}` when `security_scan.enabled` is false** (default true) | `compiler_errors`, `modified_files` (autofix), `pending_mutations` (autofix appends), `arch_summary`, `messages`, `prior_diag_*`/`last_diag_*` (via fingerprint rotation), lc{security}, ns{security_scan:{passed, attempt, max_attempts, autofix_applied, autofix_needs_reverify, autofix_files, warnings, crashed_scanners, ...}} |
@@ -1313,7 +1317,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | **Orchestration** | LangGraph ≥ 0.4.0 (dev venv: 1.2.9) | Stateful graph execution with checkpointing; `StateGraph(AgentState)` typed state schema. Undeclared state keys are silently dropped by the channel layer, so every key a node reads/writes must be declared on `AgentState`. |
 | **Language** | Python ≥ 3.14 (`requires-python = ">=3.14"`) | Session/thread ids use stdlib `uuid.uuid7()` (time-ordered, new in 3.14); this replaced the abandoned third-party `uuid7` package, which is no longer a dependency. `teane doctor` fails below 3.14. |
 | **Checkpoint persistence** | `langgraph-checkpoint-sqlite` ≥ 2.0.0 (brings `aiosqlite` transitively) + WAL mode | `HarnessAsyncSqliteSaver` subclasses LangGraph's `AsyncSqliteSaver`: adds message redaction before write, TTL garbage collection, schema-version stamp, tracked/daemonised aiosqlite worker thread. Crash-safe, zero-config. |
-| **Application state stores** | stdlib `sqlite3` (synchronous), WAL + `busy_timeout=5000` | `state.db` (stories/traceability, schema v6), `web.db` (dashboard), `repo_index.db` (retrieval), `schedule.db` (job history). See §6.4–6.7. |
+| **Application state stores** | stdlib `sqlite3` (synchronous), WAL + `busy_timeout=5000` | `state.db` (stories/traceability, schema v7), `web.db` (dashboard), `repo_index.db` (retrieval), `schedule.db` (job history). See §6.4–6.7. |
 | **File I/O** | aiofiles ≥ 24.0 | Non-blocking disk ops in the patcher; lazily imported with a sync `open()` fallback when absent. |
 | **AST Parsing** | tree-sitter ≥ 0.23 + tree-sitter-language-pack ≥ 1.8 | One wheel covers the locked stack (Python / Java / JS / TS / TSX) plus surrounding grammars; used by the patcher, impact analysis, React contract tests and the CLI. |
 | **HTTP Client** | httpx ≥ 0.28 | Async client with connection pooling and per-call timeouts; used by every provider class and the embeddings backend. |
@@ -1896,9 +1900,9 @@ A crash during acceptance or the unit tier therefore resumes at `code_review_nod
 
 **Decision**: `harness/traceability.py::TraceabilityReport` exposes `has_req_gap()` and `has_ac_gap()` separately from the union `has_failures()`. The end-of-session gate in `installation_doc_node` gates on `has_req_gap` in every flow but on `has_ac_gap` only when `state["flow"] == "test"`. `has_failures()` retained for backwards compat.
 
-**Rationale**: Unit tests generated during `teane build` / `teane patch` link to code modules; acceptance criteria are closed by Playwright tests emitted by `teane test`. Forcing build/patch to gate on AC coverage produced an unfixable headless auto-resume loop — `traceability_node` re-runs the same audit against unchanged DB state, HITL fires, auto-resume routes back to `traceability_node`. Finsearch 156032347 hit the 2-cycle cap with 25/124 ACs untested; the run exited unsuccessfully despite every UT passing.
+**Rationale**: Unit tests generated during `teane build` / `teane patch` link to code modules, and a build cannot always close every criterion (an unmet dependency; a screen check it does not run yet, §5.115). Forcing build/patch to gate on AC coverage produced an unfixable headless auto-resume loop — `traceability_node` re-runs the same audit against unchanged DB state, HITL fires, auto-resume routes back to `traceability_node`. Finsearch 156032347 hit the 2-cycle cap with 25/124 ACs untested; the run exited unsuccessfully despite every UT passing.
 
-**Trade-off**: Build/patch reports "clean exit" even when ACs are untested — an operator relying on the exit code alone misses the coverage delta. Mitigated by the per-batch soft warning and the end-of-session report line noting AC coverage is closed by `teane test`.
+**Trade-off**: Build/patch can report "clean exit" with ACs unverified for reasons other than the screen. Mitigated by the per-batch soft warning and the end-of-session report. Unverified screen criteria do make the run partial (§5.115).
 
 ### 5.65 System-Prompt Diet (FR-082)
 
@@ -1959,7 +1963,7 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 
 **Rationale**: A unit test anchored on the code should characterize the code; [[ADR-0005]] measured 77% of repair calls spent on tests that were wrong when written. Acceptance is the independent oracle ahead of the unit tier. Acceptance is not re-run on the second pass when the tier was born green and no repair has run, since re-running regenerates every unverified scenario and could restart a repair loop on a criterion that was just parked.
 
-**Trade-off**: A characterization test pins what the code does, including a defect acceptance missed, and the unit tier no longer checks code against the spec at all (acceptance and `teane test` do). The first compile of a batch runs without that batch's unit tests. Outside batch mode or without acceptance nothing changes.
+**Trade-off**: A characterization test pins what the code does, including a defect acceptance missed, and the unit tier no longer checks code against the spec at all (acceptance does). The first compile of a batch runs without that batch's unit tests. Outside batch mode or without acceptance nothing changes.
 
 ### 5.71 Reviewed Test Edits; the Tamper Guard and Escape Ladder Removed (FR-086)
 
@@ -2177,6 +2181,14 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 
 ### 5.114 A Headless Gate Is Not a Developer
 **Decision**: When nobody can be asked (`--hitl-repair=false`, `CI`, `HARNESS_AUTO_APPROVE` or no TTY), `hitl_menu_loop` prints no menu; it logs what the menu would have said as one record. Every stop the harness then makes by itself (out of budget, a spent auto-resume cap, an invalid decomposition) is a **suspend** (`cli._stop_headless_run`): nothing is rolled back, and `hitl_abandon` is set only by a developer choosing `[q]`. A budget stop still gives exit code 3. `node_state["hitl_terminated_reason"]` names the stop, so `route_after_hitl` and the log do not credit it to a developer; resume clears it and `budget_terminated`, and after a cap stop also clears the per-file stuck trackers. **Rationale**: the budget path picked `[q]`, whose confirmation is answered "no" with nobody to ask, so it re-entered the gate forever. Out of money is not a decision to discard the work. **Trade-off**: a resumed session keeps its checkpointed budget of zero; spending more needs a new run with a higher `token_budget.hard_cap_usd`. The auto-resume counts also stay spent, so a resume after a cap stop gets one more repair attempt. Under `--git true` the unfinished work stays on the session's patch branch.
+
+### 5.115 A Screen Criterion Is Not Verified by an API Test (FR-096, ADR-0016 phase 1)
+
+**Decision**: Each acceptance criterion stores the checks it needs (`acceptance_criteria.checks`: `api`, `screen`). The scenario writer says; `screen_criteria.names_screen` adds `screen` when the title or its Given/When/Then names something seen or done on a page, whatever the model said (including `not-runtime`), in any app with a UI. Checks are only added; changed criterion text resets them. A screen criterion is verified only by a `screen` edge in `test_verifies_ac` (plus a `build`/`test` edge when it also needs `api`). Until then it is `deferred:awaiting-screen`, `STORIES.md` shows it beside the story's status, and `cli._report_screen_criteria` lists it after the graph and makes `build` / `patch` / `resume` exit partial (1) through `node_state.screen_unverified`, leaving the graph's exit code alone so `--git true` keeps the work. `patching_node` asks once per story for planned client files that were never written; `story_loop` gives it one more turn and then advances whatever it produced.
+
+**Rationale**: lumina 01a23d2a recorded "Quick actions are hidden when contact channels are absent" and "Notification badge shows today and next 7 days count" as passed, with neither in the app.
+
+**Trade-off**: No screen test runs yet, so a UI app's build cannot exit clean until ADR-0016 phases 2-4. The floor is a word list: an API rule that mentions the dashboard is also held. A wrong "screen" costs one later test; a wrong "API only" is a false pass.
 
 ## 6. Data Model Overview
 
@@ -2479,7 +2491,7 @@ The Agile/story pipeline (decomposition, batches, per-batch verification, tracea
 
 **Key canonicalisation.** Story keys and requirement keys are stored zero-padded canonical (`STORY-001`, `FR-007`, `NFR-SEC-001`, `STORY-NFR-003`); AC keys as `<canonical story>.AC-<n>` (`STORY-003.AC-2`, tail not padded). `_canon` / `_canon_ac` (wrapping `harness.req_ids`) fold either spelling at every public helper boundary.
 
-**SCHEMA_VERSION = 6** (`schema_meta(key, value)` row `schema_version`). Fresh DBs are created straight at v6 from `_SCHEMA_SQL`. `open_story_db()` ensures `schema_meta`, runs `_apply_migrations` BEFORE `_SCHEMA_SQL` (the DDL's indexes reference v4+ columns), then `executescript(_SCHEMA_SQL)`. Forward-only registry `_MIGRATIONS = [(4, v3→v4), (5, v4→v5), (6, v5→v6)]`.
+**SCHEMA_VERSION = 7** (`schema_meta(key, value)` row `schema_version`). Fresh DBs are created straight at v7 from `_SCHEMA_SQL`. `open_story_db()` ensures `schema_meta`, runs `_apply_migrations` BEFORE `_SCHEMA_SQL` (the DDL's indexes reference v4+ columns), then `executescript(_SCHEMA_SQL)`. Forward-only registry `_MIGRATIONS = [(4, v3→v4), (5, v4→v5), (6, v5→v6), (7, v6→v7)]`. v6→v7 adds `acceptance_criteria.checks` and turns a `deferred:needs-browser` row into a `screen` check with status `deferred:awaiting-screen`.
 
 | Version | Change | Migration behaviour |
 |---|---|---|
@@ -2489,7 +2501,7 @@ The Agile/story pipeline (decomposition, batches, per-batch verification, tracea
 | v5 | Industry-grade traceability: new `requirements`, `acceptance_criteria`, `story_satisfies_req`, `test_verifies_ac`; JSON `stories.acceptance_criteria` column dropped | `_migrate_v4_to_v5`: **destructive** — drops all v4 tables when `stories.acceptance_criteria` exists (re-decomposition required) |
 | v6 | ADR-0006: `test_verifies_ac.provenance`, new `acceptance_deferrals` table | `_migrate_v5_to_v6`: **additive** `ALTER TABLE test_verifies_ac ADD COLUMN provenance TEXT NOT NULL DEFAULT ''`, idempotent, preserves edges; `acceptance_deferrals` appears via the `CREATE IF NOT EXISTS` DDL |
 
-### Tables (14, plus `sqlite_sequence`) — verified against the live file (`schema_version|6`)
+### Tables (14, plus `sqlite_sequence`) — verified against the live file at v6; v7 adds one column
 
 ```
 state.db
@@ -2547,7 +2559,8 @@ state.db
 ├── acceptance_criteria
 │   ├── id PK, workspace NOT NULL, story_id → stories.id ON DELETE CASCADE
 │   ├── ac_key TEXT NOT NULL           # "STORY-003.AC-2"; UNIQUE(story_id, ac_key)
-│   └── text TEXT NOT NULL, ordinal INTEGER NOT NULL
+│   ├── text TEXT NOT NULL, ordinal INTEGER NOT NULL
+│   └── checks TEXT NOT NULL DEFAULT ''   # v7: '' not decided, else 'api', 'screen' or 'api,screen' (ADR-0016); reset when text changes
 ├── story_satisfies_req                # M:N story → requirement; PK(story_id, requirement_id); no workspace column
 │   ├── story_id → stories.id ON DELETE CASCADE
 │   └── requirement_id → requirements.id ON DELETE CASCADE
@@ -2555,7 +2568,7 @@ state.db
 │   ├── workspace NOT NULL
 │   ├── test_path TEXT NOT NULL, test_function_name TEXT NOT NULL DEFAULT ''   # '' = file-level marker (NOT NULL so the PK dedupes)
 │   ├── ac_id → acceptance_criteria.id ON DELETE CASCADE
-│   └── provenance TEXT NOT NULL DEFAULT ''   # '' legacy/unit @verifies marker | 'build' in-build acceptance run | 'test' post-deploy `teane test` (ADR-0006)
+│   └── provenance TEXT NOT NULL DEFAULT ''   # '' legacy/unit @verifies marker | 'build' in-build API acceptance run | 'screen' a screen check (ADR-0016; nothing writes it yet) | 'test' older `teane test` pass
 └── acceptance_deferrals               # ADR-0006: ACs not verified this batch but NOT failed
     ├── workspace NOT NULL, ac_id → acceptance_criteria.id ON DELETE CASCADE   # PK(workspace, ac_id)
     ├── status TEXT NOT NULL           # a harness.acceptance_run STATUS_* value
@@ -2567,8 +2580,8 @@ Relationship summary: `features 1─* stories`; `features 1─* batches`; `batch
 
 ### The three tables the spec most needs to explain
 - **`defects`** — queryable record of stories that did not cleanly complete. `status` is `open` until a later seal resolves it (`resolve_defects_for_story`, or `seal_batch_atomically` when the story finally seals `done`). `severity` is a free-form category string. Values written today: `repair_cap_exceeded` (story_loop, legacy non-batch story mode, also marks the story `blocked`), `empty_batch_seal` (batch sealed with zero modified files; stories `blocked`), `nfr_deferred_to_functional_pack` (NFR/enabler story in an empty batch is sealed `done` with an open low-severity note; verification owed to `teane test`), `traceability_rollback` (stories sealed `done` with no `file_links` downgraded to `blocked` when the traceability gate fails the session), `parked_at_hitl_cap` (ADR-0010 step 1, `blocker_parking`: failing-test blocker quarantined at a headless HITL cap), `failed_at_birth` (ADR-0010 step 3, `unit_birth`: unit test failing at birth). `diagnostic_json` carries structured context (compiler errors, exit code, repair total).
-- **`acceptance_deferrals`** — written by `acceptance_node` for ACs it could not verify without failing them (prerequisite not built, needs a browser, not runtime-testable, collection error, quarantined) and by `blocker_parking` (`deferred:quarantined`). A later batch re-attempts them (`list_acceptance_deferrals` feeds the next run); a pass clears the row (`clear_acceptance_deferral`); TRACEABILITY renders them as pending-not-failed. `status` takes `acceptance_run.STATUS_*` values: `passed`, `attributable`, `deferred:blocked-by-dependency`, `deferred:collection-error`, `deferred:needs-browser`, `deferred:not-runtime`, `test-bug`, `deferred:quarantined`. (Rows persisted are the deferral/attributable statuses; passes go to `test_verifies_ac`.)
-- **`test_verifies_ac`** — the edge from a test (file or function) to the acceptance criterion it verifies. Written by `test_generation` from `# @verifies: STORY-003.AC-2` markers (provenance `''`) and by `acceptance_node` for passing in-build scenarios (provenance `'build'`, `INSERT OR IGNORE` so an existing edge is not overwritten; `acs_verified_with_provenance(…,"build")` lets later batches skip already-verified ACs). The docstring also names provenance `'test'` for the post-deploy browser pass and a `set_test_ac_provenance` upgrade helper; neither exists in the code (see CAVEATS).
+- **`acceptance_deferrals`** — written by `acceptance_node` for ACs it could not verify without failing them (prerequisite not built, needs a screen check, not runtime-testable, collection error, quarantined) and by `blocker_parking` (`deferred:quarantined`). A later batch re-attempts them (`list_acceptance_deferrals` feeds the next run); a pass clears the row (`clear_acceptance_deferral`), except that an API pass on a criterion that also needs the screen leaves it `deferred:awaiting-screen`; TRACEABILITY renders them as pending-not-failed. `status` takes `acceptance_run.STATUS_*` values: `passed`, `attributable`, `deferred:blocked-by-dependency`, `deferred:collection-error`, `deferred:awaiting-screen`, `deferred:not-runtime`, `test-bug`, `deferred:quarantined`. (Rows persisted are the deferral/attributable statuses; passes go to `test_verifies_ac`.)
+- **`test_verifies_ac`** — the edge from a test (file or function) to the acceptance criterion it verifies. Written by `test_generation` from `# @verifies: STORY-003.AC-2` markers (provenance `''`) and by `acceptance_node` for passing in-build scenarios (provenance `'build'`, `INSERT OR IGNORE` so an existing edge is not overwritten; `acs_verified_with_provenance(…,"build")` lets later batches skip already-verified ACs). A screen criterion counts as verified only with a `'screen'` edge (`_AC_VERIFIED_SQL`, ADR-0016). The docstring also names provenance `'test'` for the post-deploy browser pass and a `set_test_ac_provenance` upgrade helper; neither exists in the code (see CAVEATS).
 
 ### Purge / lifecycle details
 `purge_state_db` deletes child tables first (`test_verifies_ac`, `story_satisfies_req`, `acceptance_criteria`, `file_links`, `test_runs`, `defects`, `commits`, `batch_stories`) then `batches`, `stories`, `requirements`, `features`, all scoped by workspace; `acceptance_deferrals` is not named in either purge list and relies on `ON DELETE CASCADE` from `acceptance_criteria` (foreign keys are ON per connection). `seal_batch_atomically` performs the whole batch seal (story status, defect resolve, `file_links` upsert, batch status/`committed_sha`, `commits` row) in ONE `BEGIN IMMEDIATE` transaction; the git commit itself happens first, outside it.
@@ -2691,7 +2704,7 @@ Relationship summary: `features 1─* stories`; `features 1─* batches`; `batch
 | `post_mortem` | Automated failure post-mortems (learning loop) |
 | `test_generation` | Unit-test generation + gates (triage, spec-consistency review, characterization unit tier, birth caps) |
 | `test_regeneration` | Test-author regeneration (code linkage, coverage non-regression) |
-| `acceptance` | ADR-0006 in-build acceptance verification (altitudes, scenario/seed caps, repair rounds, birth check) |
+| `acceptance` | ADR-0006 in-build acceptance verification (scenario/seed caps, repair rounds, birth check) |
 | `decomposition` | ADR-0007 decomposition-quality review / enforce / remediate |
 | `traceability` | End-of-run traceability gate (`enforce`, `enforce_reqs`, `enforce_acs`, gap-fill, semantic review) |
 | `planning` | `embed_constraint_nfrs` (ADR-0004), `scoped_spec_context` (ADR-0008) |

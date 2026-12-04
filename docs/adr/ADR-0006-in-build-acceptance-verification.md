@@ -1,6 +1,6 @@
 # ADR-0006: In-Build Acceptance-Criterion Verification
 
-**Status:** Accepted (**amended 2026-11-29** — see the addendum at the end: the generated suite now owns the credential and a birth check regenerates provably broken scenarios; design ratified 2026-08-21; **Phase 0 in progress** — dual-altitude generators; graph node + later phases pending, see Action Items). Supersedes the build↔test AC boundary set by [[ADR-0005]] and the `flow == "test"`-only AC gate.
+**Status:** Accepted (**amended 2026-11-29** — see the addendum at the end: the generated suite now owns the credential and a birth check regenerates provably broken scenarios; design ratified 2026-08-21; **Phase 0 in progress** — dual-altitude generators; graph node + later phases pending, see Action Items). Supersedes the build↔test AC boundary set by [[ADR-0005]] and the `flow == "test"`-only AC gate. **Amended 2026-12-04 by [[ADR-0016]]:** the `backend-verifiable` / `ui-only` classification, the `e2e` altitude, `deferred:needs-browser` and browser verification after deployment described below no longer exist; a criterion that needs a screen stays unverified until it is checked on one, inside the build.
 **Date:** 2026-08-21
 **Deciders:** Teane harness maintainers
 **Related:** [[ADR-0001]] (test-author regeneration for unsatisfiable tests), [[ADR-0003]] (hybrid deterministic + LLM test generation), [[ADR-0004]] (constraint NFRs → acceptance criteria), [[ADR-0005]] (shift-left test quality to minimize repair)

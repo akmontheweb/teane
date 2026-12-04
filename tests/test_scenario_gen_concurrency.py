@@ -46,7 +46,7 @@ def _ctx(story_key: str) -> ag.StoryAcceptanceContext:
 def _scenario(story_key: str) -> ag.AcceptanceScenario:
     return ag.AcceptanceScenario(
         f"{story_key}.AC-1", f"test_{story_key.lower().replace('-', '_')}",
-        ag.ALTITUDE_INTEGRATION, ag.CLASS_BACKEND, "assert True",
+        "assert True",
     )
 
 
@@ -134,7 +134,7 @@ class TestItRunsConcurrently:
         self, monkeypatch,
     ):
         h = _Harness(monkeypatch)
-        scen, _nr, _b = await _run({**CFG, "scenario_gen_concurrency": 0})
+        scen, _nr, _checks, _b = await _run({**CFG, "scenario_gen_concurrency": 0})
         assert h.peak == 1
         assert len(scen) == 4
 
@@ -151,7 +151,7 @@ class TestOrderIsPreserved:
             "STORY-001": 0.08, "STORY-002": 0.06,
             "STORY-003": 0.04, "STORY-004": 0.01,
         })
-        scen, _nr, _b = await _run()
+        scen, _nr, _checks, _b = await _run()
         assert h.order[0] == "STORY-004", "the fixture must invert completion"
         assert [s.verifies for s in scen] == [f"{s}.AC-1" for s in STORIES]
 
@@ -163,7 +163,7 @@ class TestBudgetAccounting:
         Chaining would read the remainder as 9.99 for the whole batch; the
         real spend is four times one call."""
         _Harness(monkeypatch, cost=0.01)
-        _s, _nr, budget = await _run(budget=10.0)
+        _s, _nr, _checks, budget = await _run(budget=10.0)
         assert budget == pytest.approx(9.96), (
             "four calls at $0.01 must cost $0.04, not $0.01"
         )
@@ -171,19 +171,19 @@ class TestBudgetAccounting:
     @pytest.mark.asyncio
     async def test_a_failed_call_is_not_billed(self, monkeypatch):
         _Harness(monkeypatch, cost=0.01, fails=["STORY-003"])
-        _s, _nr, budget = await _run(budget=10.0)
+        _s, _nr, _checks, budget = await _run(budget=10.0)
         assert budget == pytest.approx(9.97)
 
     @pytest.mark.asyncio
     async def test_the_budget_never_goes_negative(self, monkeypatch):
         _Harness(monkeypatch, cost=5.0)
-        _s, _nr, budget = await _run(budget=1.0)
+        _s, _nr, _checks, budget = await _run(budget=1.0)
         assert budget == 0.0
 
     @pytest.mark.asyncio
     async def test_no_jobs_leaves_the_budget_untouched(self, monkeypatch):
         _Harness(monkeypatch)
-        _s, _nr, budget = await _run(budget=7.5, stories=[])
+        _s, _nr, _checks, budget = await _run(budget=7.5, stories=[])
         assert budget == 7.5
 
 
@@ -194,7 +194,7 @@ class TestFailureIsolation:
     ):
         """Sequentially this raised and cost the batch everything after it."""
         _Harness(monkeypatch, fails=["STORY-002"])
-        scen, _nr, _b = await _run()
+        scen, _nr, _checks, _b = await _run()
         assert [s.verifies for s in scen] == [
             "STORY-001.AC-1", "STORY-003.AC-1", "STORY-004.AC-1",
         ]
@@ -202,7 +202,7 @@ class TestFailureIsolation:
     @pytest.mark.asyncio
     async def test_every_story_failing_is_survivable(self, monkeypatch):
         _Harness(monkeypatch, fails=STORIES)
-        scen, nr, budget = await _run(budget=10.0)
+        scen, nr, _checks, budget = await _run(budget=10.0)
         assert scen == []
         assert nr == {}
         assert budget == 10.0
@@ -268,7 +268,7 @@ class TestTheSkipLogicSurvives:
                 )
             ),
         )
-        scen, _nr, _b = await an._generate_batch_scenarios(
+        scen, _nr, _checks, _b = await an._generate_batch_scenarios(
             "/ws", STORIES, {"scenario_source": "fallback"},
             gateway=None, budget=0.0,
         )

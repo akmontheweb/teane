@@ -38,7 +38,7 @@ def _sc(ac: str, body: str = "resp = client.get('/x')\nassert resp.status_code =
         name: str | None = None) -> ag.AcceptanceScenario:
     return ag.AcceptanceScenario(
         ac, name or f"test_{ac.replace('.', '_').replace('-', '_').lower()}",
-        ag.ALTITUDE_INTEGRATION, ag.CLASS_BACKEND, body,
+        body,
     )
 
 
@@ -112,7 +112,7 @@ class TestWhatCountsAsABirthDefect:
 
     def test_a_deferral_that_is_not_about_the_test_is_left_alone(self):
         r = _result(
-            (S1, ar.STATUS_DEFERRED_UI, "'_Client' object has no attribute 'x'"),
+            (S1, ar.STATUS_DEFERRED_SCREEN, "'_Client' object has no attribute 'x'"),
             (S2, ar.STATUS_DEFERRED_COLLECTION, "'_Client' object has no attribute 'x'"),
         )
         assert _kinds(r, [_sc(S1), _sc(S2)]) == {}
@@ -416,17 +416,15 @@ class TestRegeneratingInTheNode:
         ))
         assert repl == {}
 
-    def test_a_ui_only_reclassification_keeps_the_original_scenario(self, monkeypatch, tmp_path):
-        # A regenerated criterion the generator now calls ui-only has no
-        # integration scenario; it is simply absent from the replacements.
+    def test_a_screen_only_reclassification_keeps_the_original_scenario(self, monkeypatch, tmp_path):
+        # A regenerated criterion the generator now calls screen-only has no
+        # API scenario; it is simply absent from the replacements.
         self._install(monkeypatch, returns=False)
 
         async def _generate(ctx, **kw):
             return ag.AcceptanceGenResult(
                 story_key=ctx.story_key, budget_remaining_usd=kw["budget_remaining_usd"],
-                scenarios=[ag.AcceptanceScenario(
-                    "STORY-001.AC-1", "x", ag.ALTITUDE_E2E, ag.CLASS_UI,
-                    "await expect(page).toBeVisible()")],
+                checks={"STORY-001.AC-1": {"screen"}},
             )
 
         monkeypatch.setattr(ag, "generate_acceptance_scenarios", _generate)

@@ -5,7 +5,7 @@ Pure — the sandbox runner is a fake callable.
 
 from __future__ import annotations
 
-from harness.acceptance_gen import ALTITUDE_E2E, ALTITUDE_INTEGRATION, CLASS_BACKEND, CLASS_UI, AcceptanceScenario
+from harness.acceptance_gen import AcceptanceScenario
 from harness import acceptance_run as ar
 from harness.acceptance_run import (
     STATUS_ATTRIBUTABLE,
@@ -17,7 +17,7 @@ from harness.acceptance_run import (
 
 
 def _int_scen(ac: str, name: str) -> AcceptanceScenario:
-    return AcceptanceScenario(ac, name, ALTITUDE_INTEGRATION, CLASS_BACKEND, "    assert client.get('/').status_code == 200")
+    return AcceptanceScenario(ac, name, "    assert client.get('/').status_code == 200")
 
 
 # ---------------------------------------------------------------------------
@@ -98,11 +98,10 @@ class TestClassify:
 
 
 class TestSelectRunnable:
-    def test_excludes_e2e_and_already_passed(self):
+    def test_excludes_already_passed(self):
         scen = [
             _int_scen("STORY-1.AC-1", "test_a"),
             _int_scen("STORY-1.AC-2", "test_b"),
-            AcceptanceScenario("STORY-1.AC-3", "e2e", ALTITUDE_E2E, CLASS_UI, "expect(x)"),
         ]
         runnable = ar.select_runnable(scen, already_passed={"STORY-1.AC-1"})
         assert [s.verifies for s in runnable] == ["STORY-1.AC-2"]
@@ -117,6 +116,31 @@ def _runner(outcomes):
     def _r(paths, workspace):
         return outcomes
     return _r
+
+
+class TestHoldForScreen:
+    def test_an_api_pass_on_a_screen_criterion_is_not_reported_verified(self):
+        result = ar.AcceptanceRunResult(outcomes=[
+            ar.ACOutcome("STORY-1.AC-1", STATUS_PASSED),
+            ar.ACOutcome("STORY-1.AC-2", STATUS_PASSED),
+        ])
+
+        held = ar.hold_for_screen(result, {"STORY-1.AC-2"})
+
+        summary = ar.summarize(held)
+        assert summary["passed_acs"] == ["STORY-1.AC-1"]
+        assert summary["deferred_acs"] == [
+            ("STORY-1.AC-2", ar.STATUS_DEFERRED_SCREEN),
+        ]
+        # The raw result still drives recording and quarantine removal.
+        assert [o.status for o in result.outcomes] == [STATUS_PASSED] * 2
+
+    def test_a_failure_is_reported_as_the_failure_it_is(self):
+        result = ar.AcceptanceRunResult(outcomes=[
+            ar.ACOutcome("STORY-1.AC-1", STATUS_ATTRIBUTABLE, "assert 1 == 2"),
+        ])
+        held = ar.hold_for_screen(result, {"STORY-1.AC-1"})
+        assert held.outcomes[0].status == STATUS_ATTRIBUTABLE
 
 
 class TestRunAcceptance:
@@ -187,8 +211,7 @@ class TestRunAcceptance:
         assert o.is_deferred is True
 
     def test_nothing_runnable_returns_not_ran(self):
-        scen = [AcceptanceScenario("STORY-1.AC-1", "e2e", ALTITUDE_E2E, CLASS_UI, "expect(x)")]
-        res = ar.run_acceptance(scen, [], "/ws", runner=_runner([]))
+        res = ar.run_acceptance([], [], "/ws", runner=_runner([]))
         assert res.ran is False
         assert res.outcomes == []
 

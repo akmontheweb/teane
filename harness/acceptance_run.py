@@ -29,12 +29,10 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 
 from harness.acceptance_gen import (
-    ALTITUDE_E2E,
-    ALTITUDE_INTEGRATION,
     AcceptanceScenario,
     integration_function_name,
 )
@@ -50,7 +48,9 @@ STATUS_PASSED = "passed"
 STATUS_ATTRIBUTABLE = "attributable"
 STATUS_DEFERRED_DEP = "deferred:blocked-by-dependency"
 STATUS_DEFERRED_COLLECTION = "deferred:collection-error"
-STATUS_DEFERRED_UI = "deferred:needs-browser"
+# A criterion that needs a screen check it has not had (ADR-0016). The check
+# itself does not exist yet, so for now this is where every such criterion ends.
+STATUS_DEFERRED_SCREEN = "deferred:awaiting-screen"
 # A criterion about the repository or process (CI scanning, deployment,
 # documentation) rather than the running app: no in-process or browser test
 # can prove it, and one that tries ends up asserting files exist.
@@ -63,7 +63,7 @@ STATUS_TEST_BUG = "test-bug"
 STATUS_DEFERRED_QUARANTINED = "deferred:quarantined"
 
 # The statuses that mean "not verified, but not this batch's fault" — parked,
-# re-queued, or handed to the post-deploy browser pass.
+# re-queued, or waiting for a screen check.
 #
 # ``deferred:collection-error`` is distinct from ``blocked-by-dependency`` on
 # purpose (Fix B): the latter means a genuine prerequisite isn't built yet, the
@@ -76,7 +76,7 @@ STATUS_DEFERRED_QUARANTINED = "deferred:quarantined"
 # was merely under-provisioned.
 _DEFERRED = frozenset({
     STATUS_DEFERRED_DEP, STATUS_DEFERRED_COLLECTION,
-    STATUS_DEFERRED_UI, STATUS_DEFERRED_NOT_RUNTIME, STATUS_TEST_BUG,
+    STATUS_DEFERRED_SCREEN, STATUS_DEFERRED_NOT_RUNTIME, STATUS_TEST_BUG,
     STATUS_DEFERRED_QUARANTINED,
 })
 
@@ -120,7 +120,6 @@ class TestOutcome:
 class ACOutcome:
     ac_key: str
     status: str
-    altitude: str = ALTITUDE_INTEGRATION
     detail: str = ""
 
     @property
@@ -231,16 +230,12 @@ def select_runnable(
     *,
     already_passed: Optional[set[str]] = None,
 ) -> list[AcceptanceScenario]:
-    """Integration scenarios whose AC hasn't already passed (run-each-AC-once).
+    """Scenarios whose AC hasn't already passed (run-each-AC-once).
 
-    ui-only ACs never have an integration scenario, so they are naturally
-    excluded here and handled as ``deferred:needs-browser`` by the caller.
+    A screen-only criterion has no scenario and is reported by the caller.
     """
     already = already_passed or set()
-    return [
-        s for s in scenarios
-        if s.altitude == ALTITUDE_INTEGRATION and s.verifies not in already
-    ]
+    return [s for s in scenarios if s.verifies not in already]
 
 
 def unverifiable_outcomes(
@@ -251,20 +246,32 @@ def unverifiable_outcomes(
 
     These used to exist only as rows in the deferral table. The run result —
     and therefore ``summarize`` and the ``acceptance_summary`` in node_state
-    — was built from the RUNNABLE scenarios alone, so a ui-only or
+    — was built from the RUNNABLE scenarios alone, so a screen-only or
     not-runtime criterion never entered the denominator. lumina batch 88
     reported ``total:10`` for a batch whose scope was 17 criteria, and
     STORY-003 sealed ``done`` with 0 of its 4 criteria verified by anything.
     Nothing in the log said so.
 
-    Deferring them is correct — a ui criterion needs a browser and the app up
-    on Docker, which is ``teane test``'s job, not the build's. Reporting the
-    batch as if they were not in scope is not.
+    Deferring them is right. Reporting the batch as if they were not in scope
+    is not.
     """
     return [
-        ACOutcome(ac_key, status, ALTITUDE_E2E, detail)
+        ACOutcome(ac_key, status, detail)
         for ac_key, (status, detail) in sorted((unverifiable or {}).items())
     ]
+
+
+def hold_for_screen(
+    result: AcceptanceRunResult, screen_acs: set[str],
+) -> AcceptanceRunResult:
+    """``result`` as it may be reported: an API pass on a criterion that also
+    needs the screen is not a verified criterion (ADR-0016)."""
+    return replace(result, outcomes=[
+        ACOutcome(o.ac_key, STATUS_DEFERRED_SCREEN,
+                  "API check passed; the screen is not checked")
+        if o.status == STATUS_PASSED and o.ac_key in screen_acs else o
+        for o in result.outcomes
+    ])
 
 
 def run_acceptance(
@@ -285,7 +292,7 @@ def run_acceptance(
     function determines the AC's status.
 
     ``unverifiable`` carries the criteria in this batch's scope that no
-    in-build test can decide — ui-only and not-runtime — as
+    in-build test can decide — screen-only and not-runtime — as
     ``{ac_key: (status, detail)}``. They are reported as outcomes so the
     denominator is the batch's real scope; see :func:`unverifiable_outcomes`.
     """
@@ -293,7 +300,7 @@ def run_acceptance(
     runnable = select_runnable(scenarios, already_passed=already_passed)
     if not runnable:
         # Still report what was in scope. ``ran`` stays False — nothing
-        # executed — but a batch of nothing but ui criteria is not a batch
+        # executed — but a batch of nothing but screen criteria is not a batch
         # with nothing in it.
         return AcceptanceRunResult(
             story_keys=list(story_keys or []), ran=False,
@@ -320,15 +327,14 @@ def run_acceptance(
         return AcceptanceRunResult(
             story_keys=list(story_keys or []),
             outcomes=[ACOutcome(s.verifies, STATUS_DEFERRED_COLLECTION,
-                                s.altitude, str(exc)[:500])
+                                str(exc)[:500])
                       for s in runnable] + _unverifiable,
         )
     except Exception as exc:  # noqa: BLE001 — a runner crash defers the batch, never fails it
         logger.warning("[acceptance_run] runner crashed: %s — deferring batch", exc)
         return AcceptanceRunResult(
             story_keys=list(story_keys or []),
-            outcomes=[ACOutcome(s.verifies, STATUS_DEFERRED_DEP, s.altitude,
-                                f"runner error: {exc}")
+            outcomes=[ACOutcome(s.verifies, STATUS_DEFERRED_DEP, f"runner error: {exc}")
                       for s in runnable] + _unverifiable,
         )
 
@@ -338,23 +344,21 @@ def run_acceptance(
         out = outcome_by_func.get(func)
         if out is None:
             # The test never ran (collection dropped it) → dependency-blocked.
-            ac_outcomes.append(ACOutcome(sc.verifies, STATUS_DEFERRED_DEP, sc.altitude,
-                                         "not collected"))
+            ac_outcomes.append(ACOutcome(sc.verifies, STATUS_DEFERRED_DEP, "not collected"))
             continue
         if out.passed:
-            ac_outcomes.append(ACOutcome(sc.verifies, STATUS_PASSED, sc.altitude))
+            ac_outcomes.append(ACOutcome(sc.verifies, STATUS_PASSED))
         elif out.pytest_status == "XFAIL":
             # Quarantined by an earlier batch, still failing. Not verified,
             # but not this batch's defect to chase either — which is the
             # whole point of the marker.
             ac_outcomes.append(ACOutcome(
-                sc.verifies, STATUS_DEFERRED_QUARANTINED, sc.altitude,
+                sc.verifies, STATUS_DEFERRED_QUARANTINED,
                 out.message[:500] or "carried as an expected failure",
             ))
         else:
             status = classify_acceptance_failure(out.message)
-            ac_outcomes.append(ACOutcome(sc.verifies, status, sc.altitude,
-                                         out.message[:500]))
+            ac_outcomes.append(ACOutcome(sc.verifies, status, out.message[:500]))
     return AcceptanceRunResult(
         story_keys=list(story_keys or []),
         outcomes=ac_outcomes + _unverifiable,
@@ -514,7 +518,7 @@ def summarize(result: AcceptanceRunResult) -> dict[str, Any]:
 
 __all__ = [
     "STATUS_PASSED", "STATUS_ATTRIBUTABLE", "STATUS_DEFERRED_DEP",
-    "STATUS_DEFERRED_COLLECTION", "STATUS_DEFERRED_UI",
+    "STATUS_DEFERRED_COLLECTION", "STATUS_DEFERRED_SCREEN",
     "STATUS_DEFERRED_NOT_RUNTIME", "STATUS_TEST_BUG",
     "AcceptanceCollectionError",
     "TestOutcome", "ACOutcome", "AcceptanceRunResult", "AcceptanceRunner",

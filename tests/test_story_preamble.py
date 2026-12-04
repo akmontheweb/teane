@@ -152,7 +152,7 @@ def test_preamble_tests_phase_forbids_story_linkage_in_tests(workspace: str):
     preamble = _build_story_preamble(state, "tests")
     assert "test_story_1_" not in preamble
     assert "never to stories or" in preamble
-    assert "`teane test`" in preamble
+    assert "acceptance run" in preamble
 
 
 def test_preamble_emits_dual_markers_for_cr_bridged_story(workspace: str):

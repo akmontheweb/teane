@@ -7,15 +7,11 @@ mapping it back to either a story AC (agile) or a spec section anchor
 (waterfall) so the defect emitter (Phase 2) can populate
 ``source_spec.md`` with a real reference.
 
-Phase 4a (spike) caveat: the LLM-backed scenario generator is the
-single biggest unknown — it must produce *runnable* Playwright with
-real selectors, waits, and assertions, not narrative. Until that
-spike lands, the default generator is a deterministic
-:func:`fallback_scenarios` that emits a structurally valid spec with
-TODO placeholders. It's intentionally *not* a substitute for the LLM
-version; it exists so the rest of the pipeline (cache, file layout,
-@verifies annotations, runner wiring) is testable without hitting
-the gateway.
+There is no scenario writer. The only generator this ever had emitted
+placeholders that asserted the page had a title, which passed with no
+screen built, so it is gone (ADR-0016): without an injected generator
+``teane test`` says it has no screen tests and runs nothing. The module is
+removed when screen tests are written inside the build.
 
 Chromium runtime: :func:`ensure_chromium_installed` invokes
 ``npx playwright install chromium`` idempotently. Skipped when a
@@ -29,7 +25,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -141,97 +136,6 @@ ScenarioGenerator = Callable[[ScenarioContext], list[SpecFile]]
 
 
 # ---------------------------------------------------------------------------
-# Default offline generator
-# ---------------------------------------------------------------------------
-
-
-def fallback_scenarios(context: ScenarioContext) -> list[SpecFile]:
-    """Deterministic, offline scenario generator.
-
-    Emits one .spec.ts per agile story (or one spec for the whole
-    waterfall workspace), with one scenario per AC / spec section.
-    Bodies are TODO placeholders that nonetheless parse as valid
-    Playwright — the runner can execute them; they'll fail until the
-    LLM-backed generator replaces them with real assertions.
-    """
-    if context.schema.flow_kind == FLOW_AGILE:
-        return _fallback_agile(context)
-    return _fallback_waterfall(context)
-
-
-def _fallback_agile(context: ScenarioContext) -> list[SpecFile]:
-    specs: list[SpecFile] = []
-    for story in context.schema.stories:
-        story_key = story.get("story_key") or "STORY-UNKNOWN"
-        title = story.get("title") or story_key
-        slug = _slugify(title)
-        ac_keys = story.get("acceptance_criteria_keys") or [f"{story_key}.AC-1"]
-        scenarios = [
-            Scenario(
-                name=f"{story_key} {ac_key}",
-                verifies=ac_key,
-                body=_placeholder_body(context.base_url, ac_key),
-            )
-            for ac_key in ac_keys
-        ]
-        specs.append(SpecFile(filename=f"{slug}.spec.ts", scenarios=scenarios))
-    if not specs:
-        # Agile mode with no stories (shouldn't happen if detect_flow_kind
-        # is agile, but be defensive) → fall back to waterfall layout.
-        return _fallback_waterfall(context)
-    return specs
-
-
-def _fallback_waterfall(context: ScenarioContext) -> list[SpecFile]:
-    anchors = _extract_spec_anchors(context.schema.spec_excerpts)
-    if not anchors:
-        anchors = [("SPEC_REQUIREMENTS.md#root", "Smoke check")]
-    scenarios = [
-        Scenario(
-            name=label,
-            verifies=anchor,
-            body=_placeholder_body(context.base_url, anchor),
-        )
-        for anchor, label in anchors
-    ]
-    return [SpecFile(filename="smoke.spec.ts", scenarios=scenarios)]
-
-
-_SECTION_HEADING = re.compile(r"^#{1,3}\s+(?P<text>.+?)\s*$", re.MULTILINE)
-
-
-def _extract_spec_anchors(excerpts: dict[str, str]) -> list[tuple[str, str]]:
-    """Parse markdown headings into (anchor, label) pairs.
-
-    ``anchor`` is the file + slugified heading (e.g.
-    ``SPEC_REQUIREMENTS.md#fr-001-user-login``). Phase 2's
-    ``source_spec.md`` writer will read this back to look up the
-    section excerpt.
-    """
-    out: list[tuple[str, str]] = []
-    for filename, text in excerpts.items():
-        base = os.path.basename(filename)
-        for m in _SECTION_HEADING.finditer(text):
-            label = m.group("text").strip()
-            anchor = f"{base}#{_slugify(label)}"
-            out.append((anchor, label))
-    return out
-
-
-def _placeholder_body(base_url: str, verifies: str) -> str:
-    return (
-        f"  await page.goto('{base_url}');\n"
-        f"  // TODO Phase 4a spike replaces this with real assertions for {verifies}.\n"
-        f"  await expect(page).toHaveTitle(/.+/);\n"
-    )
-
-
-def _slugify(text: str, max_len: int = 48) -> str:
-    cleaned = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-    return (cleaned or "spec")[:max_len].rstrip("-")
-
-
-# ---------------------------------------------------------------------------
 # Spec file writer
 # ---------------------------------------------------------------------------
 
@@ -239,11 +143,10 @@ def _slugify(text: str, max_len: int = 48) -> str:
 def generate_scenarios(
     context: ScenarioContext,
     *,
-    generator: Optional[ScenarioGenerator] = None,
+    generator: ScenarioGenerator,
 ) -> list[SpecFile]:
-    """Produce :class:`SpecFile` objects via ``generator`` (defaults to fallback)."""
-    gen = generator or fallback_scenarios
-    specs = gen(context)
+    """Produce :class:`SpecFile` objects via ``generator``."""
+    specs = generator(context)
     _validate_specs(specs)
     return specs
 
@@ -417,7 +320,7 @@ __all__ = [
     "FLOW_AGILE", "FLOW_WATERFALL",
     "Scenario", "SpecFile", "ScenarioContext",
     "gather_scenario_context", "compute_scenario_cache_key",
-    "generate_scenarios", "fallback_scenarios",
+    "generate_scenarios",
     "write_scenarios", "cached_scenarios_dir",
     "ensure_chromium_installed",
     "detect_flow_kind",

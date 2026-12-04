@@ -129,7 +129,7 @@ class TestItIsRejectedBeforeItIsWritten:
     def _scen(self, body: str) -> ag.AcceptanceScenario:
         return ag.AcceptanceScenario(
             "STORY-002.AC-1", "test_feb_29_policy",
-            ag.ALTITUDE_INTEGRATION, ag.CLASS_BACKEND, body,
+            body,
         )
 
     def _ctx(self):

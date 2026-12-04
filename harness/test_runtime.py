@@ -47,6 +47,8 @@ EXIT_OK = 0
 EXIT_INFRA = 1
 EXIT_DEFECTS = 2
 
+REASON_NO_SCREEN_TESTS = "no_screen_tests"
+
 
 _DEFAULT_TEST_DB_REL = os.path.join(".teane", "test_app.db")
 _DEFAULT_LAST_TEST_REL = os.path.join(".teane", "last_test.json")
@@ -69,8 +71,9 @@ class PipelineResult:
     base_url: str = ""
     scope: str = "touched"
     reason: str = ""
-    """Empty on success; populated with a short tag (``no_scenarios``,
-    ``chromium_missing``, ``runner_failed``) on infra failures."""
+    """Empty on success; populated with a short tag (``no_screen_tests``,
+    ``no_scenarios``, ``chromium_missing``, ``runner_failed``) on infra
+    failures."""
 
     @property
     def total(self) -> int:
@@ -221,6 +224,19 @@ async def run_test_pipeline(
 ) -> PipelineResult:
     """End-to-end pipeline. Pure async so the LangGraph node can await it."""
     overrides = overrides or PipelineOverrides()
+
+    # Nothing writes screen tests yet (ADR-0016). Say so before looking at the
+    # cache: specs left there by earlier placeholder runs assert only that the
+    # page has a title.
+    if overrides.scenario_generator is None:
+        logger.error(
+            "[test_runtime] teane has no screen tests to run yet (ADR-0016). "
+            "Nothing was tested; screen acceptance criteria stay unverified."
+        )
+        return _infra_result(
+            exit_code=EXIT_INFRA, base_url=overrides.base_url or "",
+            scope=scope, reason=REASON_NO_SCREEN_TESTS,
+        )
 
     # 1-2. Base URL — explicit override wins, else read INSTALLATION.md.
     base_url = overrides.base_url or await discover_base_url(workspace_path)

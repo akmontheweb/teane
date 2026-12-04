@@ -59,7 +59,7 @@ class _Recorder:
                 scenarios=[
                     ag.AcceptanceScenario(
                         a["ac_key"], f"test_{a['ac_key'].replace('.', '_').lower()}",
-                        ag.ALTITUDE_INTEGRATION, ag.CLASS_BACKEND, "assert True",
+                        "assert True",
                     )
                     for a in ctx.acceptance_criteria
                 ],
@@ -140,7 +140,7 @@ class TestTheSaving:
     @pytest.mark.asyncio
     async def test_everything_passed_costs_nothing(self, monkeypatch):
         rec = _Recorder().install(monkeypatch, contexts=CONTEXTS)
-        scen, _nr, budget = await _run(
+        scen, _nr, _checks, budget = await _run(
             rec, already_passed=set(CONTEXTS[STORY_A]) | set(CONTEXTS[STORY_B]),
         )
         assert rec.dispatches == 0
@@ -170,7 +170,7 @@ class TestTheOutputIsUnchanged:
         self, monkeypatch,
     ):
         rec = _Recorder().install(monkeypatch, contexts=CONTEXTS)
-        scen, _nr, _b = await _run(rec, already_passed={f"{STORY_A}.AC-1"})
+        scen, _nr, _checks, _b = await _run(rec, already_passed={f"{STORY_A}.AC-1"})
         assert {s.verifies for s in scen} == {
             f"{STORY_A}.AC-2", f"{STORY_A}.AC-3",
             f"{STORY_B}.AC-1", f"{STORY_B}.AC-2",
@@ -189,7 +189,7 @@ class TestTheOutputIsUnchanged:
         from harness import acceptance_run as ar
 
         rec = _Recorder().install(monkeypatch, contexts=CONTEXTS)
-        scen, _nr, _b = await _run(rec)
+        scen, _nr, _checks, _b = await _run(rec)
         runnable = ar.select_runnable(
             scen, already_passed={f"{STORY_A}.AC-1"},
         )
@@ -202,7 +202,7 @@ class TestTheOutputIsUnchanged:
         rec = _Recorder().install(
             monkeypatch, contexts={STORY_A: CONTEXTS[STORY_A]},
         )
-        scen, _nr, _b = await _run(rec)
+        scen, _nr, _checks, _b = await _run(rec)
         assert rec.dispatches == 1
         assert {s.verifies for s in scen} == set(CONTEXTS[STORY_A])
 
@@ -249,7 +249,7 @@ class TestTheEdges:
         self, monkeypatch,
     ):
         rec = _Recorder().install(monkeypatch, contexts=CONTEXTS)
-        _s, _nr, budget = await _run(
+        _s, _nr, _checks, budget = await _run(
             rec, already_passed=set(CONTEXTS[STORY_B]),
         )
         assert budget == pytest.approx(4.99), "one dispatch, one charge"

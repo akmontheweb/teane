@@ -609,10 +609,11 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a config with an unknown top-level key, the process exits `2` before any LLM call.
 
 ### FR-073: End-to-End Test Target (`teane test`)
-- **Description:** `teane test` MUST run Playwright end-to-end tests against the deployed compose stack (`harness/test_target.py`, generation in `harness/playwright_gen.py`). A prerequisite gate MUST verify a prior clean tracked flow via `flow_state.record_flow_completion` before tests run. Every e2e failure MUST be emitted as a `CR-DEFECT-*` change-request file (`harness/test_defects.py`) consumable by a subsequent `teane patch` run — closing the build → deploy → test → patch loop without operator authorship.
+- **Description:** `teane test` runs end-to-end tests against the deployed compose stack (`harness/test_target.py`). A prerequisite gate MUST verify a prior clean tracked flow via `flow_state.record_flow_completion` before tests run. It has no screen-test writer (ADR-0016 phase 1): it MUST say so, run nothing (including specs cached by earlier placeholder runs) and exit `1` with reason `no_screen_tests`, never report a placeholder pass. When tests are supplied, every e2e failure MUST be emitted as a `CR-DEFECT-*` change-request file (`harness/test_defects.py`) consumable by a subsequent `teane patch` run.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given no prior clean build/patch/deploy flow for the workspace, `teane test` refuses with a clear prerequisite message.
+  - Given no screen-test writer, `teane test` exits `1`, states that nothing was tested, and starts no browser.
   - Given a failing e2e scenario, a `CR-DEFECT-*.txt` file appears in the change-requests folder with reproduction context.
   - Given `teane patch` runs after a failed `teane test`, the defect files are ingested as change requests.
 
@@ -680,7 +681,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a malformed `coverage.min_pct` (string, non-integer), the harness falls back to the default 70 without crashing.
 
 ### FR-081: Flow-Aware Traceability Gate (Build/Patch enforce Reqs; Test enforces ACs)
-- **Description:** The end-of-session traceability audit (`installation_doc_node` in `harness/graph.py`; `TraceabilityReport.has_req_gap()` / `.has_ac_gap()` in `harness/traceability.py`) MUST split its enforcement decision by flow: every flow enforces `has_req_gap` (a requirement lacking a satisfying story is a planner failure, always blocking), but AC coverage (`has_ac_gap` — an acceptance criterion lacking a linked `test_verifies_ac` row) is enforced ONLY when `state["flow"] == "test"`. Rationale: unit tests generated during `teane build` / `teane patch` link to code modules; ACs are closed by Playwright tests emitted by `teane test`. Blocking `build`/`patch` on AC coverage produced an unfixable headless auto-resume loop (finsearch session 156032347 — 25/124 ACs untested at end-of-build, `traceability_block` cycled to no effect). The per-batch soft warning in `story_loop.py::traceability_node` MUST reflect the same split ("AC coverage is closed by `teane test` and does not block build/patch"). The `traceability.enforce=false` operator switch continues to short-circuit both.
+- **Description:** The end-of-session traceability audit (`installation_doc_node` in `harness/graph.py`; `TraceabilityReport.has_req_gap()` / `.has_ac_gap()` in `harness/traceability.py`) MUST split its enforcement decision by flow: every flow enforces `has_req_gap` (a requirement lacking a satisfying story is a planner failure, always blocking), but AC coverage (`has_ac_gap` — an acceptance criterion lacking a linked `test_verifies_ac` row) is enforced ONLY when `state["flow"] == "test"`. Rationale: unit tests generated during `teane build` / `teane patch` link to code modules; a build cannot always close every AC (an unmet dependency; a screen check it does not run yet, FR-096). Blocking `build`/`patch` on AC coverage produced an unfixable headless auto-resume loop (finsearch session 156032347 — 25/124 ACs untested at end-of-build, `traceability_block` cycled to no effect). The per-batch soft warning in `story_loop.py::traceability_node` MUST reflect the same split and count the criteria awaiting a screen check. The `traceability.enforce=false` operator switch continues to short-circuit both.
 - **Priority:** Must Have
 - **Acceptance Criteria:**
   - Given `flow="build"` and a report with `untested_acs` populated but `untraced` empty, the audit exits clean (no `traceability_block`).
@@ -826,6 +827,15 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given an app whose routes are mounted under a prefix and whose only public GET is a health check, verification passes.
   - Given an environment with a registry, the compose file names the pushed digest; given CI auto-approve alone, a remote promotion is refused without `--confirm-promote` or a typed yes.
   - Given a failed verification that is then repaired, the image is built and verified again, at most `deployment.max_deployment_attempts` times before HITL.
+
+### FR-096: A Screen Criterion Is Verified on a Screen (ADR-0016 phase 1)
+- **Description:** Each acceptance criterion MUST record whether it needs an API check, a screen check or both, and MUST count as verified only when every check it needs has passed. A criterion whose own words name something seen or done on a page needs a screen check whatever the scenario writer answered; a recorded check is never removed unless the criterion's text changes. `build` and `patch` MUST NOT report such a criterion as verified on an API pass, MUST list every unverified one at the end of the run, and MUST exit `1` (partial) without rolling the work back. A planned client file that was never written MUST be asked for once per story and MUST NOT block. No screen test runs yet (phases 2-4).
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given a screen criterion whose API scenario passes, the batch summary and `STORIES.md` show it unverified and the run exits `1`.
+  - Given a criterion that names no screen and is answered `api`, a passing scenario verifies it.
+  - Given an application with no UI, no criterion requires a screen check.
+  - Given a story whose planned client files were not created, one directive names them and the story advances after one further turn.
 
 ---
 

@@ -1,4 +1,4 @@
-"""Tests for the ADR-0006 Phase-0 dual-altitude acceptance generator.
+"""Tests for the ADR-0006 acceptance generator (ADR-0016 checks).
 
 All offline — the LLM path is exercised with a fake gateway so no key or
 network is needed.
@@ -12,10 +12,6 @@ import pytest
 
 from harness import acceptance_gen as ag
 from harness.acceptance_gen import (
-    ALTITUDE_E2E,
-    ALTITUDE_INTEGRATION,
-    CLASS_BACKEND,
-    CLASS_UI,
     AcceptanceScenario,
     StoryAcceptanceContext,
 )
@@ -67,26 +63,18 @@ def _good_llm_json() -> str:
         "scenarios": [
             {
                 "verifies": "STORY-001.AC-1",
-                "classification": "backend-verifiable",
+                "checks": ["api"],
                 "rationale": "posts a valid contact",
                 "integration": {
                     "name": "test_add_valid_contact",
                     "body": "    response = client.post('/contacts', json={'first_name': 'A', 'date_of_birth': '2000-01-01'})\n    assert response.status_code == 201\n    assert response.json()['first_name'] == 'A'",
                 },
-                "e2e": {
-                    "name": "adds a valid contact",
-                    "body": "  await page.goto('/');\n  await page.getByRole('button', {name: 'Add'}).click();\n  await expect(page.getByText('A')).toBeVisible();",
-                },
             },
             {
                 "verifies": "STORY-001.AC-2",
-                "classification": "ui-only",
+                "checks": ["screen"],
                 "rationale": "modal is pure UI",
                 "integration": None,
-                "e2e": {
-                    "name": "opens the add modal",
-                    "body": "  await page.goto('/');\n  await page.getByRole('button', {name: 'Add'}).click();\n  await expect(page.getByRole('dialog')).toBeVisible();",
-                },
             },
         ]
     })
@@ -98,22 +86,20 @@ def _good_llm_json() -> str:
 
 
 class TestValidateScenarios:
-    def test_keeps_substantive_integration_and_e2e(self):
+    def test_keeps_a_substantive_scenario(self):
         ctx = _ctx()
         cands = [
-            AcceptanceScenario("STORY-001.AC-1", "t", ALTITUDE_INTEGRATION, CLASS_BACKEND,
+            AcceptanceScenario("STORY-001.AC-1", "t", 
                                "    response = client.post('/contacts', json={})\n    assert response.status_code == 422"),
-            AcceptanceScenario("STORY-001.AC-1", "t", ALTITUDE_E2E, CLASS_BACKEND,
-                               "  await expect(page.getByText('x')).toBeVisible();"),
         ]
         kept, dropped = ag.validate_scenarios(cands, ctx)
-        assert len(kept) == 2
+        assert len(kept) == 1
         assert dropped == []
 
     def test_drops_tautology(self):
         ctx = _ctx()
         cands = [
-            AcceptanceScenario("STORY-001.AC-1", "t", ALTITUDE_INTEGRATION, CLASS_BACKEND,
+            AcceptanceScenario("STORY-001.AC-1", "t", 
                                "    assert True"),
         ]
         kept, dropped = ag.validate_scenarios(cands, ctx)
@@ -123,27 +109,17 @@ class TestValidateScenarios:
     def test_drops_assert_x_equals_x(self):
         ctx = _ctx()
         cands = [
-            AcceptanceScenario("STORY-001.AC-1", "t", ALTITUDE_INTEGRATION, CLASS_BACKEND,
+            AcceptanceScenario("STORY-001.AC-1", "t", 
                                "    response = client.get('/')\n    assert foo == foo"),
         ]
         kept, dropped = ag.validate_scenarios(cands, ctx)
         assert kept == []
         assert dropped[0]["reason"] == "tautological assertion"
 
-    def test_drops_e2e_placeholder_title_check(self):
-        ctx = _ctx()
-        cands = [
-            AcceptanceScenario("STORY-001.AC-1", "t", ALTITUDE_E2E, CLASS_BACKEND,
-                               "  await expect(page).toHaveTitle(/.+/);"),
-        ]
-        kept, dropped = ag.validate_scenarios(cands, ctx)
-        assert kept == []
-        assert dropped[0]["reason"] == "placeholder toHaveTitle(/.+/)"
-
     def test_drops_syntactically_broken_integration_body(self):
         ctx = _ctx()
         cands = [
-            AcceptanceScenario("STORY-001.AC-1", "t", ALTITUDE_INTEGRATION, CLASS_BACKEND,
+            AcceptanceScenario("STORY-001.AC-1", "t", 
                                "resp = client.get('/'\nassert resp.status_code == 200"),  # unbalanced paren
         ]
         kept, dropped = ag.validate_scenarios(cands, ctx)
@@ -153,7 +129,7 @@ class TestValidateScenarios:
     def test_drops_integration_without_assert(self):
         ctx = _ctx()
         cands = [
-            AcceptanceScenario("STORY-001.AC-1", "t", ALTITUDE_INTEGRATION, CLASS_BACKEND,
+            AcceptanceScenario("STORY-001.AC-1", "t", 
                                "    response = client.get('/')"),
         ]
         kept, dropped = ag.validate_scenarios(cands, ctx)
@@ -163,7 +139,7 @@ class TestValidateScenarios:
     def test_drops_integration_that_never_calls_client(self):
         ctx = _ctx()
         cands = [
-            AcceptanceScenario("STORY-001.AC-1", "t", ALTITUDE_INTEGRATION, CLASS_BACKEND,
+            AcceptanceScenario("STORY-001.AC-1", "t", 
                                "    assert 2 + 2 == 4"),
         ]
         kept, dropped = ag.validate_scenarios(cands, ctx)
@@ -173,62 +149,44 @@ class TestValidateScenarios:
     def test_drops_unknown_verifies(self):
         ctx = _ctx()
         cands = [
-            AcceptanceScenario("STORY-999.AC-9", "t", ALTITUDE_INTEGRATION, CLASS_BACKEND,
+            AcceptanceScenario("STORY-999.AC-9", "t", 
                                "    response = client.get('/')\n    assert response.status_code == 200"),
         ]
         kept, dropped = ag.validate_scenarios(cands, ctx)
         assert kept == []
         assert "not an AC" in dropped[0]["reason"]
 
-    def test_drops_ui_only_integration(self):
-        ctx = _ctx()
-        cands = [
-            AcceptanceScenario("STORY-001.AC-2", "t", ALTITUDE_INTEGRATION, CLASS_UI,
-                               "    response = client.get('/')\n    assert response.status_code == 200"),
-        ]
-        kept, dropped = ag.validate_scenarios(cands, ctx)
-        assert kept == []
-        assert "ui-only" in dropped[0]["reason"]
-
-    def test_drops_bad_enums(self):
-        ctx = _ctx()
-        cands = [
-            AcceptanceScenario("STORY-001.AC-1", "t", "browser", CLASS_BACKEND, "assert x"),
-            AcceptanceScenario("STORY-001.AC-1", "t", ALTITUDE_E2E, "maybe", "expect(x)"),
-        ]
-        kept, dropped = ag.validate_scenarios(cands, ctx)
-        assert kept == []
-        assert {d["reason"].split()[0] for d in dropped} == {"unknown"}
-
 
 # ---------------------------------------------------------------------------
-# _parse_candidates — JSON flattening + altitude filtering
+# _parse_candidates / _declared_checks
 # ---------------------------------------------------------------------------
 
 
 class TestParseCandidates:
-    def test_flattens_both_altitudes(self):
-        data = json.loads(_good_llm_json())
-        out = ag._parse_candidates(data, frozenset({ALTITUDE_INTEGRATION, ALTITUDE_E2E}))
-        # AC-1 → integration + e2e; AC-2 (ui-only) → e2e only
-        assert len(out) == 3
-        assert sorted({s.altitude for s in out}) == [ALTITUDE_E2E, ALTITUDE_INTEGRATION]
-
-    def test_altitude_filter_drops_e2e(self):
-        data = json.loads(_good_llm_json())
-        out = ag._parse_candidates(data, frozenset({ALTITUDE_INTEGRATION}))
-        assert all(s.altitude == ALTITUDE_INTEGRATION for s in out)
-        assert len(out) == 1  # only AC-1 has an integration block
-
-    def test_null_integration_skipped(self):
-        data = json.loads(_good_llm_json())
-        out = ag._parse_candidates(data, frozenset({ALTITUDE_INTEGRATION, ALTITUDE_E2E}))
-        ui = [s for s in out if s.verifies == "STORY-001.AC-2"]
-        assert len(ui) == 1 and ui[0].altitude == ALTITUDE_E2E
+    def test_takes_the_api_scenarios(self):
+        out = ag._parse_candidates(json.loads(_good_llm_json()))
+        assert [s.verifies for s in out] == ["STORY-001.AC-1"]
 
     def test_garbage_shape_returns_empty(self):
-        assert ag._parse_candidates({}, frozenset({ALTITUDE_E2E})) == []
-        assert ag._parse_candidates({"scenarios": "nope"}, frozenset({ALTITUDE_E2E})) == []
+        assert ag._parse_candidates({}) == []
+        assert ag._parse_candidates({"scenarios": "nope"}) == []
+
+    def test_declared_checks_are_per_criterion(self):
+        data = json.loads(_good_llm_json())
+        assert ag._declared_checks(data, _ctx()) == {
+            "STORY-001.AC-1": {"api"},
+            "STORY-001.AC-2": {"screen"},
+        }
+
+    def test_unknown_checks_and_criteria_are_ignored(self):
+        data = {"scenarios": [
+            {"verifies": "STORY-001.AC-1", "checks": ["api", "browser", "SCREEN"]},
+            {"verifies": "STORY-999.AC-9", "checks": ["screen"]},
+            {"verifies": "STORY-001.AC-3", "checks": ["not-runtime"]},
+        ]}
+        assert ag._declared_checks(data, _ctx()) == {
+            "STORY-001.AC-1": {"api", "screen"},
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -243,10 +201,8 @@ class TestGenerateAcceptanceScenarios:
         res = await ag.generate_acceptance_scenarios(_ctx(), gateway=gw, budget_remaining_usd=1.0)
         assert res.source == "llm"
         assert res.budget_remaining_usd == pytest.approx(0.99)
-        # 3 valid scenarios survive (AC-1 integration+e2e, AC-2 e2e)
-        assert len(res.scenarios) == 3
-        assert len(res.integration()) == 1
-        assert len(res.e2e()) == 2
+        assert [sc.verifies for sc in res.scenarios] == ["STORY-001.AC-1"]
+        assert res.checks["STORY-001.AC-2"] == {"screen"}
         # the planning role was used
         from harness.gateway import NodeRole
         assert gw.calls[0]["role"] == NodeRole.PLANNING
@@ -265,26 +221,17 @@ class TestGenerateAcceptanceScenarios:
     async def test_fenced_json_is_stripped(self):
         gw = _FakeGateway("```json\n" + _good_llm_json() + "\n```")
         res = await ag.generate_acceptance_scenarios(_ctx(), gateway=gw, budget_remaining_usd=1.0)
-        assert len(res.scenarios) == 3
+        assert len(res.scenarios) == 1
 
     async def test_weak_scenarios_are_dropped_not_kept(self):
         weak = json.dumps({"scenarios": [{
-            "verifies": "STORY-001.AC-1", "classification": "backend-verifiable",
+            "verifies": "STORY-001.AC-1", "checks": ["api"],
             "integration": {"name": "t", "body": "    assert True"},
-            "e2e": {"name": "t", "body": "  await expect(page).toHaveTitle(/.+/);"},
         }]})
         gw = _FakeGateway(weak)
         res = await ag.generate_acceptance_scenarios(_ctx(), gateway=gw, budget_remaining_usd=1.0)
         assert res.scenarios == []
-        assert len(res.dropped) == 2
-
-    async def test_altitudes_config_limits_output(self):
-        gw = _FakeGateway(_good_llm_json())
-        res = await ag.generate_acceptance_scenarios(
-            _ctx(), gateway=gw, budget_remaining_usd=1.0,
-            config={"altitudes": ["integration"]},
-        )
-        assert all(s.altitude == ALTITUDE_INTEGRATION for s in res.scenarios)
+        assert len(res.dropped) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -293,25 +240,18 @@ class TestGenerateAcceptanceScenarios:
 
 
 class TestFallback:
-    def test_classifies_ui_vs_backend(self):
+    def test_a_screen_criterion_gets_a_check_and_no_scenario(self):
         res = ag.fallback_acceptance_scenarios(_ctx())
         assert res.source == "fallback"
-        by_ac = {}
-        for s in res.scenarios:
-            by_ac.setdefault(s.verifies, set()).add((s.altitude, s.classification))
-        # AC-2 is "modal UI" → ui-only, e2e only (no integration)
-        assert (ALTITUDE_INTEGRATION, CLASS_UI) not in by_ac["STORY-001.AC-2"]
-        assert (ALTITUDE_E2E, CLASS_UI) in by_ac["STORY-001.AC-2"]
-        # AC-1 / AC-3 are backend → integration present
-        assert (ALTITUDE_INTEGRATION, CLASS_BACKEND) in by_ac["STORY-001.AC-1"]
+        # AC-2 is "modal UI"; AC-1 and AC-3 are API behaviour.
+        assert res.checks["STORY-001.AC-2"] == {"screen"}
+        assert [s.verifies for s in res.scenarios] == [
+            "STORY-001.AC-1", "STORY-001.AC-3",
+        ]
 
     def test_bodies_are_designed_to_fail(self):
         res = ag.fallback_acceptance_scenarios(_ctx())
-        for s in res.scenarios:
-            if s.altitude == ALTITUDE_INTEGRATION:
-                assert "pytest.fail" in s.body
-            else:
-                assert "expect(false)" in s.body
+        assert all("pytest.fail" in s.body for s in res.scenarios)
 
 
 # ---------------------------------------------------------------------------
@@ -321,16 +261,14 @@ class TestFallback:
 
 class TestRendering:
     def test_integration_file_has_markers_and_fixture(self):
-        scen = [AcceptanceScenario("STORY-001.AC-1", "test_add", ALTITUDE_INTEGRATION,
-                                   CLASS_BACKEND, "    assert client.get('/').status_code == 200")]
+        scen = [AcceptanceScenario("STORY-001.AC-1", "test_add",  "    assert client.get('/').status_code == 200")]
         out = ag.render_integration_file("STORY-001", scen)
         assert "# @verifies: STORY-001.AC-1" in out
         assert "def test_add(client):" in out
         assert "import pytest" in out
 
     def test_integration_file_renames_non_test_prefixed(self):
-        scen = [AcceptanceScenario("STORY-001.AC-1", "add a contact", ALTITUDE_INTEGRATION,
-                                   CLASS_BACKEND, "    assert client.get('/').status_code == 200")]
+        scen = [AcceptanceScenario("STORY-001.AC-1", "add a contact",  "    assert client.get('/').status_code == 200")]
         out = ag.render_integration_file("STORY-001", scen)
         assert "def test_add_a_contact(client):" in out
 
@@ -346,8 +284,7 @@ class TestRendering:
             "    data = data.get('contacts', [])\n"
             "assert data is not None"
         )
-        scen = [AcceptanceScenario("STORY-1.AC-1", "test_add", ALTITUDE_INTEGRATION,
-                                   CLASS_BACKEND, body)]
+        scen = [AcceptanceScenario("STORY-1.AC-1", "test_add",  body)]
         out = ag.render_integration_file("STORY-1", scen)
         ast.parse(out)  # must be valid Python
         assert "    resp = client.post" in out  # re-indented to one level
@@ -356,17 +293,8 @@ class TestRendering:
     def test_renders_valid_python_from_preindented_body(self):
         import ast
         body = "    resp = client.get('/')\n    assert resp.status_code == 200"
-        scen = [AcceptanceScenario("STORY-1.AC-1", "test_g", ALTITUDE_INTEGRATION,
-                                   CLASS_BACKEND, body)]
+        scen = [AcceptanceScenario("STORY-1.AC-1", "test_g",  body)]
         ast.parse(ag.render_integration_file("STORY-1", scen))
-
-    def test_e2e_spec_has_verifies_and_import(self):
-        scen = [AcceptanceScenario("STORY-001.AC-2", "opens modal", ALTITUDE_E2E,
-                                   CLASS_UI, "  await expect(page.getByRole('dialog')).toBeVisible();")]
-        out = ag.render_e2e_spec("STORY-001", scen)
-        assert "// @verifies: STORY-001.AC-2" in out
-        assert "import { test, expect } from '@playwright/test';" in out
-        assert 'test("opens modal"' in out
 
 
 # ---------------------------------------------------------------------------
@@ -711,7 +639,7 @@ class TestGenerateSeedLLM:
 class TestNotRuntimeClassificationGuard:
     """A `not-runtime` label costs the criterion ALL of its verification.
 
-    No integration scenario, no e2e scenario, just a deferral record. The
+    No integration scenario, just a deferral record. The
     model is given a precise definition — the repository or the delivery
     process, not the running application — and on lumina 01a15562
     (2026-10-20) it misclassified both of the criteria it labelled this way.
@@ -773,7 +701,7 @@ class TestNotRuntimeClassificationGuard:
 
     def _payload(self, ac_key):
         return {"scenarios": [{
-            "verifies": ac_key, "classification": "not-runtime",
+            "verifies": ac_key, "checks": ["not-runtime"],
             "rationale": "would need a repo check",
         }]}
 

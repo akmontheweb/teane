@@ -151,17 +151,19 @@ def test_test_node_blocks_when_prereq_missing(tmp_path: Path) -> None:
 
 
 def test_test_node_runs_pipeline_when_prereqs_met(tmp_path: Path) -> None:
-    """Phase 5: with prereqs met but no spec files in the workspace, the
-    fallback generator produces a minimal smoke spec, but with no
-    chromium / playwright available (sandboxed test env) the pipeline
-    reports an infra failure rather than a defect — which is exactly
-    the right signal for `teane status` to surface."""
+    """Phase 5: with prereqs met and a scenario writer injected, the node
+    runs the pipeline and reports its outcome."""
     from harness import test_runtime
+    from harness.playwright_gen import Scenario, SpecFile
     _mark(tmp_path, "build")
     _mark(tmp_path, "deploy")
     # Override the chromium runner so we don't try to actually install
     # browsers — and stub the playwright runner so we don't shell out.
     overrides = test_runtime.PipelineOverrides(
+        scenario_generator=lambda context: [SpecFile(
+            filename="smoke.spec.ts",
+            scenarios=[Scenario(name="t", verifies="S#a", body="  // body\n")],
+        )],
         base_url="http://app:3000",
         chromium_runner=lambda cmd: 0,  # pretend install succeeded
         skip_reachability=True,  # no real network in this test

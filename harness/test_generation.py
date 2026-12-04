@@ -1583,9 +1583,8 @@ _VERIFIES_SCAN_LINES = 50
 # Unit-test → code linkage marker. Build/patch test generation produces
 # PURE UNIT TESTS of the generated functions and classes — linked to the
 # source files under test, never to stories or acceptance criteria. AC
-# linkage (``@verifies``) belongs exclusively to the functional pack that
-# ``teane test`` generates (harness/playwright_gen.py); the parsers above
-# stay for that flow. Same permissive comment-lead shape as
+# linkage (``@verifies``) belongs to the acceptance tests, never to these;
+# the parsers above stay for those. Same permissive comment-lead shape as
 # ``_VERIFIES_RE``; captures the comma-separated source-path list.
 _TESTS_MARKER_RE = re.compile(
     r"^\s*(?:#|//)\s*@tests:\s*(?P<paths>.+?)\s*$",
@@ -2248,7 +2247,7 @@ _TESTS_MARKER_RULE = """  6. EVERY generated test file MUST carry a `@tests` mar
      Comma-separate multiple source files. Unit tests are linked to the
      CODE under test — do NOT reference stories or acceptance criteria
      (STORY-N / AC-N / @verifies) anywhere in a test file; requirement-
-     level functional coverage is generated separately by `teane test`."""
+     level coverage is generated separately by the acceptance run."""
 
 _CONTRADICTION_RULES = """  6. ONE enforcement layer per validation rule. When an input is
      rejected at CONSTRUCTION (a Pydantic/schema/model validator raises on
@@ -3001,9 +3000,8 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
     # An intermediate iteration of this guardrail emitted @verifies
     # skip-stubs here to appease the traceability audit's AC gate. Both
     # halves of that are gone: build/patch unit tests link to CODE (the
-    # @tests marker), never to ACs, and the AC-coverage gate only fires
-    # during ``teane test`` (see traceability.has_ac_gap), whose
-    # functional pack owns NFR verification.
+    # @tests marker), never to ACs, and the AC-coverage gate does not
+    # apply to build/patch (see traceability.has_ac_gap).
     #
     # Mixed batches (NFR alongside a regular story) still run the LLM
     # path — the regular story's source files anchor the unit tests.
@@ -3021,8 +3019,8 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
     ):
         logger.info(
             "[test_generation_node] Batch scope is entirely NFR "
-            "story/stories (%s). Skipping unit-test generation — NFR "
-            "verification is owned by the `teane test` functional pack.",
+            "story/stories (%s). Skipping unit-test generation — there "
+            "is no code surface to unit-test.",
             ", ".join(_batch_story_keys),
         )
         return {
@@ -3658,8 +3656,8 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
     # Every generated test file MUST carry a `# @tests: <source path>`
     # marker naming the file(s) under test. Unit tests generated during
     # build / patch link to CODE, never to stories or acceptance
-    # criteria — AC linkage (`@verifies`) belongs to the functional pack
-    # `teane test` generates. The marker is deterministic to autofix:
+    # criteria — AC linkage (`@verifies`) belongs to the acceptance tests.
+    # The marker is deterministic to autofix:
     # the source files this generation call was asked to cover are on
     # hand, so a missing marker almost never spends an LLM turn.
     marker_sources_by_file: dict[str, list[str]] = {}
@@ -4063,8 +4061,8 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
 
     if not failed:
         # Unit tests link to code, not ACs — no ``test_verifies_ac``
-        # edges are written during build / patch. AC coverage edges are
-        # owned by the ``teane test`` functional pack.
+        # edges are written here. AC coverage edges come from the
+        # acceptance run.
         # "unverified" when no run said anything about its tests.
         tg_status["status"] = (
             "unverified" if len(unverified) == len({r.stack for r in runs})

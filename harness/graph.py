@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterable, Literal, Optional, cast
 
 from typing_extensions import TypedDict
 
-from harness import _platform
+from harness import _platform, screen_criteria
 from harness.sandbox import BUILDER_IMAGE
 from harness.spec_files import list_spec_files, read_spec_file
 
@@ -6997,6 +6997,41 @@ Generate your patches NOW. Only the blocks above. No other text."""
                     )
                 except Exception:  # noqa: BLE001 — telemetry must not block
                     pass
+        # A planned screen file that was never created (ADR-0016). lumina
+        # 01a23d2a planned Dashboard.tsx, BirthdayCard.tsx and
+        # QuickActions.tsx, wrote none, and nothing said so: the guard above
+        # stays silent once any one scope file exists. One directive per
+        # story and one extra turn; it never demotes or blocks.
+        screen_files_missing: list[str] = []
+        _story_key = str(state.get("current_story_id") or "")
+        _directed = list(loop_counter.get(screen_criteria.DIRECTED_KEY) or [])
+        if success_count > 0 and _story_key and _story_key not in _directed:
+            screen_files_missing = screen_criteria.missing_screen_files(
+                workspace, state.get("story_scope_files") or [], modified_files,
+            )
+            if screen_files_missing:
+                logger.warning(
+                    "[patching_node] %s: planned screen file(s) missing (%s) "
+                    "— asking once.",
+                    _story_key, ", ".join(screen_files_missing[:8]),
+                )
+                messages.append(MessageDict(
+                    role="user",
+                    content=screen_criteria.missing_files_directive(
+                        _story_key, screen_files_missing,
+                    ),
+                ))
+                loop_counter[screen_criteria.DIRECTED_KEY] = [*_directed, _story_key]
+                try:
+                    from harness.observability import emit_event
+                    emit_event(
+                        "patching_screen_files_missing",
+                        story_id=_story_key,
+                        missing=screen_files_missing[:20],
+                    )
+                except Exception:  # noqa: BLE001 — telemetry must not block
+                    pass
+
         # Compose the LLM feedback and the two state buckets in one place
         # so patching_node and repair_node share the same per-file
         # classification + directive path. Prior to the extraction the two
@@ -7208,6 +7243,7 @@ Generate your patches NOW. Only the blocks above. No other text."""
                 "patch_complete": True,
                 "patch_success": success_count,
                 "patch_fail": fail_count,
+                "screen_files_missing": screen_files_missing,
                 "allowlist_rejections": allowlist_rejections,
                 "patch_failures": patch_failures,
                 "allowed_paths": allowed_paths,
@@ -26972,7 +27008,7 @@ def _build_story_preamble(state: AgentState, phase: str) -> str:
             "docstring, and do NOT put STORY-N / AC-N ids or `@verifies` "
             "markers anywhere in a test file. The acceptance criteria "
             "above are context for what the code should do — requirement-"
-            "level coverage is generated separately by `teane test`."
+            "level coverage is generated separately by the acceptance run."
         )
 
     rules = "\n".join(marker_lines)
@@ -29296,21 +29332,18 @@ async def installation_doc_node(state: AgentState) -> dict[str, Any]:
                 "traceability", {},
             )
             enforce = bool(tr_cfg.get("enforce", True))
-            # Test / AC coverage is closed by the Playwright pack that
-            # ``teane test`` generates against ACs, so the AC-coverage
-            # portion of the audit ONLY gates when flow == "test".
-            # Build / patch generate unit tests linked to code modules;
-            # they cannot legitimately close AC gaps. Blocking those
-            # flows on ``untested_acs`` produced the unfixable headless
-            # auto-resume loop finsearch session 156032347 ended on.
+            # The AC-coverage portion of the audit never gates build /
+            # patch: a criterion can be open for reasons no further pass of
+            # this run can close (an unmet dependency, a screen check the
+            # build does not run yet — ADR-0016). Blocking those flows on
+            # ``untested_acs`` produced the unfixable headless auto-resume
+            # loop finsearch session 156032347 ended on.
             flow = str(state.get("flow") or "")
             # enforce_reqs / enforce_acs can be overridden independently in the
             # config `traceability` section to soften one dimension without
             # disabling the whole gate; both default to the coarse `enforce`
             # knob. AC enforcement stays hard-gated to the `test` flow
-            # regardless of config — build/patch generate code-linked unit
-            # tests, not AC-linked Playwright tests, so blocking them on AC
-            # gaps produced the finsearch 156032347 unfixable loop.
+            # regardless of config, for the same reason.
             enforce_reqs = bool(tr_cfg.get("enforce_reqs", enforce))
             enforce_acs = bool(tr_cfg.get("enforce_acs", enforce)) and flow == "test"
             block_on_reqs = enforce_reqs and report.has_req_gap()
@@ -29318,7 +29351,6 @@ async def installation_doc_node(state: AgentState) -> dict[str, Any]:
             # Scope of the current teane-test run (if any) — used to steer the
             # operator to --scope full when a touched run left ACs outside the
             # changed set unverified.
-            test_scope = str(state.get("test_scope", "touched"))
             if report_text:
                 print()
                 if block_on_reqs or block_on_acs:
@@ -29330,37 +29362,24 @@ async def installation_doc_node(state: AgentState) -> dict[str, Any]:
                             f"acceptance criteria have no passing verifying test "
                             f"({report.ac_coverage_pct:.0f}% covered)."
                         )
-                        if test_scope != "full":
-                            print(
-                                f"This run used --scope {test_scope}; re-run with "
-                                "--scope full to generate and run a scenario for "
-                                "EVERY acceptance criterion:"
-                            )
-                            print(f"    teane test -w {workspace_path} --scope full")
                     print("Set traceability.enforce=false (or enforce_reqs=false) in")
                     print("the harness config (config/config.json) to downgrade this")
                     print("to an advisory and ship anyway (NOT RECOMMENDED).")
                     print("==========================================================")
                 elif report.has_ac_gap() and flow != "test":
-                    # AC coverage is closed ONLY by the `teane test` e2e pack;
-                    # build/patch/deploy generate code-linked unit tests, not
-                    # AC-linked scenarios. So they REPORT the gap loudly — this
-                    # is the exact point a run would otherwise ship silently with
-                    # 0% acceptance verification (the lumina failure) — but do
-                    # not block, since no build/patch pass can close it.
+                    # Build / patch REPORT the gap loudly — this is the exact
+                    # point a run would otherwise ship silently with 0%
+                    # acceptance verification (the lumina failure) — but do
+                    # not block. Screen criteria are listed again, and make
+                    # the run partial, when the CLI finishes (ADR-0016).
                     print("============= ACCEPTANCE CRITERIA UNVERIFIED =============")
                     print(
                         f"{len(report.untested_acs)} of {report.total_acs} "
-                        f"acceptance criteria have NO verifying test "
-                        f"({report.ac_coverage_pct:.0f}% covered). This flow "
-                        f"({flow or 'build'}) generates unit tests only."
+                        f"acceptance criteria are not verified "
+                        f"({report.ac_coverage_pct:.0f}% covered) after this "
+                        f"{flow or 'build'}."
                     )
-                    print(
-                        "To verify the acceptance criteria and make the app "
-                        "release-ready, deploy and then run the e2e pack:"
-                    )
-                    print(f"    teane test -w {workspace_path} --scope full")
-                    print("The app is NOT acceptance-verified until that reaches 100%.")
+                    print("The app is NOT acceptance-verified until all of them are.")
                     print("=========================================================")
                     print(report_text)
                 else:

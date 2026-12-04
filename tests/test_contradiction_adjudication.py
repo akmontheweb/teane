@@ -154,7 +154,6 @@ class TestSplice:
     def test_only_the_named_criterion_is_replaced(self):
         new = ag.AcceptanceScenario(
             "STORY-003.AC-2", "test_large_directory_paginates_100_per_page",
-            ag.ALTITUDE_INTEGRATION, ag.CLASS_BACKEND,
             "client.seed('employees', [{'first_name': 'F'}])\n"
             "assert client.get('/api/birthdays').status_code == 200")
         out = ag.splice_integration_scenarios(STORY_003, {"STORY-003.AC-2": new})
@@ -209,7 +208,6 @@ class TestRegenerationNode:
             return ag.AcceptanceGenResult(story_key=ctx.story_key, scenarios=[
                 ag.AcceptanceScenario(
                     "STORY-003.AC-2", "test_large_directory_paginates_100_per_page",
-                    ag.ALTITUDE_INTEGRATION, ag.CLASS_BACKEND,
                     "ids = client.seed('employees', [{'first_name': 'F'}])\n"
                     "assert client.get('/api/birthdays').status_code == 200"),
             ], budget_remaining_usd=4.5)
@@ -242,11 +240,10 @@ class TestRegenerationNode:
 
 class TestNotRuntime:
     _RAW = {"scenarios": [{
-        "verifies": "STORY-NFR-004.AC-5", "classification": "not-runtime",
+        "verifies": "STORY-NFR-004.AC-5", "checks": ["not-runtime"],
         "rationale": "verified by the CI pipeline configuration",
         "integration": {"name": "test_ci", "body": "assert open('ci.yml')"},
-        "e2e": None,
-    }]}
+            }]}
 
     def _ctx(self):
         return ag.StoryAcceptanceContext(
@@ -259,9 +256,7 @@ class TestNotRuntime:
     def test_its_criteria_are_kept_and_its_scenarios_dropped(self):
         assert ag._not_runtime_acs(self._RAW, self._ctx()) == {
             "STORY-NFR-004.AC-5": "verified by the CI pipeline configuration"}
-        cands = ag._parse_candidates(self._RAW, frozenset({ag.ALTITUDE_INTEGRATION}))
-        kept, dropped = ag.validate_scenarios(cands, self._ctx())
-        assert kept == [] and "not-runtime" in dropped[0]["reason"]
+        assert ag._parse_candidates(self._RAW) == []
 
     def test_it_is_a_deferral(self):
         from harness import acceptance_run as ar

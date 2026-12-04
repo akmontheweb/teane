@@ -11,11 +11,11 @@ import pytest
 
 from harness import acceptance_node as an
 from harness import acceptance_run as ar
-from harness.acceptance_gen import ALTITUDE_INTEGRATION, CLASS_BACKEND, AcceptanceScenario
+from harness.acceptance_gen import AcceptanceScenario
 
 
 def _int_scen(ac: str, name: str) -> AcceptanceScenario:
-    return AcceptanceScenario(ac, name, ALTITUDE_INTEGRATION, CLASS_BACKEND,
+    return AcceptanceScenario(ac, name,
                               "    assert client.get('/').status_code == 200")
 
 
@@ -58,7 +58,7 @@ class TestRouting:
 
 class TestDiagnostics:
     def test_acceptance_diagnostics_shape(self):
-        outs = [ar.ACOutcome("STORY-1.AC-2", ar.STATUS_ATTRIBUTABLE, ALTITUDE_INTEGRATION,
+        outs = [ar.ACOutcome("STORY-1.AC-2", ar.STATUS_ATTRIBUTABLE,
                              "assert 500 == 201")]
         diags = an._acceptance_diagnostics(outs, ["tests/acceptance/test_story_1_acceptance.py"])
         assert len(diags) == 1

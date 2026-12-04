@@ -287,7 +287,7 @@ class TestADisprovedClockClaim:
 
     DATA = {"scenarios": [{
         "verifies": "STORY-002.AC-1",
-        "classification": ag.CLASS_NOT_RUNTIME,
+        "checks": [ag.CHECK_NOT_RUNTIME],
         "rationale": ("Requires pinning today to February 29 of a leap year; "
                       "the app has no injectable clock, so it needs a clock "
                       "injection point or freezegun"),
@@ -325,7 +325,7 @@ class TestADisprovedClockClaim:
     def test_a_genuine_repo_rationale_is_not_treated_as_a_clock_claim(self):
         data = {"scenarios": [{
             "verifies": "STORY-002.AC-1",
-            "classification": ag.CLASS_NOT_RUNTIME,
+            "checks": [ag.CHECK_NOT_RUNTIME],
             "rationale": "This is about the CI pipeline, not the running app",
         }]}
         out = ag._not_runtime_acs(data, self._ctx(), clock_available=True)
@@ -543,8 +543,7 @@ class TestAnAmbiguousFreezeIsRejected:
 
     def _reason(self, body):
         return ag._ambiguous_freeze_reason(ag.AcceptanceScenario(
-            verifies="S.AC-1", name="n", altitude=ag.ALTITUDE_INTEGRATION,
-            classification="api-verifiable", body=body, rationale=""))
+            verifies="S.AC-1", name="n", body=body, rationale=""))
 
     def test_no_zone_in_a_scenario_that_names_one(self):
         reason = self._reason(self.ZONED.format(tz=""))

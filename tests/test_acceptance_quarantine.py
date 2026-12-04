@@ -183,8 +183,7 @@ class TestTheParserNoLongerCallsAnXfailAPass:
 
 def _scenario(ac_key: str, name: str) -> ag.AcceptanceScenario:
     return ag.AcceptanceScenario(
-        ac_key, name, ag.ALTITUDE_INTEGRATION, ag.CLASS_BACKEND,
-        "assert True",
+        ac_key, name, "assert True",
     )
 
 

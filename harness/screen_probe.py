@@ -206,6 +206,10 @@ class ScreenProbeResult:
     server_log: str = ""
     peak_memory_mb: int = 0
     peak_pids: int = 0
+    #: What each opened screen shows, as roles and names.
+    outlines: dict[str, str] = dataclasses.field(default_factory=dict)
+    #: One entry per screen test run (a screen-test run only).
+    tests: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
     def as_event(self) -> dict[str, Any]:
         return {
@@ -238,6 +242,8 @@ def parse_result(output: str) -> Optional[ScreenProbeResult]:
             server_log=str(data.get("server_log") or ""),
             peak_memory_mb=int(data.get("peak_memory_bytes") or 0) // (1024 * 1024),
             peak_pids=int(data.get("peak_pids") or 0),
+            outlines=dict(data.get("outlines") or {}),
+            tests=list(data.get("tests") or []),
         )
     return None
 
@@ -246,13 +252,25 @@ async def run_screen_probe(
     workspace: str, shape: appbuild.AppShape, *, install_step: str,
     settings: ProbeSettings, sandbox_config: Optional[dict[str, Any]] = None,
 ) -> ScreenProbeResult:
-    """Run the probe in one sandbox container. An infrastructure outage raises
-    from the sandbox (ADR-0011)."""
+    """Open the app's screens in one sandbox container."""
+    return await run_in_sandbox(
+        workspace, runner_config(workspace, shape, settings),
+        install_step=install_step, settings=settings,
+        timeout_seconds=settings.timeout_seconds, sandbox_config=sandbox_config)
+
+
+async def run_in_sandbox(
+    workspace: str, config: dict[str, Any], *, install_step: str,
+    settings: ProbeSettings, timeout_seconds: int,
+    sandbox_config: Optional[dict[str, Any]] = None,
+) -> ScreenProbeResult:
+    """Run the in-container runner with ``config``. An infrastructure outage
+    raises from the sandbox (ADR-0011)."""
     from harness.redactor import redact_text
     from harness.sandbox import SandboxExecutor
 
     cfg = dict(sandbox_config or {})
-    cfg["timeout_seconds"] = settings.timeout_seconds
+    cfg["timeout_seconds"] = timeout_seconds
     cfg["docker_memory_limit"] = settings.memory_limit
     cfg["docker_pids_limit"] = settings.pids_limit
     probe_dir = os.path.join(workspace, PROBE_DIR)
@@ -262,7 +280,7 @@ async def run_screen_probe(
             os.path.join(os.path.dirname(__file__), "screen_probe_runner.py"),
             os.path.join(probe_dir, "runner.py"))
         with open(os.path.join(probe_dir, "config.json"), "w", encoding="utf-8") as fh:
-            json.dump(runner_config(workspace, shape, settings), fh)
+            json.dump(config, fh)
         rel = PROBE_DIR.replace(os.sep, "/")
         command = (
             f"{install_step} && echo {_INSTALL_OK_MARKER} "
@@ -279,13 +297,13 @@ async def run_screen_probe(
     if result is None:
         if run.timed_out:
             stage, detail = "timeout", (
-                f"the probe did not finish in {settings.timeout_seconds}s "
+                f"the run did not finish in {timeout_seconds}s "
                 "(acceptance.screen_timeout_seconds)")
         elif _INSTALL_OK_MARKER not in output:
             stage, detail = "install", output[-1500:]
         else:
             stage, detail = "probe", (
-                f"the probe exited {run.exit_code} without a result: {output[-1500:]}")
+                f"the run exited {run.exit_code} without a result: {output[-1500:]}")
         return ScreenProbeResult(STATUS_UNVERIFIED, stage=stage, detail=detail)
     result.server_log = redact_text(result.server_log)
     if result.status == STATUS_UNVERIFIED and result.peak_pids >= settings.pids_limit:
@@ -406,6 +424,7 @@ def save_state(workspace: str, session_id: str, digest: str, result: ScreenProbe
                 "session_id": session_id, "source_hash": digest,
                 "status": result.status, "stage": result.stage,
                 "screens": result.screens, "faults": describe(result),
+                "outlines": result.outlines,
             }, fh, indent=2)
     except OSError as exc:
         logger.warning("[screen-probe] could not record the result: %s", exc)

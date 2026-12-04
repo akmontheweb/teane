@@ -1,6 +1,6 @@
 # ADR-0016: A Screen Criterion Is Verified on a Screen, Inside the Build
 
-**Status:** Accepted 2026-12-04, with the three questions below decided as recommended. Phase 1 implemented 2026-12-04, not yet proven by a live build; phase 2 implemented the same day and checked against real Docker, also not yet proven by a live build; phases 3-4 not started.
+**Status:** Accepted 2026-12-04, with the three questions below decided as recommended. Phase 1 implemented 2026-12-04, not yet proven by a live build; phase 2 implemented the same day and checked against real Docker, also not yet proven by a live build; phase 3 implemented 2026-12-04, checked against real Docker with a scripted model, not yet proven by a live build; phase 4 not started.
 **Date:** 2026-12-04
 **Related:** [[ADR-0006]] (in-build acceptance; this reverses its decision 1 for screen criteria), [[ADR-0010]] (contain and park), [[ADR-0011]] (infrastructure failures), [[ADR-0013]] (app-contract conventions), [[ADR-0014]] (client build gate), [[ADR-0015]] (one built image).
 
@@ -157,6 +157,33 @@ New settings, all under `acceptance`: screen repair rounds per batch, test retri
 - The sandbox venv sees the system site-packages, so `pytest-playwright` now loads in every sandbox pytest run. lumina's own tests gave identical results on the old and new image.
 - The image's test stage ([[ADR-0015]]) runs all of `pytest` and has no Playwright: screen tests must be excluded there.
 - Client routes other than `/` are served by the static fallback, without any page credential, unless the app declares them.
+
+## As implemented: phase 3 (2026-12-04)
+
+- `harness/screen_tests.py` (selection, running, judging), `screen_test_writer.py` (the model calls), `screen_test_files.py` (the module, its conftest and the checks on a generated test); the runner gained a test mode. FR-098, SPEC_ARCHITECTURE §5.117. Settings: `acceptance.screen_test*`, `screen_wait_timeout_seconds`, `screen_source_max_chars`.
+- Tests are kept in `tests/screen/`, one module per story. Their conftest leaves them out of every other pytest run, and skips them when one is named.
+- Each **test** gets its own server on an empty database, which is stricter than decision 4's per-story database, and runs in its own pytest process, so a hang costs one test.
+- A generated test is refused if it injects script, headers, cookies or storage, intercepts requests, skips itself, sleeps, uses the credential for anything but typing it, or asserts nothing about the page.
+- The birth check asks the writer whether a first failure is the test's or the application's. A rewrite stands only if it expects exactly what the first one did. A failure only test code can raise (`NameError`, an invalid selector, an unknown fixture) removes the test and blames nothing.
+- When a criterion becomes testable (decision 2): its story's planned client files exist, or patching has already been asked about the missing ones, so the test decides. A story that plans no client file waits for every story that does.
+- A criterion is run until it passes, in its story's own batch; later batches retry the ones still waiting and those parked only for their API check. One whose screen test failed is left for the final run (phase 4).
+- A pass is not re-run by later batches.
+
+### Checked against Docker (lumina copy, scripted model)
+
+| Case | Result |
+|---|---|
+| Criterion the page meets | passed, recorded with `screen` provenance |
+| Missing button | two repair rounds, then quarantined and recorded; two model calls in all |
+| Test with an undefined name | recognised as a broken test |
+| App raising at startup | `TEANE_APP_DID_NOT_START` with the traceback |
+| Client that does not build | unverified |
+| Compile gate with screen tests present | same result as without; the dropped-test guard stays quiet |
+
+- Time: about 8 s for client build and server, a few seconds per passing test; a failing one costs its wait (10 s) twice.
+- Memory and processes: about 530 MB and 82 processes, as the probe.
+
+Not yet shown: the phasing table's "done when" (a lumina batch writes, runs and repairs screen tests) needs a live build, in particular what a real model writes and how repair responds.
 
 ## Risks
 

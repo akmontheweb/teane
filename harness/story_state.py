@@ -1250,7 +1250,9 @@ def screen_criteria_unverified(
     rows = conn.execute(
         "SELECT ac.ac_key, s.story_key, ac.text, ac.checks, d.status, d.detail, "
         "  EXISTS (SELECT 1 FROM test_verifies_ac t WHERE t.ac_id = ac.id "
-        "          AND t.provenance IN ('build', 'test')) "
+        "          AND t.provenance IN ('build', 'test')), "
+        "  EXISTS (SELECT 1 FROM test_verifies_ac t WHERE t.ac_id = ac.id "
+        "          AND t.provenance = 'screen') "
         "FROM acceptance_criteria ac "
         "JOIN stories s ON s.id = ac.story_id "
         "LEFT JOIN acceptance_deferrals d "
@@ -1261,14 +1263,20 @@ def screen_criteria_unverified(
         (workspace,),
     ).fetchall()
     out: list[dict[str, str]] = []
-    for ac_key, story_key, text, checks, status, detail, api_passed in rows:
+    for ac_key, story_key, text, checks, status, detail, api_passed, seen in rows:
         if status and status != "deferred:awaiting-screen":
             reason = f"{status}: {(detail or '')[:160]}".rstrip(": ")
-        elif "api" in _split_checks(checks):
-            reason = ("API check passed; screen not checked" if api_passed
-                      else "neither the API nor the screen check has passed")
         else:
-            reason = "screen not checked"
+            if seen:
+                reason = "screen check passed; API check not passed"
+            elif "api" not in _split_checks(checks):
+                reason = "screen not checked"
+            elif api_passed:
+                reason = "API check passed; screen not checked"
+            else:
+                reason = "neither the API nor the screen check has passed"
+            if status and detail:      # why it is still waiting
+                reason += f" — {detail[:160]}"
         out.append({
             "ac_key": ac_key, "story_key": story_key,
             "text": text or "", "reason": reason,
@@ -1366,9 +1374,9 @@ def link_test_to_ac(
 
     ``provenance`` (ADR-0006) records HOW the edge was verified: ``''`` for a
     legacy/unit ``@verifies`` marker, ``'build'`` for an in-build acceptance run,
-    ``'test'`` for the post-deploy browser pass. On a duplicate PK the row is
-    left unchanged (INSERT OR IGNORE); :func:`set_test_ac_provenance` upgrades an
-    existing edge's provenance when a stronger verification lands.
+    ``'screen'`` for a passing screen test (ADR-0016). ``'test'`` was the
+    post-deploy pass; it is still read. On a duplicate PK the row is left unchanged
+    (INSERT OR IGNORE).
     """
     cur = conn.execute(
         "INSERT OR IGNORE INTO test_verifies_ac"

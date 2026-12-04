@@ -39,6 +39,7 @@ from harness.trust import SCRUBBED_BUILD_ENV_VARS as _SCRUBBED_BUILD_ENV_VARS  #
 
 # OS-dispatch primitives — see harness/_platform.py docstring.
 from harness import _platform
+from harness.screen_test_files import is_generated_screen_suite, is_screen_test_path
 
 logger = logging.getLogger(__name__)
 
@@ -2797,6 +2798,10 @@ def _detect_dropped_test_files(
             with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
                 body = f.read(256 * 1024)
         except OSError:
+            continue
+        # Screen tests (ADR-0016) run only where the app is being served for
+        # them; their conftest ignores them everywhere else.
+        if is_generated_screen_suite(body) and is_screen_test_path(rel):
             continue
         if _PY_TEST_FUNC_RE.search(body):
             dropped.append(rel)

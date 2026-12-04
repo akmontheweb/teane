@@ -1,4 +1,5 @@
-"""Runs INSIDE the build sandbox (ADR-0016): serve the app, open its screens.
+"""Runs INSIDE the build sandbox (ADR-0016): serve the app, open its screens,
+or run its screen tests.
 
 Copied into the workspace by :mod:`harness.screen_probe`, executed with the
 sandbox venv's Python, deleted afterwards. Standard library plus Playwright
@@ -9,9 +10,11 @@ The app is laid out the way the deployed image lays it out (``server/``,
 written into the workspace. A page is given **no** credential: it has to get
 whatever it needs the way it would for a real user.
 
-Prints one line, ``RESULT_MARKER`` + JSON. ``status`` is:
+Prints ``RESULT_MARKER`` + JSON; the last such line is the result. ``status``
+is:
 
 * ``passed`` / ``failed`` — the screens were opened; ``failures`` says what broke;
+* ``ran`` — screen tests ran; ``tests`` says what each one did;
 * ``app_failed`` — the application would not start;
 * ``unverified`` — the harness could not check (client build, browser); never
   evidence about the application.
@@ -23,12 +26,14 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ElementTree
 from urllib.parse import urldefrag, urlsplit
 
 RESULT_MARKER = "__SCREEN_PROBE_RESULT__"
@@ -40,6 +45,14 @@ _BODY_CHARS = 300
 _LOG_CHARS = 3000
 _SETTLE_MS = 500
 _MAX_FAILURES = 40
+_OUTLINE_CHARS = 3000
+_MESSAGE_CHARS = 2500
+#: What a failure says when it was the browser that failed, not the page.
+_BROWSER_FAULTS = (
+    "Target page, context or browser has been closed", "Browser has been closed",
+    "BrowserType.launch", "Target crashed", "Page crashed",
+    "Connection closed while reading", "Executable doesn't exist",
+)
 
 _RENDERED_JS = """() => {
   if (!document.body) return false;
@@ -86,6 +99,9 @@ class Usage:
 
     def report(self) -> dict:
         self._stop.set()
+        return self.report_so_far()
+
+    def report_so_far(self) -> dict:
         return {
             "peak_memory_bytes": max(self.peak_memory, _read_int("memory.peak")),
             "peak_pids": max(self.peak_pids, _read_int("pids.peak")),
@@ -242,8 +258,11 @@ def _describe_response(path: str, response) -> dict:
     )
 
 
-def probe_screen(browser, origin: str, path: str, timeout_ms: int) -> tuple[list, list]:
-    """Open one screen as a first-time visitor. ``(failures, links)``."""
+def probe_screen(
+    browser, origin: str, path: str, timeout_ms: int, outlines: dict | None = None,
+) -> tuple[list, list]:
+    """Open one screen as a first-time visitor. ``(failures, links)``. What the
+    screen shows, as roles and names, is put in ``outlines``."""
     context = browser.new_context()
     page = context.new_page()
     page.set_default_timeout(timeout_ms)
@@ -289,6 +308,11 @@ def probe_screen(browser, origin: str, path: str, timeout_ms: int) -> tuple[list
             raise Unverified("browser", f"the browser page crashed on {path}")
         if not page.evaluate(_RENDERED_JS):
             failures.append(_failure(path, "blank", "the page shows nothing"))
+        if outlines is not None:
+            try:
+                outlines[path] = page.locator("body").aria_snapshot()[:_OUTLINE_CHARS]
+            except Exception:  # noqa: BLE001 — a hint for the test writer only
+                pass
         for message in errors:
             failures.append(_failure(path, "pageerror", message[:_BODY_CHARS]))
         # A page asking the user to sign in may well be refused until they do.
@@ -311,6 +335,7 @@ def probe_screen(browser, origin: str, path: str, timeout_ms: int) -> tuple[list
 
 def probe_screens(
     origin: str, routes: list, max_pages: int, timeout_ms: int, watchdog: Watchdog,
+    outlines: dict | None = None,
 ) -> tuple[list, list, list]:
     """Declared routes, then every same-origin link they lead to.
     ``(screens opened, screens left out by the cap, failures)``."""
@@ -335,7 +360,7 @@ def probe_screens(
                     path = queue.pop(0)
                     opened.append(path)
                     watchdog.beat(f"opening {path}")
-                    found, links = probe_screen(browser, origin, path, timeout_ms)
+                    found, links = probe_screen(browser, origin, path, timeout_ms, outlines)
                     failures.extend(found)
                     for link in links:
                         if link not in opened and link not in queue:
@@ -361,6 +386,128 @@ def distinct(failures: list) -> list:
             item["detail"] if item["kind"] in ("pageerror", "dropped") else "",)
         seen.setdefault(key, item)
     return list(seen.values())[:_MAX_FAILURES]
+
+
+# ---------------------------------------------------------------------------
+# Screen tests
+# ---------------------------------------------------------------------------
+
+def read_junit(path: str) -> tuple[str, str]:
+    """``(outcome, message)`` of the single test the report is about, or
+    ``("", "")`` when there is no report to read."""
+    try:
+        case = ElementTree.parse(path).getroot().find(".//testcase")
+    except (OSError, ElementTree.ParseError):
+        return "", ""
+    if case is None:
+        return "", ""
+    for child in case:
+        message = (child.get("message") or "")[:_MESSAGE_CHARS // 2]
+        message = f"{message}\n{(child.text or '')[-_MESSAGE_CHARS // 2:]}".strip()
+        if child.tag in ("failure", "error"):
+            return ("failed" if child.tag == "failure" else "error"), message
+        if child.tag == "skipped":
+            return ("xfail" if child.get("type") == "pytest.xfail" else "error"), message
+    return "passed", ""
+
+
+def _read_text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def run_one(test: dict, app: str, screen_dir: str, log_dir: str, timeout: int) -> dict:
+    """One test in its own pytest process, so a hang or a crash costs one test."""
+    shutil.rmtree(log_dir, ignore_errors=True)
+    os.makedirs(log_dir)
+    report = os.path.join(log_dir, "junit.xml")
+    env = dict(os.environ, TEANE_SCREEN_APP_DIR=app, TEANE_SCREEN_LOG_DIR=log_dir,
+               PYTHONDONTWRITEBYTECODE="1")
+    argv = [sys.executable, "-m", "pytest", f"{test['file']}::{test['function']}",
+            "-c", "pytest.ini", "--rootdir", ".", "-p", "no:cacheprovider", "-q",
+            f"--junitxml={report}"]
+    proc = subprocess.Popen(
+        argv, cwd=screen_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace", start_new_session=True,
+    )
+    try:
+        output = proc.communicate(timeout=timeout)[0]
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)       # the test's server and browser too
+        proc.communicate()
+        return {"outcome": "timeout", "message": f"did not finish in {timeout}s",
+                "evidence": ""}
+    outcome, message = read_junit(report)
+    if not outcome:
+        outcome, message = "error", output[-_MESSAGE_CHARS:]
+    if outcome in ("failed", "error") and any(f in message for f in _BROWSER_FAULTS):
+        outcome = "unverified"
+    evidence = _read_text(os.path.join(log_dir, f"{test['function']}.page"))
+    for value in _read_text(os.path.join(log_dir, "secrets")).split():
+        message = message.replace(value, "[REDACTED]")
+        evidence = evidence.replace(value, "[REDACTED]")
+    return {"outcome": outcome, "message": message, "evidence": evidence}
+
+
+def run_with_retries(test: dict, retries: int, run) -> dict:
+    """Retry a failure; a later pass counts, and is marked flaky."""
+    attempts = 0
+    while True:
+        found = run(test)
+        attempts += 1
+        if found["outcome"] in ("passed", "xfail") or attempts > retries:
+            break
+    return {"file": test["file"], "function": test["function"], **found,
+            "attempts": attempts,
+            "flaky": attempts > 1 and found["outcome"] == "passed"}
+
+
+def run_tests(config: dict, emit) -> dict:
+    """Build the app once, then run each listed test. ``emit`` is given the
+    results so far after every test, so a run cut short keeps them."""
+    workspace = os.getcwd()
+    root = tempfile.mkdtemp(prefix="teane-screen-")
+    usage = Usage()
+    started = time.monotonic()
+    result: dict = {"status": "unverified", "tests": []}
+    try:
+        app = lay_out(workspace, root, int(config.get("build_timeout_seconds", 600)))
+        screen_dir = os.path.join(root, "screen")
+        shutil.copytree(
+            os.path.join(workspace, "tests", "screen"), screen_dir,
+            ignore=shutil.ignore_patterns("__pycache__"))
+        with open(os.path.join(screen_dir, "pytest.ini"), "w", encoding="utf-8") as fh:
+            fh.write("[pytest]\n")
+        log_dir = os.path.join(root, "log")
+        timeout = int(config.get("test_timeout_seconds", 90))
+        deadline = float(config.get("run_deadline_seconds", 600))
+        result["status"] = "ran"
+        for test in config.get("tests") or []:
+            if time.monotonic() - started > deadline:
+                result["tests"].append({
+                    "file": test["file"], "function": test["function"],
+                    "outcome": "unverified", "attempts": 0, "evidence": "",
+                    "message": "not run: over acceptance.screen_timeout_seconds"})
+                continue
+            result["tests"].append(run_with_retries(
+                test, int(config.get("retries", 1)),
+                lambda t: run_one(t, app, screen_dir, log_dir, timeout)))
+            emit({**result, **usage.report_so_far()})
+    except Unverified as exc:
+        result.update(status="unverified", stage=exc.stage, detail=exc.detail)
+    except Exception as exc:  # noqa: BLE001 — a runner bug is not the app's fault
+        result.update(status="unverified", stage="screen_tests",
+                      detail=f"{type(exc).__name__}: {exc}")
+    finally:
+        result.update(usage.report())
+        if _oom_kills():
+            result.update(status="unverified", stage="memory",
+                          detail="the sandbox ran out of memory", tests=[])
+        shutil.rmtree(root, ignore_errors=True)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -402,14 +549,16 @@ def probe(config: dict) -> dict:
         if not wait_for_port(server, port, float(config.get("start_timeout_seconds", 60))):
             result["status"] = "app_failed"
         else:
+            outlines: dict = {}
             opened, skipped, failures = probe_screens(
                 f"http://127.0.0.1:{port}", config.get("routes") or ["/"],
                 int(config.get("max_pages", 20)),
                 int(config.get("page_timeout_seconds", 20)) * 1000,
-                watchdog,
+                watchdog, outlines,
             )
             watchdog.stop()
             result.update(screens=opened, skipped=skipped, failures=failures,
+                          outlines=outlines,
                           status="failed" if failures else "passed")
     except Unverified as exc:
         result.update(status="unverified", stage=exc.stage, detail=exc.detail)
@@ -440,16 +589,20 @@ def probe(config: dict) -> dict:
     return json.loads(text)
 
 
+def _emit(result: dict) -> None:
+    print(RESULT_MARKER + json.dumps(result), flush=True)
+
+
 def main(argv: list) -> int:
     with open(argv[1], encoding="utf-8") as fh:
         config = json.load(fh)
-    result = probe(config)
+    result = run_tests(config, _emit) if "tests" in config else probe(config)
     # A failed download is the one outcome the sandbox has to see as a failed
     # command, so that an outage is waited out or suspends (ADR-0011).
     install_failed = result.get("stage") == "client_install"
     if install_failed:
         print(result.get("detail", ""), flush=True)
-    print(RESULT_MARKER + json.dumps(result), flush=True)
+    _emit(result)
     return 1 if install_failed else 0
 
 

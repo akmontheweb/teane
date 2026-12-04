@@ -29334,8 +29334,8 @@ async def installation_doc_node(state: AgentState) -> dict[str, Any]:
             enforce = bool(tr_cfg.get("enforce", True))
             # The AC-coverage portion of the audit never gates build /
             # patch: a criterion can be open for reasons no further pass of
-            # this run can close (an unmet dependency, a screen check the
-            # build does not run yet — ADR-0016). Blocking those flows on
+            # this run can close (an unmet dependency, a screen that is not
+            # built yet — ADR-0016). Blocking those flows on
             # ``untested_acs`` produced the unfixable headless auto-resume
             # loop finsearch session 156032347 ended on.
             flow = str(state.get("flow") or "")

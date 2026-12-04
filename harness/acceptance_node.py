@@ -15,7 +15,9 @@ Spliced between a green compile and code review. Per batch, it:
 
 Then, unless a repair is already pending, every screen of the built app is
 opened in a browser with no model (:mod:`harness.screen_probe`, ADR-0016);
-what fails there goes to repair under its own per-batch cap.
+what fails there goes to repair under its own per-batch cap. With the screens
+opening cleanly, the screen criteria that can be tested get browser tests
+(:mod:`harness.screen_tests`), repaired under a cap of their own.
 
 Safety invariants (ADR-0006 + the finsearch-156032347 lesson):
   * ``acceptance.enabled=false`` → the node is a pure pass-through no-op; the
@@ -41,6 +43,7 @@ from harness import acceptance_run as ar
 from harness import contract_probe as cp
 from harness import screen_criteria
 from harness import screen_probe as sp
+from harness import screen_tests
 from harness import story_state
 
 #: How many per-story scenario-generation dispatches may be in flight at once.
@@ -84,7 +87,8 @@ def _passthrough(
 
 async def acceptance_node(state: "dict") -> dict[str, Any]:  # AgentState at runtime
     result = await _verify_criteria(state)
-    return await _probe_screens(state, result)
+    result = await _probe_screens(state, result)
+    return await screen_tests.run(state, result)
 
 
 async def _probe_screens(state: dict, result: dict[str, Any]) -> dict[str, Any]:
@@ -97,6 +101,9 @@ async def _probe_screens(state: dict, result: dict[str, Any]) -> dict[str, Any]:
     """
     cfg = state.get("acceptance_config", {}) or {}
     node_state = result.get("node_state") or {}
+    if "screen_probe_status" in node_state:     # left by an earlier pass
+        node_state = {k: v for k, v in node_state.items() if k != "screen_probe_status"}
+        result = {**result, "node_state": node_state}
     if not cfg.get("enabled", False) or node_state.get("acceptance_attributable"):
         return result
     settings = sp.ProbeSettings.from_config(cfg)
@@ -228,6 +235,16 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
         else:
             story_keys = list(state.get("batch_patched_story_keys") or [])
         already_passed = story_state.acs_verified_with_provenance(conn, app_name, "build")
+        screen_passed = story_state.acs_verified_with_provenance(conn, app_name, "screen")
+        # Where nothing but a screen check was ever needed, and it has passed,
+        # no API scenario is owed.
+        already_passed |= {
+            ac["ac_key"]
+            for story in story_state.list_stories(conn, app_name)
+            for ac in story_state.list_acceptance_criteria(conn, app_name, story["id"])
+            if ac["ac_key"] in screen_passed
+            and ac.get("checks") == {screen_criteria.CHECK_SCREEN}
+        }
         # Re-queue: previously dependency-blocked ACs — and ACs whose suite
         # merely failed to collect/provision last time (Fix B) — get another
         # attempt now that more of the app (and its deps) may be in place.
@@ -381,9 +398,10 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
         )
     not_runtime = {k: v for k, v in not_runtime.items() if k not in screen_acs}
     _with_scenario = {s.verifies for s in scenarios}
-    _screen_only = screen_acs - _with_scenario - already_passed
+    screen_owed = screen_acs - screen_passed
+    _screen_only = screen_owed - _with_scenario - already_passed
     _persist_screen_deferrals(
-        workspace, app_name, screen_acs - (_with_scenario - already_passed),
+        workspace, app_name, screen_owed - (_with_scenario - already_passed),
     )
     _persist_not_runtime_deferrals(workspace, app_name, not_runtime)
     _unverifiable = _unverifiable_in_build(_screen_only, not_runtime)
@@ -417,7 +435,7 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
         already_passed=already_passed, unverifiable=_unverifiable,
     )
     def _report(r: ar.AcceptanceRunResult) -> dict[str, Any]:
-        return ar.summarize(ar.hold_for_screen(r, screen_acs))
+        return ar.summarize(ar.hold_for_screen(r, screen_owed))
 
     logger.info("[acceptance] batch %s: %s", batch_id, _report(result))
 
@@ -498,7 +516,7 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
 
     # --- 4. record outcomes ----------------------------------------------------
     _record_outcomes(workspace, app_name, result, integ_dir_rel, runnable,
-                     deferred_before=deferred_before, screen_acs=screen_acs)
+                     deferred_before=deferred_before, screen_acs=screen_owed)
     _unquarantine_passed(result, written)
 
     # --- 5. route --------------------------------------------------------------
@@ -1288,7 +1306,7 @@ def _record_outcomes(
         _close(conn)
 
 
-_SCREEN_UNCHECKED = "needs a screen check; teane does not run screen tests yet"
+_SCREEN_UNCHECKED = "needs a screen check; no screen test has passed yet"
 
 
 def _unverifiable_in_build(
@@ -1318,12 +1336,12 @@ def _unverifiable_in_build(
 def _persist_screen_deferrals(
     workspace: str, app_name: str, ac_keys: set[str],
 ) -> None:
-    """Park criteria awaiting a screen check."""
+    """Park criteria awaiting a screen check. A recorded failure stays one."""
     if not ac_keys:
         return
     logger.info(
-        "[acceptance] %d criterion/criteria need a screen check, which the "
-        "build does not run yet — recorded unverified: %s",
+        "[acceptance] %d criterion/criteria need a screen check — parked until "
+        "their screen test passes: %s",
         len(ac_keys), sorted(ac_keys),
     )
     try:
@@ -1331,7 +1349,11 @@ def _persist_screen_deferrals(
     except Exception:  # noqa: BLE001
         return
     try:
-        for ac_key in sorted(ac_keys):
+        failed = {
+            d["ac_key"] for d in story_state.list_acceptance_deferrals(conn, app_name)
+            if d["status"] == ar.STATUS_ATTRIBUTABLE
+        }
+        for ac_key in sorted(ac_keys - failed):
             ac = story_state.get_ac_by_key(conn, app_name, ac_key)
             if ac is not None:
                 story_state.record_acceptance_deferral(

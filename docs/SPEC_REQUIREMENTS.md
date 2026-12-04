@@ -829,7 +829,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a failed verification that is then repaired, the image is built and verified again, at most `deployment.max_deployment_attempts` times before HITL.
 
 ### FR-096: A Screen Criterion Is Verified on a Screen (ADR-0016 phase 1)
-- **Description:** Each acceptance criterion MUST record whether it needs an API check, a screen check or both, and MUST count as verified only when every check it needs has passed. A criterion whose own words name something seen or done on a page needs a screen check whatever the scenario writer answered; a recorded check is never removed unless the criterion's text changes. `build` and `patch` MUST NOT report such a criterion as verified on an API pass, MUST list every unverified one at the end of the run, and MUST exit `1` (partial) without rolling the work back. A planned client file that was never written MUST be asked for once per story and MUST NOT block. No screen test runs yet (phases 3-4); FR-097 opens each screen without one.
+- **Description:** Each acceptance criterion MUST record whether it needs an API check, a screen check or both, and MUST count as verified only when every check it needs has passed. A criterion whose own words name something seen or done on a page needs a screen check whatever the scenario writer answered; a recorded check is never removed unless the criterion's text changes. `build` and `patch` MUST NOT report such a criterion as verified on an API pass, MUST list every unverified one at the end of the run, and MUST exit `1` (partial) without rolling the work back. A planned client file that was never written MUST be asked for once per story and MUST NOT block. FR-097 opens each screen without a test; FR-098 writes and runs the tests that verify these criteria.
 - **Priority:** Must Have
 - **Acceptance Criteria:**
   - Given a screen criterion whose API scenario passes, the batch summary and `STORIES.md` show it unverified and the run exits `1`.
@@ -845,6 +845,16 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a page that throws while rendering, the probe reports it with no model call.
   - Given a client build or browser failure, the result is unverified and no diagnostic is produced.
   - Given a sign-in page with a password field, a 401 for a request carrying no credential is not a fault.
+
+### FR-098: Screen Criteria Are Tested in a Browser Inside the Build (ADR-0016 phase 3)
+- **Description:** After the page probe, the harness MUST write a browser test for each screen criterion that has no screen pass and whose screen can exist, and run it against the served app in the sandbox, each test on an empty database. The criterion MUST be the only source of expected results. No test MUST be written before its screen exists; such a criterion MUST wait with the reason recorded. A test MUST NOT give the page a credential, cookie, header, storage value or script, or intercept its requests. A failing test is an application fault and MUST go to repair, at most `acceptance.screen_repair_rounds_per_batch` times per batch, then be quarantined and recorded. A test that fails the first time it runs MAY be rewritten once, only if it expects the same things. A test proved broken, and anything the harness could not run, MUST NOT be blamed on the code. Screen tests MUST NOT be run by any other pytest run of the project.
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given a page that meets the criterion, a passing screen test records a `screen` verification.
+  - Given a page without the control the criterion names, repair receives a `SCREEN_ACCEPTANCE_GAP` diagnostic, and after the rounds the criterion is listed as failed.
+  - Given a story whose planned client files do not exist and have not been asked for, no test is written.
+  - Given a client build or browser failure, the criterion stays unverified and no diagnostic is produced.
+  - Given screen tests in `tests/screen/`, the project's ordinary pytest run gives the same result as without them.
 
 ---
 

@@ -1097,6 +1097,8 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "screen_probes", "screen_repair_rounds_per_batch",
         "screen_timeout_seconds", "screen_memory_limit", "screen_pids_limit",
         "screen_probe_max_pages", "screen_page_timeout_seconds",
+        "screen_tests", "screen_test_retries", "screen_test_timeout_seconds",
+        "screen_wait_timeout_seconds", "screen_source_max_chars",
     }),
     # ADR-0015 — deterministic build and deploy (harness/appbuild.py).
     "build": frozenset({
@@ -1677,6 +1679,11 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "acceptance.screen_pids_limit": (int,),
     "acceptance.screen_probe_max_pages": (int,),
     "acceptance.screen_page_timeout_seconds": (int,),
+    "acceptance.screen_tests": (bool,),
+    "acceptance.screen_test_retries": (int,),
+    "acceptance.screen_test_timeout_seconds": (int,),
+    "acceptance.screen_wait_timeout_seconds": (int,),
+    "acceptance.screen_source_max_chars": (int,),
     "acceptance.db_path_env": (str,),
     # ADR-0015 deterministic build and deploy.
     "build.python_image": (str,),
@@ -4267,8 +4274,8 @@ def _build_outside_harness_actions(
             )
         actions.append(
             "Untested acceptance criterion: the build's acceptance run "
-            "records API checks; criteria that need the screen stay open "
-            "because teane does not run screen tests yet (ADR-0016). "
+            "records API checks and screen tests (ADR-0016); a criterion "
+            "stays open until every check it needs has passed. "
             "Build/patch unit tests link to code via `@tests:` and never "
             "close AC gaps. Re-run `teane audit -w <workspace>` to "
             "verify."

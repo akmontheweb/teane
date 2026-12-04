@@ -33,6 +33,7 @@ In a harness-built workspace (`.teane/protected.json`) `vite.config.ts`, `tsconf
 - State management: `useState` for local, `useReducer` for complex local, Context for cross-component, then reach for Zustand only when truly needed.
 - Memoization (`useMemo`, `useCallback`, `React.memo`) only when a profiler shows a real problem — premature memoization adds noise.
 - Every screen must open on an empty database, with no uncaught error and no failing API call: the harness checks each one in a real browser. If the API needs a credential, get it the way the authentication contract describes; never assume something else set it.
+- Give everything a user reads or operates an accessible role and name: `<button>` and `<a>` with visible text or `aria-label`, a `<label>` on every form field, a heading for each section, `role="status"` or `role="alert"` for badges and messages, lists as `<ul>`/`<li>`. The build's screen tests find elements this way, as a user does, not by CSS class.
 - Communicate with the backend exclusively via RESTful APIs (typed via the generated interfaces). No backend-rendered HTML, no GraphQL by default.
 
 ### Common patches the LLM gets wrong

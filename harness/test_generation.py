@@ -41,6 +41,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, cast, TYPE_CHECKING
 
+from harness.screen_test_files import is_generated_screen_suite
 from harness.test_contradiction import find_contradictions_across
 
 
@@ -1973,7 +1974,7 @@ def autofix_markers_by_body_reference(workspace_path: str) -> tuple[int, int]:
                         body = fh.read()
                 except OSError:
                     continue
-                if _parse_verifies_marker(body):
+                if _parse_verifies_marker(body) or is_generated_screen_suite(body):
                     continue
                 # Scan only the top of the file — story mentions elsewhere
                 # (e.g. a mocked fixture name that coincidentally matches
@@ -2070,6 +2071,10 @@ def sweep_verifies_links(workspace_path: str) -> tuple[int, int, int]:
                 with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
                     body = fh.read()
             except OSError:
+                continue
+            # A screen test's link is recorded only when it passes (ADR-0016);
+            # a marker alone would count as the criterion's API check.
+            if is_generated_screen_suite(body):
                 continue
             keys = _parse_verifies_marker(body)
             if keys:

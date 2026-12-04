@@ -87,32 +87,45 @@ def app_has_screens(workspace_path: str, stories: Iterable[dict]) -> bool:
         return False
 
 
+def screen_files(scope_files: Iterable[str]) -> list[str]:
+    """The planned files of a story that draw something in the browser."""
+    out: list[str] = []
+    for raw in scope_files or []:
+        path = str(raw).strip().replace("\\", "/")
+        if not path or _TEST_FILE_RE.search(path):
+            continue
+        if path.endswith(_UI_EXTENSIONS) or (
+            path.startswith("client/src/")
+            and path.endswith(_CLIENT_SOURCE_EXTENSIONS)
+        ):
+            out.append(path)
+    return out
+
+
 def missing_screen_files(
     workspace_path: str, scope_files: Iterable[str], modified_files: Iterable[str],
 ) -> list[str]:
     """Planned client files of a story that were never created.
 
-    A file with the same stem among ``modified_files`` counts, so a plan that
-    said ``.jsx`` is satisfied by the ``.tsx`` the stack requires.
+    A file with the same stem among ``modified_files`` or under ``client/src``
+    counts, so a plan that said ``.jsx`` is satisfied by the ``.tsx`` the stack
+    requires.
     """
     def _stem(path: str) -> str:
         return os.path.splitext(os.path.basename(path))[0].casefold()
 
     written = {_stem(str(p)) for p in modified_files or []}
-    missing: list[str] = []
-    for raw in scope_files or []:
-        path = str(raw).strip().replace("\\", "/")
-        if not path or _TEST_FILE_RE.search(path):
-            continue
-        is_screen = path.endswith(_UI_EXTENSIONS) or (
-            path.startswith("client/src/")
-            and path.endswith(_CLIENT_SOURCE_EXTENSIONS)
-        )
-        if not is_screen or os.path.isfile(os.path.join(workspace_path, path)):
-            continue
-        if _stem(path) not in written:
-            missing.append(path)
-    return missing
+    for _root, dirs, names in os.walk(os.path.join(workspace_path, "client", "src")):
+        dirs[:] = [d for d in dirs if d not in ("node_modules", "dist", "__tests__")]
+        written |= {
+            _stem(n) for n in names
+            if n.endswith(_CLIENT_SOURCE_EXTENSIONS) and not _TEST_FILE_RE.search(n)
+        }
+    return [
+        path for path in screen_files(scope_files)
+        if not os.path.isfile(os.path.join(workspace_path, path))
+        and _stem(path) not in written
+    ]
 
 
 def missing_files_directive(story_key: str, missing: list[str]) -> str:
@@ -215,8 +228,8 @@ def format_unverified(rows: list[dict[str, str]]) -> str:
         "=============== SCREEN CRITERIA UNVERIFIED ===============",
         f"{len(rows)} acceptance criteria describe the screen and have not "
         "been checked on one.",
-        "Teane does not run screen tests yet (ADR-0016), so this build is "
-        "PARTIAL, not complete.",
+        "A screen criterion is verified by a browser test in tests/screen/ "
+        "(ADR-0016). This build is PARTIAL, not complete.",
         "",
     ]
     for row in rows:

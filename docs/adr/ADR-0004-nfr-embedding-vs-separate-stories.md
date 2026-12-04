@@ -229,3 +229,19 @@ The policy block is the single-owner primitive that makes embedding safe.
    test-enforced.
 7. [ ] On green A/B, flip the flag default and update [[ADR-0003]] cross-links
    (embedded NFR ACs are new inputs to the Tier-1/Tier-4 test emitters).
+
+## Amendment (2026-12-04): copies are the specification's scenarios
+
+The decision above says every copy is derived from the policy's one definition.
+As built, the copies were the planner's own sentences for the NFR story. On
+lumina that was 30 copies of 3 sentences, none of which the specification
+stated, while its 4 time-zone scenarios (with their zones, dates and error code)
+reached no test.
+
+Now the planner only decides which stories absorb a policy. The copies are the
+scenarios of the policy's block, title and steps (`nfr_policy_titles`, used by
+the embed and by the reconciler). On lumina that is 40 copies. Each owes an API
+check. All four scenarios name the dashboard, which would have owed 40 browser
+checks, so a policy criterion owes one screen check, on its first copy in a story
+that plans a screen. See FR-099 and SPEC_ARCHITECTURE §5.118.
+

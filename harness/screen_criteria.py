@@ -16,7 +16,7 @@ import logging
 import os
 import re
 from collections.abc import Iterable
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -43,29 +43,8 @@ _TEST_FILE_RE = re.compile(r"(\.(test|spec)\.[a-z]+$)|(^|/)__tests__/")
 #: loop_counter key: stories already told once about a missing screen file.
 DIRECTED_KEY = "screen_files_directed"
 
-_SCENARIO_HEADER_RE = re.compile(r"^\s*Scenario(?: Outline)?:\s*(.+?)\s*$", re.MULTILINE)
-
-
 def names_screen(text: str) -> bool:
     return bool(_SCREEN_RE.search(text or ""))
-
-
-def criterion_block(story_text: str, title: str) -> str:
-    """The Given/When/Then written for ``title``, or '' when there is none.
-
-    The stored criterion is often only a title ("No celebrations today"); what
-    says it is about a screen is underneath it in the specification.
-    """
-    wanted = " ".join((title or "").split()).casefold()
-    if not wanted or not story_text:
-        return ""
-    headers = list(_SCENARIO_HEADER_RE.finditer(story_text))
-    for i, header in enumerate(headers):
-        if " ".join(header.group(1).split()).casefold() != wanted:
-            continue
-        end = headers[i + 1].start() if i + 1 < len(headers) else len(story_text)
-        return story_text[header.end():end].split("```")[0]
-    return ""
 
 
 def app_has_screens(workspace_path: str, stories: Iterable[dict]) -> bool:
@@ -141,6 +120,33 @@ def missing_files_directive(story_key: str, missing: list[str]) -> str:
     )
 
 
+def _repeated_policy_copies(conn: Any, app: str, stories: list[dict]) -> set[int]:
+    """Row ids of policy copies that owe no screen check of their own.
+
+    A policy criterion (ADR-0004) is copied into every story it constrains, and
+    each copy has its API check. What a browser shows for the rule is checked
+    once: on the first copy in a story that plans a screen, else the first.
+    """
+    from harness import spec_criteria, story_state
+
+    copies: dict[str, list[tuple[bool, int]]] = {}
+    for story in stories:
+        planned = bool(screen_files(story.get("scope_files") or []))
+        for ac in story_state.list_acceptance_criteria(conn, app, story["id"]):
+            text = str(ac.get("text") or "")
+            if text.startswith("[NFR:"):
+                # Title and steps: a story may state its own criterion under a
+                # title the policy also uses.
+                same = " ".join(spec_criteria.statement(
+                    text, ac.get("detail") or "").split()).casefold()
+                copies.setdefault(same, []).append((planned, int(ac["id"])))
+    repeated: set[int] = set()
+    for rows in copies.values():
+        carrier = next((row_id for planned, row_id in rows if planned), rows[0][1])
+        repeated.update(row_id for _, row_id in rows if row_id != carrier)
+    return repeated
+
+
 def sync_checks(
     workspace_path: str,
     *,
@@ -154,9 +160,11 @@ def sync_checks(
     keys, among those covered, that need a screen check. Never raises: with no
     story database there is nothing to hold to account.
     """
-    from harness import acceptance_gen as ag
-    from harness import story_state
+    from harness import spec_criteria, story_state
 
+    # A criterion is judged on its title and its steps; make sure the steps are
+    # there, including for a database written before they were stored.
+    spec_criteria.sync_workspace(workspace_path)
     try:
         app = story_state.app_name_for_workspace(workspace_path)
         conn = story_state.open_story_db(workspace_path=workspace_path)
@@ -168,22 +176,23 @@ def sync_checks(
     try:
         stories = story_state.list_stories(conn, app)
         has_screens = app_has_screens(workspace_path, stories)
+        repeated = _repeated_policy_copies(conn, app, stories)
         for story in stories:
             key = story.get("story_key")
             if wanted is not None and key not in wanted:
                 continue
-            story_text: Optional[str] = None
             for ac in story_state.list_acceptance_criteria(conn, app, story["id"]):
                 ac_key = ac["ac_key"]
                 checks = set((declared or {}).get(ac_key) or ())
                 if has_screens:
-                    if story_text is None:
-                        story_text = ag._story_criteria_text(workspace_path, key)
-                    text = ac.get("text") or ""
-                    if names_screen(f"{text}\n{criterion_block(story_text, text)}"):
+                    if names_screen(spec_criteria.statement(
+                            ac.get("text") or "", ac.get("detail") or "")):
                         checks.add(CHECK_SCREEN)
                 else:
                     checks.discard(CHECK_SCREEN)
+                if CHECK_SCREEN in checks and int(ac["id"]) in repeated:
+                    checks.discard(CHECK_SCREEN)
+                    checks.add(CHECK_API)
                 stored = story_state.add_ac_checks(conn, app, int(ac["id"]), checks)
                 if CHECK_SCREEN in stored:
                     screen.add(ac_key)

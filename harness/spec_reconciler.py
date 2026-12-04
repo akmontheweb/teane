@@ -38,6 +38,7 @@ import sqlite3
 from difflib import SequenceMatcher
 from typing import Any, Optional
 
+from harness import spec_criteria
 from harness import story_state
 from harness.req_ids import canonicalize_req_key
 
@@ -141,95 +142,13 @@ _GHERKIN_BLOCK_RE = re.compile(r"```gherkin\s*\n(.+?)\n```", re.S)
 # ``Scenario: <title>`` inside a Gherkin block
 _SCENARIO_RE = re.compile(r"^\s*Scenario:\s*(.+?)\s*$", re.M)
 
-# A ``Scenario:`` / ``Scenario Outline:`` header in ANY of the shapes an
-# LLM-authored SPEC_REQUIREMENTS.md actually uses — anywhere in the story body,
-# NOT only inside a ```gherkin fence:
-#   Scenario: X                (plain, e.g. inside a fence)
-#   **Scenario: X**            (bold — what the generator emits by default)
-#   - **Scenario: X**          (bulleted bold)
-#   ### Scenario: X            (heading)
-# The old parser matched only plain ``Scenario:`` inside a ```gherkin block, so
-# the generator's bold ``**Scenario: X**`` + Given/When/Then-bullet format
-# yielded ZERO acceptance criteria for every story (lumina 019fff37: the scope
-# block showed "(none recorded)" while the spec listed 5 scenarios per story).
-_SCENARIO_TITLE_RE = re.compile(
-    r"^[ \t]*"                          # indent
-    r"(?:[-*][ \t]+)?"                  # optional bullet
-    r"(?:\*{1,3}|#{2,6}[ \t]*)?"        # optional bold / heading marker
-    r"Scenario(?:[ \t]+Outline)?[ \t]*:[ \t]*"
-    r"(?P<title>.+?)"                   # scenario title
-    r"[ \t]*\*{0,3}[ \t]*$",            # optional trailing bold
-    re.M | re.I,
-)
-
-# Fallback for specs that list plain acceptance-criteria bullets rather than
-# named scenarios: the body under an ``Acceptance Criteria`` label/heading, up
-# to the next heading / bold label / end of story.
-_AC_SECTION_RE = re.compile(
-    r"(?:\*{1,3}[ \t]*|#{2,6}[ \t]*)?Acceptance Criteria[ \t]*:?[ \t]*"
-    r"\*{0,3}[ \t]*\n(?P<body>.+?)(?=\n[ \t]*(?:#{1,6}[ \t]|\*\*[A-Z])|\Z)",
-    re.S | re.I,
-)
-_AC_BULLET_RE = re.compile(r"^[ \t]*[-*][ \t]+(?P<text>.+?)[ \t]*$", re.M)
-
-# Markdown blockquote markers at line start, one or more deep (``>``, ``> >``,
-# ``>>``), with the single conventional space after each eaten.
-#
-# The generator renders Gherkin inside a blockquote:
-#
-#     **Acceptance Criteria:**
-#
-#     > Scenario: Birthday with known birth year
-#     >   Given today's local date is 2026-03-14
-#
-# Every AC pattern below anchors on ``^[ \t]*`` and then expects a bullet,
-# bold/heading marker or ``Scenario`` — none of them tolerate a ``>``. So the
-# scenario pass found nothing AND the ``Acceptance Criteria`` bullet fallback
-# found nothing, and ``_extract_acceptance_criteria`` returned [] for every
-# story. Because this reconciler is authoritative over the AC side table, those
-# empty lists then OVERWROTE the 52 ACs decomposition had just persisted
-# (lumina 01a21c72: 12 stories, 0 ACs, which left the acceptance tests with
-# nothing to anchor and turned them straight into protected-test blockers).
-# Normalising once here fixes all three patterns at the same time.
-_BLOCKQUOTE_PREFIX_RE = re.compile(r"^[ \t]*(?:>[ \t]?)+", re.M)
-
-
 def _strip_blockquotes(body: str) -> str:
-    """Remove leading markdown blockquote markers from every line.
-
-    Returns ``body`` unchanged when it contains no blockquote, so a spec that
-    never used them parses exactly as before.
-    """
-    return _BLOCKQUOTE_PREFIX_RE.sub("", body)
+    return spec_criteria.strip_blockquotes(body)
 
 
 def _extract_acceptance_criteria(body: str) -> list[str]:
-    """Acceptance-criteria titles from a story body, robust to the markup an
-    LLM-authored SPEC_REQUIREMENTS.md actually produces (bold/heading/bulleted
-    ``Scenario:`` headers, with or without a ```gherkin fence). Falls back to
-    the bullet items under an ``Acceptance Criteria`` label when a story lists
-    plain criteria instead of named scenarios. Returns [] only when a story
-    genuinely records none."""
-    # Blockquoted Gherkin is the generator's default rendering; strip the
-    # quote markers before any pattern runs so all three see bare lines.
-    body = _strip_blockquotes(body)
-    acs: list[str] = []
-    for m in _SCENARIO_TITLE_RE.finditer(body):
-        title = m.group("title").strip().strip("*").strip()
-        if title:
-            acs.append(title)
-    if acs:
-        return acs
-    sec = _AC_SECTION_RE.search(body)
-    if sec:
-        return [
-            b.strip().strip("*").strip()
-            for b in (
-                m.group("text") for m in _AC_BULLET_RE.finditer(sec.group("body"))
-            )
-            if b.strip().strip("*").strip()
-        ]
-    return []
+    """Acceptance-criteria titles from a story body ([] when it records none)."""
+    return [c.title for c in spec_criteria.parse_criteria(body)]
 
 # Story intent lines — reconstructed into ``description``
 _AS_A_RE = re.compile(r"\*\*As a\*\*\s+(.+?)\s*\n", re.M)
@@ -240,6 +159,43 @@ _SO_THAT_RE = re.compile(r"\*\*So that\*\*\s+(.+?)\s*\n", re.M)
 # ---------------------------------------------------------------------------
 # Parser
 # ---------------------------------------------------------------------------
+
+
+def story_spans(text: str) -> list[tuple[str, str, int, int]]:
+    """``(story_key, title, start, end)`` of each story's text.
+
+    Offsets also hold for ``text`` before hyphen folding, which preserves length.
+    """
+    text = text.translate(_KEY_HYPHEN_TO_ASCII)
+    starts = [
+        (m.start(), m.group(1), m.group(2).strip())
+        for m in _STORY_RE.finditer(text)
+    ]
+    out: list[tuple[str, str, int, int]] = []
+    seen: set[str] = set()
+    for i, (start, key, title) in enumerate(starts):
+        # Some specs list an enabler story once under its parent feature
+        # AND again in a standalone NFR appendix. First occurrence wins:
+        # it's the one that carries the explicit ``**Parent feature:**``
+        # marker (the appendix copy usually doesn't).
+        if key in seen:
+            logger.info(
+                "[spec_reconciler] spec has duplicate %s heading — keeping "
+                "first occurrence, ignoring subsequent",
+                key,
+            )
+            continue
+        seen.add(key)
+        # A story body ends at the next story heading OR the next feature
+        # heading — whichever comes first.
+        candidates: list[int] = []
+        if i + 1 < len(starts):
+            candidates.append(starts[i + 1][0])
+        next_feat = _FEAT_RE.search(text, start + 1)
+        if next_feat is not None:
+            candidates.append(next_feat.start())
+        out.append((key, title, start, min(candidates) if candidates else len(text)))
+    return out
 
 
 def parse_spec_requirements(text: str) -> dict[str, Any]:
@@ -297,39 +253,13 @@ def parse_spec_requirements(text: str) -> dict[str, Any]:
         })
 
     stories: list[dict[str, Any]] = []
-    seen_story_keys: set[str] = set()
-    story_starts = [
-        (m.start(), m.group(1), m.group(2).strip())
-        for m in _STORY_RE.finditer(text)
-    ]
-    for i, (start, key, title) in enumerate(story_starts):
-        # Some specs list an enabler story once under its parent feature
-        # AND again in a standalone NFR appendix. First occurrence wins:
-        # it's the one that carries the explicit ``**Parent feature:**``
-        # marker (the appendix copy usually doesn't).
-        if key in seen_story_keys:
-            logger.info(
-                "[spec_reconciler] spec has duplicate %s heading — keeping "
-                "first occurrence, ignoring subsequent",
-                key,
-            )
-            continue
-        seen_story_keys.add(key)
-        # A story body ends at the next story heading OR the next feature
-        # heading — whichever comes first.
-        candidates: list[int] = []
-        if i + 1 < len(story_starts):
-            candidates.append(story_starts[i + 1][0])
-        next_feat = _FEAT_RE.search(text, start + 1)
-        if next_feat is not None:
-            candidates.append(next_feat.start())
-        end = min(candidates) if candidates else len(text)
+    for key, title, start, end in story_spans(text):
         body = text[start:end]
 
         pf = _PARENT_FEAT_RE.search(body)
         parent_feature = pf.group(1) if pf else None
 
-        acs = _extract_acceptance_criteria(body)
+        criteria = spec_criteria.parse_criteria(body)
 
         description = _reconstruct_intent(body)
 
@@ -338,7 +268,8 @@ def parse_spec_requirements(text: str) -> dict[str, Any]:
             "title": title,
             "feature": parent_feature,
             "description": description,
-            "acceptance_criteria": acs,
+            "acceptance_criteria": [c.title for c in criteria],
+            "criteria": criteria,
         })
     return {"features": features, "stories": stories}
 
@@ -544,6 +475,29 @@ def _insert_acs(
         )
 
 
+def _from_spec(folded: list[str], policy_titles: dict[str, list[str]]) -> list[str]:
+    """The copies a story carries, restated from the specification.
+
+    Decomposition decides which policies a story absorbs; the policy's block in
+    the spec decides what its criteria say. Wording is carried over only for a
+    policy the spec gives no criteria.
+    """
+    from harness.decomposition import _norm_nfr_key
+
+    out: list[str] = []
+    restated: set[str] = set()
+    for text in folded:
+        match = _NFR_AC_TAG_RE.match(text.lstrip())
+        policy = _norm_nfr_key(match.group(1)) if match else ""
+        titles = policy_titles.get(policy)
+        if not titles:
+            out.append(text)
+        elif policy not in restated:
+            restated.add(policy)
+            out.extend(f"[NFR:{policy}] {title}" for title in titles)
+    return out
+
+
 def reconcile_workspace_from_spec(
     conn: sqlite3.Connection,
     workspace: str,
@@ -587,7 +541,10 @@ def reconcile_workspace_from_spec(
     folded_nfr_acs_by_llm_key: dict[str, list[str]] = {}
     embedded_nfr_policies: set[str] = set()
     if embed_constraint_nfrs:
-        from harness.decomposition import _is_nfr_story_key, _norm_nfr_key
+        from harness.decomposition import (
+            _is_nfr_story_key, _norm_nfr_key, nfr_policy_titles,
+        )
+        policy_titles = nfr_policy_titles(spec_text)
         # Snapshot the folded ``[NFR:<policy>]`` ACs decomposition wrote onto the
         # functional stories (BEFORE the wipe below cascades them away). Their
         # presence is the AUTHORITATIVE signal of which NFRs were ACTUALLY
@@ -608,7 +565,8 @@ def reconcile_workspace_from_spec(
                 and a["text"].lstrip().startswith("[NFR")
             ]
             if folded:
-                folded_nfr_acs_by_llm_key[ll["story_key"]] = folded
+                folded_nfr_acs_by_llm_key[ll["story_key"]] = _from_spec(
+                    folded, policy_titles)
         # The NFR policies that were actually embedded = those tagged onto a
         # functional story's ACs.
         for _acs in folded_nfr_acs_by_llm_key.values():
@@ -831,6 +789,9 @@ def reconcile_workspace_from_spec(
                 )
                 links_written += cur.rowcount or 0
 
+    spec_criteria.log_report(
+        spec_criteria.sync_from_spec(conn, workspace, spec_path))
+
     summary = {
         "features_written": len(feature_id_by_key),
         "stories_written": stories_written,
@@ -886,6 +847,8 @@ def spec_reconciler_node(state: dict[str, Any]) -> dict[str, Any]:
             "[spec_reconciler] change_request_mode=True — skipping reconcile "
             "so historical done rows are preserved."
         )
+        # No wipe, but the criteria must still say what the spec says.
+        spec_criteria.sync_workspace(workspace_path)
         return {
             "node_state": {
                 "current_node": "spec_reconciler",

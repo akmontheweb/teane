@@ -28,6 +28,8 @@ import logging
 import os
 from typing import Any
 
+from harness import spec_criteria
+
 logger = logging.getLogger("harness.semantic_review")
 
 
@@ -66,13 +68,13 @@ def _gather_feature_coverage(conn: Any, workspace: str) -> list[dict[str, Any]]:
     ).fetchall():
         story_meta[r[0]] = {"title": r[1], "acs": []}
     for r in conn.execute(
-        "SELECT s.story_key, ac.text FROM acceptance_criteria ac "
+        "SELECT s.story_key, ac.text, ac.detail FROM acceptance_criteria ac "
         "JOIN stories s ON s.id = ac.story_id "
         "WHERE ac.workspace = ? ORDER BY ac.ordinal",
         (workspace,),
     ).fetchall():
         if r[0] in story_meta and r[1]:
-            story_meta[r[0]]["acs"].append(str(r[1]))
+            story_meta[r[0]]["acs"].append(spec_criteria.statement(r[1], r[2]))
 
     out: list[dict[str, Any]] = []
     for r in reqs:
@@ -122,8 +124,8 @@ def _build_review_prompt(coverage: list[dict[str, Any]]) -> str:
             lines.append(f"  Intent: {intent[:700]}")
         for s in f["stories"]:
             lines.append(f"  Story {s['story_key']}: {s['title']}")
-            for ac in s["acceptance_criteria"][:12]:
-                lines.append(f"    - AC: {ac}")
+            for ac in s["acceptance_criteria"]:
+                lines.append("    - AC: " + ac.replace("\n", "\n        "))
         lines.append("")
     return "\n".join(lines)
 

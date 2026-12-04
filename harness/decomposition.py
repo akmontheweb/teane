@@ -769,12 +769,25 @@ def _nfr_policy_registry(spec_text: str) -> dict[str, dict[str, str]]:
     return reg
 
 
+def nfr_policy_titles(spec_text: str) -> dict[str, list[str]]:
+    """``policy id -> its criterion titles``, as the specification states them.
+    These are what an embedded copy carries."""
+    from harness.spec_reconciler import parse_spec_requirements
+
+    return {
+        _norm_nfr_key(story["story_key"]): story["acceptance_criteria"]
+        for story in parse_spec_requirements(spec_text or "")["stories"]
+        if _is_nfr_story_key(story["story_key"]) and story["acceptance_criteria"]
+    }
+
+
 def _embed_constraint_nfrs(
     story_keys: list[str],
     cleaned: list[dict[str, Any]],
     *,
     enabled: bool,
     nfr_class_by_key: Optional[dict[str, str]] = None,
+    policy_titles: Optional[dict[str, list[str]]] = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """ADR-0004 — fold constraint-class NFR stories into the functional stories
     they constrain, dropping the separate NFR story.
@@ -827,7 +840,10 @@ def _embed_constraint_nfrs(
         if not matched:
             continue  # fail-safe: nothing to attach to → keep the NFR story
         policy_id = _norm_nfr_key(key)  # ADR-0004 #2 — the single owner
-        nfr_acs = [str(a) for a in (story.get("acceptance_criteria") or [])]
+        # The specification's own criteria; the planner's wording only when the
+        # specification states none for this policy.
+        nfr_acs = (policy_titles or {}).get(policy_id) or [
+            str(a) for a in (story.get("acceptance_criteria") or [])]
         nfr_reqs = list(story.get("requirement_keys") or [])
         for j in matched:
             target = cleaned[j]
@@ -1049,6 +1065,23 @@ def _read_text(path: str) -> str:
 SPEC_REQUIREMENTS_RELPATH = os.path.join("docs", "SPEC_REQUIREMENTS.md")
 
 
+def requirement_items(spec_text: str) -> list[dict[str, Any]]:
+    """The specification's requirements as ``create_requirements`` rows."""
+    from harness.req_ids import parse_spec_requirements
+
+    return [
+        {
+            "req_key": p.req_key,
+            "kind": p.kind,
+            "title": p.title,
+            "body": p.body or None,
+            "source_path": SPEC_REQUIREMENTS_RELPATH,
+            "source_line": p.source_line,
+        }
+        for p in parse_spec_requirements(spec_text)
+    ]
+
+
 def _ingest_requirements(
     workspace: str,
     app_name: str,
@@ -1067,22 +1100,10 @@ def _ingest_requirements(
     a one-line summary.
     """
     from harness import story_state
-    from harness.req_ids import parse_spec_requirements
 
-    parsed = parse_spec_requirements(spec_text)
-    if not parsed:
+    items = requirement_items(spec_text)
+    if not items:
         return (0, 0)
-    items = [
-        {
-            "req_key": p.req_key,
-            "kind": p.kind,
-            "title": p.title,
-            "body": p.body or None,
-            "source_path": SPEC_REQUIREMENTS_RELPATH,
-            "source_line": p.source_line,
-        }
-        for p in parsed
-    ]
     try:
         conn = story_state.open_story_db()
         try:
@@ -1093,8 +1114,8 @@ def _ingest_requirements(
         logger.warning(
             "[decomposition] requirements_ingest skipped: %s", exc,
         )
-        return (len(parsed), 0)
-    return (len(parsed), len(items))
+        return (len(items), 0)
+    return (len(items), len(items))
 
 
 _REQ_KEY_LIST_CAP = 80
@@ -1753,6 +1774,7 @@ def _validate_augment_payload(
     known_req_keys: Optional[set[str]] = None,
     embed_constraint_nfrs: bool = False,
     nfr_class_by_key: Optional[dict[str, str]] = None,
+    policy_titles: Optional[dict[str, list[str]]] = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Augment-mode validator: same shape as _validate_stories_payload
     but tolerates an empty stories list as a legitimate "no new work"
@@ -1853,6 +1875,7 @@ def _validate_augment_payload(
         story_keys_in_order, cleaned = _embed_constraint_nfrs(
             story_keys_in_order, cleaned, enabled=True,
             nfr_class_by_key=nfr_class_by_key,
+            policy_titles=policy_titles,
         )
         seen_keys = set(story_keys_in_order)
         for _s in cleaned:
@@ -1887,6 +1910,7 @@ def _validate_stories_payload(
     known_req_keys: Optional[set[str]] = None,
     embed_constraint_nfrs: bool = False,
     nfr_class_by_key: Optional[dict[str, str]] = None,
+    policy_titles: Optional[dict[str, list[str]]] = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Sanity-check the LLM's JSON. Returns ``(features, stories)``.
 
@@ -1991,6 +2015,7 @@ def _validate_stories_payload(
         story_keys_in_order, cleaned = _embed_constraint_nfrs(
             story_keys_in_order, cleaned, enabled=True,
             nfr_class_by_key=nfr_class_by_key,
+            policy_titles=policy_titles,
         )
         seen_keys = set(story_keys_in_order)
         for _s in cleaned:
@@ -2280,6 +2305,7 @@ async def decomposition_node(state: dict[str, Any]) -> dict[str, Any]:
     nfr_class_by_key = (
         _parse_nfr_class_markers(spec_req) if embed_constraint_nfrs else {}
     )
+    policy_titles = nfr_policy_titles(spec_req) if embed_constraint_nfrs else {}
     if not spec_req.strip():
         logger.warning("[decomposition] SPEC_REQUIREMENTS.md is empty or missing")
         return {
@@ -2653,12 +2679,14 @@ async def decomposition_node(state: dict[str, Any]) -> dict[str, Any]:
                 known_req_keys=known_req_keys_for_validation,
                 embed_constraint_nfrs=embed_constraint_nfrs,
                 nfr_class_by_key=nfr_class_by_key,
+                policy_titles=policy_titles,
             )
         return _validate_stories_payload(
             payload,
             known_req_keys=known_req_keys_for_validation,
             embed_constraint_nfrs=embed_constraint_nfrs,
             nfr_class_by_key=nfr_class_by_key,
+            policy_titles=policy_titles,
         )
 
     try:

@@ -29,6 +29,7 @@ from harness import screen_criteria
 from harness import screen_probe as sp
 from harness import screen_test_files as files
 from harness import screen_test_writer as writer
+from harness import spec_criteria
 from harness import story_state
 
 logger = logging.getLogger(__name__)
@@ -131,7 +132,6 @@ def select(workspace: str, batch_keys: list[str]) -> tuple[list[Criterion], list
         out: list[Criterion] = []
         for story in stories:
             key = story["story_key"]
-            story_text: Optional[str] = None
             for ac in story_state.list_acceptance_criteria(conn, app, story["id"]):
                 ac_key = ac["ac_key"]
                 checks = ac.get("checks") or set()
@@ -139,13 +139,10 @@ def select(workspace: str, batch_keys: list[str]) -> tuple[list[Criterion], list
                     continue
                 if key not in batch_keys and ac_key not in waiting:
                     continue
-                if story_text is None:
-                    story_text = ag._story_criteria_text(workspace, key)
-                title = ac.get("text") or ""
-                block = screen_criteria.criterion_block(story_text, title).strip()
                 out.append(Criterion(
                     ac_key=ac_key, ac_id=int(ac["id"]), story_key=key,
-                    text=f"{title}\n{block}".strip(),
+                    text=spec_criteria.statement(
+                        ac.get("text") or "", ac.get("detail") or ""),
                     needs_api=screen_criteria.CHECK_API in checks,
                     api_passed=ac_key in api,
                     scope_files=list(story.get("scope_files") or [])))

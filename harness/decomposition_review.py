@@ -30,6 +30,8 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
+from harness import spec_criteria
+
 logger = logging.getLogger("harness.decomposition_review")
 
 
@@ -42,7 +44,9 @@ def _gather_stories(conn: Any, workspace: str) -> list[dict[str, Any]]:
     """All stories for ``workspace`` with the fields the review needs.
 
     Reuses ``story_state.list_stories`` so ``depends_on`` / ``scope_files`` come
-    parsed and ``acceptance_criteria`` is the ordered AC-text list.
+    parsed and ``acceptance_criteria`` is the ordered list of titles.
+    ``criteria`` is the same list in full (title and steps), which is what a
+    judgement of quality has to be made on.
     """
     from harness import story_state
 
@@ -56,6 +60,10 @@ def _gather_stories(conn: Any, workspace: str) -> list[dict[str, Any]]:
             "depends_on": list(s.get("depends_on") or []),
             "scope_files": list(s.get("scope_files") or []),
             "acceptance_criteria": list(s.get("acceptance_criteria") or []),
+            "criteria": [
+                spec_criteria.statement(a.get("text") or "", a.get("detail") or "")
+                for a in story_state.list_acceptance_criteria(conn, workspace, s["id"])
+            ],
         }
         for s in stories
         if s.get("story_key")
@@ -195,6 +203,10 @@ coverage. You are given the user stories (with descriptions, acceptance criteria
 and declared dependencies). Judge them against INVEST and report only real \
 problems.
 
+Each acceptance criterion is shown as its title with its Given/When/Then steps \
+under it. Judge the two TOGETHER. The title is only a name: a short or vague \
+title whose steps state a concrete outcome is not a finding.
+
 Check each story and each pair of stories for:
 - right-sizing: a story too LARGE (bundles several behaviours — should be split; \
   name the seams) or trivially SMALL (should be merged).
@@ -261,8 +273,10 @@ def _build_quality_prompt(stories: list[dict[str, Any]], *, max_stories: int) ->
             lines.append(f"  Description: {desc[:400]}")
         if s["depends_on"]:
             lines.append(f"  depends_on: {', '.join(s['depends_on'])}")
-        for ac in s["acceptance_criteria"][:12]:
-            lines.append(f"  - AC: {ac}")
+        for ac in s.get("criteria") or s["acceptance_criteria"]:
+            head, *steps = str(ac).split("\n")
+            lines.append(f"  - AC: {head}")
+            lines.extend(f"      {step}" for step in steps)
     if len(stories) > max_stories:
         lines.append(f"\n(+{len(stories) - max_stories} more stories not shown)")
     return "\n".join(lines)
@@ -364,15 +378,22 @@ async def review_decomposition_quality(
 # generation and acceptance-scenario generation.
 #
 # This is the middle path: one bounded LLM pass that rewrites ONLY the
-# acceptance-criterion text the reviewer flagged, in place.
+# criteria of the stories the reviewer flagged. The rewrite is made in the
+# specification (the source) and synced to the database from there
+# (harness/spec_criteria.py). A title is a criterion's identity and is never
+# changed; its Given/When/Then steps are. Only a one-line criterion, which has
+# no steps, has its line rewritten.
 #
 # Safety contract — every clause here exists to avoid breaking something
 # that currently works:
 #
-#   * AC identity is (story_id, ac_key) and ``create_acceptance_criteria``
-#     UPSERTs on it, preserving the row id. Rewriting text through that
-#     path leaves every ``test_verifies_ac`` edge intact, so the
-#     traceability audit (`teane audit`, which gates CI) sees no change.
+#   * Row ids survive (steps are updated on the row; a one-line title is
+#     UPSERTed on (story_id, ac_key)), so every ``test_verifies_ac`` edge
+#     stays and the traceability audit (`teane audit`, which gates CI) sees
+#     no change.
+#   * A rewrite that drops a stated value (quoted string, number, path, field
+#     name), expects less than before, or would change how the specification
+#     reads back is refused and logged.
 #   * The AC COUNT per story never changes, and ordinals are preserved.
 #     Adding or dropping an AC would silently change coverage denominators.
 #   * ``[NFR:...]``-tagged criteria are never touched. ADR-0004 owns that
@@ -389,23 +410,26 @@ _REMEDIATION_PROMPT = """\
 You are tightening acceptance criteria that a quality review flagged as \
 not testable or ambiguous.
 
-For each item below, rewrite ONLY the criterion text so it names a \
-concrete, observable outcome — a status code, a rendered string, a stored \
-value, a specific error. Keep the original intent exactly; do not broaden \
-it, do not narrow it, and do not split one criterion into several.
+Each item has a `title` (a fixed name you cannot change) and a `text`: either \
+its Given/When/Then steps, one per line, or, for a one-line criterion, the \
+criterion itself. Rewrite ONLY `text` so it names a concrete, observable \
+outcome — a status code, a rendered string, a stored value, a specific error. \
+Keep the original intent exactly; do not broaden it, do not narrow it, and do \
+not split one criterion into several.
 
 Rules:
-- Return the SAME number of items you were given, with the same ac_key values.
-- One sentence per criterion. No markdown, no numbering, no commentary.
-- If a criterion is already fine, or you cannot improve it without \
-inventing a requirement that is not implied, return its ORIGINAL text \
-unchanged.
-- Never invent a threshold, timeout, or numeric limit that the criterion \
-does not already imply. "Fast" becomes an observable outcome, not "under \
-200ms" unless 200ms was already stated.
+- Steps stay steps: every line starts with Given, When, Then, And or But. A \
+one-line criterion stays one line. No markdown, no commentary.
+- Keep every value the original states (quoted strings, numbers, dates, paths, \
+field names) and every expected result. You may add precision, never remove it.
+- If a criterion is already fine, or you cannot improve it without inventing a \
+requirement that is not implied, return its ORIGINAL text unchanged.
+- Never invent a threshold, timeout, or numeric limit that the criterion does \
+not already imply. "Fast" becomes an observable outcome, not "under 200ms" \
+unless 200ms was already stated.
 
 Return ONLY a JSON array (no prose, no code fence):
-[{"ac_key": "<unchanged>", "text": "<rewritten criterion>"}]
+[{"ac_key": "<unchanged>", "text": "<rewritten text, newlines as \\n>"}]
 """
 
 
@@ -467,8 +491,14 @@ async def remediate_acceptance_criteria(
     findings: list[dict[str, Any]],
     budget: float,
     severities: Sequence[str] = _REMEDIABLE_SEVERITIES_DEFAULT,
+    *,
+    workspace_path: str,
 ) -> tuple[int, float]:
-    """Rewrite flagged acceptance criteria in place. Returns (count, budget).
+    """Rewrite flagged acceptance criteria. Returns (count, budget).
+
+    A rewrite is made in the specification and reaches the database from there,
+    so the two cannot differ and the next run starts from the rewritten text.
+    A finding whose criteria were all dealt with is marked ``remediated``.
 
     Fail-open: returns ``(0, budget)`` unchanged on any problem.
     """
@@ -477,6 +507,15 @@ async def remediate_acceptance_criteria(
     targets = _remediable_findings(findings, severities)
     if not targets:
         return 0, budget
+    spec_path = os.path.join(workspace_path, spec_criteria.SPEC_RELPATH)
+    if not os.path.isfile(spec_path):
+        logger.warning(
+            "[decomposition_review] remediation skipped — no %s to write the "
+            "rewrite to.", spec_criteria.SPEC_RELPATH,
+        )
+        return 0, budget
+    # The steps being rewritten must be the specification's current ones.
+    spec_criteria.sync_from_spec(conn, workspace, spec_path)
     flagged_keys = {f.get("story_key") for f in targets}
 
     # Build the work list from the DB, not from the finding text — the
@@ -509,6 +548,7 @@ async def remediate_acceptance_criteria(
             items.append({
                 "ac_key": ac.get("ac_key"),
                 "text": text,
+                "detail": str(ac.get("detail") or ""),
                 "story_id": int(story["id"]),
                 "ordinal": ac.get("ordinal"),
                 "story_key": skey,
@@ -519,7 +559,8 @@ async def remediate_acceptance_criteria(
 
     payload = json.dumps(
         [
-            {"ac_key": i["ac_key"], "story": i["title"], "text": i["text"]}
+            {"ac_key": i["ac_key"], "story": i["title"], "title": i["text"],
+             "text": i["detail"] or i["text"]}
             for i in items
         ],
         indent=1,
@@ -556,53 +597,79 @@ async def remediate_acceptance_criteria(
         return 0, budget
 
     by_key = {i["ac_key"]: i for i in items}
-    rewritten = 0
+    changes: dict[tuple[str, str], str] = {}
+    changed_items: dict[tuple[str, str], dict[str, Any]] = {}
     for entry in data:
         if not isinstance(entry, dict):
             continue
-        key = str(entry.get("ac_key") or "").strip()
+        item = by_key.get(str(entry.get("ac_key") or "").strip())
         new_text = str(entry.get("text") or "").strip()
-        item = by_key.get(key)
         if item is None or not new_text:
             continue
-        if new_text == item["text"]:
+        current = item["detail"] or item["text"]
+        if [ln.strip() for ln in new_text.split("\n")] == [
+                ln.strip() for ln in current.split("\n")]:
             continue  # model judged it already fine
         if not _ac_is_remediable(new_text):
             # Never let a rewrite introduce an NFR tag — that would forge
             # ADR-0004 ownership onto a criterion the embedder did not
             # place.
             continue
-        try:
-            # Same ac_key, same ordinal → UPSERT preserves the row id, so
-            # every test_verifies_ac edge pointing at it survives.
-            story_state.create_acceptance_criteria(
-                conn, workspace, item["story_id"],
-                [{
-                    "ac_key": key,
-                    "text": new_text,
-                    "ordinal": item["ordinal"],
-                }],
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "[decomposition_review] remediation write failed for %s: "
-                "%s; leaving original.", key, exc,
-            )
-            continue
-        logger.info(
-            "[decomposition_review] AC %s rewritten:\n    was: %s\n    now: %s",
-            key, item["text"], new_text,
-        )
-        rewritten += 1
+        change = (item["story_key"], item["text"])
+        changes[change] = new_text
+        changed_items[change] = item
+    if not changes:
+        return 0, budget
 
-    if rewritten:
+    with open(spec_path, "r", encoding="utf-8", newline="") as fh:
+        spec_text = fh.read()
+    new_spec, applied, refused = spec_criteria.rewrite(spec_text, changes)
+    for change, why in refused.items():
         logger.warning(
-            "[decomposition_review] Remediated %d acceptance criterion(s) "
-            "in place across %d flagged story(ies). Row ids and ordinals "
-            "preserved — traceability edges are intact.",
-            rewritten, len(flagged_keys),
+            "[decomposition_review] AC %s left unchanged — %s.",
+            changed_items[change]["ac_key"], why,
         )
-    return rewritten, budget
+    if applied:
+        tmp = spec_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            fh.write(new_spec)
+        os.replace(tmp, spec_path)
+        renamed = False
+        for change, title in applied.items():
+            item = changed_items[change]
+            if title != item["text"]:
+                # A one-line criterion is its own title. Same ac_key, same
+                # ordinal → UPSERT preserves the row id, so every
+                # test_verifies_ac edge pointing at it survives.
+                story_state.create_acceptance_criteria(
+                    conn, workspace, item["story_id"],
+                    [{"ac_key": item["ac_key"], "text": title,
+                      "ordinal": item["ordinal"]}],
+                )
+                renamed = True
+            logger.info(
+                "[decomposition_review] AC %s rewritten in the specification:\n"
+                "    was: %s\n    now: %s", item["ac_key"],
+                item["detail"] or item["text"], changes[change],
+            )
+        spec_criteria.sync_from_spec(conn, workspace, spec_path)
+        if renamed:
+            story_state.regenerate_markdown_views(conn, workspace_path)
+
+    refused_stories = {story_key for story_key, _ in refused}
+    done_stories = {story_key for story_key, _ in applied} - refused_stories
+    for finding in targets:
+        if finding.get("story_key") in done_stories:
+            finding["remediated"] = True
+
+    if applied:
+        logger.warning(
+            "[decomposition_review] Remediated %d acceptance criterion(s) in "
+            "%s and the story database, across %d flagged story(ies). Row ids "
+            "and ordinals preserved — traceability edges are intact.",
+            len(applied), spec_criteria.SPEC_RELPATH, len(flagged_keys),
+        )
+    return len(applied), budget
 
 
 # ---------------------------------------------------------------------------
@@ -741,7 +808,7 @@ async def decomposition_quality_review_node(state: dict[str, Any]) -> dict[str, 
             try:
                 remediated, budget = await remediate_acceptance_criteria(
                     gateway, conn, app, stories, findings, budget,
-                    remediable_severities,
+                    remediable_severities, workspace_path=workspace_path,
                 )
                 out["budget_remaining_usd"] = budget
             except Exception as exc:  # noqa: BLE001 — never break the build
@@ -808,18 +875,7 @@ async def decomposition_quality_review_node(state: dict[str, Any]) -> dict[str, 
     # reason to stop the build. Without this, remediation and enforcement
     # would contradict each other: the harness fixes the AC and then fails
     # the run for the AC it fixed.
-    if remediated:
-        _fixed_stories = {f.get("story_key") for f in _remediable_findings(findings)}
-        remaining = [
-            f for f in findings
-            if not (
-                f.get("dimension") == "ac_quality"
-                and f.get("suggested_action") == "rewrite_ac"
-                and f.get("story_key") in _fixed_stories
-            )
-        ]
-    else:
-        remaining = findings
+    remaining = [f for f in findings if not f.get("remediated")]
     high = [f for f in remaining if f["severity"] == "high"]
     logger.warning("[decomposition_review] %d quality finding(s) across %d stories "
                    "(%d high, enforce=%s):", len(findings), len(stories),

@@ -6,6 +6,7 @@ Deterministic tier is pure; the LLM tier uses a fake gateway.
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -358,239 +359,212 @@ class TestNfrCriteriaAreNeverRewritten:
         assert dr._ac_is_remediable("Latency meets the NFR-002 budget")
 
 
+SPEC = """# Requirements
+
+### Story: STORY-001 — View upcoming birthdays
+
+**Acceptance Criteria:**
+
+```gherkin
+Scenario: Dashboard handles no upcoming birthdays
+  Given no contacts exist
+  When the dashboard loads
+  Then it says nothing is coming up
+
+Scenario: Invalid sort parameter
+  Given I request sort=unknown
+  When the API processes the request
+  Then the response returns HTTP 400 with error code "invalid_sort"
+```
+
+---
+"""
+
+NEW_STEPS = ('Given no contacts exist\nWhen the dashboard loads\n'
+             'Then it shows the text "No upcoming birthdays"')
+
+
+def _seeded(tmp_path, spec=SPEC):
+    """A spec and a story DB reconciled from it."""
+    from harness import spec_reconciler, story_state
+    ws = str(tmp_path / "app")
+    os.makedirs(os.path.join(ws, "docs"))
+    path = os.path.join(ws, "docs", "SPEC_REQUIREMENTS.md")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(spec)
+    app = story_state.app_name_for_workspace(ws)
+    conn = story_state.open_story_db(workspace_path=ws)
+    spec_reconciler.reconcile_workspace_from_spec(conn, app, path)
+    return ws, app, conn, path
+
+
+def _acs(conn, app):
+    from harness import story_state
+    story = story_state.list_stories(conn, app)[0]
+    return story_state.list_acceptance_criteria(conn, app, int(story["id"]))
+
+
+async def _remediate(gateway, ws, app, conn, findings=None):
+    return await dr.remediate_acceptance_criteria(
+        gateway, conn, app, [{"story_key": "STORY-001"}],
+        [_finding_rewrite("STORY-001")] if findings is None else findings,
+        1.0, workspace_path=ws,
+    )
+
+
+def _read(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _reply(text, key="STORY-001.AC-1"):
+    return _FakeGateway(json.dumps([{"ac_key": key, "text": text}]))
+
+
 @pytest.mark.asyncio
 class TestRemediationWritePath:
 
-    def _db(self, tmp_path):
-        """A real story DB with one story and two ACs, one NFR-tagged."""
-        from harness import story_state
-        ws = str(tmp_path)
-        app = story_state.app_name_for_workspace(ws)
-        conn = story_state.open_story_db(workspace_path=ws)
-        story_state.ensure_feature(conn, app, "core", name="Core",
-                                   description="d")
-        keys = story_state.create_stories(conn, app, [{
-            "title": "View upcoming birthdays", "feature": "core",
-            "acceptance_criteria": [
-                "Dashboard handles no upcoming birthdays",
-                "[NFR:NFR-002] Input is validated before persistence",
-            ],
-            "depends_on": [], "scope_files": [],
-        }])
-        return ws, app, conn, keys[0]
+    async def test_steps_change_in_spec_and_db_and_the_title_stays(self, tmp_path):
+        ws, app, conn, path = _seeded(tmp_path)
+        before = _acs(conn, app)[0]
+        finding = _finding_rewrite("STORY-001")
 
-    async def test_rewrites_text_and_preserves_row_id(self, tmp_path):
-        """The whole safety argument: `test_verifies_ac` edges point at
-        `acceptance_criteria.id`, so the row id MUST survive the rewrite."""
-        from harness import story_state
-        ws, app, conn, skey = self._db(tmp_path)
-        story = next(
-            s for s in story_state.list_stories(conn, app)
-            if s["story_key"] == skey
-        )
-        before = story_state.list_acceptance_criteria(conn, app, int(story["id"]))
-        target = next(a for a in before if not a["text"].startswith("[NFR:"))
-        payload = json.dumps([{
-            "ac_key": target["ac_key"],
-            "text": "GET /api/birthdays/upcoming returns 200 with an empty list",
-        }])
-        n, _ = await dr.remediate_acceptance_criteria(
-            _FakeGateway(payload), conn, app,
-            [{"story_key": skey}], [_finding_rewrite(skey)], 1.0,
-        )
-        assert n == 1
-        after = story_state.list_acceptance_criteria(conn, app, int(story["id"]))
-        rewritten = next(a for a in after if a["ac_key"] == target["ac_key"])
-        assert rewritten["text"].startswith("GET /api/birthdays/upcoming")
-        assert rewritten["id"] == target["id"]          # edges survive
-        assert rewritten["ordinal"] == target["ordinal"]
-        assert len(after) == len(before)                # coverage unchanged
+        n, _ = await _remediate(_reply(NEW_STEPS), ws, app, conn, [finding])
+
+        assert n == 1 and finding["remediated"]
+        after = _acs(conn, app)[0]
+        assert after["detail"] == NEW_STEPS
+        assert (after["text"], after["id"], after["ordinal"]) == (
+            before["text"], before["id"], before["ordinal"])
+        assert 'Scenario: Dashboard handles no upcoming birthdays\n  Given' in _read(path)
+        assert 'Then it shows the text "No upcoming birthdays"' in _read(path)
+        conn.close()
+
+    async def test_a_rewrite_survives_the_next_reconcile(self, tmp_path):
+        from harness import spec_reconciler, story_state
+        ws, app, conn, path = _seeded(tmp_path)
+        await _remediate(_reply(NEW_STEPS), ws, app, conn)
+
+        spec_reconciler.reconcile_workspace_from_spec(conn, app, path)
+
+        assert _acs(conn, app)[0]["detail"] == NEW_STEPS
+        body = story_state.get_requirement_by_key(conn, app, "STORY-001")["body"]
+        assert "No upcoming birthdays" in body
+        conn.close()
+
+    async def test_a_vaguer_rewrite_is_refused(self, tmp_path):
+        """The lumina case: the spec already said 400 and invalid_sort."""
+        ws, app, conn, path = _seeded(tmp_path)
+        finding = _finding_rewrite("STORY-001")
+        n, _ = await _remediate(
+            _reply("Given an invalid sort\nThen an error response is returned",
+                   "STORY-001.AC-2"), ws, app, conn, [finding])
+        assert n == 0 and not finding.get("remediated")
+        assert _read(path) == SPEC
+        conn.close()
+
+    async def test_a_one_line_criterion_is_rewritten_in_both(self, tmp_path):
+        spec = ("### Story: STORY-001 — View upcoming birthdays\n\n"
+                "**Acceptance Criteria:**\n\n- handles an empty list\n\n---\n")
+        ws, app, conn, path = _seeded(tmp_path, spec)
+        before = _acs(conn, app)[0]
+
+        n, _ = await _remediate(
+            _reply("an empty list returns 200 with []"), ws, app, conn)
+
+        after = _acs(conn, app)[0]
+        assert n == 1 and after["id"] == before["id"]
+        assert after["text"] == "an empty list returns 200 with []"
+        assert "- an empty list returns 200 with []\n" in _read(path)
         conn.close()
 
     async def test_nfr_criterion_is_left_alone(self, tmp_path):
         from harness import story_state
-        ws, app, conn, skey = self._db(tmp_path)
-        story = next(
-            s for s in story_state.list_stories(conn, app)
-            if s["story_key"] == skey
-        )
-        nfr = next(
-            a for a in story_state.list_acceptance_criteria(
-                conn, app, int(story["id"]))
-            if a["text"].startswith("[NFR:")
-        )
-        # Even if the model tries, the key was never offered to it and the
-        # write path re-checks.
-        payload = json.dumps([{"ac_key": nfr["ac_key"], "text": "rewritten"}])
-        n, _ = await dr.remediate_acceptance_criteria(
-            _FakeGateway(payload), conn, app,
-            [{"story_key": skey}], [_finding_rewrite(skey)], 1.0,
-        )
-        after = next(
-            a for a in story_state.list_acceptance_criteria(
-                conn, app, int(story["id"]))
-            if a["ac_key"] == nfr["ac_key"]
-        )
-        assert after["text"].startswith("[NFR:NFR-002]")
+        ws, app, conn, path = _seeded(tmp_path)
+        story = story_state.list_stories(conn, app)[0]
+        story_state.create_acceptance_criteria(conn, app, int(story["id"]), [{
+            "ac_key": "STORY-001.AC-3", "ordinal": 2,
+            "text": "[NFR:NFR-002] Input is validated before persistence"}])
+
+        n, _ = await _remediate(
+            _reply("rewritten", "STORY-001.AC-3"), ws, app, conn)
+
+        assert n == 0
+        assert _acs(conn, app)[2]["text"].startswith("[NFR:NFR-002]")
         conn.close()
 
     async def test_a_rewrite_may_not_forge_an_nfr_tag(self, tmp_path):
-        """A model that prefixes `[NFR:...]` onto a plain criterion would
-        forge ADR-0004 ownership the embedder never granted."""
-        from harness import story_state
-        ws, app, conn, skey = self._db(tmp_path)
-        story = next(
-            s for s in story_state.list_stories(conn, app)
-            if s["story_key"] == skey
-        )
-        target = next(
-            a for a in story_state.list_acceptance_criteria(
-                conn, app, int(story["id"]))
-            if not a["text"].startswith("[NFR:")
-        )
-        payload = json.dumps([{
-            "ac_key": target["ac_key"], "text": "[NFR:NFR-009] forged",
-        }])
-        n, _ = await dr.remediate_acceptance_criteria(
-            _FakeGateway(payload), conn, app,
-            [{"story_key": skey}], [_finding_rewrite(skey)], 1.0,
-        )
+        ws, app, conn, _ = _seeded(tmp_path)
+        n, _ = await _remediate(_reply("[NFR:NFR-009] forged"), ws, app, conn)
         assert n == 0
+        conn.close()
+
+    async def test_without_a_spec_nothing_is_rewritten(self, tmp_path):
+        ws, app, conn, path = _seeded(tmp_path)
+        os.remove(path)
+        gateway = _reply(NEW_STEPS)
+        assert await _remediate(gateway, ws, app, conn) == (0, 1.0)
         conn.close()
 
     async def test_no_findings_means_no_dispatch(self, tmp_path):
-        ws, app, conn, skey = self._db(tmp_path)
-        gw = _FakeGateway("[]")
-        n, budget = await dr.remediate_acceptance_criteria(
-            gw, conn, app, [{"story_key": skey}], [], 1.0,
-        )
-        assert (n, budget) == (0, 1.0)
+        ws, app, conn, _ = _seeded(tmp_path)
+        assert await _remediate(_FakeGateway("[]"), ws, app, conn, []) == (0, 1.0)
         conn.close()
 
-    async def test_non_json_response_leaves_criteria_untouched(self, tmp_path):
-        from harness import story_state
-        ws, app, conn, skey = self._db(tmp_path)
-        story = next(
-            s for s in story_state.list_stories(conn, app)
-            if s["story_key"] == skey
-        )
-        before = story_state.list_acceptance_criteria(conn, app, int(story["id"]))
-        n, _ = await dr.remediate_acceptance_criteria(
-            _FakeGateway("I think these look fine actually"), conn, app,
-            [{"story_key": skey}], [_finding_rewrite(skey)], 1.0,
-        )
-        assert n == 0
-        after = story_state.list_acceptance_criteria(conn, app, int(story["id"]))
-        assert [a["text"] for a in after] == [a["text"] for a in before]
+    @pytest.mark.parametrize("content", [
+        "I think these look fine actually",
+        json.dumps([{"ac_key": "STORY-999.AC-1", "text": "Then x"}]),
+        json.dumps([{"ac_key": "STORY-001.AC-1", "text":
+                     "Given no contacts exist\nWhen the dashboard loads\n"
+                     "Then it says nothing is coming up"}]),
+    ])
+    async def test_nothing_usable_leaves_the_spec_untouched(self, tmp_path, content):
+        ws, app, conn, path = _seeded(tmp_path)
+        n, _ = await _remediate(_FakeGateway(content), ws, app, conn)
+        assert n == 0 and _read(path) == SPEC
         conn.close()
 
     async def test_dispatch_failure_is_fail_open(self, tmp_path):
-        ws, app, conn, skey = self._db(tmp_path)
+        ws, app, conn, _ = _seeded(tmp_path)
         gw = _FakeGateway("", raise_exc=RuntimeError("upstream 503"))
-        n, budget = await dr.remediate_acceptance_criteria(
-            gw, conn, app, [{"story_key": skey}], [_finding_rewrite(skey)], 1.0,
-        )
-        assert n == 0 and budget == 1.0
+        assert await _remediate(gw, ws, app, conn) == (0, 1.0)
         conn.close()
 
-    async def test_unchanged_text_is_not_counted_as_a_rewrite(self, tmp_path):
-        """The prompt tells the model to return the original when it cannot
-        improve a criterion. That is a no-op, not a fix."""
-        from harness import story_state
-        ws, app, conn, skey = self._db(tmp_path)
-        story = next(
-            s for s in story_state.list_stories(conn, app)
-            if s["story_key"] == skey
-        )
-        target = next(
-            a for a in story_state.list_acceptance_criteria(
-                conn, app, int(story["id"]))
-            if not a["text"].startswith("[NFR:")
-        )
-        payload = json.dumps([
-            {"ac_key": target["ac_key"], "text": target["text"]},
-        ])
-        n, _ = await dr.remediate_acceptance_criteria(
-            _FakeGateway(payload), conn, app,
-            [{"story_key": skey}], [_finding_rewrite(skey)], 1.0,
-        )
-        assert n == 0
+
+class TestReviewerReadsTheWholeCriterion:
+
+    def test_prompt_shows_steps_under_each_title(self, tmp_path):
+        _, app, conn, _ = _seeded(tmp_path)
+        prompt = dr._build_quality_prompt(
+            dr._gather_stories(conn, app), max_stories=60)
+        assert "- AC: Invalid sort parameter" in prompt
+        assert 'error code "invalid_sort"' in prompt
         conn.close()
 
-    async def test_unknown_ac_key_is_ignored(self, tmp_path):
-        ws, app, conn, skey = self._db(tmp_path)
-        payload = json.dumps([{"ac_key": "STORY-999.AC-1", "text": "x"}])
-        n, _ = await dr.remediate_acceptance_criteria(
-            _FakeGateway(payload), conn, app,
-            [{"story_key": skey}], [_finding_rewrite(skey)], 1.0,
-        )
-        assert n == 0
-        conn.close()
+    def test_no_criterion_is_cut_off(self):
+        story = _story("STORY-1", acs=[f"criterion {i}" for i in range(30)])
+        assert "criterion 29" in dr._build_quality_prompt([story], max_stories=60)
 
 
 @pytest.mark.asyncio
 async def test_remediation_preserves_a_real_verification_edge(tmp_path):
-    """The load-bearing safety claim, tested end to end rather than inferred.
-
-    `test_verifies_ac` rows point at `acceptance_criteria.id`. If a rewrite
+    """`test_verifies_ac` rows point at `acceptance_criteria.id`. If a rewrite
     deleted and recreated the row, the edge would cascade away and
-    `teane audit` — which gates CI — would start reporting untested ACs
-    that are in fact tested. Assert the edge itself survives, not just the
-    row id.
-    """
+    `teane audit` — which gates CI — would report a tested AC as untested."""
     from harness import story_state
-    ws = str(tmp_path)
-    app = story_state.app_name_for_workspace(ws)
-    conn = story_state.open_story_db(workspace_path=ws)
-    story_state.ensure_feature(conn, app, "core", name="Core", description="d")
-    skey = story_state.create_stories(conn, app, [{
-        "title": "View upcoming birthdays", "feature": "core",
-        "acceptance_criteria": ["Dashboard handles no upcoming birthdays"],
-        "depends_on": [], "scope_files": [],
-    }])[0]
-    story = next(
-        s for s in story_state.list_stories(conn, app) if s["story_key"] == skey
-    )
-    ac = story_state.list_acceptance_criteria(conn, app, int(story["id"]))[0]
-
-    # A test verifies this criterion, exactly as test_generation would record.
+    ws, app, conn, _ = _seeded(tmp_path)
+    ac = _acs(conn, app)[0]
     assert story_state.link_test_to_ac(
         conn, app, "server/tests/test_dashboard.py", int(ac["id"]),
         test_function_name="test_empty_dashboard",
     )
-    edges_before = conn.execute(
-        "SELECT COUNT(*) FROM test_verifies_ac WHERE ac_id = ?", (int(ac["id"]),)
-    ).fetchone()[0]
-    assert edges_before == 1
 
-    payload = json.dumps([{
-        "ac_key": ac["ac_key"],
-        "text": "GET /api/birthdays/upcoming returns 200 with an empty list",
-    }])
-    n, _ = await dr.remediate_acceptance_criteria(
-        _FakeGateway(payload), conn, app,
-        [{"story_key": skey}], [_finding_rewrite(skey)], 1.0,
-    )
+    n, _ = await _remediate(_reply(NEW_STEPS), ws, app, conn)
+
     assert n == 1
-
-    after = story_state.list_acceptance_criteria(conn, app, int(story["id"]))[0]
-    assert after["text"].startswith("GET /api/birthdays/upcoming")
-    # The edge still resolves, still points at the same criterion, and the
-    # criterion it names is the REWRITTEN one.
-    edges_after = conn.execute(
-        "SELECT test_path, test_function_name FROM test_verifies_ac "
-        "WHERE ac_id = ?", (int(after["id"]),)
-    ).fetchall()
-    assert len(edges_after) == 1
-    assert edges_after[0][0] == "server/tests/test_dashboard.py"
-    assert edges_after[0][1] == "test_empty_dashboard"
-    # And nothing was orphaned anywhere in the table.
-    orphans = conn.execute(
-        "SELECT COUNT(*) FROM test_verifies_ac t "
-        "LEFT JOIN acceptance_criteria a ON a.id = t.ac_id "
-        "WHERE a.id IS NULL"
-    ).fetchone()[0]
-    assert orphans == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM test_verifies_ac WHERE ac_id = ?", (int(ac["id"]),)
+    ).fetchone()[0] == 1
     conn.close()
 
 

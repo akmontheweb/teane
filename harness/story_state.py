@@ -47,7 +47,7 @@ from typing import Any, Iterable, Optional
 logger = logging.getLogger(__name__)
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 """Bump when adding columns. Add a ``_migrate_to_vN`` function and
 register it in ``_MIGRATIONS`` below. Forward-only.
 
@@ -339,6 +339,9 @@ CREATE TABLE IF NOT EXISTS acceptance_criteria (
     -- ADR-0016: which checks verify it, comma-separated ('api', 'screen',
     -- 'api,screen'); '' = not classified, where any verifying test counts.
     checks TEXT NOT NULL DEFAULT '',
+    -- The Given/When/Then under the title in ``text``, as the specification
+    -- states it (harness/spec_criteria.py); '' for a one-line criterion.
+    detail TEXT NOT NULL DEFAULT '',
     UNIQUE(story_id, ac_key)
 );
 CREATE INDEX IF NOT EXISTS idx_ac_workspace ON acceptance_criteria(workspace);
@@ -587,11 +590,30 @@ def _migrate_v6_to_v7(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _migrate_v7_to_v8(conn: sqlite3.Connection) -> None:
+    """Additive migration: add ``detail`` to ``acceptance_criteria``.
+
+    Filled from the specification by ``spec_criteria.sync_from_spec``.
+    Idempotent.
+    """
+    try:
+        cols = conn.execute("PRAGMA table_info(acceptance_criteria)").fetchall()
+    except sqlite3.DatabaseError:
+        return
+    if not cols or any(c[1] == "detail" for c in cols):
+        return
+    conn.execute(
+        "ALTER TABLE acceptance_criteria ADD COLUMN detail TEXT NOT NULL DEFAULT ''"
+    )
+    conn.commit()
+
+
 _MIGRATIONS: list[tuple[int, Any]] = [
     (4, _migrate_v3_to_v4),
     (5, _migrate_v4_to_v5),
     (6, _migrate_v5_to_v6),
     (7, _migrate_v6_to_v7),
+    (8, _migrate_v7_to_v8),
 ]
 """(target_version, callable(conn) -> None). Append-only; never rewrite
 history. v1 → v2 and v2 → v3 only existed for per-workspace DBs that
@@ -1196,6 +1218,7 @@ def _row_to_ac(row: sqlite3.Row | tuple) -> dict[str, Any]:
         "text": row[3],
         "ordinal": row[4],
         "checks": _split_checks(row[5]),
+        "detail": row[6],
     }
 
 
@@ -1284,7 +1307,7 @@ def screen_criteria_unverified(
     return out
 
 
-_AC_COLS = "id, story_id, ac_key, text, ordinal, checks"
+_AC_COLS = "id, story_id, ac_key, text, ordinal, checks, detail"
 
 
 def create_acceptance_criteria(
@@ -1330,6 +1353,20 @@ def create_acceptance_criteria(
         created.append(ac_key)
     conn.commit()
     return created
+
+
+def set_criterion_detail(
+    conn: sqlite3.Connection, workspace: str, ac_id: int, detail: str,
+) -> None:
+    """Store the steps the specification gives a criterion. Steps that change
+    make it a different criterion, so its ``checks`` are decided afresh."""
+    conn.execute(
+        "UPDATE acceptance_criteria SET "
+        "checks = CASE WHEN detail != '' THEN '' ELSE checks END, detail = ? "
+        "WHERE workspace = ? AND id = ?",
+        (detail, workspace, int(ac_id)),
+    )
+    conn.commit()
 
 
 def list_acceptance_criteria(

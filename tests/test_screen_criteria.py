@@ -86,17 +86,15 @@ class TestTheFloor:
     def test_lumina_titles(self, text, screen):
         assert screen_criteria.names_screen(text) is screen
 
-    def test_the_scenario_block_decides_when_the_title_does_not(self, ws):
-        spec = (
-            "Scenario: No celebrations today\n"
-            "  Given no contact has a birthday today\n"
-            "  Then the dashboard says nobody is celebrating\n"
-            "Scenario: Reject a future date\n"
-            "  Then the API returns 422\n"
-        )
-        block = screen_criteria.criterion_block(spec, "No celebrations today")
-        assert "dashboard" in block and "422" not in block
-        assert screen_criteria.names_screen(block)
+    def test_the_steps_decide_when_the_title_does_not(self, ws):
+        key = _seed(ws, ["No celebrations today", "Reject a future date"])
+        _with_db(ws, lambda c, a: [
+            story_state.set_criterion_detail(
+                c, a, story_state.get_ac_by_key(c, a, f"{key}.AC-{i}")["id"], steps)
+            for i, steps in ((1, "Then the dashboard says nobody is celebrating"),
+                             (2, "Then the API returns 422"))])
+
+        assert screen_criteria.sync_checks(str(ws)) == {f"{key}.AC-1"}
 
     def test_checks_are_the_union_of_the_writer_and_the_floor(self, ws):
         key = _seed(ws, ["Quick actions are hidden", "Rejects a bad date"])

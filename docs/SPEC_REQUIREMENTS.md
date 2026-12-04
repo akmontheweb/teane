@@ -856,6 +856,19 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a client build or browser failure, the criterion stays unverified and no diagnostic is produced.
   - Given screen tests in `tests/screen/`, the project's ordinary pytest run gives the same result as without them.
 
+### FR-099: A Criterion Is the Same in the Specification and the Story Database
+- **Description:** The story database MUST hold each acceptance criterion's title and its Given/When/Then steps as `SPEC_REQUIREMENTS.md` states them. Anything judging a criterion MUST read both. A change to a criterion MUST be made in the specification and reach the database from there. An automatic rewrite MUST keep the title of a criterion that has steps, MUST NOT drop a stated value, expected result or negation, and MUST be refused if the specification would not read back with the same stories and criteria. Differences between the two MUST be reported. (`harness/spec_criteria.py`)
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given a reconciled specification, each criterion row holds the steps under its title.
+  - Given a rewrite by the quality review, the specification and the row change together and the next reconcile keeps it.
+  - Given a rewrite that drops `"invalid_sort"` or a Then-clause, both stay unchanged and the refusal is logged.
+  - Given a database written before steps were stored, they are filled from the specification.
+  - Given a constraint NFR embedded into functional stories (ADR-0004), each copy carries a scenario of the NFR's own block, title and steps, not the planner's wording.
+- Given a policy criterion copied into several stories, each copy owes an API check and only one copy owes a screen check.
+- Given a story and a policy with the same scenario title and different steps, each keeps its own.
+- Given criteria the database holds and the specification does not state, or the reverse, they are reported.
+
 ---
 
 ## 3. System Scope

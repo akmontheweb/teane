@@ -528,10 +528,15 @@ harness/
 │   ├── find_symbol_locations() / clear_active_pool() / strip_lsp_blocks()
 │   └── parse_lsp_blocks()        # <<<LSP_CALL tool="..." symbol="...">>> DSL (planner tool loop)
 ├── spec_reconciler.py    # Story-mode requirement-ID authority (FR-074)
-│   ├── parse_spec_requirements() # Parse SPEC_REQUIREMENTS.md into FEAT/STORY/STORY-NFR rows
+│   ├── story_spans()             # Where each story's text starts and ends
+│   ├── parse_spec_requirements() # Parse SPEC_REQUIREMENTS.md into FEAT/STORY/STORY-NFR rows (criteria with their steps)
 │   ├── reconcile_workspace_from_spec()  # Rewrite features/stories rows with spec-authored IDs, preserving LLM scope_files
 │   └── _match_llm_to_spec()      # story_key then title-similarity match
 │   └── spec_reconciler_node()    # SPEC_REQUIREMENTS.md is authoritative; LLM output = scope_files enrichment only
+├── spec_criteria.py      # One criterion, the same in the spec and the story database (FR-099, §5.118)
+│   ├── parse_criteria() / statement()      # The only reader of the criterion markup; title + Given/When/Then
+│   ├── sync_from_spec() / sync_workspace() # Spec → database: criterion steps and requirement bodies, drift report
+│   └── rewrite() / rewrite_refusal()       # The only way a criterion is changed: in the spec, guarded and read back
 ├── acceptance_gen.py     # Acceptance generator: the checks each criterion needs, its API scenario, and the in-process client conftest (ADR-0006, ADR-0016)
 │   ├── generate_acceptance_scenarios()  # one dispatch per story; prompt states the DB / clock / credential contract
 │   ├── discover_db_override / discover_clock_override / discover_auth_contract  # what the conftest can promise
@@ -553,7 +558,7 @@ harness/
 │   ├── AcceptanceRunResult / ACOutcome / TestOutcome / AcceptanceCollectionError
 │   └── select_runnable() / unverifiable_outcomes() / hold_for_screen() / summarize()
 ├── screen_criteria.py    # Which criteria need a screen, which are unverified, and planned screen files never written (FR-096, ADR-0016)
-│   ├── names_screen() / criterion_block() / app_has_screens()   # the deterministic floor
+│   ├── names_screen() / app_has_screens()                       # the deterministic floor
 │   ├── sync_checks() / unverified() / format_unverified()       # store checks (only ever added); the end-of-run list
 │   └── missing_screen_files() / missing_files_directive()       # one directive per story (patching_node)
 ├── screen_probe.py       # Open every screen in a browser with no model; faults to repair (FR-097, ADR-0016)
@@ -753,13 +758,13 @@ harness/
 │   │   └── _check_depends_on_acyclic()          # Membership + cycle check (forward refs allowed)
 │   ├── _build_cycle_repair_prompt() / _build_unknown_req_repair_prompt() / _build_too_many_features_repair_prompt()  # One-shot targeted repairs
 │   ├── scope_files hygiene       # _enforce_stack_on_scope_files, _drop_cross_domain_scope_files, _drop_cross_test_root_scope_files_in_decomposition, _drop_repo_root_test_mirror_when_package_nested_exists, _drop_test_only_scope_files_in_decomposition
-│   ├── NFR embedding (ADR-0004)  # _classify_nfr, _classify_nfr_banded, classify_nfrs_cascade, _parse_nfr_class_markers, _inject_nfr_class_markers, _nfr_policy_registry, _embed_constraint_nfrs
+│   ├── NFR embedding (ADR-0004)  # _classify_nfr, _classify_nfr_banded, classify_nfrs_cascade, _parse_nfr_class_markers, _inject_nfr_class_markers, _nfr_policy_registry, nfr_policy_titles, _embed_constraint_nfrs
 │   ├── MAX_FEATURES_PER_PASS / MAX_STORIES_PER_AUGMENT_PASS  # Feature cap per pass (8); soft cap on the change-request augment path (50)
 │   └── strip_json_fence()        # Tolerate a code-fenced JSON reply (also used by the review modules)
 ├── decomposition_review.py  # Decomposition-quality review (ADR-0007): deterministic + LLM tiers, optional AC remediation
 │   ├── deterministic_findings()  # Pure checks: dangling / circular deps, zero-AC stories, blank ACs, duplicate stories
 │   ├── review_decomposition_quality()  # Adversarial LLM pass on NodeRole.DECOMPOSITION_REVIEWER (right_sizing / overlap / ac_quality / dependency / balance)
-│   ├── remediate_acceptance_criteria() # Rewrite flagged AC text in place (same ac_key and ordinal, so traceability edges survive)
+│   ├── remediate_acceptance_criteria() # Rewrite flagged criteria in the spec, then sync the DB (titles kept; row ids survive)
 │   ├── _remediable_findings() / _ac_is_remediable()  # Only ac_quality + rewrite_ac findings; [NFR:...]-tagged ACs excluded
 │   ├── render_review_doc()       # docs/DECOMPOSITION_REVIEW.md
 │   ├── decomposition_quality_review_node()  # Config-gated node; advisory unless decomposition.quality_enforce
@@ -918,7 +923,7 @@ harness/
 │   ├── _recover_batch_files()    # Rebuild a batch's modified files from disk (batches.started_at) after a resume
 │   └── STORY_ZERO_PATCH_CAP      # Default 3; overridable via state['story_zero_patch_cap']
 ├── story_state.py        # SQLite state store for stories, batches, requirements, ACs and their links
-│   ├── SCHEMA_VERSION            # 7; forward-only migrations (_migrate_v3_to_v4, v4_to_v5 are clean-slate; v5_to_v6 and v6_to_v7 are additive)
+│   ├── SCHEMA_VERSION            # 8; forward-only migrations (_migrate_v3_to_v4, v4_to_v5 are clean-slate; v5_to_v6, v6_to_v7 and v7_to_v8 are additive)
 │   ├── open_story_db() / state_db_path() / app_name_for_workspace()  # Global DB (~/.harness/state.db, TEANE_STATE_DB override); rows scoped by workspace basename
 │   ├── Features / requirements    # create_features, list_features, ensure_feature, create_requirements, list_requirements, ensure_requirement
 │   ├── Stories                    # create_stories, list_stories, get_story, get_planned_stories, mark_in_progress / mark_done / mark_blocked / mark_reopened
@@ -1278,7 +1283,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | `spec_reconciler_node` | spec_reconciler.spec_reconciler_node | Deterministic: spec IDs/titles/ACs are authoritative over the LLM's output; LLM contributes `scope_files` only. Flags early requirement-coverage gaps | `exit_code` (1 on enforced gap), ns{current_node, reconciled, skipped_reason, reconcile_failed, early_req_coverage_gap, error} |
 | `requirement_gap_fill_node` | gap_fill.requirement_gap_fill_node | Drafts covering stories for uncovered FEATURE requirements, appends to spec, hands back to reconciler. Only reachable when `traceability.gap_fill` (code default True) and cycles < `max_requirement_gap_fill_cycles` | `loop_counter`{requirement_gap_fill_cycles}, `budget_remaining_usd`, `exit_code`, ns{current_node, gap_fill_cycle, gap_fill_story_keys} |
 | `semantic_coverage_review_node` | semantic_review.semantic_coverage_review_node | Adversarial LLM check that stories satisfy each feature's intent. NOT self-guarded: skipped by routing unless `traceability.semantic_review`. Fail-open | `budget_remaining_usd`, `exit_code` (1 only if `semantic_review_enforce`), ns{current_node, semantic_coverage_findings, semantic_coverage_gap} |
-| `decomposition_quality_review_node` | decomposition_review.decomposition_quality_review_node | ADR-0007 AC-quality review + in-place AC text remediation; writes `docs/DECOMPOSITION_REVIEW.md`. PASS-THROUGH (`ns.skipped`) unless `decomposition.quality_review` (repo config: true; `quality_enforce` false) | `budget_remaining_usd`, `exit_code` (only if `quality_enforce`), ns{current_node, skipped, decomposition_quality_findings, decomposition_acs_remediated, decomposition_quality_gap} |
+| `decomposition_quality_review_node` | decomposition_review.decomposition_quality_review_node | ADR-0007 quality review of whole criteria + remediation written to the spec and synced to the DB; writes `docs/DECOMPOSITION_REVIEW.md`. PASS-THROUGH (`ns.skipped`) unless `decomposition.quality_review` (repo config: true; `quality_enforce` false) | `budget_remaining_usd`, `exit_code` (only if `quality_enforce`), ns{current_node, skipped, decomposition_quality_findings, decomposition_acs_remediated, decomposition_quality_gap} |
 | `batch_planner_node` | story_loop.batch_planner_node | Deterministic DB: picks next feature-first batch of dependency-ready stories (up to `story_batch_size`), persists a `batches` row. No LLM | `current_batch_id`, `current_story_id`, `story_scope_files`, `batch_patched_story_keys`, `exit_code` (error), ns{current_node, batch_planned, all_complete, batch_id, story_keys, batch_size, feature_id, feature_key, decomposition_missing, stalled, outstanding_deps, done_count, total_count, reason, error} |
 | `story_loop_node` | story_loop.story_loop_node | Advances cursor to next story in the batch; per-story zero-patch auto-complete (`STORY_ZERO_PATCH_CAP`=3); sets `batch_complete` when exhausted | `current_story_id`, `story_scope_files`, `story_modified_baseline`, `batch_patched_story_keys`, lc{story_zero_patch_rounds, consecutive_zero_patch_rounds}, ns{current_node, batch_complete, story_key, story_title, acceptance_criteria, auto_completed_story, auto_completed_zero_rounds, patched_in_batch, batch_id, blocked_count, reason, skipped} |
 | `story_complete_node` | story_loop.story_complete_node | LEGACY per-story outcome recorder (mark done / blocked by `story_repair_cap`, optional per-story git commit). Only reached from `code_review_node` when `current_batch_id == 0` and `current_story_id` set (bypassing the batch planner) | `current_story_id`, `story_scope_files`, `story_modified_baseline`, `loop_counter`, ns{current_node, story_key, outcome, new_files, committed_sha, defect_id, skipped, reason} |
@@ -1322,7 +1327,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | **Orchestration** | LangGraph ≥ 0.4.0 (dev venv: 1.2.9) | Stateful graph execution with checkpointing; `StateGraph(AgentState)` typed state schema. Undeclared state keys are silently dropped by the channel layer, so every key a node reads/writes must be declared on `AgentState`. |
 | **Language** | Python ≥ 3.14 (`requires-python = ">=3.14"`) | Session/thread ids use stdlib `uuid.uuid7()` (time-ordered, new in 3.14); this replaced the abandoned third-party `uuid7` package, which is no longer a dependency. `teane doctor` fails below 3.14. |
 | **Checkpoint persistence** | `langgraph-checkpoint-sqlite` ≥ 2.0.0 (brings `aiosqlite` transitively) + WAL mode | `HarnessAsyncSqliteSaver` subclasses LangGraph's `AsyncSqliteSaver`: adds message redaction before write, TTL garbage collection, schema-version stamp, tracked/daemonised aiosqlite worker thread. Crash-safe, zero-config. |
-| **Application state stores** | stdlib `sqlite3` (synchronous), WAL + `busy_timeout=5000` | `state.db` (stories/traceability, schema v7), `web.db` (dashboard), `repo_index.db` (retrieval), `schedule.db` (job history). See §6.4–6.7. |
+| **Application state stores** | stdlib `sqlite3` (synchronous), WAL + `busy_timeout=5000` | `state.db` (stories/traceability, schema v8), `web.db` (dashboard), `repo_index.db` (retrieval), `schedule.db` (job history). See §6.4–6.7. |
 | **File I/O** | aiofiles ≥ 24.0 | Non-blocking disk ops in the patcher; lazily imported with a sync `open()` fallback when absent. |
 | **AST Parsing** | tree-sitter ≥ 0.23 + tree-sitter-language-pack ≥ 1.8 | One wheel covers the locked stack (Python / Java / JS / TS / TSX) plus surrounding grammars; used by the patcher, impact analysis, React contract tests and the CLI. |
 | **HTTP Client** | httpx ≥ 0.28 | Async client with connection pooling and per-call timeouts; used by every provider class and the embeddings backend. |
@@ -2007,13 +2012,13 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 **Trade-off**: Several extra dispatches on failure paths. The feature cap (`MAX_FEATURES_PER_PASS`) and augment cap (`MAX_STORIES_PER_AUGMENT_PASS`) are module constants.
 
 ### 5.77 Constraint-NFR Embedding (ADR-0004)
-**Decision**: NFR stories are classified `constraint` or `capability`. The deterministic classifier (`_classify_nfr`) scores keyword signals and resolves ties and silence to `capability`. `classify_nfrs_cascade` sends only the ambiguous band to an LLM and keeps the deterministic label if the LLM is absent or errors. When `planning.embed_constraint_nfrs` is on, `_embed_constraint_nfrs` appends each constraint NFR's ACs to every functional story with overlapping `scope_files`. Each is tagged `[NFR:<policy-id>]`, and the NFR story is then dropped. An NFR with no scope or no overlapping story is kept as a standalone story.
+**Decision**: NFR stories are classified `constraint` or `capability`. The deterministic classifier (`_classify_nfr`) scores keyword signals and resolves ties and silence to `capability`. `classify_nfrs_cascade` sends only the ambiguous band to an LLM and keeps the deterministic label if the LLM is absent or errors. When `planning.embed_constraint_nfrs` is on, `_embed_constraint_nfrs` appends each constraint NFR's criteria, as the spec states them (§5.118), to every functional story with overlapping `scope_files`. Each is tagged `[NFR:<policy-id>]`, and the NFR story is then dropped. An NFR with no scope or no overlapping story is kept as a standalone story.
 **Rationale**: A constraint such as sanitisation is built and verified inside the functional pass instead of becoming a separate story that gets lost. The tag preserves single ownership and traceability.
 **Trade-off**: Classification heuristics can be wrong, and the cascade adds an LLM call for ambiguous NFRs. The keep-when-unmatched rule trades some embedding coverage for never silently dropping a requirement.
 
 ### 5.78 Decomposition Reviews: Semantic Coverage and Craft Quality
-**Decision**: Two optional reviews run after reconciliation and before the STORIES gate, both on `NodeRole.DECOMPOSITION_REVIEWER` and fail-open. `semantic_review` (`traceability.semantic_review`) hands each feature's intent and its covering stories' ACs to the reviewer and flags `partial` or `unsatisfied` verdicts, including one-sided client/server contracts; enforcement is `traceability.semantic_review_enforce`. `decomposition_review` (ADR-0007, `decomposition.quality_review`) combines zero-false-positive deterministic findings (dangling or circular dependencies, empty ACs, duplicates) with an LLM rubric, and writes `docs/DECOMPOSITION_REVIEW.md`. With `quality_remediate`, only `ac_quality` / `rewrite_ac` findings are rewritten in place, keeping the same `ac_key` and ordinal, and `[NFR:...]`-tagged ACs are skipped. Structural actions (split, merge, resize) are never applied.
-**Rationale**: Structural checks cannot see hollow coverage or poorly written ACs. Rewriting only text preserves story keys and test links.
+**Decision**: Two optional reviews run after reconciliation and before the STORIES gate, both on `NodeRole.DECOMPOSITION_REVIEWER` and fail-open. `semantic_review` (`traceability.semantic_review`) hands each feature's intent and its covering stories' ACs to the reviewer and flags `partial` or `unsatisfied` verdicts, including one-sided client/server contracts; enforcement is `traceability.semantic_review_enforce`. `decomposition_review` (ADR-0007, `decomposition.quality_review`) combines zero-false-positive deterministic findings (dangling or circular dependencies, empty ACs, duplicates) with an LLM rubric, and writes `docs/DECOMPOSITION_REVIEW.md`. Both reviewers read each criterion whole (title and steps). With `quality_remediate`, only `ac_quality` / `rewrite_ac` findings are acted on; the rewrite is made in `SPEC_REQUIREMENTS.md` and synced to the database (§5.118), keeping titles, `ac_key` and ordinal, and `[NFR:...]`-tagged ACs are skipped. Structural actions (split, merge, resize) are never applied.
+**Rationale**: Structural checks cannot see hollow coverage or poorly written ACs. Rewriting only a criterion preserves story keys and test links.
 **Trade-off**: Extra LLM spend. The reviewer is a different role but may share a model family with the planner.
 
 ### 5.79 Scoped Spec Context and Usage Measurement (ADR-0008)
@@ -2210,6 +2215,12 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 **Rationale**: only a browser can show that a user sees what the criterion says. Writing the test after the screen exists means it need not guess names, and writing it from the criterion keeps the code from deciding what is correct.
 
 **Trade-off**: A model call per story to write and one per first failure. Each test pays a server start. A pass is not re-run by later batches, and a criterion whose test failed is left for the final run (phase 4). The writer sees the source, so a test can still be fitted to it in how it arranges data.
+
+### 5.118 A Criterion Is the Same in the Specification and the Database (FR-099)
+**Decision**: A criterion is a title (its `Scenario:` name) and the steps under it. `SPEC_REQUIREMENTS.md` is the source. The database stores both (`acceptance_criteria.text` and `.detail`), filled by `spec_criteria.sync_from_spec` at reconcile, in change-request mode (no wipe), before screen classification and after any rewrite; the sync also refreshes `requirements.body`. Every judge of a single criterion (both decomposition reviewers, screen classification, the screen test writer, the contradiction and test-edit judges) reads title and steps from the row. A rewrite is made in the specification only, by `spec_criteria.rewrite`: the title is never changed (a one-line criterion, which has no steps, has its line changed), and it is refused if it drops a quoted value, number, path, field name or capitalised name, drops a Then-clause or a negation, if the old steps hold a table or list, or if the file would not read back the same. Criteria the two sides disagree on are logged.
+**Rationale**: the database held titles only. The reviewer judged "Invalid sort parameter" without seeing that the spec already said HTTP 400 and `invalid_sort`, rewrote the title in the database alone, and every lookup that found the steps by title then missed. The rewrite was also lost at the next reconcile.
+**Policy copies (ADR-0004)**: decomposition decides which stories absorb a policy; the copies are the policy story's own scenarios (`nfr_policy_titles`), both at embedding and at reconcile, and take their steps from the policy block (a criterion the spec writes into a story keeps that story's steps). The copied steps are appended to the story's criteria text for the test writer and patching. Every copy owes its API check; a policy criterion owes one screen check, on its first copy in a story that plans a screen.
+**Trade-off**: The reviewer prompt is larger (about twice, on lumina). The guards cannot prove two wordings mean the same. A policy with more scenarios than decomposition would have written costs more checks (lumina: 40 copies, was 30). Screens of the other copies are not checked for the rule. Wording is carried over from decomposition only for a policy the spec gives no criteria, and is then reported as drift.
 
 ## 6. Data Model Overview
 
@@ -2512,7 +2523,7 @@ The Agile/story pipeline (decomposition, batches, per-batch verification, tracea
 
 **Key canonicalisation.** Story keys and requirement keys are stored zero-padded canonical (`STORY-001`, `FR-007`, `NFR-SEC-001`, `STORY-NFR-003`); AC keys as `<canonical story>.AC-<n>` (`STORY-003.AC-2`, tail not padded). `_canon` / `_canon_ac` (wrapping `harness.req_ids`) fold either spelling at every public helper boundary.
 
-**SCHEMA_VERSION = 7** (`schema_meta(key, value)` row `schema_version`). Fresh DBs are created straight at v7 from `_SCHEMA_SQL`. `open_story_db()` ensures `schema_meta`, runs `_apply_migrations` BEFORE `_SCHEMA_SQL` (the DDL's indexes reference v4+ columns), then `executescript(_SCHEMA_SQL)`. Forward-only registry `_MIGRATIONS = [(4, v3→v4), (5, v4→v5), (6, v5→v6), (7, v6→v7)]`. v6→v7 adds `acceptance_criteria.checks` and turns a `deferred:needs-browser` row into a `screen` check with status `deferred:awaiting-screen`.
+**SCHEMA_VERSION = 8** (`schema_meta(key, value)` row `schema_version`). Fresh DBs are created straight at v8 from `_SCHEMA_SQL`. `open_story_db()` ensures `schema_meta`, runs `_apply_migrations` BEFORE `_SCHEMA_SQL` (the DDL's indexes reference v4+ columns), then `executescript(_SCHEMA_SQL)`. Forward-only registry `_MIGRATIONS = [(4, v3→v4), (5, v4→v5), (6, v5→v6), (7, v6→v7), (8, v7→v8)]`. v6→v7 adds `acceptance_criteria.checks` and turns a `deferred:needs-browser` row into a `screen` check with status `deferred:awaiting-screen`. v7→v8 adds `acceptance_criteria.detail`, filled from the specification by the next sync.
 
 | Version | Change | Migration behaviour |
 |---|---|---|
@@ -2522,7 +2533,7 @@ The Agile/story pipeline (decomposition, batches, per-batch verification, tracea
 | v5 | Industry-grade traceability: new `requirements`, `acceptance_criteria`, `story_satisfies_req`, `test_verifies_ac`; JSON `stories.acceptance_criteria` column dropped | `_migrate_v4_to_v5`: **destructive** — drops all v4 tables when `stories.acceptance_criteria` exists (re-decomposition required) |
 | v6 | ADR-0006: `test_verifies_ac.provenance`, new `acceptance_deferrals` table | `_migrate_v5_to_v6`: **additive** `ALTER TABLE test_verifies_ac ADD COLUMN provenance TEXT NOT NULL DEFAULT ''`, idempotent, preserves edges; `acceptance_deferrals` appears via the `CREATE IF NOT EXISTS` DDL |
 
-### Tables (14, plus `sqlite_sequence`) — verified against the live file at v6; v7 adds one column
+### Tables (14, plus `sqlite_sequence`) — verified against the live file at v6; v7 and v8 each add one column
 
 ```
 state.db
@@ -2581,7 +2592,8 @@ state.db
 │   ├── id PK, workspace NOT NULL, story_id → stories.id ON DELETE CASCADE
 │   ├── ac_key TEXT NOT NULL           # "STORY-003.AC-2"; UNIQUE(story_id, ac_key)
 │   ├── text TEXT NOT NULL, ordinal INTEGER NOT NULL
-│   └── checks TEXT NOT NULL DEFAULT ''   # v7: '' not decided, else 'api', 'screen' or 'api,screen' (ADR-0016); reset when text changes
+│   ├── checks TEXT NOT NULL DEFAULT ''   # v7: '' not decided, else 'api', 'screen' or 'api,screen' (ADR-0016); reset when text or steps change
+│   └── detail TEXT NOT NULL DEFAULT ''   # v8: the Given/When/Then under the title, as the spec states it (§5.118)
 ├── story_satisfies_req                # M:N story → requirement; PK(story_id, requirement_id); no workspace column
 │   ├── story_id → stories.id ON DELETE CASCADE
 │   └── requirement_id → requirements.id ON DELETE CASCADE

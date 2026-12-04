@@ -4527,7 +4527,9 @@ async def _review_test_edits(
             ac = story_state.get_ac_by_key(
                 _conn[0], story_state.app_name_for_workspace(workspace), key,
             )
-            return str((ac or {}).get("text") or "")
+            from harness import spec_criteria
+            return spec_criteria.statement(
+                (ac or {}).get("text") or "", (ac or {}).get("detail") or "")
 
         try:
             result = await _ter.judge(

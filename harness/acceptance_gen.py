@@ -1788,12 +1788,13 @@ _CROSS_CUTTING_MAX_CHARS = 12000
 def _story_criteria_text(
     workspace_path: str, story_key: str, *, max_chars: int = 6000,
 ) -> str:
-    """The story's acceptance-criteria prose from the requirements row.
+    """The story's acceptance-criteria prose, or "".
 
     ``requirements.body`` holds the verbatim spec block that ingest already
     stored — the Given/When/Then with its concrete dates and values. Only
     the criteria section is returned; the "As a / I want" preamble adds
-    nothing a scenario writer can act on.
+    nothing a scenario writer can act on. Policy criteria copied into the story
+    (ADR-0004) are stated elsewhere in the spec, so their steps follow.
     """
     try:
         from harness import story_state as sst
@@ -1801,14 +1802,15 @@ def _story_criteria_text(
         conn = sst.open_story_db(workspace_path=workspace_path)
         try:
             req = sst.get_requirement_by_key(conn, app, story_key)
+            story = sst.get_story(conn, app, story_key)
+            rows = (sst.list_acceptance_criteria(conn, app, story["id"])
+                    if story else [])
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001 — context assembly is best-effort
         logger.debug("[acceptance_gen] criteria text unavailable: %s", exc)
         return ""
     body = str((req or {}).get("body") or "")
-    if not body.strip():
-        return ""
     lowered = body.lower()
     marker = lowered.find("acceptance criteria")
     if marker != -1:
@@ -1816,52 +1818,39 @@ def _story_criteria_text(
         nl = body.find("\n")
         if nl != -1:
             body = body[nl + 1:]
-    return body.strip()[:max_chars]
+    parts = [body.strip()[:max_chars]]
+    parts.extend(
+        f"Scenario: {ac['text']}\n  " + ac["detail"].replace("\n", "\n  ")
+        for ac in rows
+        if str(ac.get("text") or "").startswith("[NFR:") and ac.get("detail"))
+    return "\n\n".join(part for part in parts if part)
 
 
 def criterion_as_specified(
     workspace_path: str, ac_key: str, *, max_chars: int = 1500,
 ) -> str:
-    """One criterion's Given/When/Then as the specification states it, or "".
+    """One criterion's title and Given/When/Then, or "".
 
-    The story's criteria section holds every scenario; this cuts out the one
-    whose title is ``ac_key``'s stored text, falling back to the N-th
-    ``Scenario:`` block for ``…AC-N``. For a reader that must judge a single
-    criterion — the reflection judge weighing two criteria a proved
-    contradiction sets against each other — rather than write a whole story.
+    For a reader that must judge a single criterion — the reflection judge
+    weighing two criteria a proved contradiction sets against each other, or the
+    test-edit reviewer — rather than write a whole story.
     """
-    story_key = ac_key.rsplit(".AC", 1)[0]
-    body = _story_criteria_text(workspace_path, story_key, max_chars=50000)
-    if not body:
-        return ""
-    title = ""
+    from harness import spec_criteria
+    from harness import story_state as sst
     try:
-        from harness import story_state as sst
         conn = sst.open_story_db(workspace_path=workspace_path)
         try:
             row = sst.get_ac_by_key(
                 conn, sst.app_name_for_workspace(workspace_path), ac_key)
         finally:
             conn.close()
-        title = str((row or {}).get("text") or "").strip()
     except Exception as exc:  # noqa: BLE001 — best-effort lookup
-        logger.debug("[acceptance_gen] AC title unavailable: %s", exc)
-    lines = body.splitlines()
-    starts = [i for i, ln in enumerate(lines) if "scenario:" in ln.lower()]
-    if not starts:
+        logger.debug("[acceptance_gen] criterion unavailable: %s", exc)
         return ""
-    pick = None
-    if title:
-        pick = next((i for i in starts if title.lower() in lines[i].lower()), None)
-    if pick is None:
-        m = re.search(r"\.AC-(\d+)$", ac_key)
-        n = int(m.group(1)) if m else 0
-        if 1 <= n <= len(starts):
-            pick = starts[n - 1]
-    if pick is None:
+    if not row:
         return ""
-    end = next((i for i in starts if i > pick), len(lines))
-    return "\n".join(lines[pick:end]).strip()[:max_chars]
+    return spec_criteria.statement(
+        row.get("text") or "", row.get("detail") or "")[:max_chars]
 
 
 def _cross_cutting_rules(

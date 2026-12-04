@@ -288,3 +288,19 @@ dependency-blocked deferrals) at their shared source.
 6. [ ] **Measure & decide** — run advisory on a real build (e.g. lumina), measure
        false-positive rate and the downstream-churn delta, then decide the
        default-on flip and whether Phase 2 is warranted.
+
+## Amendment (2026-12-04): whole criteria, rewritten in the specification
+
+Remediation was built to rewrite criterion text in the story database. Two
+faults followed. The reviewer was given titles only (at most 12 a story), so it
+judged "Invalid sort parameter" without the steps that already said HTTP 400 and
+`invalid_sort`. And a title rewritten in the database no longer matched the
+specification, which stayed as it was and overwrote the rewrite at the next
+reconcile.
+
+Now the database holds title and steps, the reviewer reads both with no per-story
+limit, and remediation edits the steps in `SPEC_REQUIREMENTS.md` and syncs the
+database from it. Titles are not changed, except for one-line criteria. Guards
+refuse a rewrite that drops a value, an expectation or a negation. See FR-099 and
+SPEC_ARCHITECTURE §5.118.
+

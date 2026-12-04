@@ -25,15 +25,27 @@ will turn the build green. The resumed compile says so; if the same blocker
 comes back there is nothing new to park and the caller terminates as before,
 one cycle later.
 
+Parking also undoes the chase. While the same tests keep failing, the compile
+step re-runs only those tests, so every repair patch is validated against them
+alone: lumina run 01a23d2a spent nine minutes rewriting one service to satisfy
+two impossible tests, broke three others, and saw none of it until the park let
+the full suite run again. The full suite is the only thing that says what a
+state of the code really does, so each red full run is remembered here
+(:func:`record_verified_state`) together with what repair overwrites afterwards
+(:func:`remember_before_patch`). Parking restores the remembered state whose
+failures are all among the ones being parked, and parks those only.
+
 No dependency on ``harness.graph`` — ``cli`` imports this, and ``graph``
 imports ``cli`` lazily.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
+import subprocess
 from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
@@ -54,6 +66,13 @@ DEFAULT_MAX_TESTS_PER_PARK = 60
 #: ``loop_counter`` keys. Both are plain JSON so they survive a checkpoint.
 LC_PARKED_BLOCKERS = "parked_blockers"
 LC_PARKED_NODEIDS = "parked_test_nodeids"
+#: Red full-suite runs of the current batch: ``{"batch", "failing", "originals"}``.
+#: ``originals`` holds what each file repair has since patched looked like at
+#: the time of that run (None = did not exist).
+LC_VERIFIED_STATES = "verified_states"
+#: Digest of each patched file as repair left it, so that a restore never
+#: overwrites a change something else made.
+LC_REPAIR_WRITES = "verified_states_repair_writes"
 
 #: The ``defects.severity`` label for a test parked here.
 DEFECT_SEVERITY = "parked_at_hitl_cap"
@@ -81,9 +100,14 @@ NON_TEST_TRIGGER_CLASSES = frozenset({
 # pytest's short-summary rows. Same shape ``parser_registry`` reads, kept
 # local so this module does not depend on a private pattern there.
 _SUMMARY_ROW = re.compile(
-    r"^(?P<kind>FAILED|ERROR)\s+(?P<file>[^\s:]+\.py)(?P<tail>::\S+)?"
+    r"^(?P<kind>FAILED|ERROR)\s+(?P<file>[^\s:]+\.py)"
+    # A parametrised id may itself hold spaces: ``test_x[a b]``.
+    r"(?P<tail>::[^\s\[]+(?:\[.*?\])?)?"
     r"(?:\s+-\s+(?P<msg>.*))?$"
 )
+
+_SUMMARY_HEADER = re.compile(r"^=+ short test summary info =+$")
+_FINAL_LINE = re.compile(r"^=+ (?P<body>.+ in [\d.]+s(?: \([\d:]+\))?) =+$")
 
 _UUID = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I,
@@ -189,6 +213,8 @@ class ParkOutcome:
     ac_keys: list[str] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
     reason: str = ""
+    restored: list[str] = field(default_factory=list)
+    """Files put back to a verified state before the markers were written."""
 
 
 def _rel(path: str, workspace: str) -> str:
@@ -208,7 +234,8 @@ def _split_nodeid(nodeid: str, workspace: str) -> Optional[FailingTest]:
     if "::" not in nid:
         return None
     file_part, _, _rest = nid.partition("::")
-    function = nid.rsplit("::", 1)[-1].split("[", 1)[0].strip()
+    # Parameter ids may hold "::" themselves, so they are cut off first.
+    function = nid.split("[", 1)[0].rsplit("::", 1)[-1].strip()
     file_rel = _rel(file_part, workspace)
     if not file_rel.endswith(".py") or not function:
         return None
@@ -310,11 +337,228 @@ def group_by_cause(tests: list[FailingTest]) -> list[tuple[str, int]]:
     return [("" if k.startswith("\0") else k, counts[k]) for k in ranked]
 
 
+def complete_failing_nodeids(raw_output: str) -> list[str]:
+    """Node id of every failure of a pytest run, else ``[]``.
+
+    Read from the unfiltered output's short summary, which names each failing
+    test; the parsed diagnostics keep one per file and error type. Empty
+    whenever the list could be short of the truth: no closing line (the run was
+    cut off), a module that failed to collect, or fewer summary rows than the
+    closing line counts (truncated output).
+    """
+    lines = [ln.strip() for ln in str(raw_output or "").splitlines()]
+    start = next((
+        i for i in range(len(lines) - 1, -1, -1)
+        if _SUMMARY_HEADER.match(lines[i])
+    ), None)
+    if start is None:
+        return []
+    rows: list[re.Match[str]] = []
+    for line in lines[start + 1:]:
+        final = _FINAL_LINE.match(line)
+        if final:
+            break
+        row = _SUMMARY_ROW.match(line)
+        if row:
+            rows.append(row)
+    else:
+        return []
+    for kind, word in (("FAILED", "failed"), ("ERROR", "errors?")):
+        counted = re.search(rf"\b(\d+) {word}\b", final.group("body"))
+        listed = sum(1 for r in rows if r.group("kind") == kind)
+        if listed != (int(counted.group(1)) if counted else 0):
+            return []
+    if any(not r.group("tail") for r in rows):
+        return []
+    return list(dict.fromkeys(r.group("file") + r.group("tail") for r in rows))
+
+
+def _keys(nodeids: list[str], workspace: str) -> list[str]:
+    """Distinct ``file::function`` for a list of pytest node ids."""
+    split = (_split_nodeid(n, workspace) for n in nodeids)
+    return list(dict.fromkeys(
+        f"{t.file}::{t.function}" for t in split if t is not None
+    ))
+
+
+def record_verified_state(
+    loop_counter: dict[str, Any], *, workspace: str,
+    failing_nodeids: list[str], batch_id: int,
+) -> bool:
+    """Remember what the code on disk does, after a red FULL-suite run.
+
+    ``failing_nodeids`` is :func:`complete_failing_nodeids` of that run.
+    """
+    failing = _keys(failing_nodeids, workspace)
+    if not failing:
+        return False
+    current = set(failing)
+    # An older state that fails everything this one does and no less is never
+    # the better one to return to.
+    kept = [
+        s for s in loop_counter.get(LC_VERIFIED_STATES) or []
+        if s.get("batch") == batch_id
+        and not set(s.get("failing") or []) >= current
+    ]
+    kept.append({"batch": batch_id, "failing": failing, "originals": {}})
+    loop_counter[LC_VERIFIED_STATES] = kept
+    return True
+
+
+def forget_verified_states(loop_counter: dict[str, Any]) -> None:
+    loop_counter.pop(LC_VERIFIED_STATES, None)
+    loop_counter.pop(LC_REPAIR_WRITES, None)
+
+
+def _read(workspace: str, rel: str) -> Optional[str]:
+    """File text, or None when absent. Raises on anything unreadable."""
+    try:
+        with open(os.path.join(workspace, rel), "r", encoding="utf-8",
+                  newline="") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+def _digest(content: Optional[str]) -> str:
+    if content is None:
+        return ""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _inside(workspace: str, path: str) -> Optional[str]:
+    """``path`` as a workspace-relative file path, or None if it leaves it."""
+    rel = _rel(path, workspace)
+    if not rel:
+        return None
+    root = os.path.realpath(workspace)
+    full = os.path.realpath(os.path.join(root, rel))
+    return rel if full.startswith(root + os.sep) else None
+
+
+def remember_before_patch(
+    loop_counter: dict[str, Any], workspace: str, paths: list[str],
+) -> None:
+    """Keep what repair is about to overwrite, for every remembered state."""
+    states = loop_counter.get(LC_VERIFIED_STATES)
+    if not states:
+        return
+    writes = loop_counter.setdefault(LC_REPAIR_WRITES, {})
+    for path in paths:
+        rel = _inside(workspace, path)
+        if rel is None:
+            continue
+        try:
+            content = _read(workspace, rel)
+        except (OSError, UnicodeDecodeError):
+            forget_verified_states(loop_counter)
+            return
+        if rel in writes and writes[rel] != _digest(content):
+            # Changed since repair last wrote it, by something else. The
+            # remembered states no longer lead back from what is on disk.
+            forget_verified_states(loop_counter)
+            return
+        for s in states:
+            s["originals"].setdefault(rel, content)
+
+
+def remember_after_patch(
+    loop_counter: dict[str, Any], workspace: str, paths: list[str],
+) -> None:
+    """Note what repair left behind in the files it was about to patch."""
+    if not loop_counter.get(LC_VERIFIED_STATES):
+        return
+    writes = loop_counter.setdefault(LC_REPAIR_WRITES, {})
+    for path in paths:
+        rel = _inside(workspace, path)
+        if rel is None:
+            continue
+        try:
+            writes[rel] = _digest(_read(workspace, rel))
+        except (OSError, UnicodeDecodeError):
+            forget_verified_states(loop_counter)
+            return
+
+
+def _state_to_restore(
+    state: dict[str, Any], failing: set[str],
+) -> Optional[dict[str, Any]]:
+    """The remembered state to go back to when parking ``failing``.
+
+    It must fail nothing that is not failing now. Of those, the one failing
+    fewest tests; of equals, the latest. None when the code on disk already is
+    that state, or when something other than repair has changed the files.
+    """
+    loop_counter = state.get("loop_counter") or {}
+    workspace = str(state.get("workspace_path") or "")
+    batch_id = int(state.get("current_batch_id") or 0)
+    candidates = [
+        (len(s["failing"]), -i, s)
+        for i, s in enumerate(loop_counter.get(LC_VERIFIED_STATES) or [])
+        if s.get("batch") == batch_id and set(s["failing"]) <= failing
+    ]
+    if not candidates:
+        return None
+    chosen = min(candidates, key=lambda c: c[:2])[2]
+    writes = loop_counter.get(LC_REPAIR_WRITES) or {}
+    changed = False
+    for rel, original in chosen["originals"].items():
+        try:
+            now = _read(workspace, rel)
+        except (OSError, UnicodeDecodeError):
+            return None
+        if _digest(now) != writes.get(rel, _digest(now)):
+            return None
+        changed = changed or now != original
+    return chosen if changed else None
+
+
+def _write_files(
+    workspace: str, contents: dict[str, Optional[str]],
+) -> dict[str, Optional[str]]:
+    """Make each file hold ``contents`` (None = absent). Returns the previous
+    contents of those that changed; on an error, puts them back and raises."""
+    previous: dict[str, Optional[str]] = {}
+    try:
+        for rel, content in contents.items():
+            now = _read(workspace, rel)
+            if now == content:
+                continue
+            previous[rel] = now
+            full = os.path.join(workspace, rel)
+            if content is None:
+                os.remove(full)
+                continue
+            os.makedirs(os.path.dirname(full) or ".", exist_ok=True)
+            with open(full, "w", encoding="utf-8", newline="") as fh:
+                fh.write(content)
+    except OSError:
+        if previous:
+            _write_files(workspace, previous)
+        raise
+    return previous
+
+
+def _git_tracks(workspace: str, rel: str) -> bool:
+    try:
+        return subprocess.run(
+            ["git", "-C", workspace, "ls-files", "--error-unmatch", "--", rel],
+            capture_output=True, timeout=30, check=False,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def decide(
     state: dict[str, Any], *, max_tests: int, max_blockers: int,
     max_causes: int = DEFAULT_MAX_CAUSES_PER_PARK,
+    only: Optional[set[str]] = None,
 ) -> ParkDecision:
-    """Can the blocker in ``state`` be parked? Pure read."""
+    """Can the blocker in ``state`` be parked? Pure read.
+
+    ``only`` narrows the park to those ``file::function`` keys: the failures
+    that remain once an earlier verified state of the code is restored.
+    """
     loop_counter = state.get("loop_counter") or {}
     node_state = state.get("node_state") or {}
     workspace = str(state.get("workspace_path") or "")
@@ -350,6 +594,8 @@ def decide(
         return ParkDecision(refusal=(
             "every failing test is already parked and the build is still red"
         ))
+    if only is not None:
+        fresh = [t for t in fresh if f"{t.file}::{t.function}" in only]
     causes = group_by_cause(fresh)
     if len(causes) > max_causes:
         # Many INDEPENDENT failures is a broken build, not a blocker. Sealing
@@ -535,6 +781,10 @@ def park_blocker(
 ) -> Optional[ParkOutcome]:
     """Park the blocker in ``state``, or return None when it cannot be parked.
 
+    The code is first put back to the last full-suite-verified state whose
+    failures are all among the current ones, when there is one; only the tests
+    failing in that state are parked. On None nothing on disk has changed.
+
     On success ``state`` is mutated: the park is appended to
     ``loop_counter["parked_blockers"]``, the parked functions join
     ``loop_counter["parked_test_nodeids"]`` and the touched test files join
@@ -574,9 +824,19 @@ def park_blocker(
         _setting("max_parked_causes_per_blocker", DEFAULT_MAX_CAUSES_PER_PARK)
     )
 
+    workspace = str(state.get("workspace_path") or "")
+    _now_failing, _ = failing_tests(
+        state.get("compiler_errors"),
+        str((state.get("node_state") or {}).get("last_build_output") or ""),
+        workspace,
+    )
+    verified = _state_to_restore(
+        state, {f"{t.file}::{t.function}" for t in _now_failing},
+    )
     decision = decide(
         state, max_tests=max_tests, max_blockers=max_blockers,
         max_causes=max_causes,
+        only=set(verified["failing"]) if verified else None,
     )
     if not decision.parkable:
         logger.warning(
@@ -594,13 +854,17 @@ def park_blocker(
             pass
         return None
 
-    workspace = str(state.get("workspace_path") or "")
     reason = (
         f"parked by the harness after {cap_reason} on trigger '{trigger}' — "
         "no node could make this test pass; recorded as a defect"
     )
+    # Before the markers: a restored test file must carry them too.
+    undone = (
+        _write_files(workspace, verified["originals"]) if verified else {}
+    )
     outcome = apply(workspace, decision.tests, reason)
     if not outcome.parked:
+        _write_files(workspace, undone)
         logger.warning(
             "[park] blocker NOT parked (%s) — none of %d failing test(s) "
             "could be marked. Terminating as before.",
@@ -628,15 +892,32 @@ def park_blocker(
         if key not in ids:
             ids.append(key)
     loop_counter[LC_PARKED_NODEIDS] = ids
+    # Every remembered state predates these markers.
+    forget_verified_states(loop_counter)
+    outcome.restored = sorted(undone)
 
     if outcome.ac_keys:
         _spend_acceptance_rounds(state)
 
     modified = state.get("modified_files")
     if isinstance(modified, list):
-        for rel in outcome.files:
+        for rel in outcome.files + outcome.restored:
             if rel not in modified:
                 modified.append(rel)
+        for rel in outcome.restored:
+            # A deletion git already knows the file by still has to be staged;
+            # any other missing path would make ``git add`` fail.
+            if (not os.path.exists(os.path.join(workspace, rel))
+                    and not _git_tracks(workspace, rel)):
+                modified.remove(rel)
+
+    if outcome.restored:
+        logger.warning(
+            "[park] restored %d file(s) to the last full-suite run that failed "
+            "only the tests being parked; the repair edits made since then "
+            "were checked against those tests alone: %s",
+            len(outcome.restored), ", ".join(outcome.restored),
+        )
 
     _record(state, outcome, trigger=trigger, cap_reason=cap_reason)
 
@@ -665,6 +946,7 @@ def park_blocker(
             ac_keys=list(outcome.ac_keys), files=list(outcome.files),
             causes=[{"cause": c, "tests": n} for c, n in _grouped[:8]],
             parked_blockers=len(history), max_parked_blockers=max_blockers,
+            restored=outcome.restored,
         )
     except Exception:  # noqa: BLE001 — telemetry must not block
         pass

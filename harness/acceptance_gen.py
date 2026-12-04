@@ -370,12 +370,21 @@ _AUTH_ABSENT_RULE = """\
 #: Filled when the app exposes an injectable clock the conftest can pin.
 _CLOCK_SLOT = "{clock_rule}"
 _CLOCK_AVAILABLE_RULE = """\
-- The `client` fixture exposes `client.freeze_today(datetime.date(Y, M, D))`. \
-  Call it BEFORE arranging data for ANY criterion whose outcome depends on \
+- The `client` fixture exposes `client.freeze_today(datetime.date(Y, M, D), \
+  "Area/City")`. Call it BEFORE arranging data for ANY criterion whose outcome depends on \
   today's date — a rolling window, an age, an expiry, a leap-day rule. \
   Without it such a scenario passes only on the right calendar day: a record \
   outside a documented window is correctly absent, and asserting it is \
-  present is simply wrong."""
+  present is simply wrong.
+- The second argument says WHOSE today: it makes it noon on that date in that \
+  zone. Whenever the scenario sends or saves a timezone, pass the same zone, \
+  so "today is D in the user's timezone" means exactly that. Omit it only \
+  when no timezone is involved (it then means UTC). A call that omits it in a \
+  scenario naming a timezone is rejected.
+- When a criterion is about two zones disagreeing on the date, or states a \
+  time of day, call `client.freeze_now(datetime.datetime(Y, M, D, h, m, \
+  tzinfo=datetime.timezone.utc))`. Work out the date at that instant in each \
+  zone involved and assert that."""
 _CLOCK_ABSENT_RULE = """\
 - The app exposes no injectable clock, so today's date cannot be pinned. For \
   a criterion that depends on the date, arrange data RELATIVE to today \
@@ -892,7 +901,7 @@ def validate_scenarios(
         # lumina run 12 ended 0/16 because one reached the build. Proof-based
         # (CPython refuses setattr on these types), so it cannot misfire on a
         # legitimate module-level patch.
-        unrunnable = _unrunnable_reason(sc)
+        unrunnable = _unrunnable_reason(sc) or _ambiguous_freeze_reason(sc)
         if unrunnable:
             drop(sc, unrunnable)
             continue
@@ -944,6 +953,46 @@ def _unrunnable_reason(sc: AcceptanceScenario) -> Optional[str]:
         return immutable_patch_reason(sc.body or "")
     except Exception:  # noqa: BLE001 — a prover fault must not drop a scenario
         return None
+
+
+_ZONE_NAME_RE = re.compile(
+    r"^(Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe"
+    r"|Indian|Pacific)/[A-Za-z0-9_+\-/]+$"
+)
+
+
+def _ambiguous_freeze_reason(sc: AcceptanceScenario) -> Optional[str]:
+    """``freeze_today`` without a zone, in a scenario that names a zone.
+
+    Which date is "today" then depends on a time of day nobody chose, and the
+    expectation is unsatisfiable by a correct app whenever the guess is wrong.
+    lumina 01a23d2a spent its largest share of repair on such tests.
+    """
+    if sc.altitude != ALTITUDE_INTEGRATION or "freeze_today" not in (sc.body or ""):
+        return None
+    import ast
+
+    try:
+        tree = ast.parse(f"def _f(client):\n{_indent_body(sc.body)}\n")
+    except SyntaxError:
+        return None  # reported by _assertion_weakness
+    zones = sorted({
+        n.value for n in ast.walk(tree)
+        if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        and _ZONE_NAME_RE.match(n.value)
+    })
+    if not zones:
+        return None
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call)
+                and getattr(node.func, "attr", "") == "freeze_today"
+                and len(node.args) + len(node.keywords) < 2):
+            return (
+                "calls freeze_today without saying whose today, in a scenario "
+                f"that names {', '.join(zones)} — pass the zone as the second "
+                "argument, or use freeze_now with an exact UTC instant"
+            )
+    return None
 
 
 def _assertion_weakness(sc: AcceptanceScenario) -> Optional[str]:
@@ -2638,7 +2687,8 @@ def _module_date_provider_of(node: Any) -> "tuple[str, str]":
     ``-> datetime`` despite its name.
 
     Zero-argument and one-argument forms both qualify (a timezone-taking
-    helper is the common shape); the stub ignores whatever it is passed.
+    helper is the common shape); the stub converts the pinned instant into
+    whatever timezone it is passed.
     """
     import ast
 
@@ -2649,20 +2699,67 @@ def _module_date_provider_of(node: Any) -> "tuple[str, str]":
     args = node.args
     if args.vararg or args.kwarg or len(args.posonlyargs) + len(args.args) > 2:
         return "", ""
-    returns = "date"
     ann = getattr(node, "returns", None)
-    text = ""
-    if isinstance(ann, ast.Name):
-        text = ann.id
-    elif isinstance(ann, ast.Attribute):
-        text = ann.attr
-    if text.lower() == "datetime":
-        returns = "datetime"
+    if ann is None:
+        # Unannotated: read the type off the body, then off the name. A stub
+        # handing back a ``date`` where a ``datetime`` is expected breaks a
+        # correct app.
+        if _returns_formatted_value(node):
+            return "", ""
+        returns = _unannotated_return_kind(node)
+    else:
+        text = ""
+        if isinstance(ann, ast.Name):
+            text = ann.id
+        elif isinstance(ann, ast.Attribute):
+            text = ann.attr
+        elif isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+            text = ann.value.rsplit(".", 1)[-1]
+        returns = text.lower()
+        # ``-> str`` / ``-> float`` is not something a pinned date or
+        # datetime can stand in for.
+        if returns not in ("date", "datetime"):
+            return "", ""
     return node.name, returns
+
+
+def _returns_formatted_value(node: Any) -> bool:
+    """A body that hands back text or a number, not a date or datetime."""
+    import ast
+
+    for n in ast.walk(node):
+        if not isinstance(n, ast.Return) or n.value is None:
+            continue
+        value = n.value
+        if isinstance(value, ast.JoinedStr) or (
+                isinstance(value, ast.Constant) and value.value is not None):
+            return True
+        if isinstance(value, ast.Call) and getattr(value.func, "attr", "") in (
+                "isoformat", "strftime", "timestamp", "time", "time_ns",
+                "monotonic", "toordinal"):
+            return True
+    return False
+
+
+def _unannotated_return_kind(node: Any) -> str:
+    import ast
+
+    for n in ast.walk(node):
+        if isinstance(n, ast.Return) and isinstance(n.value, ast.Call):
+            attr = getattr(n.value.func, "attr", "")
+            if attr in ("date", "today"):
+                return "date"
+            if attr in ("now", "utcnow"):
+                return "datetime"
+    name = node.name.lower()
+    if "today" in name or name.endswith("date"):
+        return "date"
+    return "datetime" if ("now" in name or "time" in name) else "date"
 
 
 def _date_provider_bindings(
     workspace_path: str, symbol: str, definer: str, *, max_files: int = 300,
+    only_from_definer: bool = False,
 ) -> list[str]:
     """Every module that BINDS ``symbol``, the definer included.
 
@@ -2704,6 +2801,10 @@ def _date_provider_bindings(
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and any(
                     (a.asname or a.name) == symbol for a in node.names
+                ) and (
+                    not only_from_definer
+                    or (node.module or "").rsplit(".", 1)[-1]
+                    == definer.rsplit(".", 1)[-1]
                 ):
                     found.append(module)
                     break
@@ -2721,10 +2822,11 @@ def discover_clock_override(
       mentions a clock. Overridden through ``app.dependency_overrides``.
       Returns ``{"kind", "module", "symbol", "date_methods",
       "datetime_methods"}``.
-    * ``kind="module_symbol"`` — a module-level function that reads the clock
-      (:data:`_DATE_PROVIDER_NAME_RE`). Overridden by ``setattr`` on every
-      module that binds the name. Returns ``{"kind", "module", "symbol",
-      "bindings", "returns"}``.
+    * ``kind="module_symbol"`` — the module-level functions that read the
+      clock (:data:`_DATE_PROVIDER_NAME_RE`). Each is overridden by
+      ``setattr`` on every module that binds its name. Returns ``{"kind",
+      "module", "symbol", "bindings", "returns", "seams"}``, the first four
+      describing the primary seam.
 
     The dependency kind is preferred because an app that declares one means
     the seam; the module kind is the fallback that stops a date-dependent
@@ -2785,18 +2887,28 @@ def discover_clock_override(
 def _discover_module_clock(
     workspace_path: str, *, max_files: int = 200,
 ) -> Optional[dict[str, Any]]:
-    """The ``module_symbol`` seam: a module-level clock-reading function.
+    """The ``module_symbol`` seam: the module-level functions that READ the clock.
 
     Walked separately from the dependency scan because that one short-circuits
     on ``"clock" not in text.lower()`` — the very filter that hid run 14's
     seam. This scan keys on the FUNCTION NAME instead, so a helper called
     ``today_in_timezone`` is found whether or not the word "clock" appears
     anywhere in the file.
+
+    Every function that reads the clock is a seam; a helper that only calls
+    another one is left alone, so whatever it does with the value — converting
+    it into the caller's timezone — stays real. lumina 01a23d2a: the pick was
+    the single most-imported name, ``local_today(tz)``, which merely converts
+    ``clock.now()`` (called through its module, so it had no importers).
+    Pinning it returned one date for every timezone and no timezone criterion
+    could pass.
     """
     import ast
 
+    from harness.test_hygiene import datetime_bindings
+
     _skip = {"node_modules", ".venv", ".git", "__pycache__", "tests", "test"}
-    best: Optional[dict[str, Any]] = None
+    found: list[dict[str, Any]] = []
     scanned = 0
     for root, dirs, files in sorted(os.walk(workspace_path)):
         dirs[:] = [d for d in dirs if d not in _skip and not d.startswith(".")]
@@ -2816,24 +2928,81 @@ def _discover_module_clock(
                 continue
             module = os.path.relpath(
                 path, workspace_path).replace(os.sep, ".")[:-3]
+            modules, classes = datetime_bindings(tree)
             for node in tree.body:
                 symbol, returns = _module_date_provider_of(node)
                 if not symbol:
                     continue
-                cand = {
-                    "kind": "module_symbol",
-                    "module": module,
-                    "symbol": symbol,
-                    "returns": returns,
-                    "bindings": _date_provider_bindings(
-                        workspace_path, symbol, module,
-                    ),
-                }
-                # Prefer the seam the app actually routes through: more
-                # binding sites means more call sites a freeze will reach.
-                if best is None or len(cand["bindings"]) > len(best["bindings"]):
-                    best = cand
-    return best
+                found.append({
+                    "module": module, "symbol": symbol, "returns": returns,
+                    "node": node, "datetime_modules": modules,
+                    "datetime_classes": classes,
+                })
+    if not found:
+        return None
+
+    names = {c["symbol"] for c in found}
+    seams = [
+        c for c in found
+        if _reads_wall_clock(c) or not _derives_from(c, names - {c["symbol"]})
+    ]
+    seams = seams or found
+    definers: dict[str, int] = {}
+    for c in seams:
+        definers[c["symbol"]] = definers.get(c["symbol"], 0) + 1
+    rendered = [{
+        "module": c["module"], "symbol": c["symbol"], "returns": c["returns"],
+        "bindings": _date_provider_bindings(
+            workspace_path, c["symbol"], c["module"],
+            # Two modules defining one name: only importers of THIS one.
+            only_from_definer=definers[c["symbol"]] > 1,
+        ),
+    } for c in seams]
+    # The one named in logs and repair advice: the clock module if the app
+    # has one, else the helper the most call sites import.
+    primary = max(rendered, key=lambda c: (
+        "clock" in c["module"].rsplit(".", 1)[-1].lower(),
+        len(c["bindings"]),
+    ))
+    return {"kind": "module_symbol", **primary, "seams": rendered}
+
+
+def _reads_wall_clock(candidate: dict[str, Any]) -> bool:
+    """The function itself asks the standard library what time it is."""
+    import ast
+
+    modules = candidate["datetime_modules"]
+    classes = candidate["datetime_classes"]
+    for node in ast.walk(candidate["node"]):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if not isinstance(fn, ast.Attribute):
+            continue
+        owner = fn.value
+        if isinstance(owner, ast.Name):
+            cls = classes.get(owner.id, "")
+        elif (isinstance(owner, ast.Attribute)
+                and isinstance(owner.value, ast.Name)
+                and owner.value.id in modules):
+            cls = owner.attr
+        else:
+            continue
+        if cls in ("date", "datetime") and fn.attr in ("now", "utcnow", "today"):
+            return True
+    return False
+
+
+def _derives_from(candidate: dict[str, Any], other_names: set[str]) -> bool:
+    """The function gets its time from another clock function."""
+    import ast
+
+    for node in ast.walk(candidate["node"]):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if (getattr(fn, "id", "") or getattr(fn, "attr", "")) in other_names:
+                return True
+    return False
 
 
 def _clock_provider_of(node: Any) -> "tuple[str, str]":
@@ -2943,14 +3112,65 @@ def _clock_methods(
     return [], []
 
 
+#: Shared by both seam kinds. What is pinned is an INSTANT: a reader asked for
+#: a timezone converts it, exactly as the real one would.
+_FROZEN_ZONE_SRC = (
+    "import datetime as _dt\n"
+    "import importlib as _importlib\n"
+    "import zoneinfo as _zoneinfo\n\n\n"
+    "def _pinned_zone(args, kwargs):\n"
+    '    """The timezone a clock reader was asked for, else UTC."""\n'
+    "    for value in (*args, *kwargs.values()):\n"
+    "        if isinstance(value, _dt.tzinfo):\n"
+    "            return value\n"
+    "        if isinstance(value, str):\n"
+    "            try:\n"
+    "                return _zoneinfo.ZoneInfo(value)\n"
+    "            except (KeyError, ValueError, OSError):\n"
+    "                continue\n"
+    "    return _dt.timezone.utc\n\n\n"
+    "def _noon(d, tz):\n"
+    "    if isinstance(tz, str):\n"
+    "        tz = _zoneinfo.ZoneInfo(tz)\n"
+    "    return _dt.datetime.combine(\n"
+    "        d, _dt.time(12, 0), tzinfo=tz or _dt.timezone.utc)\n\n\n"
+    "def _aware(instant):\n"
+    "    if instant.tzinfo is None:\n"
+    "        return instant.replace(tzinfo=_dt.timezone.utc)\n"
+    "    return instant\n\n\n"
+)
+
+#: ``freeze_today`` is ``freeze_now`` at noon in the named zone, for both seam
+#: kinds. The zone is explicit because "today" is a date only once someone
+#: says whose.
+_FREEZE_TODAY_SRC = (
+    "\n    def freeze_today(self, d, tz=None):\n"
+    '        """Make it noon on date ``d`` in timezone ``tz`` (UTC if omitted).\n\n'
+    "        Use this for any criterion whose outcome depends on today's\n"
+    "        date — a leap-day rule, a rolling window, an age, an expiry.\n"
+    "        Without it such a criterion only passes on the right\n"
+    "        calendar day.\n"
+    '        """\n'
+    "        self.freeze_now(_noon(d, tz))\n"
+)
+
+_FREEZE_NOW_DOC = (
+    "\n    def freeze_now(self, instant):\n"
+    '        """Pin the app\'s clock to ``instant`` (UTC if it has no zone).\n\n'
+    "        The app converts it into whatever timezone it works in, so a\n"
+    "        timezone criterion can be stated exactly.\n"
+    '        """\n'
+)
+
+
 def _render_frozen_clock(clock: Optional[dict[str, Any]]) -> tuple[str, str]:
     """``(module_level_src, client_method_src)`` for the clock freeze, or
     ``("", "")`` when the app exposes no injectable clock.
 
-    The freeze hangs off the CLIENT (``client.freeze_today(d)``) rather than a
-    separate fixture because the app object lives inside the ``client``
-    fixture's scope — a sibling fixture could not reach its
-    ``dependency_overrides``.
+    The freeze hangs off the CLIENT (``client.freeze_today(d, tz)``,
+    ``client.freeze_now(instant)``) rather than a separate fixture because the
+    app object lives inside the ``client`` fixture's scope — a sibling fixture
+    could not reach its ``dependency_overrides``.
     """
     if not clock:
         return "", ""
@@ -2961,15 +3181,16 @@ def _render_frozen_clock(clock: Optional[dict[str, Any]]) -> tuple[str, str]:
     if not date_methods and not stamp_methods:
         return "", ""
     body = ["class _FrozenClock:",
-            "    def __init__(self, d):",
-            "        self._d = d"]
+            "    def __init__(self, instant):",
+            "        self._instant = instant"]
     for m in date_methods:
-        body.append(f"    def {m}(self):")
-        body.append("        return self._d")
+        body.append(f"    def {m}(self, *args, **kwargs):")
+        body.append("        return self._instant.astimezone(")
+        body.append("            _pinned_zone(args, kwargs)).date()")
     for m in stamp_methods:
-        body.append(f"    def {m}(self):")
-        body.append("        return _dt.datetime.combine(")
-        body.append("            self._d, _dt.time(12, 0), tzinfo=_dt.timezone.utc)")
+        body.append(f"    def {m}(self, *args, **kwargs):")
+        body.append("        return self._instant.astimezone(")
+        body.append("            _pinned_zone(args, kwargs))")
     # NOTE the dependency is NOT imported here. The client fixture purges
     # every app module and re-imports the application for database
     # isolation, so a symbol bound at conftest-import time is a DIFFERENT
@@ -2986,9 +3207,8 @@ def _render_frozen_clock(clock: Optional[dict[str, Any]]) -> tuple[str, str]:
     # identity survives module purging by test fixtures" — a workaround for
     # a harness defect that the application should never have had to carry.
     module_src = (
-        "import datetime as _dt\n"
-        "import importlib as _importlib\n\n"
-        f"_CLOCK_MODULE = {clock['module']!r}\n"
+        _FROZEN_ZONE_SRC
+        + f"_CLOCK_MODULE = {clock['module']!r}\n"
         f"_CLOCK_SYMBOL = {clock['symbol']!r}\n\n\n"
         "def _clock_dependency():\n"
         '    """The clock dependency object the CURRENT app is using.\n\n'
@@ -3007,18 +3227,16 @@ def _render_frozen_clock(clock: Optional[dict[str, Any]]) -> tuple[str, str]:
         + "\n".join(body) + "\n\n\n"
     )
     method_src = (
-        "\n    def freeze_today(self, d):\n"
-        '        """Pin the app\'s clock to date ``d`` for the rest of this test.\n\n'
-        "        Use this for any criterion whose outcome depends on today's\n"
-        "        date — a rolling window, an age, an expiry. Without it such a\n"
-        "        criterion only passes on the right calendar day.\n"
-        '        """\n'
+        _FREEZE_NOW_DOC
+        + "        _instant = _aware(instant)\n"
         "        _dep = _clock_dependency()\n"
-        "        self.app.dependency_overrides[_dep] = lambda: _FrozenClock(d)\n"
+        "        self.app.dependency_overrides[_dep] = (\n"
+        "            lambda: _FrozenClock(_instant))\n"
         "        # A freeze that matches nothing is worse than no freeze: the\n"
         "        # test reads as pinned while the app keeps real time.\n"
         "        assert _dep in self.app.dependency_overrides, (\n"
-        "            'freeze_today could not install its clock override')\n"
+        "            'freeze_now could not install its clock override')\n"
+        + _FREEZE_TODAY_SRC
     )
     return module_src, method_src
 
@@ -3026,7 +3244,7 @@ def _render_frozen_clock(clock: Optional[dict[str, Any]]) -> tuple[str, str]:
 def _render_module_clock(clock: dict[str, Any]) -> tuple[str, str]:
     """``(module_level_src, client_method_src)`` for the ``module_symbol`` seam.
 
-    Patches the clock helper on every module that binds it, resolved at CALL
+    Patches each clock reader on every module that binds it, resolved at CALL
     time rather than at conftest import. That timing is not a detail: the
     client fixture purges app modules from ``sys.modules`` and re-imports the
     application for database isolation, so a module object captured when the
@@ -3035,7 +3253,7 @@ def _render_module_clock(clock: dict[str, Any]) -> tuple[str, str]:
     renderer carries the same warning for the same reason — runs 17, 21 and 22
     were all lost to a freeze that appeared to work.
 
-    The stub returns the SAME type the real helper is annotated with: a
+    Each stub returns the SAME type the real reader is annotated with: a
     ``-> datetime`` helper replaced by something handing back a ``date`` makes
     the app's own arithmetic raise, which looks like a production bug and is
     not one.
@@ -3045,48 +3263,56 @@ def _render_module_clock(clock: dict[str, Any]) -> tuple[str, str]:
     instead of passing quietly — a test that reads as pinned while the app
     keeps real time is the failure this whole seam exists to prevent.
     """
-    bindings = [str(b) for b in (clock.get("bindings") or []) if b]
-    symbol = str(clock.get("symbol") or "")
-    if not bindings or not symbol:
+    seams = [
+        (str(c.get("symbol") or ""),
+         str(c.get("returns") or "date") == "datetime",
+         [str(b) for b in (c.get("bindings") or []) if b])
+        # A discovery remembered from an older run has no ``seams``.
+        for c in (clock.get("seams") or [clock])
+    ]
+    seams = [s for s in seams if s[0] and s[2]]
+    if not seams:
         return "", ""
-    as_stamp = str(clock.get("returns") or "date") == "datetime"
     module_src = (
-        "import datetime as _dt\n"
-        "import importlib as _importlib\n\n"
-        f"_CLOCK_BINDINGS = {bindings!r}\n"
-        f"_CLOCK_SYMBOL = {symbol!r}\n"
-        f"_CLOCK_RETURNS_DATETIME = {as_stamp!r}\n\n\n"
-        "def _frozen_clock_value(d):\n"
-        '    """The pinned value, in the type the real helper returns."""\n'
-        "    if _CLOCK_RETURNS_DATETIME:\n"
-        "        return _dt.datetime.combine(\n"
-        "            d, _dt.time(12, 0), tzinfo=_dt.timezone.utc)\n"
-        "    return d\n\n\n"
+        _FROZEN_ZONE_SRC
+        + "#: (function, returns a datetime, modules that bind it)\n"
+        f"_CLOCK_SEAMS = {seams!r}\n\n\n"
+        "def _frozen_reader(instant, returns_datetime, real):\n"
+        "    # A reader that returns a datetime without a zone keeps doing so:\n"
+        "    # the app cannot compare one with a zone against one without.\n"
+        "    naive = False\n"
+        "    if returns_datetime:\n"
+        "        try:\n"
+        "            naive = real().tzinfo is None\n"
+        "        except Exception:  # it takes arguments, or is not callable bare\n"
+        "            pass\n\n"
+        "    def _read(*args, **kwargs):\n"
+        "        value = instant.astimezone(_pinned_zone(args, kwargs))\n"
+        "        if not returns_datetime:\n"
+        "            return value.date()\n"
+        "        return value.replace(tzinfo=None) if naive else value\n"
+        "    return _read\n\n\n"
     )
     method_src = (
-        "\n    def freeze_today(self, d):\n"
-        '        """Pin the app\'s clock to date ``d`` for the rest of this test.\n\n'
-        "        Use this for any criterion whose outcome depends on today's\n"
-        "        date — a leap-day rule, a rolling window, an age, an expiry.\n"
-        "        Without it such a criterion only passes on the right\n"
-        "        calendar day.\n"
-        '        """\n'
-        "        _value = _frozen_clock_value(d)\n"
+        _FREEZE_NOW_DOC
+        + "        _instant = _aware(instant)\n"
         "        _patched = []\n"
-        "        for _name in _CLOCK_BINDINGS:\n"
-        "            try:\n"
-        "                _mod = _importlib.import_module(_name)\n"
-        "            except ImportError:\n"
-        "                continue\n"
-        "            if not hasattr(_mod, _CLOCK_SYMBOL):\n"
-        "                continue\n"
-        "            setattr(_mod, _CLOCK_SYMBOL, lambda *_a, **_k: _value)\n"
-        "            _patched.append(_name)\n"
+        "        for _symbol, _is_datetime, _bindings in _CLOCK_SEAMS:\n"
+        "            for _name in _bindings:\n"
+        "                try:\n"
+        "                    _mod = _importlib.import_module(_name)\n"
+        "                except ImportError:\n"
+        "                    continue\n"
+        "                if not hasattr(_mod, _symbol):\n"
+        "                    continue\n"
+        "                setattr(_mod, _symbol, _frozen_reader(\n"
+        "                    _instant, _is_datetime, getattr(_mod, _symbol)))\n"
+        "                _patched.append(f'{_name}.{_symbol}')\n"
         "        # A freeze that matches nothing is worse than no freeze: the\n"
         "        # test reads as pinned while the app keeps real time.\n"
         "        assert _patched, (\n"
-        "            'freeze_today patched no module: expected '\n"
-        "            f'{_CLOCK_SYMBOL} on one of {_CLOCK_BINDINGS}')\n"
+        "            f'freeze_now patched nothing: expected one of {_CLOCK_SEAMS}')\n"
+        + _FREEZE_TODAY_SRC
     )
     return module_src, method_src
 

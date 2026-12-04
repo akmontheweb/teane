@@ -102,6 +102,9 @@ class SessionMetrics:
     tokens_in: int = 0
     tokens_out: int = 0
     cached_tokens: int = 0
+    # Same shape as the gateway's ``session_tracker["per_stage"]``, so a
+    # resumed process can carry the breakdown on.
+    per_stage: dict[str, dict[str, Any]] = field(default_factory=dict)
     error_counts: dict[str, int] = field(default_factory=dict)
     tool_call_count: dict[str, int] = field(default_factory=dict)
     tool_error_count: dict[str, int] = field(default_factory=dict)
@@ -230,6 +233,7 @@ class SessionMetrics:
             "tokens_out": self.tokens_out,
             "cached_tokens": self.cached_tokens,
             "cache_hit_rate": round(self.cache_hit_rate(), 6),
+            "per_stage": {k: dict(v) for k, v in self.per_stage.items()},
             "error_counts": dict(self.error_counts),
             "tool_call_count": dict(self.tool_call_count),
             "tool_error_count": dict(self.tool_error_count),
@@ -418,6 +422,16 @@ def aggregate_session(
                 metrics.tokens_in += _coerce_int(rec.get("tokens_in"))
                 metrics.tokens_out += _coerce_int(rec.get("tokens_out"))
                 metrics.cached_tokens += _coerce_int(rec.get("cached_tokens"))
+                if rec.get("role"):
+                    stage = metrics.per_stage.setdefault(str(rec["role"]), {
+                        "input_tokens": 0, "output_tokens": 0,
+                        "cached_tokens": 0, "cost_usd": 0.0, "calls": 0,
+                    })
+                    stage["input_tokens"] += _coerce_int(rec.get("tokens_in"))
+                    stage["output_tokens"] += _coerce_int(rec.get("tokens_out"))
+                    stage["cached_tokens"] += _coerce_int(rec.get("cached_tokens"))
+                    stage["cost_usd"] += cost
+                    stage["calls"] += 1
                 ts = _parse_ts(rec.get("ts"))
                 if ts is not None:
                     _update_ts_range(metrics, ts)

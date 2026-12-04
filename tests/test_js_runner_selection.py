@@ -1,8 +1,8 @@
 """The JS/TS test runner must be read off the workspace, not assumed.
 
-lumina session 01a079dc. ``_STACK_TEST_COMMANDS`` hardcoded
+lumina session 01a079dc. A static command table hardcoded
 ``npx --no-install jest --silent`` for every JS/TS workspace, and
-``_stack_test_command`` took only the stack tag — no workspace path — so it
+its lookup took only the stack tag — no workspace path — so it
 structurally could not consult package.json. Two consequences, both of which
 had to be fixed together for a non-root JS layout to run at all:
 
@@ -36,7 +36,7 @@ from harness.cli import _compose_node_build_command, detect_node_test_runner
 from harness.test_generation import (
     _ensure_js_test_env,
     _js_package_roots_for_tests,
-    _stack_test_command,
+    _plan_test_runs,
 )
 
 VITE_CONFIG_WITH_TEST = """\
@@ -141,103 +141,87 @@ class TestDetectNodeTestRunner:
         ) == ("none", True)
 
 
-class TestStackTestCommand:
-    def test_lumina_gets_scoped_vitest(self, tmp_path):
-        root = str(tmp_path)
-        tests = _lumina_layout(root)
-        cmd = _stack_test_command("typescript", root, tests)
-        # Both halves of the fix: right runner, right directory.
-        assert cmd == "(cd client && npx --no-install vitest run)"
+def _js_runs(root, tests, build_command=""):
+    return [r for r in _plan_test_runs(root, tests, build_command=build_command)
+            if r.client]
 
-    def test_root_package_gets_no_cd(self, tmp_path):
+
+def _runner_of(run):
+    """The test step, after the copy and install."""
+    return run.command.split(" && ")[-1]
+
+
+def _one_package(tmp_path, rel="a.test.ts", **pkg):
+    _pkg(os.path.join(str(tmp_path), "package.json"), **pkg)
+    (tmp_path / rel).write_text("")
+    [run] = _js_runs(str(tmp_path), [rel])
+    return run
+
+
+class TestPlannedJsRun:
+    def test_lumina_gets_vitest_installed_in_a_copy_of_client(self, tmp_path):
         root = str(tmp_path)
-        _pkg(os.path.join(root, "package.json"),
-             devDependencies={"vitest": "^2.0.5"})
-        (tmp_path / "a.test.ts").write_text("")
-        cmd = _stack_test_command("typescript", root, ["a.test.ts"])
-        assert cmd == "npx --no-install vitest run"
+        [run] = _js_runs(root, _lumina_layout(root))
+        assert run.stack == "typescript"
+        assert _runner_of(run) == "npx --no-install vitest run --no-file-parallelism"
+        # The workspace has no node_modules: copy, install, then test.
+        assert "copytree('client'" in run.command
+        assert run.command.index("npm install") < run.command.index("vitest")
+        assert run.marker in run.command
+
+    def test_root_package_copies_the_root(self, tmp_path):
+        run = _one_package(tmp_path, devDependencies={"vitest": "^2.0.5"})
+        assert "copytree('.'" in run.command
 
     def test_jest_package_still_gets_jest(self, tmp_path):
-        root = str(tmp_path)
-        _pkg(os.path.join(root, "package.json"),
-             devDependencies={"jest": "^29.7.0"})
-        (tmp_path / "a.test.ts").write_text("")
-        assert _stack_test_command("typescript", root, ["a.test.ts"]) == (
-            "npx --no-install jest --silent"
-        )
+        run = _one_package(tmp_path, devDependencies={"jest": "^29.7.0"})
+        assert _runner_of(run) == "npx --no-install jest --silent --runInBand"
 
     def test_unconfigured_package_defaults_to_jest(self, tmp_path):
         """_ensure_js_test_env provisions jest for these, so jest is right."""
-        root = str(tmp_path)
-        _pkg(os.path.join(root, "package.json"))
-        (tmp_path / "a.test.ts").write_text("")
-        assert _stack_test_command("typescript", root, ["a.test.ts"]) == (
-            "npx --no-install jest --silent"
-        )
+        assert _runner_of(_one_package(tmp_path)) == (
+            "npx --no-install jest --silent --runInBand")
 
     def test_unknown_runner_with_test_script_uses_npm_test(self, tmp_path):
-        root = str(tmp_path)
-        _pkg(os.path.join(root, "package.json"),
-             scripts={"test": "mocha --recursive"})
-        (tmp_path / "a.test.js").write_text("")
-        assert _stack_test_command("javascript", root, ["a.test.js"]) == (
-            "npm test"
-        )
+        run = _one_package(
+            tmp_path, rel="a.test.js", scripts={"test": "mocha --recursive"})
+        assert run.stack == "javascript"
+        assert _runner_of(run) == "npm test"
 
-    def test_multiple_packages_are_chained(self, tmp_path):
+    def test_each_package_is_its_own_run(self, tmp_path):
         root = str(tmp_path)
         for name, dev in (("web", {"vitest": "^2"}), ("api", {"jest": "^29"})):
             _pkg(os.path.join(root, name, "package.json"), devDependencies=dev)
             with open(os.path.join(root, name, "a.test.ts"), "w") as fh:
                 fh.write("")
-        cmd = _stack_test_command(
-            "typescript", root, ["web/a.test.ts", "api/a.test.ts"],
-        )
-        assert cmd == (
-            "(cd api && npx --no-install jest --silent) && "
-            "(cd web && npx --no-install vitest run)"
-        )
+        runs = _js_runs(root, ["web/a.test.ts", "api/a.test.ts"])
+        assert [(r.tests, _runner_of(r)) for r in runs] == [
+            (("api/a.test.ts",),
+             "npx --no-install jest --silent --runInBand"),
+            (("web/a.test.ts",),
+             "npx --no-install vitest run --no-file-parallelism"),
+        ]
 
-    def test_no_js_package_reports_no_runner(self, tmp_path):
-        """A .test.ts with no package.json anywhere — nothing to scope to.
-
-        This used to fall back to the static ``npx --no-install jest
-        --silent`` entry, which is the command this module's resolver exists
-        to replace: with no package.json it cannot run, exits 1 in ~0.6s with
-        no diagnostics, gets synthesised into a ``<test_runner>``
-        TEST_FAILURE, and is triaged ``code_gap`` — so the repair LLM is sent
-        to fix application code because a package manager was never set up.
-        lumina 01a15406 (2026-10-19) hit exactly that at 17:39:14, in the
-        window after the patcher wrote its first .tsx and before
-        client/package.json landed.
-
-        With a workspace in hand "no runner" is an established fact, so the
-        caller should take its "tests written but unverified" path rather
-        than run something that cannot resolve.
-        """
+    def test_no_js_package_means_no_run(self, tmp_path):
+        """A .test.ts with no package.json anywhere. Running jest anyway exits
+        1 with no diagnostics and sends repair after application code (lumina
+        01a15406)."""
         (tmp_path / "a.test.ts").write_text("")
-        assert _stack_test_command(
-            "typescript", str(tmp_path), ["a.test.ts"],
-        ) is None
+        assert _plan_test_runs(str(tmp_path), ["a.test.ts"]) == []
 
-    def test_workspaceless_js_call_keeps_the_static_entry(self):
-        # Without a workspace we cannot establish that no package exists, and
-        # back-compat callers rely on getting a command. Distinct from the
-        # case above, where the resolver actually looked.
-        assert _stack_test_command("typescript") == (
-            "npx --no-install jest --silent"
-        )
-
-    def test_non_js_stacks_are_untouched(self, tmp_path):
-        assert _stack_test_command("java", str(tmp_path), []) == "mvn -q test"
-        assert "pytest" in _stack_test_command("python", str(tmp_path), [])
-
-    def test_workspaceless_call_still_works(self):
-        """Back-compat for callers that only care about python/java."""
-        assert _stack_test_command("java") == "mvn -q test"
-        assert _stack_test_command("typescript") == (
-            "npx --no-install jest --silent"
-        )
+    def test_only_a_build_that_runs_js_tests_can_confirm_a_repair(self, tmp_path):
+        root = str(tmp_path)
+        tests = _lumina_layout(root)
+        for command, expected in (
+            ("uv pip install pytest==9.2.0 && python3 -m pytest -vv", False),
+            ("npm install && npm run build && npm test", True),
+            ("npm run build && npx vitest run", True),
+            ("npm run test", True),
+            # Runs nothing when there is no test script.
+            ("npm run build && npm test --if-present", False),
+        ):
+            [run] = _js_runs(root, tests, command)
+            assert run.rerun_by_build is expected, command
 
 
 class TestPackageRootResolution:

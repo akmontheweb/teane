@@ -422,7 +422,7 @@ class TestClockFreeze:
             {"module": "app.main", "symbol": "create_app", "kind": "factory"},
             clock=discover_clock_override(self._ws(tmp_path)))
         ast.parse(src)
-        assert "def freeze_today(self, d):" in src
+        assert "def freeze_today(self, d, tz=None):" in src
         # The dependency is resolved at CALL time, not bound at import: the
         # client fixture re-imports the app, and dependency_overrides keys on
         # identity. See TestTheFreezeSurvivesModulePurging.
@@ -430,7 +430,8 @@ class TestClockFreeze:
         assert "_CLOCK_SYMBOL = 'get_clock'" in src
         assert "dependency_overrides[_dep]" in src
         # every discovered accessor is overridden, or the app reads real time
-        assert "def today_utc(self):" in src and "def now_utc(self):" in src
+        assert "def today_utc(self, *args, **kwargs):" in src
+        assert "def now_utc(self, *args, **kwargs):" in src
 
     def test_no_clock_renders_no_freeze(self, tmp_path):
         import ast
@@ -446,6 +447,7 @@ class TestClockFreeze:
         with_clock = build_system_prompt(db_isolated=True, clock_available=True)
         without = build_system_prompt(db_isolated=True, clock_available=False)
         assert "client.freeze_today(" in with_clock
+        assert "client.freeze_now(" in with_clock
         assert "freeze_today" not in without
         assert "no injectable clock" in without
         # The slot must never leak into a prompt either way.

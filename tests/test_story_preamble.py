@@ -187,3 +187,16 @@ def test_preamble_warns_about_cross_story_coupling(workspace: str):
     }
     preamble = _build_story_preamble(state, "patching")
     assert "cross-story coupling" in preamble.lower() or "TRACEABILITY.md" in preamble
+
+
+def test_a_ui_story_is_given_the_application_root(workspace: str):
+    state = {
+        "workspace_path": workspace, "flow": "build",
+        "current_story_id": "STORY-1",
+        "story_scope_files": ["client/src/pages/Register.tsx"],
+    }
+    preamble = _build_story_preamble(state, "patching")
+    assert "client/src/App.tsx" in preamble
+    assert "mount there every page" in preamble
+    # Test generation is not asked to change the application.
+    assert "client/src/App.tsx" not in _build_story_preamble(state, "tests")

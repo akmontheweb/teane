@@ -37,6 +37,7 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -194,6 +195,161 @@ def _module_level_assert_diagnostics(
                 "semantic_context": "Module-scope assert in production code.",
             })
     return out
+
+
+# ---------------------------------------------------------------------------
+# What a finding is allowed to do to a build
+# ---------------------------------------------------------------------------
+#
+# lumina 01a23d2a: one wrong hygiene finding skipped the sandbox on every
+# compile. No test ran again, repair was shown nothing but the finding, parking
+# had no failing test to park, and the run ended. A static check is allowed
+# only as much power as it can be sure of.
+
+#: The named line cannot execute. Worth skipping the sandbox for -- once.
+CERTAIN_CODES = frozenset({
+    "STATIC_UNDEFINED_NAME", "MODULE_LEVEL_ASSERT_IN_PRODUCTION",
+})
+
+#: Observations about a TEST's quality. The code runs; never fails a build.
+ADVISORY_CODES = frozenset({
+    "TEST_CLIENT_BOUND_AT_IMPORT", "NAIVE_LOCAL_DATE_IN_TEST",
+})
+
+# Every other code is an OPINION about production code: it runs beside the
+# tests, fails the build, and expires if repair cannot satisfy it.
+
+#: Marker on a diagnostic that came from a static check, so the repair
+#: ledger counts only those.
+STATIC_MARK = "static_finding"
+
+LC_SHOWN = "static_findings_shown"
+LC_EXPIRED = "static_findings_expired"
+
+DEFAULT_OPINION_REPAIR_ROUNDS = 2
+
+
+def finding_key(diag: dict[str, Any]) -> str:
+    """Identity of a finding across rounds. No line number: editing the file
+    moves the line without changing the finding."""
+    return "|".join(str(diag.get(k) or "")
+                    for k in ("error_code", "file", "message"))
+
+
+@dataclass(frozen=True)
+class FindingPlan:
+    #: Fail the build.
+    blocking: list = field(default_factory=list)
+    #: Context only.
+    advisory: list = field(default_factory=list)
+    #: Opinions repair was given its allowance on and did not satisfy.
+    expired: list = field(default_factory=list)
+    #: Every certain finding is new: report them without running the build.
+    skip_sandbox: bool = False
+
+
+def plan_findings(
+    diags: list[dict[str, Any]], shown: dict[str, int], *,
+    opinion_rounds: int = DEFAULT_OPINION_REPAIR_ROUNDS,
+) -> FindingPlan:
+    """Decide what each finding may do, given how often repair has seen it.
+
+    A certain finding skips the sandbox only while repair has never been
+    shown any of them. After that the build runs as well, so the loop always
+    has real test results to work with and parking has something to park.
+    """
+    certain: list[dict[str, Any]] = []
+    opinions: list[dict[str, Any]] = []
+    advisory: list[dict[str, Any]] = []
+    expired: list[dict[str, Any]] = []
+    seen_certain = False
+    for d in diags:
+        code = str(d.get("error_code") or "")
+        marked = {**d, STATIC_MARK: True}
+        if code in ADVISORY_CODES:
+            advisory.append(marked)
+            continue
+        times = int((shown or {}).get(finding_key(d), 0) or 0)
+        if code in CERTAIN_CODES:
+            certain.append(marked)
+            seen_certain = seen_certain or times > 0
+        elif times >= opinion_rounds:
+            expired.append(marked)
+        else:
+            opinions.append(marked)
+    return FindingPlan(
+        blocking=certain + opinions,
+        advisory=advisory,
+        expired=expired,
+        skip_sandbox=bool(certain) and not seen_certain,
+    )
+
+
+def note_shown_to_repair(
+    loop_counter: dict[str, Any], diags: list[dict[str, Any]],
+) -> None:
+    """One repair round has been given these diagnostics."""
+    shown = dict(loop_counter.get(LC_SHOWN) or {})
+    keys = {finding_key(d) for d in diags or []
+            if isinstance(d, dict) and d.get(STATIC_MARK)}
+    for key in keys:
+        shown[key] = int(shown.get(key, 0) or 0) + 1
+    if keys:
+        loop_counter[LC_SHOWN] = shown
+
+
+def forget_resolved(
+    loop_counter: dict[str, Any], diags: list[dict[str, Any]],
+) -> None:
+    """Drop the history of findings that are gone, so one that returns later
+    gets its full allowance again. Call only with every finding of a round."""
+    present = {finding_key(d) for d in diags}
+    shown = loop_counter.get(LC_SHOWN) or {}
+    if shown:
+        loop_counter[LC_SHOWN] = {
+            k: v for k, v in shown.items() if k in present}
+    expired = loop_counter.get(LC_EXPIRED) or []
+    if expired:
+        loop_counter[LC_EXPIRED] = [k for k in expired if k in present]
+
+
+def annotate_with_advisories(
+    errors: list[dict[str, Any]], advisory: list[dict[str, Any]],
+    workspace: str,
+) -> int:
+    """Attach each advisory to the failing diagnostics of its own file.
+
+    The hazard these describe is a wrong test making correct code look wrong,
+    so they matter exactly when that test is failing. Returns how many
+    diagnostics were annotated.
+    """
+    def _rel(path: str) -> str:
+        path = str(path or "").replace("\\", "/")
+        if os.path.isabs(path) and workspace:
+            path = os.path.relpath(path, workspace)
+        return path[2:] if path.startswith("./") else path
+
+    notes: dict[str, list[str]] = {}
+    for a in advisory:
+        notes.setdefault(_rel(a.get("file", "")), []).append(
+            f"line {a.get('line')}: {a.get('message')}")
+    annotated = 0
+    for e in errors:
+        nodeid = str(e.get("pytest_nodeid") or "")
+        found = None
+        for rel in (_rel(nodeid.split("::", 1)[0]), _rel(e.get("file", ""))):
+            if rel and rel in notes:
+                found = notes[rel]
+                break
+        if not found:
+            continue
+        note = ("This test file has a known hazard that may be why it fails "
+                "-- check the test before the production code. "
+                + " ".join(found[:3]))
+        e["semantic_context"] = "\n".join(
+            p for p in (note, str(e.get("semantic_context") or "")) if p)
+        annotated += 1
+    return annotated
 
 
 def run_static_preflight(

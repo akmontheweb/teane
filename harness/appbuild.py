@@ -651,6 +651,68 @@ def merge_requirements(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# The client's entry files. Boilerplate no story owns, so no story wrote them
+# and the first frontend build failed on a missing ``index.html``. Seeded when
+# absent and then the application's own: not protected, free to extend.
+# ``App.tsx`` is deliberately NOT seeded — it is where the pages are mounted,
+# and a placeholder would let a frontend that shows nothing build green.
+# ---------------------------------------------------------------------------
+
+APP_ROOT_FILE = "client/src/App.tsx"
+ENTRY_FILES = ("client/index.html", "client/src/main.tsx", "client/src/index.css")
+_MAIN_CANDIDATES = ("src/main.tsx", "src/main.jsx", "src/main.ts", "src/index.tsx")
+_ENTRY_SCRIPT_RE = re.compile(r"""<script[^>]*\bsrc=["'](?:\./|/)?(src/[^"'?#]+)["']""")
+_CSS_IMPORT_RE = re.compile(r"""^\s*import\s+["']\./index\.css["']""", re.M)
+
+_INDEX_HTML = """<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>App</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/{entry}"></script>
+  </body>
+</html>
+"""
+
+_MAIN_TSX = """import { StrictMode } from 'react'
+import { createRoot } from 'react-dom/client'
+import App from './App'
+import './index.css'
+
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+)
+"""
+
+_INDEX_CSS = "@tailwind base;\n@tailwind components;\n@tailwind utilities;\n"
+
+
+def _seed_client_entry(workspace: str, changed: list[str]) -> None:
+    client = os.path.join(workspace, "client")
+    html, main, css = (os.path.join(workspace, p) for p in ENTRY_FILES)
+    if not os.path.isfile(html):
+        entry = next(
+            (c for c in _MAIN_CANDIDATES if os.path.isfile(os.path.join(client, c))),
+            "src/main.tsx")
+        _write(workspace, ENTRY_FILES[0], _INDEX_HTML.format(entry=entry), changed)
+    script = _ENTRY_SCRIPT_RE.search(_read(html))
+    if script and script.group(1) == "src/main.tsx" and not os.path.isfile(main):
+        _write(workspace, ENTRY_FILES[1], _MAIN_TSX, changed)
+    if _CSS_IMPORT_RE.search(_read(main)) and not os.path.isfile(css):
+        _write(workspace, ENTRY_FILES[2], _INDEX_CSS, changed)
+
+
+def entry_files_present(workspace: str) -> list[str]:
+    return [p for p in ENTRY_FILES if os.path.isfile(os.path.join(workspace, p))]
+
+
+# ---------------------------------------------------------------------------
 # Sync
 # ---------------------------------------------------------------------------
 
@@ -672,7 +734,8 @@ def _remove(workspace: str, rel: str, changed: list[str]) -> None:
 
 
 def sync_client_files(workspace: str) -> list[str]:
-    """Write the owned client toolchain. A no-op without ``client/package.json``."""
+    """Write the owned client toolchain and any missing entry file. A no-op
+    without ``client/package.json``."""
     changed: list[str] = []
     manifest = os.path.join(workspace, "client", "package.json")
     if not os.path.isfile(manifest):
@@ -699,6 +762,7 @@ def sync_client_files(workspace: str) -> list[str]:
     _write(workspace, "client/postcss.config.js", render_postcss_config(), changed)
     if not os.path.isfile(os.path.join(workspace, "client", "tailwind.theme.js")):
         _write(workspace, "client/tailwind.theme.js", "export default {}\n", changed)
+    _seed_client_entry(workspace, changed)
     return changed
 
 

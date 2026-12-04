@@ -1,7 +1,7 @@
 """A test nobody can fix must cost one test, not the run (ADR-0010 Step 1).
 
 Until this existed, a headless build that exhausted an auto-resume cap had one
-outcome: ``hitl_abandon`` and the run ended.
+outcome: the run ended.
 
 * lumina run 12 ended that way with 13 of 17 criteria verified and ZERO
   stories sealed.
@@ -751,7 +751,7 @@ class TestASpentCapNoLongerEndsTheRun:
         ns = result["node_state"]
         # Resumed, not abandoned: route_after_hitl sends this to the
         # compiler instead of END.
-        assert not ns.get("hitl_abandon")
+        assert not ns.get("hitl_suspend")
         assert not ns.get("hitl_auto_resume_cap_hit")
         assert ns.get("hitl_resolved") is True
         assert ns.get("hitl_active") is False
@@ -773,7 +773,7 @@ class TestASpentCapNoLongerEndsTheRun:
         before = (ws / T001).read_text()
         result = cli.hitl_menu_loop(st)
         ns = result["node_state"]
-        assert ns.get("hitl_abandon") is True
+        assert ns.get("hitl_suspend") is True
         assert ns.get("hitl_auto_resume_cap_hit") is True
         assert "TERMINATED — HITL auto-resume cap exhausted" in (
             capsys.readouterr().err
@@ -789,7 +789,7 @@ class TestASpentCapNoLongerEndsTheRun:
 
         _force_headless(monkeypatch)
         first = cli.hitl_menu_loop(_capped_state(ws, _diag(RATE)))
-        assert not first["node_state"].get("hitl_abandon")
+        assert not first["node_state"].get("hitl_suspend")
         # The compile came back red on the same test; HITL trips again.
         first["compiler_errors"] = [_diag(RATE)]
         first["node_state"].update({
@@ -798,7 +798,7 @@ class TestASpentCapNoLongerEndsTheRun:
             "hitl_resolved": False,
         })
         second = cli.hitl_menu_loop(first)
-        assert second["node_state"].get("hitl_abandon") is True
+        assert second["node_state"].get("hitl_suspend") is True
 
     def test_parking_off_terminates(self, ws, monkeypatch):
         from harness import cli
@@ -807,6 +807,6 @@ class TestASpentCapNoLongerEndsTheRun:
         st = _capped_state(ws, _diag(RATE))
         st["harness_config"] = {"hitl": {"park_blocker_on_cap": False}}
         result = cli.hitl_menu_loop(st)
-        assert result["node_state"].get("hitl_abandon") is True
+        assert result["node_state"].get("hitl_suspend") is True
         assert "teane-quarantine" not in (ws / T001).read_text()
 

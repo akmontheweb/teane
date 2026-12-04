@@ -35,7 +35,7 @@ The `package.json` you emit already resolves the threshold block correctly for t
 - User interaction: `userEvent.setup()` from `@testing-library/user-event` — NOT the legacy `fireEvent` (misses async updates).
 - Async assertions: `await screen.findBy...` for elements that appear after an update; `await waitFor(() => ...)` for arbitrary state.
 - Hooks: `renderHook(() => useMyHook(arg))` from `@testing-library/react`. Assert on `result.current`.
-- Timers: `jest.useFakeTimers({ now: new Date('2026-01-01T00:00:00Z') })`; advance with `jest.advanceTimersByTime(ms)`; restore in `afterEach` with `jest.useRealTimers()`.
+- Timers: `jest.useFakeTimers({ now: new Date('2026-01-01T00:00:00Z') })`; advance with `jest.advanceTimersByTime(ms)`; restore in `afterEach` with `jest.useRealTimers()`. In a Vitest package (every Vite app) the object is `vi`, not `jest`, here and in the mock examples.
 - API mocks: `jest.mock('./api')` at file top; then `(api.getFoo as jest.Mock).mockResolvedValue(...)`. Prefer mocking the service module the component imports, not global `fetch`.
 - Cleanup: `afterEach(() => cleanup())` is already automatic in Jest 27+ with RTL — do not re-add.
 

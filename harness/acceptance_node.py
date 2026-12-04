@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from typing import Any, Optional
 
 from harness import acceptance_birth as abirth
@@ -510,7 +511,8 @@ def _remembered_clock(
     """The run's earlier clock discovery, when tests still depend on it.
 
     Reused ONLY when both halves still hold: some generated test calls
-    ``freeze_today``, and the remembered module still declares the symbol.
+    ``freeze_today`` or ``freeze_now``, and every remembered module still
+    declares its symbol.
     Rendering an import for a symbol the app has deleted would turn every
     acceptance test into a collection error — a worse failure than the one
     this guards against.
@@ -521,8 +523,9 @@ def _remembered_clock(
     out_dir = os.path.join(workspace, integ_dir_rel)
     try:
         used = any(
-            "freeze_today" in open(os.path.join(out_dir, f), encoding="utf-8",
-                                   errors="replace").read()
+            re.search(r"\bfreeze_(today|now)\b",
+                      open(os.path.join(out_dir, f), encoding="utf-8",
+                           errors="replace").read())
             for f in os.listdir(out_dir)
             if f.startswith("test_") and f.endswith(".py")
         )
@@ -530,19 +533,20 @@ def _remembered_clock(
         return None
     if not used:
         return None
-    mod_path = os.path.join(
-        workspace, *str(prev["module"]).split(".")) + ".py"
-    try:
-        with open(mod_path, "r", encoding="utf-8", errors="replace") as fh:
-            if str(prev.get("symbol", "")) not in fh.read():
-                logger.warning(
-                    "[acceptance] remembered clock %s is gone from %s — not "
-                    "reusing it; tests calling freeze_today will fail "
-                    "honestly rather than on an import error.",
-                    prev.get("symbol"), prev["module"],
-                )
-                return None
-    except OSError:
+    for seam in prev.get("seams") or [prev]:
+        module, symbol = str(seam.get("module", "")), str(seam.get("symbol", ""))
+        mod_path = os.path.join(workspace, *module.split(".")) + ".py"
+        try:
+            with open(mod_path, "r", encoding="utf-8", errors="replace") as fh:
+                if symbol in fh.read():
+                    continue
+        except OSError:
+            return None
+        logger.warning(
+            "[acceptance] remembered clock %s is gone from %s — not reusing "
+            "it; tests calling freeze_today will fail honestly rather than "
+            "on an import error.", symbol, module,
+        )
         return None
     logger.info(
         "[acceptance] clock discovery found nothing this pass; reusing this "

@@ -23,6 +23,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 from typing import Any, Optional
 
@@ -121,19 +122,27 @@ def find_client_packages(workspace: str, build_command: str = "") -> list[Client
     return out
 
 
-def compose_command(pkg: ClientPackage) -> str:
-    """Copy (without ``node_modules``/``dist``), install, type-check, build.
+def install_steps(directory: str) -> list[str]:
+    """Copy a package (without ``node_modules``/``dist``) and install it.
 
-    Written without ``;`` or ``|`` inside quotes: the sandbox's command
-    validator splits on them. Every segment starts with an allow-listed binary.
+    Anything that runs a package's own tooling starts here: the workspace
+    has no ``node_modules``. Written without ``;`` or ``|`` inside quotes: the
+    sandbox's command validator splits on them. Every segment starts with an
+    allow-listed binary. ``INSTALL_OK_MARKER`` is printed once installed, so
+    a failed install is told apart from a failed build or test.
     """
     copy = (
-        f"python3 -c \"__import__('shutil').copytree('{pkg.directory}', '{BUILD_ROOT}', "
+        f"python3 -c \"__import__('shutil').copytree('{directory}', '{BUILD_ROOT}', "
         "ignore=__import__('shutil').ignore_patterns('node_modules','dist','.git'), "
         "dirs_exist_ok=True)\""
     )
-    steps = [copy, f"cd {BUILD_ROOT}", "npm install --no-audit --no-fund",
-             f"echo {INSTALL_OK_MARKER}"]
+    return [copy, f"cd {BUILD_ROOT}", "npm install --no-audit --no-fund",
+            f"echo {INSTALL_OK_MARKER}"]
+
+
+def compose_command(pkg: ClientPackage) -> str:
+    """Install, type-check, build."""
+    steps = install_steps(pkg.directory)
     script = pkg.build_script
     if pkg.has_tsconfig and "typescript" in pkg.deps and "tsc" not in script:
         steps.append("npx --no-install tsc --noEmit -p tsconfig.json")
@@ -155,6 +164,71 @@ def _relocate(path: str, directory: str) -> str:
 
 _SOURCE_PATH_RE = re.compile(
     rf"(?:{re.escape(BUILD_ROOT)}/|\bfrom \"|\b)((?:src|public)/[\w./@-]+\.[A-Za-z]+)")
+
+
+# Vite / Rollup name what they could not find, not a source line.
+_ENTRY_MISSING_RE = re.compile(r'Could not resolve entry module "([^"]+)"')
+_IMPORT_MISSING_RES = (
+    re.compile(r'Could not resolve "([^"]+)" from "([^"]+)"'),
+    re.compile(r'Rollup failed to resolve import "([^"]+)" from "([^"]+)"'),
+)
+# An aliased (``@/``) import arrives already resolved to a path.
+_LOAD_MISSING_RE = re.compile(r"Could not load (\S+) \(imported by ([^)]+)\): ENOENT")
+_MODULE_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".css", ".json", ".svg", ".png")
+
+
+def _unresolved_module(
+    text: str, pkg: ClientPackage, build_command: str,
+) -> Optional[dict[str, Any]]:
+    """An unresolved module, anchored on what has to change. Anchored on the
+    manifest, as it was, repair spent a round reading build configs."""
+    entry = _ENTRY_MISSING_RE.search(text)
+    if entry:
+        missing = _relocate(entry.group(1), pkg.directory)
+        return _diag(
+            missing, 0, CODE_BUILD,
+            f"The frontend build failed: its entry file {missing} does not "
+            "exist. Create it.", build_command)
+    for pattern in _IMPORT_MISSING_RES:
+        found = pattern.search(text)
+        if not found:
+            continue
+        spec = found.group(1)
+        importer = _relocate(found.group(2), pkg.directory)
+        base = "" if pkg.directory == "." else pkg.directory + "/"
+        if spec.startswith("."):
+            target = posixpath.normpath(
+                posixpath.join(posixpath.dirname(importer), spec))
+        elif spec.startswith("@/"):
+            target = f"{base}src/{spec[2:]}"
+        elif spec.startswith("/"):
+            target = f"{base}{spec.lstrip('/')}"
+        else:
+            package = "/".join(spec.split("/")[:2 if spec.startswith("@") else 1])
+            return _diag(
+                pkg.manifest, 0, CODE_BUILD,
+                f'The frontend build failed: {importer} imports "{spec}", and '
+                f'the package "{package}" is not installed. Add it to the '
+                f"dependencies in {pkg.manifest}, or remove the import.",
+                build_command)
+        if not target.endswith(_MODULE_EXTENSIONS):
+            target = f"{target}.tsx (or .ts, or an index file in that folder)"
+        return _diag(
+            importer, 0, CODE_BUILD,
+            f'The frontend build failed: {importer} imports "{spec}", which '
+            f"does not exist. Create {target}, or correct the import.",
+            build_command)
+    loaded = _LOAD_MISSING_RE.search(text)
+    if loaded:
+        importer = _relocate(loaded.group(2), pkg.directory)
+        target = _relocate(loaded.group(1), pkg.directory)
+        if not target.endswith(_MODULE_EXTENSIONS):
+            target = f"{target}.tsx (or .ts, or an index file in that folder)"
+        return _diag(
+            importer, 0, CODE_BUILD,
+            f"The frontend build failed: {importer} imports a module that does "
+            f"not exist. Create {target}, or correct the import.", build_command)
+    return None
 
 
 def diagnostics_from_output(
@@ -181,6 +255,9 @@ def diagnostics_from_output(
             _relocate(d.file, pkg.directory), d.line, d.error_code, d.message,
             build_command, column=d.column,
         ) for d in parsed]
+    unresolved = _unresolved_module(text, pkg, build_command)
+    if unresolved:
+        return [unresolved]
     m = _SOURCE_PATH_RE.search(text)
     anchor = _relocate(m.group(1), pkg.directory) if m else pkg.manifest
     return [_diag(

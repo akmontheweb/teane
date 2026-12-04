@@ -38,7 +38,8 @@ import json
 import logging
 import os
 import re
-from typing import Any, Optional, cast, TYPE_CHECKING
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Optional, cast, TYPE_CHECKING
 
 from harness.test_contradiction import find_contradictions_across
 
@@ -116,38 +117,6 @@ def _read_text(abs_path: str) -> Optional[str]:
             return fh.read()
     except OSError:
         return None
-
-
-# ---------------------------------------------------------------------------
-# Per-stack canonical test invocations
-# ---------------------------------------------------------------------------
-
-# Maps a primary stack tag → the deterministic command we run after generating
-# tests. pytest / jest / ts-jest are pre-baked into the builder image
-# (harness/vendor/Dockerfile.builder), so the per-run install round-trip is
-# gone. The project's runtime deps are still installed by the workspace's
-# Makefile / build_command upstream of this node — we never bake those.
-# Java uses Maven's local repository cache via the /cache volume; ``mvn test``
-# is the canonical invocation.
-def _python_test_command() -> str:
-    """Pull the canonical pytest invocation from cli so the test-generation
-    runner stays in sync with the main build-command builder. Same import
-    pattern as compiler_node's mid-session command-upgrade matcher."""
-    # NOTE: this builds a module-level constant at import time, so it uses the
-    # default per-test timeout. The main build command (resolve_build_command)
-    # honours sandbox.test_timeout_seconds; this runner mirrors the historical
-    # fixed invocation.
-    from harness.cli import _pytest_run
-    return _pytest_run()
-
-
-_STACK_TEST_COMMANDS: dict[str, str] = {
-    "python": _python_test_command(),
-    "node": "npx --no-install jest --silent",
-    "javascript": "npx --no-install jest --silent",
-    "typescript": "npx --no-install jest --silent",
-    "java": "mvn -q test",
-}
 
 
 # Stack-tag priority: when _detect_workspace_stack returns multiple tags, pick
@@ -1203,13 +1172,15 @@ def _existing_tests_for_preflight(
         if isinstance(rel, str) and _is_test_file(rel):
             _add(rel)
 
-    templates = _TEST_PATH_TEMPLATES_BY_STACK.get(primary_stack, ())
     for src_rel in source_files:
         if not isinstance(src_rel, str):
             continue
         dirname = os.path.dirname(src_rel).replace("\\", "/")
         stem = os.path.splitext(os.path.basename(src_rel))[0]
         ext = os.path.splitext(src_rel)[1].lstrip(".").lower()
+        # Each source file's own stack: a mixed batch has more than one.
+        templates = _TEST_PATH_TEMPLATES_BY_STACK.get(
+            _SOURCE_EXTENSIONS.get(f".{ext}", primary_stack), ())
         dir_no_prefix = dirname.split("/", 1)[1] if "/" in dirname else dirname
         for tmpl in templates:
             candidate = tmpl.format(
@@ -1274,17 +1245,21 @@ def _scan_workspace_for_source(workspace_path: str, limit: int = 200) -> list[st
     return found
 
 
+def _source_stacks(source_files: list[str]) -> set[str]:
+    """The stacks among ``source_files``, by extension."""
+    found = {
+        _SOURCE_EXTENSIONS.get(os.path.splitext(rel)[1].lower())
+        for rel in source_files
+    }
+    return {stack for stack in found if stack}
+
+
 def _pick_primary_stack(tags: set[str]) -> Optional[str]:
     """Pick the single stack tag to drive test generation."""
     for tag in _PRIMARY_STACK_PRIORITY:
         if tag in tags:
             return tag
     return None
-
-
-# JS/TS stacks whose runner is resolved from the workspace rather than from
-# the static _STACK_TEST_COMMANDS entry.
-_JS_STACKS = frozenset({"node", "javascript", "typescript"})
 
 
 def _js_package_roots_for_tests(
@@ -1312,127 +1287,201 @@ def _js_package_roots_for_tests(
     return ordered
 
 
-def _js_test_command(
-    workspace_path: str, generated_tests: list[str],
-) -> Optional[str]:
-    """Compose the JS/TS test invocation for this workspace.
+# ---------------------------------------------------------------------------
+# What to run: one sandbox run per stack that has generated tests
+# ---------------------------------------------------------------------------
 
-    Two things the previous static ``npx --no-install jest --silent`` entry
-    got wrong on lumina session 01a079dc, both of which had to be fixed
-    together for a non-root JS layout to run at all:
+# Printed once a run's dependencies are installed. Absent, nothing was tested.
+_DEPS_OK_MARKER = "TEANE_TEST_DEPS_OK"
 
-    1. **Runner.** jest was hardcoded for every JS/TS workspace. The project
-       was a Vitest project — spec, ``vite.config.ts`` test block and
-       ``scripts.test`` all said so, and every generated test opened with
-       ``import { describe, expect, it, vi } from 'vitest'``. Resolution now
-       goes through ``harness.cli.detect_node_test_runner``, the same
-       function the main build command uses, so the two cannot disagree.
+# A build command that runs the JS/TS tests itself. ``--if-present`` runs
+# nothing when the package declares no test script, so it proves nothing.
+_BUILD_RUNS_JS_TESTS_RE = re.compile(
+    r"\b(?:vitest|jest)\b|"
+    r"\b(?:npm|yarn|pnpm)\s+(?:run\s+)?test\b(?!\s+--if-present)")
 
-    2. **Working directory.** The command ran bare at the workspace root
-       while the scaffolding (devDependencies, runner config, setup file)
-       was written into ``client/`` beside the tests. lumina has no root
-       ``package.json``, so the run died in 0.61s with "Could not find a
-       config file based on provided values: path: /workspace" — zero tests
-       executed. The sandbox parsed no diagnostics, the node synthesised a
-       ``<test_runner>`` placeholder from the tail, and THAT is what routed
-       the session into the repair loop. Commands are now scoped with
-       ``cd <pkg_dir> &&`` whenever the owning package is not the workspace
-       root.
 
-    Multiple package roots are chained with ``&&`` (fail-fast, matching the
-    build command's own composition). Returns None when no JS package owns
-    any generated test, leaving the caller's "no runner for stack" path.
+@dataclass(frozen=True)
+class _TestRun:
+    """One stack's test run. Each starts in a fresh container, so the command
+    installs what it needs before it tests."""
+
+    stack: str
+    command: str
+    tests: tuple[str, ...]
+    # Whether compile runs these tests again. Only then can a failure be
+    # repaired: otherwise nothing would ever confirm the repair.
+    rerun_by_build: bool = True
+    marker: str = ""
+    # Package builds and installs outgrow the default sandbox limits.
+    client: bool = False
+
+
+def _js_test_command(workspace_path: str, pkg_dir: str) -> str:
+    """Install one package and run its tests with the runner it declares.
+
+    The runner comes from ``harness.cli.detect_node_test_runner``, the same
+    function the main build command uses: a hardcoded jest ran zero tests on a
+    Vitest project (lumina 01a079dc). The install runs on a copy because the
+    workspace has no ``node_modules`` and must not receive a Linux one.
     """
     from harness.cli import detect_node_test_runner
+    from harness.client_build import install_steps
 
-    roots = _js_package_roots_for_tests(workspace_path, generated_tests)
-    if not roots:
-        return None
+    try:
+        with open(os.path.join(pkg_dir, "package.json"), "r", encoding="utf-8") as fh:
+            pkg_data = json.loads(fh.read()) or {}
+    except (OSError, ValueError):
+        pkg_data = {}
+    if not isinstance(pkg_data, dict):
+        pkg_data = {}
+    runner, has_test_script = detect_node_test_runner(pkg_data, pkg_dir)
 
-    ws = os.path.abspath(workspace_path)
-    parts: list[str] = []
-    for pkg_dir in roots:
-        pkg_path = os.path.join(pkg_dir, "package.json")
-        try:
-            with open(pkg_path, "r", encoding="utf-8") as fh:
-                pkg_data = json.loads(fh.read()) or {}
-        except (OSError, ValueError):
-            pkg_data = {}
-        if not isinstance(pkg_data, dict):
-            pkg_data = {}
-        runner, has_test_script = detect_node_test_runner(pkg_data, pkg_dir)
+    # One test file at a time. Both runners otherwise start a worker per CPU
+    # they can see, whatever the container's quota, and die on the sandbox's
+    # process limit (vitest on a 10-CPU host: pthread_create, no tests run).
+    if runner == "vitest":
+        # ``run`` (not watch) and no coverage: a coverage threshold in the
+        # project's own scripts.test would fail this run for a reason that has
+        # nothing to do with the tests just generated.
+        test = "npx --no-install vitest run --no-file-parallelism"
+    elif runner == "jest" or not has_test_script:
+        # Nothing configured: _ensure_js_test_env provisions jest.
+        test = "npx --no-install jest --silent --runInBand"
+    else:
+        # A runner we don't recognise; the package says how to run it.
+        test = "npm test"
 
-        if runner == "vitest":
-            # ``run`` (not watch) and no coverage: a coverage threshold in
-            # the project's own scripts.test would fail this verification
-            # run for a reason that has nothing to do with the tests we just
-            # generated. Invoke the runner directly rather than via npm.
-            cmd = "npx --no-install vitest run"
-        elif runner == "jest":
-            cmd = "npx --no-install jest --silent"
-        elif has_test_script:
-            # A runner we don't recognise, but the package says how to run
-            # its tests. Trust it over guessing.
-            cmd = "npm test"
-        else:
-            # Nothing configured — _ensure_js_test_env provisions jest below,
-            # so jest is the correct default here.
-            cmd = "npx --no-install jest --silent"
-
-        rel = os.path.relpath(pkg_dir, ws)
-        if rel not in (".", ""):
-            cmd = f"(cd {rel} && {cmd})"
-        parts.append(cmd)
-        logger.info(
-            "[test_generation_node] JS test runner for %s: %s (%s).",
-            rel if rel not in (".", "") else "<workspace root>",
-            runner,
-            "scripts.test present" if has_test_script else "no scripts.test",
-        )
-    return " && ".join(parts)
+    rel = os.path.relpath(pkg_dir, os.path.abspath(workspace_path))
+    logger.info(
+        "[test_generation_node] JS test runner for %s: %s.",
+        rel if rel != "." else "<workspace root>", runner,
+    )
+    return " && ".join([*install_steps(rel.replace(os.sep, "/")), test])
 
 
-def _stack_test_command(
-    primary: str,
-    workspace_path: str = "",
-    generated_tests: Optional[list[str]] = None,
-) -> Optional[str]:
-    """Return the deterministic test runner command for a primary stack.
+def _python_test_command(workspace_path: str, test_timeout_seconds: int) -> str:
+    """Install the workspace's Python dependencies, then run pytest.
 
-    JS/TS resolve against the workspace (see ``_js_test_command``); every
-    other stack keeps its static entry. The workspace-less call form is
-    retained so existing callers and tests that only care about python/java
-    keep working.
+    The same composer and pytest invocation the compile uses; without the
+    install every test that imports the project fails on a missing module.
     """
-    if primary in _JS_STACKS and workspace_path:
-        resolved = _js_test_command(workspace_path, generated_tests or [])
-        if resolved:
-            return resolved
-        # Resolver declined: it inspected this workspace and found no JS
-        # package owning any generated test. Falling through to the static
-        # entry here reinstated the exact command c3a5a07 was written to
-        # delete — ``npx --no-install jest --silent``, which with no
-        # package.json cannot run and exits 1 in ~0.6s with no diagnostics.
-        # The node then synthesises a <test_runner> TEST_FAILURE from the
-        # tail and the router triages it ``code_gap``, so the repair LLM is
-        # asked to fix application code because a package manager was never
-        # set up. lumina 01a15406 (2026-10-19) did exactly that at 17:39:14,
-        # in the window after the patcher wrote its first .tsx and before
-        # client/package.json landed.
-        #
-        # With a workspace in hand, "no runner" is a fact we established, so
-        # report it and let the caller take its "tests written but
-        # unverified" path. The workspace-less call form below keeps the
-        # static entry: without a workspace we cannot know, and back-compat
-        # callers rely on getting a command.
-        logger.info(
-            "[test_generation] stack=%s but no JS package in %s owns any "
-            "generated test — no deterministic runner. Reporting none rather "
-            "than running a jest that cannot resolve.",
-            primary, workspace_path,
+    from harness.cli import _pytest_run
+    from harness.graph import _compose_prod_smoke_install_step, _uv_venv_prefix
+
+    install = _compose_prod_smoke_install_step(workspace_path) or _uv_venv_prefix()
+    return (
+        f"{install} && echo {_DEPS_OK_MARKER} && "
+        f"{_pytest_run(test_timeout_seconds)}"
+    )
+
+
+def _plan_test_runs(
+    workspace_path: str,
+    generated_tests: list[str],
+    *,
+    build_command: str = "",
+    test_timeout_seconds: Optional[int] = None,
+) -> list[_TestRun]:
+    """The runs that cover ``generated_tests``, decided by the files written.
+
+    Not by the workspace's "primary" stack: a Python + React workspace
+    resolved to typescript, found no TypeScript test among nine Python ones,
+    and ran nothing (lumina 01a23d2a). Python first: it is the cheaper run and
+    the one the compile repeats.
+    """
+    from harness.cli import DEFAULT_PYTEST_TIMEOUT_SECONDS
+    from harness.client_build import INSTALL_OK_MARKER
+
+    runs: list[_TestRun] = []
+    python = tuple(t for t in generated_tests if t.endswith((".py", ".pyi")))
+    if python:
+        runs.append(_TestRun(
+            "python",
+            _python_test_command(
+                workspace_path,
+                int(test_timeout_seconds or DEFAULT_PYTEST_TIMEOUT_SECONDS)),
+            python, marker=_DEPS_OK_MARKER,
+        ))
+    java = tuple(t for t in generated_tests if t.endswith(".java"))
+    if java:
+        runs.append(_TestRun("java", "mvn -q test", java))
+    js_rerun = bool(_BUILD_RUNS_JS_TESTS_RE.search(build_command or ""))
+    ws = os.path.abspath(workspace_path)
+    owners = {
+        t: _nearest_package_root(os.path.join(ws, t), ws)
+        for t in generated_tests if t.endswith(_JS_TEST_EXTS)
+    }
+    for pkg_dir in _js_package_roots_for_tests(workspace_path, generated_tests):
+        mine = tuple(
+            t for t, owner in owners.items()
+            if owner and os.path.abspath(owner) == pkg_dir
         )
-        return None
-    return _STACK_TEST_COMMANDS.get(primary)
+        runs.append(_TestRun(
+            "typescript" if any(t.endswith((".ts", ".tsx")) for t in mine)
+            else "javascript",
+            _js_test_command(workspace_path, pkg_dir),
+            mine, rerun_by_build=js_rerun, marker=INSTALL_OK_MARKER,
+            client=True,
+        ))
+    return runs
+
+
+async def _run_tests(
+    run: _TestRun,
+    *,
+    workspace_path: str,
+    sandbox_config: dict[str, Any],
+    compiler_config: dict[str, Any],
+) -> tuple[Any, Callable[[], Awaitable[Any]], Any]:
+    """Execute ``run``. Returns ``(result, rerun, executor)``."""
+    from harness.sandbox import SandboxExecutor
+    from harness.graph import _toolchain_image_for, _root_fs_write_reason
+    from harness import client_build as _cb
+
+    cfg = dict(sandbox_config)
+    image = _toolchain_image_for(run.command)
+    if image:
+        cfg["docker_image"] = image
+    reason = _root_fs_write_reason(run.command)
+    if reason and cfg.get("read_only_root", True):
+        logger.info(
+            "[test_generation_node] Adapting sandbox.read_only_root to False "
+            "because the test command %s.", reason)
+        cfg["read_only_root"] = False
+    if run.client:
+        cfg["timeout_seconds"] = _cb.clamp_timeout(
+            compiler_config.get("client_build_timeout_seconds"))
+        cfg["docker_memory_limit"] = str(compiler_config.get(
+            "client_build_memory_limit", _cb.DEFAULT_MEMORY_LIMIT))
+    # Every run installs packages first.
+    executor = SandboxExecutor(
+        workspace_path=workspace_path, allow_network=True, sandbox_config=cfg)
+    logger.info(
+        "[test_generation_node] Running %s tests (%d generated file(s)): %s",
+        run.stack, len(run.tests), run.command,
+    )
+
+    async def _again() -> Any:
+        return await executor.run(run.command)
+
+    return await _again(), _again, executor
+
+
+def _never_tested(run: _TestRun, result: Any) -> str:
+    """Why ``result`` says nothing about the tests, or ""."""
+    from harness.sandbox import is_docker_launch_failure
+
+    if result.exit_code == 0 or not run.marker:
+        return ""
+    if is_docker_launch_failure(result.exit_code, len(result.diagnostics)):
+        return ""  # an infrastructure fault; the caller escalates it as one
+    output = getattr(result, "full_output", "") or result.raw_output or ""
+    if output and run.marker not in output:
+        return "its dependencies did not install"
+    if getattr(result, "timed_out", False):
+        return "it timed out"
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -2295,6 +2344,17 @@ def _build_test_gen_prompt(
         "already loaded in the system prompt.",
         "",
     ]
+    stacks = sorted(_source_stacks(modified_source_files))
+    if len(stacks) > 1:
+        lines[0] = (
+            "Generate unit tests for the following source files (stacks: "
+            f"{', '.join(stacks)})."
+        )
+        lines.insert(1, (
+            "These are separate stacks, each run by its own test runner. Write "
+            "each source file's tests in that file's own language, following "
+            "that stack's guide, and cover every stack listed."
+        ))
     if characterization:
         from harness.unit_birth import CHARACTERIZATION_PROMPT
         lines += [CHARACTERIZATION_PROMPT, ""]
@@ -2499,8 +2559,10 @@ async def _run_contradiction_gate(
     token_tracker: Any,
     cfg: dict[str, Any],
 ) -> dict[str, Any]:
-    """Bounce a proven cross-file contradiction back to the AUTHOR, before
-    the build ever sees it.
+    """Bounce a proven defect in the fresh tests back to the AUTHOR, before
+    the build ever sees it: a cross-file contradiction, a call that cannot
+    execute, or a hygiene hazard (:mod:`harness.test_hygiene`). The last is
+    advisory everywhere else, so this is the one point where it is acted on.
 
     Lumina 019f803f: the test-author emitted a same-input / opposite-
     expectation pair split across two files — ``ContactUpdate(first_name="  ")``
@@ -2555,7 +2617,11 @@ async def _run_contradiction_gate(
                     "[test_generation_node] executability check failed: %s",
                     _ux_exc,
                 )
-        if not contradictions and not unexecutable:
+        from harness.test_hygiene import run_test_hygiene_checks
+        hygiene = run_test_hygiene_checks(
+            workspace_path, only=set(_py_tests),
+        )
+        if not contradictions and not unexecutable and not hygiene:
             break
         try:
             from harness.observability import emit_event
@@ -2563,37 +2629,44 @@ async def _run_contradiction_gate(
                 "test_generation_contradiction_detected",
                 count=len(contradictions),
                 unexecutable=len(unexecutable),
+                hygiene=len(hygiene),
                 reprompt=contra_reprompts + 1,
                 files=sorted({
                     f for c in contradictions
                     for f in (c.expect_raise_file, c.expect_success_file) if f
-                } | {u.file for u in unexecutable}),
+                } | {u.file for u in unexecutable}
+                  | {h["file"] for h in hygiene}),
             )
         except Exception:  # noqa: BLE001 — telemetry must not block
             pass
         if contra_reprompts >= contra_cap:
             logger.warning(
-                "[test_generation_node] Unsatisfiable generated test(s) "
-                "persist after %d re-prompt(s); proceeding to the build "
-                "(repair / ADR-0001 regeneration will handle the residue). "
-                "%d contradiction(s), %d unexecutable call(s): %s",
+                "[test_generation_node] Defective generated test(s) persist "
+                "after %d re-prompt(s); proceeding to the build (repair / "
+                "ADR-0001 regeneration will handle the residue). "
+                "%d contradiction(s), %d unexecutable call(s), %d hygiene "
+                "finding(s): %s",
                 contra_cap, len(contradictions), len(unexecutable),
+                len(hygiene),
                 "; ".join(
-                    d.describe()
-                    for d in [*contradictions, *unexecutable][:3]
-                ),
+                    [d.describe() for d in [*contradictions, *unexecutable]]
+                    + [f"{h['file']}:{h['line']} {h['error_code']}"
+                       for h in hygiene]
+                )[:600],
             )
             break
         contra_reprompts += 1
         _pairs = "\n".join(f"- {c.describe()}" for c in contradictions)
         _uncalls = "\n".join(f"- {u.describe()}" for u in unexecutable)
+        _hazards = "\n".join(
+            f"- {h['file']}:{h['line']} {h['message']}" for h in hygiene)
         logger.warning(
             "[test_generation_node] Detected %d cross-file test "
-            "contradiction(s) and %d unexecutable call(s); bouncing back to "
-            "the author (re-prompt %d/%d).\n%s",
-            len(contradictions), len(unexecutable),
+            "contradiction(s), %d unexecutable call(s) and %d hygiene "
+            "finding(s); bouncing back to the author (re-prompt %d/%d).\n%s",
+            len(contradictions), len(unexecutable), len(hygiene),
             contra_reprompts, contra_cap,
-            "\n".join(p for p in (_pairs, _uncalls) if p),
+            "\n".join(p for p in (_pairs, _uncalls, _hazards) if p),
         )
         if contradictions:
             messages.append({
@@ -2638,6 +2711,19 @@ async def _run_contradiction_gate(
                     "later changed. Re-emit ONLY the corrected test file(s) "
                     "as REWRITE_FILE blocks, keeping each file's `@tests` "
                     "marker. Only patch blocks, no prose."
+                ),
+            })
+        if hygiene:
+            messages.append({
+                "role": "system",
+                "content": (
+                    "STOP — these tests you just generated carry a hazard "
+                    "that makes correct code look wrong:\n" + _hazards
+                    + "\n\nFix only what each line names, keeping every "
+                    "assertion as strong as it is. Re-emit ONLY the "
+                    "corrected test file(s) as REWRITE_FILE blocks, keeping "
+                    "each file's `@tests` marker. Only patch blocks, no "
+                    "prose."
                 ),
             })
         try:
@@ -3034,11 +3120,7 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
     # its reasoning literally says "But stack is typescript? It says
     # typescript but all files are Python"). The priority pick remains
     # the tie-breaker for genuinely mixed source sets.
-    _src_stacks = {
-        _SOURCE_EXTENSIONS.get(os.path.splitext(rel)[1].lower())
-        for rel in source_files
-    }
-    _src_stacks.discard(None)
+    _src_stacks = _source_stacks(source_files)
     if len(_src_stacks) == 1:
         _src_stack = next(iter(_src_stacks))
         if _src_stack != primary:
@@ -3169,7 +3251,7 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
         from harness.style_guides import _load_style_guides_markdown
         guides_body, _ = _load_style_guides_markdown(
             test_guides_dir,
-            workspace_tags=(tags | {primary}),
+            workspace_tags=(tags | {primary} | _src_stacks),
         )
 
     messages = list(state.get("messages", []) or [])
@@ -3748,13 +3830,9 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
 
     # Ensure a pytest.ini selecting --import-mode=importlib exists whenever a
     # Python test tree is present — this MUST run before the early returns
-    # below. A full-stack app resolves ``primary`` to the frontend, so
-    # ``_stack_test_command(primary)`` returns None and the node returns at the
-    # ``no_runner_command_for_stack`` branch; when the writer lived only at the
-    # tail, that path left the Python trees in default prepend mode and they
-    # collided on collection (lumina 019fa046: server/tests/ + tests/contract/
-    # silently dropped while pytest still exited 0). Tests are already on disk
-    # here (process_llm_patch_output ran above); the writer self-gates on
+    # below: without it two Python test trees collide on collection (lumina
+    # 019fa046: server/tests/ + tests/contract/ silently dropped while pytest
+    # still exited 0). Tests are already on disk here; the writer self-gates on
     # Python-test presence and is idempotent, so it's safe on every path.
     _importlib_ini = _ensure_pytest_importlib_config(workspace_path)
     if _importlib_ini and _importlib_ini not in new_modified:
@@ -3783,36 +3861,7 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
             },
         }
 
-    # --- Deterministic test run ---
-    test_cmd = _stack_test_command(primary, workspace_path, generated_tests)
-    if test_cmd is None:
-        logger.info(
-            "[test_generation_node] No deterministic test command for stack=%s. "
-            "Tests written but unverified.", primary,
-        )
-        return {
-            "messages": messages,
-            "modified_files": new_modified,
-            "generated_tests": list(state.get("generated_tests", [])) + generated_tests,
-            "token_tracker": token_tracker,
-            "budget_remaining_usd": new_budget,
-            "loop_counter": loop_counter,
-            "node_state": {
-                "current_node": "test_generation",
-                "test_generation": {
-                    "status": "passed",
-                    "primary_stack": primary,
-                    "tests_generated": len(generated_tests),
-                    "reason": "no_runner_command_for_stack",
-                },
-            },
-        }
-
-    # (pytest.ini with --import-mode=importlib is now ensured earlier, before
-    # the ``no_runner_command_for_stack`` / ``no_tests_generated`` early
-    # returns — see the _ensure_pytest_importlib_config call above. Leaving it
-    # only here missed the full-stack early-return path — lumina 019fa046.)
-
+    # --- Deterministic test runs ---
     # JS/TS counterpart: freshly generated .test.ts(x)/.test.js(x) files
     # need their jest/type environment (devDependencies, jest config with
     # the right testEnvironment, setup wiring, tsconfig types) or they
@@ -3834,164 +3883,198 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
         except Exception:  # noqa: BLE001 — telemetry must not block
             pass
 
-    from harness.sandbox import SandboxExecutor, is_docker_launch_failure
+    # One run per stack that has tests, planned after the scaffold above so a
+    # package.json it just completed is what gets installed.
+    from harness.sandbox import is_docker_launch_failure
     sandbox_cfg = dict(state.get("sandbox_config", {}) or {})
-    allow_network = bool(state.get("allow_network", False))
-
-    # The test command always contains a package-install token for stacks
-    # that need one, so the sandbox auto-network heuristic kicks in. We
-    # also lift it explicitly here so the SandboxExecutor sees it.
-    if any(tok in test_cmd for tok in ("pip install", "npm install")):
-        allow_network = True
-
-    # Adapt the sandbox image and root-FS writability to match the test
-    # command's toolchain. Without this, `pip install pytest && pytest -q`
-    # runs in the default ubuntu:22.04 base image, which has no pip
-    # installed → exit 127 in 0.2s, and the LLM gets routed to a wasted
-    # repair iteration with a spurious "test failure". compiler_node does
-    # the same adaptation via _toolchain_image_for; reuse it here.
-    from harness.graph import _toolchain_image_for, _root_fs_write_reason
-    desired_image = _toolchain_image_for(test_cmd)
-    if desired_image and sandbox_cfg.get("docker_image") != desired_image:
-        logger.info(
-            "[test_generation_node] Adapting sandbox docker_image to '%s' "
-            "to match toolchain implied by test command: %s",
-            desired_image, test_cmd,
-        )
-        sandbox_cfg["docker_image"] = desired_image
-    # Only ``npm install -g`` writes to a root-FS location the sandbox's
-    # tmpfs-backed HOME can't cover (/usr/local/lib/node_modules); every
-    # other install path (pip/poetry/uv/local npm) lands under $HOME on
-    # tmpfs and is compatible with read_only_root=True.
-    _ro_reason = _root_fs_write_reason(test_cmd)
-    if _ro_reason and sandbox_cfg.get("read_only_root", True):
-        logger.info(
-            "[test_generation_node] Adapting sandbox.read_only_root to False "
-            "because the test command %s: %s",
-            _ro_reason, test_cmd,
-        )
-        sandbox_cfg["read_only_root"] = False
-
-    executor = SandboxExecutor(
-        workspace_path=workspace_path,
-        allow_network=allow_network,
-        sandbox_config=sandbox_cfg,
+    runs = _plan_test_runs(
+        workspace_path, generated_tests,
+        build_command=str(state.get("build_command", "") or ""),
+        test_timeout_seconds=sandbox_cfg.get("test_timeout_seconds"),
     )
+    all_generated = list(state.get("generated_tests", [])) + generated_tests
 
-    logger.info(
-        "[test_generation_node] Running deterministic test command for %s: %s",
-        primary, test_cmd,
-    )
-    build_result = await executor.run(test_cmd)
-
-    # ADR-0005 pre-repair triage gate (config-gated, default off). When the
-    # freshly generated tests fail, divert unambiguous test-authoring bugs to
-    # proactive regeneration and re-run BEFORE the expensive repair loop sees
-    # them, so repair only ever fixes real code-vs-spec gaps. Replacing
-    # build_result here lets the existing pass/fail logic below handle the
-    # improved result unchanged — if regeneration turns the suite green, the
-    # passed branch fires automatically.
-    # Files the triage gate rewrote this call. The birth gate below does not
-    # hand the same file back to its author a second time.
-    _triage_rewrote: tuple[str, ...] = ()
-    if bool(cfg.get("pre_repair_triage", False)) and build_result.exit_code != 0:
-        _gate = await _run_pre_repair_triage_gate(
-            state=state,
-            build_result=build_result,
-            executor=executor,
-            test_cmd=test_cmd,
-            workspace_path=workspace_path,
-            loop_counter=loop_counter,
-            token_tracker=token_tracker,
-            budget=new_budget,
-            max_regens=int(cfg.get("triage_gate_max_regens", 3)),
-        )
-        if _gate is not None:
-            build_result, token_tracker, new_budget, _gate_modified, _gate_summary = _gate
-            _triage_rewrote = tuple(_gate_modified)
-            new_modified = list(new_modified)
-            for _m in _gate_modified:
-                if _m not in new_modified:
-                    new_modified.append(_m)
-            logger.info(
-                "[test_generation_node:triage-gate] outcome: %s", _gate_summary,
-            )
-
-    # ADR-0010 step 3 — blame at birth. The tests just written describe code
-    # that has already passed acceptance, so one that fails is the suspect:
-    # back to its author once, then set aside. Only a failure that shows the
-    # application crashing is left for repair. Python only: the rule needs
-    # per-function outcomes and a per-function quarantine.
-    _birth_summary: Optional[dict[str, Any]] = None
-    if (
-        _characterization
-        and primary == "python"
-        and build_result.exit_code != 0
-    ):
-        from harness.graph import _is_test_artifact
-        from harness.test_regeneration import test_regeneration_node
-
-        async def _rerun() -> Any:
-            return await executor.run(test_cmd)
-
-        try:
-            _birth = await _unit_birth.birth_gate(
-                state=state,
-                build_result=build_result,
-                run_tests=_rerun,
-                workspace=workspace_path,
-                born_files=list(generated_tests),
-                authorable_files=[
-                    _t for _t in generated_tests if _t not in contract_files
-                ],
-                loop_counter=loop_counter,
-                token_tracker=token_tracker,
-                budget=new_budget,
-                settings=_unit_birth.BirthSettings.from_config(cfg),
-                is_test_path=_is_test_artifact,
-                regenerate=test_regeneration_node,
-                already_regenerated=_triage_rewrote,
-            )
-        except Exception:  # noqa: BLE001 — the gate must not sink the build
-            logger.warning(
-                "[test_generation_node:birth] gate raised; failures take "
-                "the legacy path.", exc_info=True,
-            )
-            _birth = None
-        if _birth is not None:
-            build_result = _birth.build_result
-            token_tracker = _birth.token_tracker
-            new_budget = _birth.budget
-            _birth_summary = _birth.summary
-            new_modified = list(new_modified)
-            for _m in _birth.modified:
-                if _m not in new_modified:
-                    new_modified.append(_m)
-            logger.info(
-                "[test_generation_node:birth] outcome: %s", _birth_summary,
-            )
-
-    if build_result.exit_code == 0:
+    if not runs:
         logger.info(
-            "[test_generation_node] Tests passed (%d test file(s) executed).",
-            len(generated_tests),
+            "[test_generation_node] No test runner for any of the %d generated "
+            "file(s). Tests written but unverified.", len(generated_tests),
         )
-        # Unit tests link to code, not ACs — no ``test_verifies_ac``
-        # edges are written during build / patch. AC coverage edges are
-        # owned by the ``teane test`` functional pack.
-        tg_status: dict[str, Any] = {
-            "status": "passed",
-            "primary_stack": primary,
-            "tests_generated": len(generated_tests),
-            "test_command": test_cmd,
-            "tests_marker_files": len(marker_sources_by_file),
-        }
-        if _birth_summary is not None:
-            tg_status["birth"] = _birth_summary
         return {
             "messages": messages,
             "modified_files": new_modified,
-            "generated_tests": list(state.get("generated_tests", [])) + generated_tests,
+            "generated_tests": all_generated,
+            "token_tracker": token_tracker,
+            "budget_remaining_usd": new_budget,
+            "loop_counter": loop_counter,
+            "node_state": {
+                "current_node": "test_generation",
+                "test_generation": {
+                    "status": "passed",
+                    "primary_stack": primary,
+                    "tests_generated": len(generated_tests),
+                    "reason": "no_runner_command_for_stack",
+                },
+            },
+        }
+
+    # Failures compile can confirm a repair of, and those it cannot.
+    failed: list[tuple[_TestRun, Any]] = []
+    unverified: dict[str, str] = {}
+    _birth_summary: Optional[dict[str, Any]] = None
+    for run in runs:
+        build_result, _rerun, executor = await _run_tests(
+            run, workspace_path=workspace_path, sandbox_config=sandbox_cfg,
+            compiler_config=dict(state.get("compiler_config", {}) or {}),
+        )
+        why = _never_tested(run, build_result)
+        if why:
+            logger.warning(
+                "[test_generation_node] %s tests were NOT verified: %s. "
+                "Tail: ...%s", run.stack, why,
+                (build_result.raw_output or "")[-800:],
+            )
+            unverified[run.stack] = why
+            continue
+
+        # ADR-0005 pre-repair triage gate (config-gated, default off). When the
+        # freshly generated tests fail, divert unambiguous test-authoring bugs
+        # to proactive regeneration and re-run BEFORE the expensive repair loop
+        # sees them. Replacing build_result here lets the pass/fail logic below
+        # handle the improved result unchanged.
+        # Files the triage gate rewrote this call. The birth gate below does
+        # not hand the same file back to its author a second time.
+        _triage_rewrote: tuple[str, ...] = ()
+        if (
+            bool(cfg.get("pre_repair_triage", False))
+            and run.stack == "python"
+            and build_result.exit_code != 0
+        ):
+            _gate = await _run_pre_repair_triage_gate(
+                state=state,
+                build_result=build_result,
+                executor=executor,
+                test_cmd=run.command,
+                workspace_path=workspace_path,
+                loop_counter=loop_counter,
+                token_tracker=token_tracker,
+                budget=new_budget,
+                max_regens=int(cfg.get("triage_gate_max_regens", 3)),
+            )
+            if _gate is not None:
+                build_result, token_tracker, new_budget, _gate_modified, _gate_summary = _gate
+                _triage_rewrote = tuple(_gate_modified)
+                new_modified = list(new_modified)
+                for _m in _gate_modified:
+                    if _m not in new_modified:
+                        new_modified.append(_m)
+                logger.info(
+                    "[test_generation_node:triage-gate] outcome: %s", _gate_summary,
+                )
+
+        # ADR-0010 step 3 — blame at birth. The tests just written describe
+        # code that has already passed acceptance, so one that fails is the
+        # suspect: back to its author once, then set aside. Only a failure that
+        # shows the application crashing is left for repair. Python only: the
+        # rule needs per-function outcomes and a per-function quarantine.
+        if (
+            _characterization
+            and run.stack == "python"
+            and build_result.exit_code != 0
+        ):
+            from harness.graph import _is_test_artifact
+            from harness.test_regeneration import test_regeneration_node
+
+            try:
+                _birth = await _unit_birth.birth_gate(
+                    state=state,
+                    build_result=build_result,
+                    run_tests=_rerun,
+                    workspace=workspace_path,
+                    born_files=list(run.tests),
+                    authorable_files=[
+                        _t for _t in run.tests if _t not in contract_files
+                    ],
+                    loop_counter=loop_counter,
+                    token_tracker=token_tracker,
+                    budget=new_budget,
+                    settings=_unit_birth.BirthSettings.from_config(cfg),
+                    is_test_path=_is_test_artifact,
+                    regenerate=test_regeneration_node,
+                    already_regenerated=_triage_rewrote,
+                )
+            except Exception:  # noqa: BLE001 — the gate must not sink the build
+                logger.warning(
+                    "[test_generation_node:birth] gate raised; failures take "
+                    "the legacy path.", exc_info=True,
+                )
+                _birth = None
+            if _birth is not None:
+                build_result = _birth.build_result
+                token_tracker = _birth.token_tracker
+                new_budget = _birth.budget
+                _birth_summary = _birth.summary
+                new_modified = list(new_modified)
+                for _m in _birth.modified:
+                    if _m not in new_modified:
+                        new_modified.append(_m)
+                logger.info(
+                    "[test_generation_node:birth] outcome: %s", _birth_summary,
+                )
+
+        if build_result.exit_code == 0:
+            logger.info(
+                "[test_generation_node] %s tests passed (%d generated file(s)).",
+                run.stack, len(run.tests),
+            )
+        elif run.rerun_by_build or is_docker_launch_failure(
+            build_result.exit_code, len(build_result.diagnostics),
+        ):
+            failed.append((run, build_result))
+        else:
+            # Repairing these would edit code on the word of a test that
+            # nothing runs again to confirm.
+            logger.warning(
+                "[test_generation_node] %s tests FAILED and the build command "
+                "does not run them, so no repair could be confirmed. Left as "
+                "written: %s. Tail: ...%s", run.stack, ", ".join(run.tests),
+                (build_result.raw_output or "")[-1500:],
+            )
+            unverified[run.stack] = "failed, and the build does not run them"
+            try:
+                from harness.observability import emit_event
+                emit_event(
+                    "unit_tests_failed_unconfirmable",
+                    stack=run.stack, files=list(run.tests),
+                    exit_code=build_result.exit_code,
+                )
+            except Exception:  # noqa: BLE001 — telemetry must not block
+                pass
+
+    tg_status: dict[str, Any] = {
+        "primary_stack": primary,
+        "stacks": [run.stack for run in runs],
+        "tests_generated": len(generated_tests),
+        "test_command": " ; ".join(run.command for run in runs),
+    }
+    if unverified:
+        tg_status["unverified"] = unverified
+    if _birth_summary is not None:
+        tg_status["birth"] = _birth_summary
+
+    if not failed:
+        # Unit tests link to code, not ACs — no ``test_verifies_ac``
+        # edges are written during build / patch. AC coverage edges are
+        # owned by the ``teane test`` functional pack.
+        # "unverified" when no run said anything about its tests.
+        tg_status["status"] = (
+            "unverified" if len(unverified) == len({r.stack for r in runs})
+            else "passed"
+        )
+        tg_status["tests_marker_files"] = len(marker_sources_by_file)
+        return {
+            "messages": messages,
+            "modified_files": new_modified,
+            "generated_tests": all_generated,
             "token_tracker": token_tracker,
             "budget_remaining_usd": new_budget,
             "loop_counter": loop_counter,
@@ -4006,58 +4089,22 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
         }
 
     # --- Failures → flow into the standard repair path ---
-    raw_diags = [d.to_dict() for d in build_result.diagnostics]
-    if is_docker_launch_failure(build_result.exit_code, len(raw_diags)):
-        # The container never started, so no generated test actually ran.
-        # Framing this as a TEST_FAILURE sends the repair LLM to edit code
-        # for an infrastructure fault (lumina 01a15308). Label it for what
-        # it is so the router escalates instead of burning a repair round.
-        logger.error(
-            "[test_generation_node] docker could not start the container "
-            "(exit=%s, no diagnostics) — infrastructure fault, not a test "
-            "failure. Command: %s. Tail: ...%s",
-            build_result.exit_code, test_cmd,
-            (build_result.raw_output or "")[-800:],
-        )
-        raw_diags = [_synth_diag(
-            file="<sandbox>",
-            message=(
-                f"Docker could not start the build container "
-                f"(exit={build_result.exit_code}); nothing inside it ran, so "
-                "no application or test code is implicated. Check the image "
-                "reference, mounts and resource limits. "
-                f"Tail: ...{(build_result.raw_output or '')[-1500:]}"
-            ),
-            error_code="SANDBOX_LAUNCH_FAILURE",
-        )]
-    elif not raw_diags:
-        # No structured parser hit — synthesize one from the tail.
-        raw_diags = [_synth_diag(
-            file="<test_runner>",
-            message=(
-                f"Generated tests failed (exit={build_result.exit_code}). "
-                f"Command: {test_cmd}. "
-                f"Tail: ...{(build_result.raw_output or '')[-1500:]}"
-            ),
-            error_code="TEST_FAILURE",
-        )]
-    else:
-        # Tag every structured diagnostic with the TEST_FAILURE prefix so
-        # repair_node's framing tweak knows these came from the test runner.
-        for d in raw_diags:
-            d["error_code"] = f"TEST_FAILURE:{d.get('error_code', 'unknown')}"
+    raw_diags: list[dict[str, Any]] = []
+    for run, build_result in failed:
+        raw_diags.extend(_test_run_diagnostics(run, build_result))
+    exit_code = failed[0][1].exit_code
 
     logger.warning(
         "[test_generation_node] Tests failed (exit=%d, %d diagnostic(s)). "
         "Routing to repair.",
-        build_result.exit_code, len(raw_diags),
+        exit_code, len(raw_diags),
     )
 
     return {
         "messages": messages,
         "modified_files": new_modified,
-        "generated_tests": list(state.get("generated_tests", [])) + generated_tests,
-        "exit_code": build_result.exit_code,
+        "generated_tests": all_generated,
+        "exit_code": exit_code,
         "compiler_errors": raw_diags,
         "token_tracker": token_tracker,
         "budget_remaining_usd": new_budget,
@@ -4069,17 +4116,61 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
         "node_state": {
             **(state.get("node_state") or {}),
             "current_node": "test_generation",
-            "last_build_output": build_result.raw_output,
+            "last_build_output": "\n".join(
+                result.raw_output or "" for _run, result in failed),
             "test_generation": {
+                **tg_status,
                 "status": "failed",
-                "primary_stack": primary,
-                "tests_generated": len(generated_tests),
-                "test_command": test_cmd,
                 "test_failures": len(raw_diags),
-                **({"birth": _birth_summary} if _birth_summary else {}),
             },
         },
     }
+
+
+def _test_run_diagnostics(run: _TestRun, build_result: Any) -> list[dict[str, Any]]:
+    """The diagnostics repair gets for one failed run."""
+    from harness.sandbox import is_docker_launch_failure
+
+    raw_diags = [d.to_dict() for d in build_result.diagnostics]
+    if is_docker_launch_failure(build_result.exit_code, len(raw_diags)):
+        # The container never started, so no generated test actually ran.
+        # Framing this as a TEST_FAILURE sends the repair LLM to edit code
+        # for an infrastructure fault (lumina 01a15308). Label it for what
+        # it is so the router escalates instead of burning a repair round.
+        logger.error(
+            "[test_generation_node] docker could not start the container "
+            "(exit=%s, no diagnostics) — infrastructure fault, not a test "
+            "failure. Command: %s. Tail: ...%s",
+            build_result.exit_code, run.command,
+            (build_result.raw_output or "")[-800:],
+        )
+        return [_synth_diag(
+            file="<sandbox>",
+            message=(
+                f"Docker could not start the build container "
+                f"(exit={build_result.exit_code}); nothing inside it ran, so "
+                "no application or test code is implicated. Check the image "
+                "reference, mounts and resource limits. "
+                f"Tail: ...{(build_result.raw_output or '')[-1500:]}"
+            ),
+            error_code="SANDBOX_LAUNCH_FAILURE",
+        )]
+    if not raw_diags:
+        # No structured parser hit — synthesize one from the tail.
+        return [_synth_diag(
+            file="<test_runner>",
+            message=(
+                f"Generated tests failed (exit={build_result.exit_code}). "
+                f"Command: {run.command}. "
+                f"Tail: ...{(build_result.raw_output or '')[-1500:]}"
+            ),
+            error_code="TEST_FAILURE",
+        )]
+    # Tag every structured diagnostic with the TEST_FAILURE prefix so
+    # repair_node's framing tweak knows these came from the test runner.
+    for d in raw_diags:
+        d["error_code"] = f"TEST_FAILURE:{d.get('error_code', 'unknown')}"
+    return raw_diags
 
 
 # ---------------------------------------------------------------------------

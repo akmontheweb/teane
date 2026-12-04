@@ -9,8 +9,6 @@ from typing import Any
 import pytest
 
 from harness.test_generation import (
-    _PRIMARY_STACK_PRIORITY,
-    _STACK_TEST_COMMANDS,
     _build_format_reminder,
     _existing_tests_for_preflight,
     _is_test_file,
@@ -18,7 +16,7 @@ from harness.test_generation import (
     _parse_verifies_marker,
     _persist_verifies_links,
     _pick_primary_stack,
-    _stack_test_command,
+    _plan_test_runs,
     _inside_workspace,
     autofix_markers_by_body_reference,
     backfill_untested_nfr_acs,
@@ -100,14 +98,26 @@ class _StubBuildResult:
 class _StubSandboxExecutor:
     """Records every run() invocation and returns a pre-canned BuildResult."""
     last_command: str = ""
+    commands: list = []
     canned: _StubBuildResult = _StubBuildResult(0, "")
+    # False stands for an install step that failed: the shell never reached
+    # the echo that follows it.
+    installs: bool = True
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
 
     async def run(self, build_command: str):
         _StubSandboxExecutor.last_command = build_command
-        return _StubSandboxExecutor.canned
+        _StubSandboxExecutor.commands.append(build_command)
+        canned = _StubSandboxExecutor.canned
+        printed = [
+            marker for marker in ("TEANE_TEST_DEPS_OK",
+                                  "__CLIENT_INSTALL_OK__")
+            if marker in build_command and _StubSandboxExecutor.installs
+        ]
+        return _StubBuildResult(
+            canned.exit_code, "\n".join([*printed, canned.raw_output]))
 
 
 @pytest.fixture
@@ -120,6 +130,8 @@ def stub_sandbox(monkeypatch):
     def _set(exit_code: int, raw_output: str = "") -> None:
         _StubSandboxExecutor.canned = _StubBuildResult(exit_code, raw_output)
         _StubSandboxExecutor.last_command = ""
+        _StubSandboxExecutor.commands = []
+        _StubSandboxExecutor.installs = True
 
     _set(0, "")  # default to passing sandbox
     return _set
@@ -191,32 +203,25 @@ class TestHelpers:
         assert _pick_primary_stack({"cobol"}) is None
         assert _pick_primary_stack(set()) is None
 
-    def test_stack_test_command_runs_pytest_for_python(self):
-        # pytest is pre-baked into the builder image so the per-run install
-        # step is gone — the command is now just the pytest invocation.
-        cmd = _stack_test_command("python")
-        assert cmd is not None
-        assert "pytest" in cmd
-        # Regression: the legacy `pip install -q pytest && ...` prefix must
-        # NOT come back; that round-tripped to PyPI on every single test run.
-        assert "pip install" not in cmd
+    def test_python_run_installs_dependencies_then_runs_pytest(self, tmp_path):
+        # Each sandbox run is a fresh container: without the install every
+        # test that imports the project fails on a missing module.
+        (tmp_path / "server").mkdir()
+        (tmp_path / "server" / "requirements.txt").write_text("fastapi\n")
+        [run] = _plan_test_runs(str(tmp_path), ["server/tests/test_x.py"])
+        install = run.command.index("server/requirements.txt")
+        assert install < run.command.index(run.marker) < run.command.index(
+            "-m pytest")
+        assert "--timeout=30" in run.command
 
-    def test_stack_test_command_runs_jest_for_javascript(self):
-        # jest is also pre-baked; `npx --no-install` resolves it from PATH.
-        cmd = _stack_test_command("javascript")
-        assert cmd is not None
-        assert "jest" in cmd
-        assert "npm install" not in cmd
+    def test_python_run_honours_the_configured_test_timeout(self, tmp_path):
+        [run] = _plan_test_runs(
+            str(tmp_path), ["tests/test_x.py"], test_timeout_seconds=90)
+        assert "--timeout=90" in run.command
 
-    def test_every_priority_stack_has_a_test_command(self):
-        # If we add a new stack to the priority list we must also add its
-        # test command, otherwise the node silently skips the deterministic
-        # run. Catch the omission in CI.
-        for tag in _PRIMARY_STACK_PRIORITY:
-            assert tag in _STACK_TEST_COMMANDS, (
-                f"stack {tag!r} in _PRIMARY_STACK_PRIORITY but missing from "
-                f"_STACK_TEST_COMMANDS"
-            )
+    def test_java_run(self, tmp_path):
+        [run] = _plan_test_runs(str(tmp_path), ["src/test/java/FooTest.java"])
+        assert (run.stack, run.command) == ("java", "mvn -q test")
 
     def test_inside_workspace_accepts_relative(self, tmp_path):
         (tmp_path / "tests").mkdir()
@@ -501,11 +506,10 @@ class TestHappyPath:
         user_msgs = [m for m in sent if m.get("role") == "user"]
         joined_user = "\n".join(m.get("content", "") for m in user_msgs)
         assert "Do NOT generate mocks" in joined_user or "do not generate mocks" in joined_user.lower()
-        # 4. The deterministic test command ran in the sandbox. pytest is
-        # pre-baked into the builder image so there's no install prefix —
-        # just the bare pytest invocation.
-        assert "pytest" in _StubSandboxExecutor.last_command
-        assert "pip install" not in _StubSandboxExecutor.last_command
+        # 4. The deterministic test command ran in the sandbox: install, then
+        # pytest, since each run is a fresh container.
+        command = _StubSandboxExecutor.last_command
+        assert command.index("uv pip install") < command.index("-m pytest")
         # 5. The result reports a pass and lists the generated test
         assert result["node_state"]["test_generation"]["status"] == "passed"
         assert result["generated_tests"] == ["tests/test_calculator.py"]
@@ -940,6 +944,164 @@ class TestFailurePath:
         assert all(c.upper().startswith("TEST_FAILURE") for c in codes), codes
         # Router sends to repair.
         assert route_after_test_generation(result) == "repair_node"
+
+
+# ---------------------------------------------------------------------------
+# One run per stack that has tests (lumina 01a23d2a)
+# ---------------------------------------------------------------------------
+
+_PY_TEST = (
+    "<<<CREATE_FILE>>>\n"
+    "file: server/tests/test_calc.py\n"
+    "content:\n"
+    "# @tests: server/app/calc.py\n"
+    "from server.app.calc import add\n"
+    "def test_add(): assert add(1, 2) == 3\n"
+    "<<<END_CREATE_FILE>>>\n"
+)
+_TS_TEST = (
+    "<<<CREATE_FILE>>>\n"
+    "file: client/src/sum.test.ts\n"
+    "content:\n"
+    "// @tests: client/src/sum.ts\n"
+    "import { sum } from './sum';\n"
+    "it('adds', () => { expect(sum(1, 2)).toBe(3); });\n"
+    "<<<END_CREATE_FILE>>>\n"
+)
+
+
+def _mixed_workspace(tmp_path):
+    (tmp_path / "server" / "app").mkdir(parents=True)
+    (tmp_path / "server" / "app" / "__init__.py").write_text("")
+    (tmp_path / "server" / "requirements.txt").write_text("fastapi\n")
+    (tmp_path / "server" / "calc.py").write_text("def add(a, b): return a + b\n")
+    (tmp_path / "client" / "src").mkdir(parents=True)
+    (tmp_path / "client" / "package.json").write_text(
+        '{"devDependencies": {"typescript": "^5", "vitest": "^2"}}')
+    (tmp_path / "client" / "src" / "sum.ts").write_text(
+        "export const sum = (a: number, b: number) => a + b;\n")
+    # Two files, so client/ counts as a source root of its own.
+    (tmp_path / "client" / "src" / "main.ts").write_text("export {};\n")
+
+
+async def _generate(tmp_path, **state):
+    return await run_test_generation({
+        "workspace_path": str(tmp_path),
+        "modified_files": ["server/app/calc.py", "client/src/sum.ts"],
+        "messages": [],
+        "budget_remaining_usd": 1.5,
+        "token_tracker": {},
+        "build_command": "uv pip install pytest && python3 -m pytest -vv",
+        **state,
+    })
+
+
+def _fail_only(monkeypatch, needle: str, exit_code: int = 1):
+    """Fail the run whose command contains ``needle``; pass the rest."""
+    canned = _StubSandboxExecutor.run
+
+    async def run(self, command):
+        result = await canned(self, command)
+        if needle in command:
+            result.exit_code = exit_code
+            result.raw_output += "\nFAILED something"
+        return result
+
+    monkeypatch.setattr(_StubSandboxExecutor, "run", run)
+
+
+class TestEveryStackIsRun:
+    @pytest.mark.asyncio
+    async def test_python_tests_run_in_a_workspace_that_also_has_typescript(
+        self, tmp_path, stub_sandbox, stub_gateway,
+    ):
+        # Nine Python tests were written, the "primary" stack was typescript,
+        # no TypeScript test existed, and nothing ran.
+        _mixed_workspace(tmp_path)
+        stub_gateway(_PY_TEST)
+        result = await _generate(tmp_path)
+        tg = result["node_state"]["test_generation"]
+        assert (tg["status"], tg["stacks"]) == ("passed", ["python"])
+        assert "-m pytest" in _StubSandboxExecutor.last_command
+
+    @pytest.mark.asyncio
+    async def test_both_stacks_run_and_both_are_asked_for(
+        self, tmp_path, stub_sandbox, stub_gateway,
+    ):
+        _mixed_workspace(tmp_path)
+        gw = stub_gateway(_PY_TEST + _TS_TEST)
+        result = await _generate(tmp_path)
+        tg = result["node_state"]["test_generation"]
+        assert tg["stacks"] == ["python", "typescript"]
+        python, client = _StubSandboxExecutor.commands
+        assert "-m pytest" in python and "vitest run" in client
+        prompt = "\n".join(
+            str(m.get("content", "")) for m in gw.dispatched[0]["messages"])
+        assert "(stacks: python, typescript)" in prompt
+        assert "TypeScript Test Generation Guide" in prompt
+        assert "Python Test Generation Guide" in prompt
+
+    @pytest.mark.asyncio
+    async def test_a_python_failure_is_repaired(
+        self, tmp_path, stub_sandbox, stub_gateway, monkeypatch,
+    ):
+        _mixed_workspace(tmp_path)
+        stub_gateway(_PY_TEST + _TS_TEST)
+        _fail_only(monkeypatch, "-m pytest")
+        result = await _generate(tmp_path)
+        assert route_after_test_generation(result) == "repair_node"
+        # The other stack still ran.
+        assert len(_StubSandboxExecutor.commands) == 2
+
+    @pytest.mark.asyncio
+    async def test_a_js_failure_the_build_never_reruns_is_not_repaired(
+        self, tmp_path, stub_sandbox, stub_gateway, monkeypatch,
+    ):
+        _mixed_workspace(tmp_path)
+        stub_gateway(_PY_TEST + _TS_TEST)
+        _fail_only(monkeypatch, "vitest run")
+        result = await _generate(tmp_path)
+        assert route_after_test_generation(result) == "lintgate_node"
+        assert result["node_state"]["test_generation"]["unverified"] == {
+            "typescript": "failed, and the build does not run them"}
+
+    @pytest.mark.asyncio
+    async def test_a_js_failure_the_build_reruns_is_repaired(
+        self, tmp_path, stub_sandbox, stub_gateway, monkeypatch,
+    ):
+        _mixed_workspace(tmp_path)
+        stub_gateway(_TS_TEST)
+        _fail_only(monkeypatch, "vitest run")
+        result = await _generate(
+            tmp_path, build_command="npm install && npm run build && npm test")
+        assert route_after_test_generation(result) == "repair_node"
+
+    @pytest.mark.asyncio
+    async def test_a_failed_install_is_not_a_test_failure(
+        self, tmp_path, stub_sandbox, stub_gateway,
+    ):
+        # The compile installs the same manifests and owns that failure.
+        _mixed_workspace(tmp_path)
+        stub_gateway(_PY_TEST)
+        stub_sandbox(1, "error: no version of fastapi satisfies")
+        _StubSandboxExecutor.installs = False
+        result = await _generate(tmp_path)
+        assert route_after_test_generation(result) == "lintgate_node"
+        assert result["node_state"]["test_generation"]["unverified"] == {
+            "python": "its dependencies did not install"}
+        assert result["node_state"]["test_generation"]["status"] == "unverified"
+
+    @pytest.mark.asyncio
+    async def test_a_container_that_never_started_is_still_escalated(
+        self, tmp_path, stub_sandbox, stub_gateway,
+    ):
+        _mixed_workspace(tmp_path)
+        stub_gateway(_PY_TEST)
+        stub_sandbox(125, "docker: Error response from daemon")
+        _StubSandboxExecutor.installs = False
+        result = await _generate(tmp_path)
+        assert [e["error_code"] for e in result["compiler_errors"]] == [
+            "SANDBOX_LAUNCH_FAILURE"]
 
 
 # ---------------------------------------------------------------------------

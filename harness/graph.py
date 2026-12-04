@@ -278,6 +278,11 @@ class AgentState(TypedDict, total=False):
     # deployment_node's last outcome. Its own channel because later nodes
     # (security_scan) replace ``node_state`` wholesale.
     deployment_status: dict[str, Any]
+    # Files owed one REWRITE_FILE-only recovery round. Written by repair_node,
+    # read by route_after_compiler and the next repair_node. Its own channel
+    # because diagnostics_node and compiler_node run in between and replace
+    # ``node_state``, which erased the signal before the router saw it.
+    stuck_rewrite_signal_paths: list[str]
     # `teane deploy --clean`: when True, deployment_node tears this
     # workspace's compose stack down (down --volumes --remove-orphans)
     # before `docker-compose up`, so the re-deploy starts from a clean
@@ -582,6 +587,7 @@ def create_initial_state(
         confirm_promote=bool(confirm_promote),
         adopt_build_files=bool(adopt_build_files),
         deployment_status={},
+        stuck_rewrite_signal_paths=[],
         clean_deploy=bool(clean_deploy),
         install_doc=bool(install_doc),
         installation_doc_path="",
@@ -3084,7 +3090,18 @@ async def _repair_malformed_json(
 # 3. Memory Cleanse Utility (Module 4)
 # ---------------------------------------------------------------------------
 
-def _emit_per_stage_spend_summary(token_tracker: dict[str, Any]) -> None:
+def _session_spend() -> Optional[dict[str, Any]]:
+    """The gateway's record of every call so far, or None without one.
+
+    ``state["token_tracker"]`` only holds what each node remembers to add, so
+    it is no basis for a cost report: lumina 01a23d2a showed $0.63 of repair
+    spend where the calls came to $3.46.
+    """
+    summary = getattr(get_gateway(), "session_cost_summary", None)
+    return summary() if callable(summary) else None
+
+
+def _emit_per_stage_spend_summary() -> None:
     """Log per-stage cumulative spend + soft warnings when a stage exceeds
     its configured share of the total budget. Observability-only (C4 scaffold);
     hard enforcement is a follow-up.
@@ -3095,12 +3112,11 @@ def _emit_per_stage_spend_summary(token_tracker: dict[str, Any]) -> None:
       - Speculative/repair combined exceed a hard ratio (caps the historic
         "speculative ate the repair budget" failure mode).
     """
-    per_stage = token_tracker.get("per_stage") or {}
+    spend = _session_spend() or {}
+    per_stage = spend.get("per_stage") or {}
     if not per_stage:
         return
     gw = get_gateway()
-    if gw is None:
-        return
     stages_cfg = getattr(gw.config, "stages", None)
     hard_cap = float(getattr(gw.config, "hard_cap_usd", 0.0) or 0.0)
     parts = []
@@ -3121,7 +3137,10 @@ def _emit_per_stage_spend_summary(token_tracker: dict[str, Any]) -> None:
                         role_key, cost, target_usd, target_frac * 100, hard_cap,
                     )
     if parts:
-        logger.info("[budget] Per-stage spend: %s", ", ".join(parts))
+        logger.info(
+            "[budget] Per-stage spend: %s; total=$%.4f", ", ".join(parts),
+            float(spend.get("total_cost_usd", 0.0)),
+        )
 
 
 def _detach_tool_blocks(msg: "MessageDict") -> "MessageDict":
@@ -3366,6 +3385,68 @@ def _web_tool_cap_from_state(_state: "AgentState") -> int:
 # [1, 30] at read time — see :func:`_resolve_patching_read_file_cap`).
 _PATCHING_READ_FILE_CAP = 10
 
+# Turns in a row that asked only for what was already answered, before the
+# navigation tools are withdrawn. ``llm_dispatch.repeated_search_turns``,
+# clamped to [1, 10].
+_REPEATED_SEARCH_TURNS = 2
+
+_SEARCH_OVER = (
+    "Searching is over for this turn. Make your edits now, from what you have "
+    "already seen. A file you looked for and did not find does not exist: "
+    "create it."
+)
+
+
+class _SearchLedger:
+    """Notices a model asking again for what it was just given.
+
+    lumina 01a23d2a: repair ran the same ``glob`` about twenty times, spent the
+    whole navigation allowance, and the last call was discarded, so the round
+    produced nothing.
+    """
+
+    def __init__(self, state: "AgentState") -> None:
+        cfg = state.get("llm_dispatch_config", {}) or {}
+        try:
+            limit = int(cfg.get("repeated_search_turns", _REPEATED_SEARCH_TURNS))
+        except (TypeError, ValueError):
+            limit = _REPEATED_SEARCH_TURNS
+        self.limit = max(1, min(10, limit))
+        self._seen: set[str] = set()
+        self._repeat_turns = 0
+
+    @staticmethod
+    def _key(call: dict[str, Any]) -> str:
+        return json.dumps(
+            [call.get("name"), call.get("input")], sort_keys=True, default=str)
+
+    def stalled(self, calls: list[dict[str, Any]]) -> bool:
+        """Call once per turn, with a turn that only navigates, before
+        answering it."""
+        if all(self._key(c) in self._seen for c in calls):
+            self._repeat_turns += 1
+        else:
+            self._repeat_turns = 0
+        return self._repeat_turns >= self.limit
+
+    def answer(self, call: dict[str, Any], result: str) -> str:
+        key = self._key(call)
+        if key not in self._seen:
+            self._seen.add(key)
+            return result
+        return (
+            "You already made this exact call; its answer has not changed. Do "
+            "not repeat it. If what you are looking for is not there, it does "
+            f"not exist.\n{result}"
+        )
+
+
+def _tools_without(
+    tools: list[dict[str, Any]], names: set[str],
+) -> list[dict[str, Any]]:
+    return [t for t in tools if t.get("name") not in names]
+
+
 # Cap on continuation cycles for nodes that opt into
 # llm_dispatch.continue_on_length.<role>. See the comment on that
 # section in config/config.json for the per-role risk profile.
@@ -3599,6 +3680,9 @@ def _resolve_repair_emission_rounds(state: "AgentState") -> int:
 #: validation failure, read-before-edit, an unparsed emission, a test edit
 #: the review refused (the refusal says what to change) — is exactly what
 #: another attempt fixes.
+#: Mirrors ``test_edit_review.REFUSED``, which is imported lazily here.
+_TEST_EDIT_REFUSED = "[test-edit-refused]"
+
 _REPAIR_POLICY_FAILURE_MARKERS: tuple[str, ...] = (
     "not in skill allowlist",
     "is outside this round's allowed paths",
@@ -4381,6 +4465,8 @@ async def _review_test_edits(
         except OSError:
             return None
 
+    settings = _ter.ReviewSettings.from_gateway_config(
+        getattr(gateway, "config", None))
     try:
         # A process killed inside an earlier trial leaves that trial's
         # edits on disk and their prior bytes in the journal. Put them back
@@ -4400,6 +4486,9 @@ async def _review_test_edits(
                 file=rel, before=before, after=after,
                 production_fault=_ter.production_fault_reason(
                     diagnostics, rel,
+                ),
+                failure=_ter.failure_report(
+                    diagnostics, rel, settings.max_report_chars,
                 ),
             ))
 
@@ -4443,9 +4532,7 @@ async def _review_test_edits(
         try:
             result = await _ter.judge(
                 edits, dispatch=_dispatch, criterion_text=_criterion_text,
-                settings=_ter.ReviewSettings.from_gateway_config(
-                    getattr(gateway, "config", None)
-                ),
+                settings=settings,
                 reviewed_files=reviewed_files,
             )
         finally:
@@ -4494,7 +4581,8 @@ async def _review_test_edits(
                 success=False,
                 file=str(getattr(blocks[i], "file", "") or ""),
                 operation=getattr(blocks[i], "operation", None),
-                error=_ter.refusal_message(verdict),
+                error=_ter.refusal_message(
+                    verdict, _ter.refusal_count(loop_counter, rel)),
             ))
             refused_idx.add(i)
 
@@ -4672,6 +4760,8 @@ async def _patching_tool_loop(
 
     read_file_cap = _resolve_patching_read_file_cap(state)
     rounds = 0
+    ledger = _SearchLedger(state)
+    stalled = False
     while rounds < read_file_cap:
         tool_calls_list = getattr(response, "tool_calls", None) or []
         # Navigation calls the loop resolves-and-continues on: read_file plus
@@ -4688,6 +4778,9 @@ async def _patching_tool_loop(
         ]
         if not nav_calls:
             return response, budget, messages, files_seen
+        if len(nav_calls) == len(tool_calls_list) and ledger.stalled(nav_calls):
+            stalled = True
+            break
         rounds += 1
         # Persist the assistant turn — typed blocks so the next round's
         # tool_result references match against the right tool_use ids.
@@ -4710,7 +4803,7 @@ async def _patching_tool_loop(
             tool_results.append({
                 "type": "tool_result",
                 "tool_use_id": call.get("id", ""),
-                "content": result_text,
+                "content": ledger.answer(call, result_text),
             })
             if _tool_name != "read_file":
                 continue
@@ -4781,35 +4874,34 @@ async def _patching_tool_loop(
             )
             break
 
-    if rounds >= read_file_cap:
+    from harness.retrieval_tools import RETRIEVAL_TOOL_NAMES
+
+    nav_names = set(RETRIEVAL_TOOL_NAMES) | {"read_file"}
+    pending = list(getattr(response, "tool_calls", None) or [])
+    # Only a response that is still navigating is replaced: one that carries
+    # edits is the answer, however many rounds it took to get there.
+    if (
+        (stalled or rounds >= read_file_cap) and pending
+        and all(c.get("name") in nav_names for c in pending)
+    ):
         logger.info(
-            "[patching_tool_loop] hit cap of %d read_file rounds; "
-            "patching proceeds with what the LLM has so far.",
-            read_file_cap,
+            "[patching_tool_loop] %s; withdrawing the search tools and asking "
+            "for patches.",
+            "the model repeated searches it had already made" if stalled
+            else f"hit cap of {read_file_cap} read_file rounds",
         )
-        # Audit §6.3: tell the model the read-cap is hit and ask it
-        # to emit patches now. Without this synthetic note, the final
-        # response still carries unfulfilled ``read_file`` tool_calls
-        # which downstream code treats as "the LLM is asking for more
-        # files" — the LLM never learns to stop and produce patches.
+        # The unanswered calls are not stored, so no tool_use id is left open.
+        messages.append(MessageDict(role="user", content=_SEARCH_OVER))
+        final_kwargs = dict(dispatch_kwargs)
+        if final_kwargs.get("tools"):
+            final_kwargs["tools"] = _tools_without(final_kwargs["tools"], nav_names)
         try:
-            # Best-effort one more dispatch with a guiding nudge.
-            messages.append(MessageDict(
-                role="user",
-                content=(
-                    f"[System]: You've used the read_file / search tools "
-                    f"{read_file_cap} times — the cap is reached. "
-                    f"Emit SEARCH/REPLACE patches now using what you've "
-                    f"already seen. Do NOT call read_file or any search tool "
-                    f"(grep/glob/list_dir/find_symbol/etc.) again."
-                ),
-            ))
             response, budget = await gateway.dispatch(
                 messages=list(messages),
                 role=NodeRole.PATCHING,
                 cache_family='patching:patching_tool_loop',
                 budget_remaining_usd=budget,
-                **dispatch_kwargs,
+                **final_kwargs,
             )
         except Exception as exc:  # noqa: BLE001 — best-effort, caller has the cap response
             logger.debug("[patching_tool_loop] post-cap dispatch failed: %s", exc)
@@ -4971,12 +5063,18 @@ async def _dispatch_tools_as_dsl(
             return _resolve_read_file_call(c, workspace)
         return await resolve_retrieval_call(c, workspace, config=retrieval_cfg)
 
-    async def _once(msgs: list["MessageDict"], b: float) -> tuple[Any, float]:
+    async def _once(
+        msgs: list["MessageDict"], b: float,
+        offered: Optional[list[dict[str, Any]]] = None,
+    ) -> tuple[Any, float]:
         return await gateway.dispatch(
             messages=list(msgs), role=role, budget_remaining_usd=b,
-            cache_family=cache_family, tools=tools, **extra,
+            cache_family=cache_family,
+            tools=tools if offered is None else offered, **extra,
         )
 
+    ledger = _SearchLedger(state)
+    stalled = False
     _exp_on = experiment_log is not None and any(
         t.get("name") == _tx.TOOL_NAME for t in tools
     )
@@ -5100,17 +5198,46 @@ async def _dispatch_tools_as_dsl(
         # since the edit is what the round is for.
         if not searches or len(searches) < len(calls):
             break
+        if ledger.stalled(searches):
+            stalled = True
+            break
         rounds += 1
         local.append(_build_assistant_tool_turn(response))
         local.append(MessageDict(role="user", content=[
             {
                 "type": "tool_result",
                 "tool_use_id": c.get("id") or "",
-                "content": await _resolve_nav(c),
+                "content": ledger.answer(c, await _resolve_nav(c)),
             }
             for c in searches
         ]))
         response, budget = await _once(local, budget)
+        usages.append(response.usage)
+
+    # Out of allowance, or going in circles, and still asking: without this the
+    # request is discarded below and the round produces nothing.
+    pending = list(getattr(response, "tool_calls", None) or [])
+    edit_tools = _tools_without(tools, _nav_names)
+    if (
+        pending and edit_tools and (stalled or rounds >= cap)
+        and all(c.get("name") in _nav_names for c in pending)
+    ):
+        logger.warning(
+            "[%s] %s — withdrawing the search tools and asking for edits.",
+            node_label,
+            "the model repeated searches it had already made" if stalled
+            else f"all {cap} navigation rounds used",
+        )
+        local.append(_build_assistant_tool_turn(response))
+        local.append(MessageDict(role="user", content=[
+            {
+                "type": "tool_result",
+                "tool_use_id": c.get("id") or "",
+                "content": _SEARCH_OVER,
+            }
+            for c in pending
+        ]))
+        response, budget = await _once(local, budget, edit_tools)
         usages.append(response.usage)
 
     if len(usages) > 1:
@@ -5972,6 +6099,12 @@ async def patching_node(state: AgentState) -> dict[str, Any]:
                     continue
                 if os.path.isfile(os.path.join(workspace, _p)):
                     _scope_for_preflight.append(_p)
+            _app_root = _story_app_root(state, _story_scope)
+            if (
+                _app_root and _app_root not in _scope_for_preflight
+                and os.path.isfile(os.path.join(workspace, _app_root))
+            ):
+                _scope_for_preflight.append(_app_root)
         preflight_section = ""
         if _scope_for_preflight:
             # Bug B fix (2026-07-10): make sure the dict exists on
@@ -10249,7 +10382,7 @@ def _format_stuck_rewrite_mandate(
     ≥ 2 misses that unlocks REWRITE_FILE as an option). This is the
     recovery-round mandate: the file has already crossed the >= 3 miss
     threshold, the router would have HITL'd, but ``repair_node`` stamped
-    ``node_state.stuck_rewrite_signal_paths`` first — so the router
+    ``state["stuck_rewrite_signal_paths"]`` first — so the router
     routes back here for one shot instead. The prompt tells the LLM:
     surgical patches on this file are BANNED this round, emit
     REWRITE_FILE with the current on-disk content shown below and the
@@ -10335,7 +10468,7 @@ def _decide_stuck_rewrite_signal(
 
       * ``newly_stuck``: files that just crossed the limit AND have not
         already exhausted their recovery. Stamped into
-        ``node_state["stuck_rewrite_signal_paths"]`` so the router
+        ``state["stuck_rewrite_signal_paths"]`` so the router
         routes back to repair_node for a REWRITE_FILE-only round on
         those files instead of escalating to HITL.
       * ``attempted_next``: the ledger to persist under
@@ -10344,17 +10477,18 @@ def _decide_stuck_rewrite_signal(
         in ``rb_misses``) drop off the ledger — a self-healing file is
         eligible for recovery again if it gets stuck later.
 
-    Lifecycle: the ledger is per-session, not per-batch — it lives
-    alongside ``replace_block_misses_per_file`` which the batch reset
-    also preserves (per the session 2d0164f0 rationale). Two sites
-    prune it:
+    Lifecycle: the ledger lives and dies with
+    ``replace_block_misses_per_file``. HITL resume keeps both (session
+    2d0164f0 rationale). Three sites prune it:
 
+      * ``compiler_node`` on a green build clears it, with the miss counts
+        and any pending signal.
       * ``cli._reset_hitl_trip_counters`` drops entries for files
         whose miss counter it just capped to 2, so a headless
         auto-resume from a stuck-file HITL actually gets its recovery
         round instead of being vetoed by the pre-HITL ledger entry.
-      * ``graph._rewind_suspended_checkpoint`` on the auto-abandon
-        path clears the whole ledger (the operator's manual fix
+      * ``graph._rewind_suspended_checkpoint`` after a headless
+        auto-resume cap stop clears the whole ledger (the operator's manual fix
         outside the harness may have addressed every stuck file).
 
     Pure function so the "one shot per file" semantics are testable
@@ -16887,6 +17021,10 @@ def _targeted_tests_first_selectors(
     """Return the prior round's failing pytest nodeids when the
     fail-to-pass fast path applies, else ``[]``.
 
+    The diagnostics keep one failure per file and error type, so the run's
+    full list (``node_state["pytest_failing_nodeids"]``) is used when it
+    describes the same run.
+
     Eligibility: compiler.targeted_tests_first enabled (default True),
     a pytest build command, not the final pre-exit verify, and EVERY
     prior failure carries a nodeid (≤ :data:`_TARGETED_MAX_NODEIDS`
@@ -16921,7 +17059,11 @@ def _targeted_tests_first_selectors(
         return []
     if not all(d.get("pytest_nodeid") for d in prior_errors):
         return []
-    nodeids = sorted({str(d["pytest_nodeid"]) for d in prior_errors})
+    named = {str(d["pytest_nodeid"]) for d in prior_errors}
+    listed = set(
+        (state.get("node_state") or {}).get("pytest_failing_nodeids") or []
+    )
+    nodeids = sorted(listed if named <= listed else named)
     if not nodeids or len(nodeids) > _TARGETED_MAX_NODEIDS:
         return []
     return nodeids
@@ -17150,6 +17292,119 @@ async def _client_build_gate(
     return result.diagnostics
 
 
+def _static_opinion_rounds(state: AgentState) -> int:
+    """``compiler.static_finding_repair_rounds``, clamped."""
+    from harness.static_preflight import DEFAULT_OPINION_REPAIR_ROUNDS
+
+    cfg = state.get("compiler_config")
+    raw = (cfg if isinstance(cfg, dict) else {}).get(
+        "static_finding_repair_rounds", DEFAULT_OPINION_REPAIR_ROUNDS)
+    try:
+        return max(0, min(20, int(raw)))
+    except (TypeError, ValueError):
+        return DEFAULT_OPINION_REPAIR_ROUNDS
+
+
+def _merge_static_findings(
+    state: AgentState, plan: Any, exit_code: int,
+    compiler_errors: list[Any], loop_counter: dict[str, Any],
+    node_state: dict[str, Any], workspace: str,
+) -> tuple[int, list[Any]]:
+    """Put the static findings beside the build's own results.
+
+    Blocking findings lead the diagnostics and turn a green build red.
+    Advisories are attached to failures in their own file and otherwise only
+    logged. An expired opinion is recorded once as a defect and stops failing
+    the build. Returns ``(exit_code, compiler_errors)``.
+    """
+    from harness import static_preflight as _sp
+
+    _sp.forget_resolved(
+        loop_counter, [*plan.blocking, *plan.advisory, *plan.expired])
+
+    if plan.blocking:
+        compiler_errors = list(plan.blocking) + list(compiler_errors)
+        if exit_code == 0:
+            logger.warning(
+                "[compiler_node] Tests passed, but %d static finding(s) "
+                "still stand: %s", len(plan.blocking),
+                ", ".join(sorted({str(d.get("error_code"))
+                                  for d in plan.blocking})),
+            )
+            exit_code = 1
+            node_state["last_build_output"] = "\n".join(
+                str(d.get("message", "")) for d in plan.blocking[:5])
+
+    if plan.advisory:
+        annotated = (
+            _sp.annotate_with_advisories(
+                compiler_errors, plan.advisory, workspace)
+            if exit_code != 0 else 0
+        )
+        logger.info(
+            "[compiler_node] %d test-hygiene advisory(ies), attached to %d "
+            "failing diagnostic(s); they do not fail the build: %s",
+            len(plan.advisory), annotated,
+            ", ".join(f"{d['file']}:{d['line']}" for d in plan.advisory[:6]),
+        )
+
+    recorded = list(loop_counter.get(_sp.LC_EXPIRED) or [])
+    fresh = [d for d in plan.expired if _sp.finding_key(d) not in recorded]
+    if fresh:
+        logger.warning(
+            "[compiler_node] %d static finding(s) survived their repair "
+            "allowance (compiler.static_finding_repair_rounds) and no longer "
+            "fail the build; recorded as defects: %s", len(fresh),
+            "; ".join(f"{d.get('error_code')} {d.get('file')}"
+                      for d in fresh[:6]),
+        )
+        _record_static_defects(state, fresh)
+        loop_counter[_sp.LC_EXPIRED] = recorded + [
+            _sp.finding_key(d) for d in fresh]
+        try:
+            from harness.observability import emit_event
+            emit_event(
+                "static_findings_expired", count=len(fresh),
+                codes=sorted({str(d.get("error_code")) for d in fresh}),
+            )
+        except Exception:  # noqa: BLE001 — telemetry must not block
+            pass
+    return exit_code, compiler_errors
+
+
+def _record_static_defects(
+    state: AgentState, findings: list[dict[str, Any]],
+) -> None:
+    """A ``defects`` row per expired finding. Best-effort."""
+    workspace = str(state.get("workspace_path") or "")
+    try:
+        from harness import story_state
+        app = story_state.app_name_for_workspace(workspace)
+        conn = story_state.open_story_db(workspace_path=workspace)
+    except Exception as exc:  # noqa: BLE001 — the record must not block
+        logger.warning("[compiler_node] could not open the story DB: %s", exc)
+        return
+    try:
+        for d in findings:
+            story_state.record_defect(
+                conn, workspace=app, story_key=None,
+                session_id=str(state.get("session_id") or ""),
+                severity="static_finding_unresolved",
+                summary=(f"{d.get('error_code')} in {d.get('file')} was not "
+                         "resolved by repair")[:500],
+                diagnostic={k: d.get(k) for k in
+                            ("error_code", "file", "line", "message")},
+            )
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[compiler_node] static defect not recorded: %s", exc)
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 async def compiler_node(state: AgentState) -> dict[str, Any]:
     """
     Node 3: The Verifier.
@@ -17215,6 +17470,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
         node_state["current_node"] = "compiler"
         node_state["last_build_output"] = "\n".join(
             str(d.get("message", "")) for d in lock_diags[:3])
+        node_state["pytest_failing_nodeids"] = []
         return {
             "exit_code": 1,
             "compiler_errors": lock_diags,
@@ -17538,6 +17794,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
             short_circuit_state = dict(state.get("node_state", {}) or {})
             short_circuit_state["current_node"] = "compiler"
             short_circuit_state["link_check_failed"] = True
+            short_circuit_state["pytest_failing_nodeids"] = []
             short_circuit_state["last_build_output"] = (
                 f"Pre-build link check failed: {len(link_diags)} relative "
                 "import(s) do not resolve to any file on disk. The actual "
@@ -17570,39 +17827,50 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     # import this way. Measured against that workspace: 1 diagnostic, exact
     # line, 0.02s.
     #
-    # Findings are returned as this round's diagnostics and the sandbox is
-    # skipped -- there is no point compiling code that cannot execute its
-    # first line, and the repair loop reads these exactly like any other
-    # compiler_errors entry. The checker is false-negative-biased and never
-    # raises, so an empty result simply falls through to the normal build.
+    # What a finding may do is decided by ``plan_findings``: only a finding
+    # that cannot execute skips the sandbox, and only until repair has seen
+    # it. Everything else is reported beside the real test results (merged
+    # below), so no static check can stop the tests running (lumina 01a23d2a).
+    from harness import static_preflight as _sp
+
     try:
-        from harness.static_preflight import run_static_preflight
-        _preflight_diags = run_static_preflight(workspace)
+        _static_diags = _sp.run_static_preflight(workspace)
     except Exception:  # noqa: BLE001 — preflight must never block a build
-        _preflight_diags = []
-    if _preflight_diags:
+        _static_diags = []
+    _opinion_rounds = _static_opinion_rounds(state)
+    _plan = _sp.plan_findings(
+        _static_diags, loop_counter.get(_sp.LC_SHOWN) or {},
+        opinion_rounds=_opinion_rounds,
+    )
+    if _plan.skip_sandbox:
         logger.warning(
             "[compiler_node] Static preflight found %d defect(s) that cannot "
             "survive execution; using them as this round's diagnostics and "
             "skipping the sandbox build.",
-            len(_preflight_diags),
+            len(_plan.blocking),
         )
         try:
             from harness.observability import emit_event as _emit_sp
             _emit_sp(
                 "static_preflight_short_circuit",
-                count=len(_preflight_diags),
-                files=sorted({d["file"] for d in _preflight_diags})[:10],
+                count=len(_plan.blocking),
+                files=sorted({d["file"] for d in _plan.blocking})[:10],
             )
         except Exception:  # noqa: BLE001 — telemetry must not block
             pass
         return {
             "exit_code": 1,
-            "compiler_errors": _preflight_diags,
+            "compiler_errors": _plan.blocking,
             "node_state": {
+                **(state.get("node_state") or {}),
                 "current_node": "compiler",
+                # No test ran: what an earlier round printed is not evidence
+                # about this code, and parking reads it as such.
+                "last_build_output": "\n".join(
+                    str(d.get("message", "")) for d in _plan.blocking),
+                "pytest_failing_nodeids": [],
                 "static_preflight": {
-                    "count": len(_preflight_diags),
+                    "count": len(_plan.blocking),
                     "skipped_sandbox": True,
                 },
             },
@@ -17612,7 +17880,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
             # fingerprints, or the "[persisted from previous round]" marker
             # and every staleness check downstream read this round as though
             # it never happened.
-            **_rotate_diag_fingerprints_delta(state, _preflight_diags),
+            **_rotate_diag_fingerprints_delta(state, _plan.blocking),
         }
 
     smoke_enabled = True
@@ -17698,6 +17966,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
             # Rotate survival-tracking fingerprints — see
             # _rotate_diag_fingerprints_delta. Regression fix for the
             # runaway repair loop in session 7e4cba32.
+            short_circuit_state["pytest_failing_nodeids"] = []
             return {
                 "exit_code": 1,
                 "compiler_errors": smoke_errors,
@@ -17711,11 +17980,10 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     # OpenAPI schema). Catches the seam bug the per-component unit tests are
     # blind to: the frontend calling an endpoint the backend never
     # implemented (e.g. /api/csrf-token), which ships a silently-broken app.
-    # Runs AFTER prod-smoke so the app is known to import cleanly. Advisory +
-    # degrade-to-skip — any schema-acquisition failure returns no diagnostics
-    # rather than blocking the build. Same short-circuit contract as the
-    # link-check / smoke blocks, so ROUTE_UNRESOLVED flows into repair with
-    # no routing changes.
+    # Runs AFTER prod-smoke so the app is known to import cleanly. Degrades to
+    # skip — any schema-acquisition failure returns no diagnostics. A finding
+    # is an opinion, not a crash: it is merged with the test results below
+    # rather than replacing them.
     if state.get("run_route_check", True):
         try:
             route_install_step = (
@@ -17735,22 +18003,11 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
             )
             route_diags = []
         if route_diags:
-            short_circuit_state = dict(state.get("node_state", {}) or {})
-            short_circuit_state["current_node"] = "compiler"
-            short_circuit_state["route_check_failed"] = True
-            short_circuit_state["last_build_output"] = (
-                f"Client↔server route contract check failed: {len(route_diags)} "
-                "client API call(s) target backend routes that do not exist. "
-                "The build was skipped. Add the missing route(s) to the backend "
-                "or correct the client path(s)."
+            _static_diags = _static_diags + list(route_diags)
+            _plan = _sp.plan_findings(
+                _static_diags, loop_counter.get(_sp.LC_SHOWN) or {},
+                opinion_rounds=_opinion_rounds,
             )
-            return {
-                "exit_code": 1,
-                "compiler_errors": route_diags,
-                "node_state": short_circuit_state,
-                "loop_counter": loop_counter,
-                **_rotate_diag_fingerprints_delta(state, route_diags),
-            }
 
     # Delegate to the sandbox module for actual execution.
     from harness.sandbox import SandboxExecutor
@@ -17805,7 +18062,10 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     _prior_nodeids = _targeted_tests_first_selectors(
         state, build_cmd, is_pre_exit_verify=is_pre_exit_verify,
     )
+    from harness import blocker_parking as _bp
+
     result = None
+    full_suite_ran = True
     if _prior_nodeids:
         import shlex as _shlex
         _selectors = " ".join(_shlex.quote(n) for n in _prior_nodeids)
@@ -17821,9 +18081,17 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
         # test verdict — run the full suite. The old code keyed the
         # stale-nodeid case to exit 5 and only fell through by accident
         # (the usage-error output happens to parse to zero diagnostics).
+        _still = _bp.complete_failing_nodeids(
+            getattr(targeted_result, "full_output", "")
+            or targeted_result.raw_output
+        )
+        # Some of them passing is when the whole suite has to be asked again:
+        # the patches that fixed them may have broken others.
+        _progressed = bool(_still) and not set(_prior_nodeids) <= set(_still)
         if (
             targeted_result.exit_code not in (0, 4, 5)
             and targeted_result.diagnostics
+            and not _progressed
         ):
             logger.info(
                 "[compiler_node:targeted] %d selector(s) still failing "
@@ -17832,11 +18100,13 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
                 len(_prior_nodeids), targeted_result.exit_code,
             )
             result = targeted_result
+            full_suite_ran = False
         else:
             logger.info(
-                "[compiler_node:targeted] Prior failing selector(s) now "
-                "pass (exit=%d) — running the full suite for "
-                "regressions and remaining failures.",
+                "[compiler_node:targeted] %s (exit=%d) — running the full "
+                "suite for regressions and remaining failures.",
+                "Some prior failing selector(s) now pass" if _progressed
+                else "Prior failing selector(s) now pass",
                 targeted_result.exit_code,
             )
         try:
@@ -17892,6 +18162,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
                 pass
             result = await executor.run(build_cmd)
             exit_code = result.exit_code
+            full_suite_ran = True
             if exit_code == 0:
                 logger.info(
                     "[compiler_node:review-revert] Build green again after "
@@ -18271,6 +18542,10 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     node_state: dict[str, Any] = dict(state.get("node_state", {}) or {})
     node_state["current_node"] = "compiler"
     node_state["last_build_output"] = raw_log
+    failing_nodeids = (
+        _bp.complete_failing_nodeids(full_log) if "pytest" in build_cmd else []
+    )
+    node_state["pytest_failing_nodeids"] = failing_nodeids
     # The reviewer-regression snapshot is valid for exactly ONE re-verify —
     # the build immediately following the re-patch that produced it. Clearing
     # it unconditionally (green or red, reverted or not) stops it being
@@ -18489,7 +18764,24 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
             node_state["last_build_output"] = "\n".join(
                 str(d.get("message", "")) for d in _client_diags[:5])
 
+    exit_code, compiler_errors = _merge_static_findings(
+        state, _plan, exit_code, compiler_errors, loop_counter, node_state,
+        workspace,
+    )
+
     _retire_stale_contradiction(loop_counter, compiler_errors, exit_code)
+
+    # What parking goes back to if the failures below are chased to a cap. Once
+    # the tests all pass, an older red state is behind us even when a later gate
+    # keeps the build red: going back to it would undo what was done since.
+    if exit_code == 0 or (full_suite_ran and result.exit_code == 0):
+        _bp.forget_verified_states(loop_counter)
+    elif full_suite_ran and result.exit_code == 1:
+        _bp.record_verified_state(
+            loop_counter, workspace=workspace,
+            failing_nodeids=failing_nodeids,
+            batch_id=int(state.get("current_batch_id") or 0),
+        )
 
     return_dict: dict[str, Any] = {
         "exit_code": exit_code,
@@ -18519,7 +18811,8 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
         if _ab_commit.is_harness_owned(_ws_owned):
             return_dict["modified_files"] = sorted(
                 set(state.get("modified_files") or [])
-                | set(_ab_commit.owned_files_present(_ws_owned)))
+                | set(_ab_commit.owned_files_present(_ws_owned))
+                | set(_ab_commit.entry_files_present(_ws_owned)))
 
     # Persist the adapted command so repair_node / patching_node prompts
     # and subsequent compiler invocations see the updated value.
@@ -18539,6 +18832,14 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
         # Anything appended after this point reflects a real drift between
         # what tests verified and what's on disk.
         return_dict["pending_mutations"] = []
+        # No file is stuck once the build is green. The miss counts, the
+        # recovery ledger and any pending signal go together: dropping only the
+        # signal would leave a file marked as already recovered, and its next
+        # failure would reach HITL without ever getting the rewrite round.
+        loop_counter["replace_block_misses_per_file"] = {}
+        loop_counter["stuck_rewrite_recovery_attempted"] = []
+        return_dict["stuck_rewrite_signal_paths"] = []
+        loop_counter.pop("test_edit_refusals_per_file", None)
         # Phase K — mark batch-mode's compile gate as passed so
         # ``route_after_story_loop`` skips re-running this chain on a
         # resumed session. No-op outside batch-mode.
@@ -18565,7 +18866,11 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
         from harness.observability import emit_event as _emit_lc_snap
         _emit_lc_snap(
             "loop_counter_snapshot",
-            loop_counter=dict(loop_counter),
+            # The verified states hold whole source files: not telemetry.
+            loop_counter={
+                k: v for k, v in loop_counter.items()
+                if k not in (_bp.LC_VERIFIED_STATES, _bp.LC_REPAIR_WRITES)
+            },
             exit_code=exit_code,
             n_diagnostics=len(compiler_errors),
         )
@@ -18815,11 +19120,16 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
     the conditional edge will route to human_intervention_node instead.
     """
     logger.info("[repair_node] Analyzing compiler errors and preparing fix...")
+    # For the cost of the whole iteration: judge, fan-out and reviewer calls
+    # as well as the repair call itself.
+    spent_at_entry = float((_session_spend() or {}).get("total_cost_usd", 0.0))
 
     loop_counter = state.get("loop_counter", {})
     loop_counter = dict(loop_counter)
     loop_counter["repair"] = loop_counter.get("repair", 0) + 1
     loop_counter["total_repairs"] = loop_counter.get("total_repairs", 0) + 1
+    from harness.static_preflight import note_shown_to_repair
+    note_shown_to_repair(loop_counter, state.get("compiler_errors") or [])
 
     # Phase 1.1 — progress-based budget. The previous repair iteration's
     # patches were applied, then compiler_node ran again; if the resulting
@@ -20261,23 +20571,25 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
         )
     # Stuck-target recovery round. When repair_node's PREVIOUS iteration
     # detected a file crossing the REPLACE_BLOCK stuck-target limit for
-    # the first time, it stamped ``node_state.stuck_rewrite_signal_paths``
+    # the first time, it stamped ``state["stuck_rewrite_signal_paths"]``
     # so ``route_after_compiler`` routes back here (instead of HITL) for
     # exactly one recovery round. This mandate is stronger than the ≥2-
     # miss "REWRITE_FILE UNLOCKED" grant below — it BANS surgical ops on
     # the listed files this round and injects each file's current bytes
     # so the LLM can produce a clean rewrite without another READ_FILE.
-    # Consumed on entry: the returned node_state below sets the list back
-    # to [] so a subsequent round without a fresh trigger doesn't re-run
-    # the recovery prompt.
-    _rewrite_signal_raw = (state.get("node_state") or {}).get(
-        "stuck_rewrite_signal_paths"
-    )
+    # Spent by the round that puts it in front of the model: the return at the
+    # end of this node replaces the channel. The returns above (preflight and
+    # autofix short-circuits) never reach the model and leave it pending.
+    _rewrite_signal_raw = state.get("stuck_rewrite_signal_paths")
     _rewrite_signal_paths: list[str] = (
         [str(p) for p in _rewrite_signal_raw]
         if isinstance(_rewrite_signal_raw, list) else []
     )
     if _rewrite_signal_paths:
+        logger.info(
+            "[repair_node] REWRITE_FILE-only recovery round for %s.",
+            _rewrite_signal_paths,
+        )
         error_summary += _format_stuck_rewrite_mandate(
             _rewrite_signal_paths, workspace_path,
         )
@@ -20341,6 +20653,7 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
         return {
             "node_state": {"current_node": "repair", "error": "No gateway configured"},
             "loop_counter": loop_counter,
+            "stuck_rewrite_signal_paths": [],
         }
     # The same switch that puts "Native tool-use is ENABLED" into the shared
     # system prompt (_build_system_prompt). Repair must honour it, or it tells
@@ -22135,6 +22448,10 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 len(_screen_rejections),
                 ", ".join(sorted({r.file for r in _screen_rejections})),
             )
+        from harness import blocker_parking as _bp
+        _bp.remember_before_patch(
+            loop_counter, workspace, [b.file for b in _blocks_kept],
+        )
         patch_results, modified_files = await apply_patch_blocks(
             _blocks_kept,
             workspace,
@@ -22142,6 +22459,9 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             allowed_paths=allowed_paths,
             files_seen_by_llm=files_seen_by_llm,
             enforce_read_before_edit=enforce_read,
+        )
+        _bp.remember_after_patch(
+            loop_counter, workspace, [b.file for b in _blocks_kept],
         )
 
         # ---- In-turn correction (B2) -------------------------------------
@@ -22323,6 +22643,9 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             _blocks_kept = list(_blocks_kept) + list(_retry_kept)
             if not _retry_kept:
                 break
+            _bp.remember_before_patch(
+                loop_counter, workspace, [b.file for b in _retry_kept],
+            )
             _retry_results, modified_files = await apply_patch_blocks(
                 _retry_kept,
                 workspace,
@@ -22330,6 +22653,9 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 allowed_paths=allowed_paths,
                 files_seen_by_llm=files_seen_by_llm,
                 enforce_read_before_edit=enforce_read,
+            )
+            _bp.remember_after_patch(
+                loop_counter, workspace, [b.file for b in _retry_kept],
             )
             patch_results = list(patch_results) + list(_retry_results)
         if _inturn_round:
@@ -22388,6 +22714,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         _noop_rejects = [
             r for r in patch_results
             if getattr(r, "no_op", False) and not getattr(r, "success", False)
+            and not getattr(r, "already_applied", False)
         ]
         if _noop_rejects:
             _assert_hist = loop_counter.setdefault("noop_assert_history", {})
@@ -22928,6 +23255,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                     str(getattr(r, "file", "") or "")
                     for r in patch_results
                     if getattr(r, "no_op", False)
+                    and not getattr(r, "already_applied", False)
                     and str(getattr(r, "file", "") or "")
                     and _patches_touched_judge_files(
                         [r], _judge_named_now, include_attempts=True,
@@ -23120,6 +23448,9 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 continue
             if op_str != "replace_block":
                 continue
+            # Its search matched: nothing about the model's view is wrong.
+            if getattr(r, "already_applied", False):
+                continue
             if r.success:
                 rb_misses.pop(r.file, None)
                 # Any successful non-rewrite op on a file means the LLM
@@ -23128,6 +23459,11 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             elif (
                 isinstance(r.error, str)
                 and "not in skill allowlist" not in r.error
+                # A refused test edit never reached the file, so it says
+                # nothing about whether the search text matches it. Counted
+                # here, refusals read as "the model has lost track of the
+                # file" and sent a test into the REWRITE recovery.
+                and not r.error.startswith(_TEST_EDIT_REFUSED)
             ):
                 rb_misses[r.file] = rb_misses.get(r.file, 0) + 1
         loop_counter["replace_block_misses_per_file"] = rb_misses
@@ -23135,13 +23471,12 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
 
         # Stuck-target rewrite-recovery signal. When a file's miss counter
         # crosses the router's ``stuck_target_limit`` (default 3) for the
-        # first time in this batch, stamp
-        # ``node_state.stuck_rewrite_signal_paths`` so
+        # first time, stamp ``state["stuck_rewrite_signal_paths"]`` so
         # ``route_after_compiler`` routes back here for one REWRITE_FILE-
         # only recovery round instead of HITL. ``stuck_rewrite_recovery
-        # _attempted`` (per-batch, cleared at batch_commit_node) is the
-        # idempotency ledger — a file gets at most one recovery round per
-        # batch; if the recovery round also fails to unstick it, the
+        # _attempted`` is the idempotency ledger (see
+        # ``_decide_stuck_rewrite_signal``) — a file gets one recovery round
+        # per stuck episode; if that round also fails to unstick it, the
         # router escalates on the next pass.
         #
         # This block runs AFTER the miss-counter update above so
@@ -23247,18 +23582,23 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             ),
         )
 
+        _spend_now = _session_spend()
+        iteration_cost = (
+            float(_spend_now.get("total_cost_usd", 0.0)) - spent_at_entry
+            if _spend_now is not None else response.usage.cost_usd
+        )
         logger.info(
             "[repair_node] Repair #%d complete. prompt=%d tokens_out=%d cost=$%.6f budget_left=$%.4f "
             "patches=%d succeed=%d no_op=%d fail=%d consecutive_zero=%d",
             loop_counter["total_repairs"],
             response.usage.prompt_tokens,
             response.usage.output_tokens,
-            response.usage.cost_usd,
+            iteration_cost,
             new_budget,
             len(patch_results), real_success_count, no_op_count, fail_count,
             loop_counter["consecutive_zero_patch_rounds"],
         )
-        _emit_per_stage_spend_summary(token_tracker)
+        _emit_per_stage_spend_summary()
 
         # Task 11 (2026-07-12): park the hashes on loop_counter for
         # cross-node persistence; see patching_node's matching call
@@ -23294,14 +23634,10 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 # B5: persist what the LLM has been shown so the next
                 # repair iteration's drift detector has the full record.
                 "files_seen_by_llm": files_seen_by_llm,
-                # Stuck-target REWRITE recovery signal — consumed on entry
-                # by the block that builds ``error_summary`` (via
-                # ``_format_stuck_rewrite_mandate``). ``_newly_stuck``
-                # populates it when this round detected a fresh crossing;
-                # otherwise it clears any prior round's stamp so the
-                # mandate doesn't re-fire on unrelated subsequent rounds.
-                "stuck_rewrite_signal_paths": _stuck_rewrite_signal_paths_next,
             },
+            # This round spent any pending signal; arm one only for a file
+            # that first crossed the limit now.
+            "stuck_rewrite_signal_paths": _stuck_rewrite_signal_paths_next,
         }
     except RuntimeError as exc:
         # Distinguish empty-response (P1.5) and budget-too-low (P1.4) from
@@ -23318,6 +23654,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                     "hitl_trigger": "llm_silent",
                 },
                 "loop_counter": loop_counter,
+                "stuck_rewrite_signal_paths": [],
             }
         if isinstance(exc, BudgetTooLowError):
             logger.warning("[repair_node] Pre-flight budget refusal: %s", exc)
@@ -23329,17 +23666,20 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                     "hitl_trigger": "budget_preflight",
                 },
                 "loop_counter": loop_counter,
+                "stuck_rewrite_signal_paths": [],
             }
         logger.warning("[repair_node] Gateway refused during repair: %s", exc)
         return {
             "node_state": {"current_node": "repair", "error": str(exc), "budget_exhausted": True},
             "loop_counter": loop_counter,
+            "stuck_rewrite_signal_paths": [],
         }
     except Exception as exc:
         logger.exception("[repair_node] Unexpected error during repair.")
         return {
             "node_state": {"current_node": "repair", "error": str(exc)},
             "loop_counter": loop_counter,
+            "stuck_rewrite_signal_paths": [],
         }
 
 
@@ -23644,7 +23984,7 @@ async def human_intervention_node(state: AgentState) -> dict[str, Any]:
     # Observability: the webhook channel emits hitl_pending, but the
     # console/headless paths historically emitted nothing when the
     # breakpoint fired — making "HITLs per run" invisible in the JSONL.
-    # Emitted before the menu loop so headless auto-resume/abandon paths
+    # Emitted before the menu loop so headless auto-resume/stop paths
     # are covered too.
     try:
         from harness.observability import emit_event as _emit_event
@@ -23750,7 +24090,7 @@ async def human_intervention_node(state: AgentState) -> dict[str, Any]:
     # Learning loop (Hook A): distill this failure into a durable rule and
     # STAGE it in state — the cli finalize path is the single writer, so a
     # run that HITLs and then fails records exactly one note. Staged before
-    # the menu loop so the headless direct-abandon and [q] paths carry the
+    # the menu loop so the headless cap stop and [q] paths carry the
     # note out without any cli-side involvement. Fail-open: a post-mortem
     # problem must never break the HITL breakpoint itself.
     post_mortem_cfg: dict[str, Any] = dict(state.get("post_mortem_config") or {})
@@ -25449,8 +25789,8 @@ def route_after_compiler(state: AgentState) -> Literal["repair_node", "human_int
         )
         if stuck_files:
             # REWRITE-recovery override. ``repair_node`` stamps
-            # ``node_state.stuck_rewrite_signal_paths`` the first time a
-            # file crosses the stuck-target limit in this batch. When
+            # ``state["stuck_rewrite_signal_paths"]`` the first time a
+            # file crosses the stuck-target limit. When
             # non-empty, that means the operator hasn't yet been asked
             # AND recovery hasn't yet been attempted — route back to
             # repair_node for one REWRITE_FILE-only round instead of
@@ -25458,9 +25798,7 @@ def route_after_compiler(state: AgentState) -> Literal["repair_node", "human_int
             # second stuck event with the ledger already populated
             # (``stuck_rewrite_recovery_attempted``) will NOT re-stamp,
             # so this branch's signal check fails and we HITL as before.
-            _signal_paths_raw = (
-                (state.get("node_state") or {}).get("stuck_rewrite_signal_paths")
-            )
+            _signal_paths_raw = state.get("stuck_rewrite_signal_paths")
             _signal_paths: list[str] = (
                 [str(p) for p in _signal_paths_raw]
                 if isinstance(_signal_paths_raw, list) else []
@@ -26527,6 +26865,22 @@ def _story_criteria_as_specified(state: AgentState, story_key: str) -> str:
         return ""
 
 
+def _story_app_root(state: AgentState, scope: Any) -> str:
+    """``client/src/App.tsx`` when this story builds UI in a workspace the
+    harness builds, else "". No story's scope names the application root, so
+    pages were written and never mounted."""
+    from harness import appbuild
+
+    workspace = str(state.get("workspace_path") or "")
+    if not workspace or not appbuild.manages(workspace, str(state.get("flow", ""))):
+        return ""
+    if not any(
+        isinstance(p, str) and p.startswith("client/") for p in scope or []
+    ):
+        return ""
+    return appbuild.APP_ROOT_FILE
+
+
 def _build_story_preamble(state: AgentState, phase: str) -> str:
     """Return the per-story scoping preamble for ``phase`` (one of
     ``"patching"``, ``"tests"``). Empty string when no story is active.
@@ -26623,6 +26977,17 @@ def _build_story_preamble(state: AgentState, phase: str) -> str:
 
     rules = "\n".join(marker_lines)
 
+    app_root_block = ""
+    app_root = _story_app_root(state, scope)
+    if phase == "patching" and app_root:
+        app_root_block = (
+            "### Application root\n"
+            f"`{app_root}` belongs to every UI story, listed above or not. "
+            "Create it if it does not exist, and mount there every page or "
+            "top-level component this story adds: one that is not reachable "
+            "from it does not exist for the user.\n\n"
+        )
+
     # ADR-0004 #2 — surface the authoritative NFR-policy definitions behind any
     # embedded [NFR:<id>] acceptance criteria (empty for stories without them).
     _ac_texts = [str(r.get("text", "")) for r in ac_rows] if ac_rows else list(ac)
@@ -26701,6 +27066,7 @@ def _build_story_preamble(state: AgentState, phase: str) -> str:
         "needs one extra parameter), but those edits will be recorded "
         "as cross-story coupling in `TRACEABILITY.md`. Keep the blast "
         "radius small.\n\n"
+        f"{app_root_block}"
         "### Marker contract\n"
         f"{rules}\n\n"
         "---\n\n"
@@ -29940,10 +30306,19 @@ def route_after_hitl(state: AgentState) -> Literal[
     cleanse fires the next time the build completes successfully.
     """
     node_state: dict[str, Any] = state.get("node_state", {})
+    # Set when the harness stopped the run itself, with nobody to ask.
+    stopped = node_state.get("hitl_terminated_reason")
     if node_state.get("hitl_suspend", False):
-        logger.info("[router] HITL: Developer chose to suspend. Routing to END.")
+        if stopped:
+            logger.info(
+                "[router] HITL: run stopped (%s); the session is kept. "
+                "Routing to END.", stopped,
+            )
+        else:
+            logger.info("[router] HITL: Developer chose to suspend. Routing to END.")
         return "__end__"
     if node_state.get("hitl_abandon", False):
+        # Only a developer abandons; the harness's own stops are suspends.
         logger.info("[router] HITL: Developer chose to abandon. Routing to END.")
         return "__end__"
 
@@ -31221,36 +31596,26 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
     node_state = values.get("node_state", {}) or {}
     suspended_from: Optional[str] = node_state.get("suspended_from")
 
-    # Auto-abandon recovery: the headless HITL cap at cli.py:3443 stamps
-    # ``hitl_abandon=True`` when the auto-resume cap trips, so the router
-    # sends the current run to END. That flag was intended for the user's
-    # explicit [q] Abandon choice — reusing it for the cap-hit path meant
-    # a subsequent ``teane resume`` would immediately re-route to END
-    # (route_after_hitl at line ~19242 checks hitl_abandon), giving the
-    # operator no recovery path even after they've fixed the underlying
-    # cause. If ``hitl_auto_resume_cap_hit`` is set we know the abandon
-    # was environmental, not consensual — treat the resume as a Save &
-    # Quit resume: clear the abandon flag and fall through to the
-    # default hitl_menu rewind below.
-    if node_state.get("hitl_abandon") and node_state.get("hitl_auto_resume_cap_hit"):
+    # A run stopped at the headless auto-resume cap resumes like any other
+    # suspend, after clearing the per-file trackers below. Checkpoints written
+    # before that stop became a suspend carry ``hitl_abandon`` instead, which
+    # would route straight back to END.
+    if node_state.get("hitl_auto_resume_cap_hit"):
         logger.info(
-            "[run_graph] Resume rewind: prior session auto-abandoned by "
-            "the HITL auto-resume cap. Clearing hitl_abandon and "
-            "hitl_auto_resume_cap_hit; treating resume as a Save & Quit "
-            "recovery so the graph re-enters compiler_node."
+            "[run_graph] Resume rewind: prior session stopped at the HITL "
+            "auto-resume cap. Treating resume as a Save & Quit recovery so "
+            "the graph re-enters compiler_node."
         )
         node_state = dict(node_state)
-        node_state["hitl_abandon"] = False
+        node_state.pop("hitl_abandon", None)
         node_state.pop("hitl_auto_resume_cap_hit", None)
-        # Ensure the default hitl_menu rewind below runs even though the
-        # original run never set hitl_suspend.
         node_state["hitl_suspend"] = True
         values["node_state"] = node_state
         # Reset per-file "stuck" trackers. The default rewind path uses
         # ``_reset_iteration_counters`` which deliberately PRESERVES
         # ``replace_block_misses_per_file`` etc. so a [r] Resume keeps
         # the LLM's cross-round session memory (session 2d0164f0 rationale).
-        # That policy is wrong for the auto-abandon path: the operator's
+        # That policy is wrong after a cap stop: the operator's
         # manual fix outside the harness likely mutated the stuck files,
         # so the accumulated per-file miss counts are stale. Without
         # clearing them, the router's REPLACE_BLOCK-stuck check (>=3
@@ -31274,8 +31639,10 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
             # recovery for the same path.
             new_lc["stuck_rewrite_recovery_attempted"] = []
             values["loop_counter"] = new_lc
+            # Persisted by the hitl_menu update below.
+            values["stuck_rewrite_signal_paths"] = []
             logger.info(
-                "[run_graph] Resume rewind: auto-abandon path cleared "
+                "[run_graph] Resume rewind: cap-stop path cleared "
                 "per-file stuck trackers (replace_block_misses_per_file, "
                 "rewrite_file_no_ops_per_file, rejected_search_hashes, "
                 "file_modification_history) — operator's manual fix "
@@ -31466,6 +31833,9 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
     cleared["hitl_awaiting_input"] = False
     cleared["hitl_resolved"] = True
     cleared.pop("suspended_from", None)
+    # How the last run ended says nothing about this one.
+    cleared.pop("hitl_terminated_reason", None)
+    cleared.pop("budget_terminated", None)
 
     gw = get_gateway()
     max_repair = (
@@ -31510,6 +31880,8 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
             {
                 "node_state": cleared,
                 "loop_counter": next_loop_counter,
+                "stuck_rewrite_signal_paths": list(
+                    values.get("stuck_rewrite_signal_paths") or []),
             },
             as_node="human_intervention_node",
         )

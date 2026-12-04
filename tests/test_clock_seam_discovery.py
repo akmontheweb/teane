@@ -182,7 +182,7 @@ class TestTheRenderedFreeze:
 
     def test_it_renders_a_freeze_today(self, tmp_path):
         _mod, method = self._render(tmp_path)
-        assert "def freeze_today(self, d):" in method
+        assert "def freeze_today(self, d, tz=None):" in method
 
     def test_it_patches_every_binding(self, tmp_path):
         mod, _m = self._render(tmp_path)
@@ -204,7 +204,7 @@ class TestTheRenderedFreeze:
 
     def test_the_datetime_return_type_is_honoured(self, tmp_path):
         mod, _m = self._render(tmp_path)
-        assert "_CLOCK_RETURNS_DATETIME = True" in mod
+        assert "('today_in_timezone', True, [" in mod
 
     def test_a_date_helper_returns_a_bare_date(self, tmp_path):
         clock = ag.discover_clock_override(_app(tmp_path, {
@@ -216,7 +216,7 @@ class TestTheRenderedFreeze:
             ''',
         }))
         mod, _m = ag._render_frozen_clock(clock)
-        assert "_CLOCK_RETURNS_DATETIME = False" in mod
+        assert "('today', False, [" in mod
 
     def test_the_rendered_source_is_valid_python(self, tmp_path):
         """It is written into a conftest; a syntax error there takes the
@@ -330,3 +330,232 @@ class TestADisprovedClockClaim:
         }]}
         out = ag._not_runtime_acs(data, self._ctx(), clock_available=True)
         assert not out["STORY-002.AC-1"].startswith("FALSE CLASSIFICATION")
+
+
+#: lumina 01a23d2a: a root clock called THROUGH its module, and a helper that
+#: converts it into the caller's timezone and is imported by two modules.
+ROOT_AND_DERIVED = {
+    "app/__init__.py": "",
+    "app/clock.py": '''
+        from datetime import date, datetime, timezone
+
+        def today() -> date:
+            return datetime.now(timezone.utc).date()
+
+        def now() -> datetime:
+            return datetime.now(timezone.utc)
+    ''',
+    "app/service.py": '''
+        from datetime import date
+        from zoneinfo import ZoneInfo
+
+        from app import clock
+
+        def local_today(tz: ZoneInfo) -> date:
+            return clock.now().astimezone(tz).date()
+
+        def upcoming(tz_name: str) -> date:
+            return local_today(ZoneInfo(tz_name))
+
+        def utc_day() -> date:
+            return clock.today()
+    ''',
+    "app/notify.py": '''
+        from app.service import local_today
+    ''',
+}
+
+
+@pytest.fixture
+def frozen_app(tmp_path):
+    """The rendered freeze, executed against a real package."""
+    import importlib
+    import sys
+
+    def _build(files):
+        root = _app(tmp_path, files)
+        sys.path.insert(0, root)
+        added.append(root)
+        _purge()
+        clock = ag.discover_clock_override(root)
+        mod_src, method_src = ag._render_frozen_clock(clock)
+        ns: dict = {}
+        exec(mod_src + "class _Client:" + method_src, ns)  # noqa: S102
+        return clock, ns["_Client"](), importlib.import_module
+
+    def _purge():
+        for m in [k for k in sys.modules if k == "app" or k.startswith("app.")]:
+            del sys.modules[m]
+
+    added: list[str] = []
+    _purge()
+    yield _build
+    for root in added:
+        sys.path.remove(root)
+    _purge()
+
+
+class TestWhatIsPinnedIsAnInstant:
+    def test_the_readers_are_the_seams_and_the_derived_helper_is_not(
+        self, frozen_app,
+    ):
+        clock, _client, _imp = frozen_app(ROOT_AND_DERIVED)
+        assert (clock["module"], clock["symbol"]) == ("app.clock", "today")
+        assert sorted(c["symbol"] for c in clock["seams"]) == ["now", "today"]
+
+    def test_a_timezone_boundary_stays_real(self, frozen_app):
+        import datetime
+
+        _clock, client, imp = frozen_app(ROOT_AND_DERIVED)
+        service = imp("app.service")
+        client.freeze_today(datetime.date(2026, 7, 15))
+        assert service.utc_day() == datetime.date(2026, 7, 15)
+        # UTC+14: noon UTC on the 15th is already the 16th there.
+        assert service.upcoming("Pacific/Kiritimati") == datetime.date(
+            2026, 7, 16)
+        assert service.upcoming("UTC") == datetime.date(2026, 7, 15)
+
+    def test_freeze_now_pins_a_time_of_day(self, frozen_app):
+        import datetime
+
+        _clock, client, imp = frozen_app(ROOT_AND_DERIVED)
+        service = imp("app.service")
+        client.freeze_now(datetime.datetime(
+            2026, 7, 15, 23, 30, tzinfo=datetime.timezone.utc))
+        assert service.upcoming("Asia/Kolkata") == datetime.date(2026, 7, 16)
+        assert service.upcoming("UTC") == datetime.date(2026, 7, 15)
+
+    def test_a_reader_that_takes_a_timezone_converts_the_instant(
+        self, frozen_app,
+    ):
+        import datetime
+
+        _clock, client, imp = frozen_app({
+            "app/__init__.py": "",
+            "app/tz.py": '''
+                from datetime import date, datetime
+                from zoneinfo import ZoneInfo
+
+                def today_in_timezone(name: str) -> date:
+                    return datetime.now(ZoneInfo(name)).date()
+            ''',
+        })
+        tz = imp("app.tz")
+        client.freeze_today(datetime.date(2026, 7, 15))
+        assert tz.today_in_timezone("Pacific/Kiritimati") == datetime.date(
+            2026, 7, 16)
+        assert tz.today_in_timezone("not a zone") == datetime.date(2026, 7, 15)
+
+    def test_a_helper_with_its_own_source_of_time_is_still_pinned(
+        self, frozen_app,
+    ):
+        # Neither reads the standard library nor calls another clock function:
+        # it cannot be shown to be derived, so it is pinned.
+        clock, _client, _imp = frozen_app({
+            "app/__init__.py": "",
+            "app/time_source.py": '''
+                def today():
+                    return _external()
+            ''',
+        })
+        assert [c["symbol"] for c in clock["seams"]] == ["today"]
+
+    def test_today_in_a_named_zone_is_that_date_there(self, frozen_app):
+        # The spec's own phrasing: "today is D in the viewer's timezone".
+        import datetime
+
+        _clock, client, imp = frozen_app(ROOT_AND_DERIVED)
+        service = imp("app.service")
+        for zone in ("Pacific/Kiritimati", "Pacific/Pago_Pago", "UTC"):
+            client.freeze_today(datetime.date(2026, 7, 15), zone)
+            assert service.upcoming(zone) == datetime.date(2026, 7, 15), zone
+
+    def test_a_misspelt_zone_is_an_error_not_utc(self, frozen_app):
+        import datetime
+        import zoneinfo
+
+        _clock, client, _imp = frozen_app(ROOT_AND_DERIVED)
+        with pytest.raises(zoneinfo.ZoneInfoNotFoundError):
+            client.freeze_today(datetime.date(2026, 7, 15), "Pacific/Nowhere")
+
+
+class TestANaiveReaderStaysNaive:
+    def test_each_reader_keeps_its_own_kind_of_datetime(self, frozen_app):
+        import datetime
+
+        _clock, client, imp = frozen_app({
+            "app/__init__.py": "",
+            "app/clock.py": """
+from datetime import datetime, timezone
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+""",
+            "app/models.py": """
+from datetime import datetime
+
+def utcnow() -> datetime:
+    return datetime.utcnow()
+""",
+        })
+        clock, models = imp("app.clock"), imp("app.models")
+        pinned = datetime.datetime(2026, 7, 15, 9, 0)
+        for _ in range(2):  # a second freeze reads the first one's stand-in
+            client.freeze_now(pinned.replace(tzinfo=datetime.timezone.utc))
+            assert models.utcnow() == pinned
+            assert clock.now() == pinned.replace(tzinfo=datetime.timezone.utc)
+
+
+class TestOnlyWhatAPinnedValueCanStandInForIsPinned:
+    @pytest.mark.parametrize("source", [
+        "def now() -> str:\n    return 'x'\n",
+        "def current_time() -> float:\n    return 1.0\n",
+        "import time\ndef current_time():\n    return time.time()\n",
+        "from datetime import datetime\n"
+        "def utc_now():\n    return datetime.now().isoformat()\n",
+    ])
+    def test_text_and_number_helpers_are_left_alone(self, tmp_path, source):
+        assert ag.discover_clock_override(
+            _app(tmp_path, {"app/util.py": source})) is None
+
+    @pytest.mark.parametrize("source, returns", [
+        ("def now():\n    return datetime.now(timezone.utc)\n", "datetime"),
+        ("def now():\n    return datetime.now().date()\n", "date"),
+        ("def today():\n    return date.today()\n", "date"),
+        ("def get_now():\n    return _source()\n", "datetime"),
+        ("def today() -> 'date':\n    return _source()\n", "date"),
+    ])
+    def test_the_stub_type_follows_the_function(
+        self, tmp_path, source, returns,
+    ):
+        clock = ag.discover_clock_override(_app(tmp_path, {
+            "app/util.py": "from datetime import date, datetime, timezone\n"
+                           + source}))
+        assert clock["seams"][0]["returns"] == returns
+
+
+class TestAnAmbiguousFreezeIsRejected:
+    ZONED = (
+        'client.freeze_today(datetime.date(2027, 3, 1){tz})\n'
+        'resp = client.get("/x", headers={{"X-TZ": "Pacific/Kiritimati"}})\n'
+        'assert resp.status_code == 200\n'
+    )
+
+    def _reason(self, body):
+        return ag._ambiguous_freeze_reason(ag.AcceptanceScenario(
+            verifies="S.AC-1", name="n", altitude=ag.ALTITUDE_INTEGRATION,
+            classification="api-verifiable", body=body, rationale=""))
+
+    def test_no_zone_in_a_scenario_that_names_one(self):
+        reason = self._reason(self.ZONED.format(tz=""))
+        assert reason and "Pacific/Kiritimati" in reason
+
+    def test_with_the_zone_it_is_kept(self):
+        assert self._reason(self.ZONED.format(tz=', "Pacific/Kiritimati"')) is None
+        assert self._reason(
+            self.ZONED.format(tz=', tz="Pacific/Kiritimati"')) is None
+
+    def test_a_scenario_with_no_zone_may_omit_it(self):
+        assert self._reason(
+            "client.freeze_today(datetime.date(2026, 1, 1))\n"
+            "assert client.get('/x').status_code == 200\n") is None

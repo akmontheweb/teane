@@ -456,7 +456,10 @@ class TestTheReviewFailsClosed:
         ter.record(lc, ter.ReviewResult(verdicts=[
             ter.Verdict("a", True, "ok"), ter.Verdict("b", False, "no"),
             ter.Verdict("c", True, "no change", ter.STAGE_MECHANICAL)]))
-        assert lc == {ter.LC_APPROVED: 1, ter.LC_REFUSED: 1}
+        assert lc == {
+            ter.LC_APPROVED: 1, ter.LC_REFUSED: 1,
+            ter.LC_REFUSALS_BY_FILE: {"b": {"count": 1, "reason": "no"}},
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -815,6 +818,51 @@ class TestAWholeRepairRound:
         assert _text(ws, "tests/test_calc.py") == UNIT
         assert "tests/test_calc.py" not in out["modified_files"]
         assert out["loop_counter"][ter.LC_REFUSED] == 1
+
+    def test_a_refused_replace_block_is_not_a_search_miss(self, ws):
+        """lumina 01a23d2a: counted as misses, refusals sent a test into the
+        stuck-file recovery and told the operator the model had lost track of
+        the file."""
+        patch = (
+            "<<<REPLACE_BLOCK>>>\nfile: tests/test_calc.py\n"
+            "search:    assert add(2, 3) == 6\n"
+            "replace:    assert add(2, 3) == 5\n"
+            "<<<END_REPLACE_BLOCK>>>\n")
+        assert "assert add(2, 3) == 6" in _text(ws, "tests/test_calc.py")
+        out, gw = _round(ws, patch, "reject")
+        assert "code_reviewer" in gw.roles
+        assert not out["loop_counter"]["replace_block_misses_per_file"]
+        assert out["loop_counter"][ter.LC_REFUSALS_BY_FILE][
+            "tests/test_calc.py"]["count"] >= 1
+
+    def test_the_reviewer_is_shown_the_failure(self, ws):
+        seen = []
+
+        class _GW(_RoundGateway):
+            async def dispatch(self, *, messages, role, budget_remaining_usd, **kw):
+                if self._name(role) == "code_reviewer":
+                    seen.append(messages[-1]["content"])
+                return await super().dispatch(
+                    messages=messages, role=role,
+                    budget_remaining_usd=budget_remaining_usd, **kw)
+
+        g.set_gateway(_GW(
+            _rewrite("tests/test_calc.py", self.FIXED),
+            json.dumps({"verdicts": []})))
+        try:
+            asyncio.run(g.repair_node({
+                "workspace_path": ws,
+                "compiler_errors": [{
+                    "file": "tests/test_calc.py", "line": 7,
+                    "error_code": "AssertionError", "message": "assert 5 == 6",
+                    "pytest_nodeid": "tests/test_calc.py::test_add",
+                    "semantic_context": ""}],
+                "loop_counter": {}, "messages": [], "modified_files": [],
+                "budget_remaining_usd": 1.0,
+            }))
+        finally:
+            g.set_gateway(None)
+        assert "test_add AssertionError assert 5 == 6" in seen[0]
 
     def test_a_gutted_test_is_refused_whatever_the_reviewer_would_say(self, ws):
         gutted = UNIT.replace("    assert add(2, 3) == 6\n", "    assert True\n")

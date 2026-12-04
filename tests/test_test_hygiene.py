@@ -9,6 +9,8 @@ wrong.
 
 from __future__ import annotations
 
+import pytest
+
 from harness.test_hygiene import run_test_hygiene_checks
 
 
@@ -139,14 +141,61 @@ class TestNaiveLocalDates:
         ws = _ws(tmp_path, tests={"test_dates.py": self.NAIVE})
         assert _codes(ws) == []
 
-    def test_one_finding_per_file(self, tmp_path):
+    def test_every_offending_line_is_reported(self, tmp_path):
+        # One finding per file made repair chase the lines one at a time.
         ws = _ws(tmp_path, clock=UTC_CLOCK, tests={"test_dates.py": (
             "import datetime\n"
             "def test_a():\n    x = datetime.date.today()\n"
             "def test_b():\n    y = datetime.date.today()\n"
             "def test_c():\n    z = datetime.date.today()\n"
         )})
-        assert len(_codes(ws)) == 1
+        assert [d["line"] for d in run_test_hygiene_checks(ws)] == [3, 5, 7]
+
+    def test_the_applications_own_clock_is_never_flagged(self, tmp_path):
+        # lumina 01a23d2a: `clock.today()` — the call the time convention and
+        # this rule's own message ask for — was rejected, and the run ended.
+        ws = _ws(tmp_path, clock=UTC_CLOCK, tests={"test_clock.py": (
+            "from datetime import date, datetime, timezone\n"
+            "from app import clock\n"
+            "def test_today():\n"
+            "    assert isinstance(clock.today(), date)\n"
+            "def test_now():\n"
+            "    assert clock.now().tzinfo == timezone.utc\n"
+            "def test_bare(today, now):\n"
+            "    assert today() and now()\n"
+        )})
+        assert _codes(ws) == []
+
+    @pytest.mark.parametrize("source", [
+        "from datetime import date\nx = date.today()\n",
+        "from datetime import date as D\nx = D.today()\n",
+        "from datetime import datetime\nx = datetime.now()\n",
+        "from datetime import datetime\nx = datetime.today()\n",
+        "from datetime import *\nx = date.today()\n",
+        "import datetime as dt\nx = dt.datetime.now()\n",
+        "def test_x():\n    from datetime import date\n    date.today()\n",
+    ])
+    def test_every_spelling_of_the_standard_library_read(
+        self, tmp_path, source,
+    ):
+        ws = _ws(tmp_path, clock=UTC_CLOCK, tests={"test_dates.py": source})
+        assert _codes(ws) == ["NAIVE_LOCAL_DATE_IN_TEST"]
+
+    @pytest.mark.parametrize("source", [
+        # Same names, different owners.
+        "from app.calendar import date\nx = date.today()\n",
+        "import pandas as pd\nx = pd.Timestamp.now()\n",
+        "from datetime import timezone\nfrom app import dates\n"
+        "x = dates.today()\n",
+        # The standard library's clock is itself pinned.
+        "from datetime import date\nfrom freezegun import freeze_time\n"
+        "@freeze_time('2026-01-15')\ndef test_x():\n    date.today()\n",
+        "import time_machine\nfrom datetime import date\n"
+        "x = date.today()\n",
+    ])
+    def test_reads_that_are_not_a_hazard(self, tmp_path, source):
+        ws = _ws(tmp_path, clock=UTC_CLOCK, tests={"test_dates.py": source})
+        assert _codes(ws) == []
 
 
 class TestNeverFatal:

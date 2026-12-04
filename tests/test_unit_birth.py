@@ -1016,7 +1016,10 @@ def real_node(tmp_path, monkeypatch):
 
         async def run(self, command):
             _Exec.commands.append(command)
-            return _pytest(str(root))
+            result = _pytest(str(root))
+            # What the shell prints once the install step has succeeded.
+            result.full_output = "TEANE_TEST_DEPS_OK\n" + result.full_output
+            return result
 
     monkeypatch.setattr(sandbox_mod, "SandboxExecutor", _Exec)
 

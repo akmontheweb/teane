@@ -263,7 +263,7 @@ class TestRouterHonoursResetFromPriorGreenBuild:
 # ---------------------------------------------------------------------------
 # Stuck-target REWRITE recovery — router override. When a file has crossed
 # the stuck-target limit (>=3 REPLACE_BLOCK misses) the router would HITL,
-# BUT if repair_node stamped ``node_state.stuck_rewrite_signal_paths`` on
+# BUT if repair_node stamped ``state["stuck_rewrite_signal_paths"]`` on
 # the previous round we get one recovery shot: route back to repair_node
 # for a REWRITE_FILE-only round instead of surfacing to the operator.
 # Added post-finsearch-156032347 (5 of that session's 10 uncovered HITL
@@ -286,8 +286,7 @@ class TestStuckTargetRewriteRecovery:
                 "total_repairs": 4,
             },
             "budget_remaining_usd": 1.0,
-            "node_state": {},
-        }
+                    }
         assert route_after_compiler(state) == "human_intervention_node"
 
     def test_stuck_file_with_recovery_signal_routes_to_repair(self):
@@ -303,9 +302,7 @@ class TestStuckTargetRewriteRecovery:
                 "total_repairs": 4,
             },
             "budget_remaining_usd": 1.0,
-            "node_state": {
-                "stuck_rewrite_signal_paths": ["test_x.py"],
-            },
+            "stuck_rewrite_signal_paths": ["test_x.py"],
         }
         assert route_after_compiler(state) == "repair_node"
 
@@ -322,9 +319,7 @@ class TestStuckTargetRewriteRecovery:
                 "total_repairs": 4,
             },
             "budget_remaining_usd": 1.0,
-            "node_state": {
-                "stuck_rewrite_signal_paths": [],
-            },
+            "stuck_rewrite_signal_paths": [],
         }
         assert route_after_compiler(state) == "human_intervention_node"
 
@@ -341,8 +336,6 @@ class TestStuckTargetRewriteRecovery:
                 "total_repairs": 4,
             },
             "budget_remaining_usd": 1.0,
-            "node_state": {
-                "stuck_rewrite_signal_paths": "test_x.py",  # str, not list
-            },
+            "stuck_rewrite_signal_paths": "test_x.py",
         }
         assert route_after_compiler(state) == "human_intervention_node"

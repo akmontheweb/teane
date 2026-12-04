@@ -4,6 +4,10 @@ Both checks here were predicted from the shape of earlier failures rather
 than from a run that had already lost to them, and both were then confirmed
 present in a real workspace. They cost no container and no LLM call.
 
+The findings are advisory. They never fail a build (see
+:func:`harness.static_preflight.plan_findings`): a freshly generated test with
+one goes back to its author once, and a failing test carries it as context.
+
 The failures they catch share a property: the test is wrong in a way that
 makes the PRODUCTION code look wrong, so the repair loop spends its rounds
 editing correct code. That is the most expensive kind of generated-test
@@ -149,6 +153,83 @@ def module_level_client_diagnostics(
     return out
 
 
+#: Libraries that pin the standard library's own clock. A test file using one
+#: reads a frozen date from ``date.today()``, so nothing there is local-time.
+_STDLIB_FREEZERS = frozenset({"freezegun", "time_machine"})
+
+#: ``(class in datetime, method)`` pairs that read the machine's wall clock
+#: without a timezone.
+_NAIVE_READS = frozenset({
+    ("date", "today"),
+    ("datetime", "today"),
+    ("datetime", "now"),
+    ("datetime", "utcnow"),
+})
+
+
+def datetime_bindings(tree: ast.AST) -> tuple[set[str], dict[str, str]]:
+    """``(module aliases, {local name: class})`` for the standard library's
+    ``datetime``, read from every import in the file."""
+    modules: set[str] = set()
+    classes: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == "datetime":
+                    modules.add(a.asname or a.name)
+        elif (isinstance(node, ast.ImportFrom) and node.level == 0
+                and node.module == "datetime"):
+            for a in node.names:
+                if a.name == "*":
+                    classes.update({"date": "date", "datetime": "datetime"})
+                elif a.name in ("date", "datetime"):
+                    classes[a.asname or a.name] = a.name
+    return modules, classes
+
+
+def _freezes_stdlib_clock(tree: ast.AST) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            names = [node.module or ""]
+        else:
+            continue
+        if any(n.split(".", 1)[0] in _STDLIB_FREEZERS for n in names):
+            return True
+    return False
+
+
+def _naive_read(
+    node: ast.Call, modules: set[str], classes: dict[str, str],
+) -> str:
+    """The spelling of ``node`` when it is a naive standard-library clock
+    read, else ``""``.
+
+    The RECEIVER decides, never the method name alone: an application's own
+    ``clock.today()`` is the call a test is supposed to make.
+    """
+    fn = node.func
+    if not isinstance(fn, ast.Attribute):
+        return ""
+    owner = fn.value
+    if isinstance(owner, ast.Name):
+        cls = classes.get(owner.id, "")
+        spelled = owner.id
+    elif (isinstance(owner, ast.Attribute)
+            and isinstance(owner.value, ast.Name)
+            and owner.value.id in modules):
+        cls = owner.attr
+        spelled = f"{owner.value.id}.{owner.attr}"
+    else:
+        return ""
+    if (cls, fn.attr) not in _NAIVE_READS:
+        return ""
+    if fn.attr != "utcnow" and (node.args or node.keywords):
+        return ""  # now(timezone.utc) etc. is explicit
+    return f"{spelled}.{fn.attr}"
+
+
 def naive_date_diagnostics(
     workspace: str, rels: list[str],
 ) -> list[dict[str, Any]]:
@@ -160,6 +241,10 @@ def naive_date_diagnostics(
     value computed from a local date is off by one for those hours. The
     test then passes or fails according to the clock on the wall, which is
     the hardest kind of failure to read from one run.
+
+    Only the standard library's reads count, resolved through the file's
+    imports. Every offending line is reported, so fixing one does not merely
+    surface the next.
     """
     if not _app_is_utc(workspace, rels):
         return []
@@ -174,25 +259,26 @@ def naive_date_diagnostics(
             tree = ast.parse(src)
         except SyntaxError:
             continue
+        if _freezes_stdlib_clock(tree):
+            continue
+        modules, classes = datetime_bindings(tree)
+        if not modules and not classes:
+            continue
+        hits: dict[int, str] = {}
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            fn = node.func
-            name = getattr(fn, "attr", "") or getattr(fn, "id", "")
-            if name not in ("today", "now", "utcnow"):
-                continue
-            if name == "utcnow":
-                pass  # deprecated and naive: still a mismatch
-            elif node.args or node.keywords:
-                continue  # now(timezone.utc) etc. is explicit; leave it
+            if isinstance(node, ast.Call):
+                spelled = _naive_read(node, modules, classes)
+                if spelled:
+                    hits.setdefault(node.lineno, spelled)
+        for line, spelled in sorted(hits.items()):
             out.append({
                 "file": rel,
-                "line": getattr(node, "lineno", 0),
+                "line": line,
                 "column": 0,
                 "severity": "error",
                 "error_code": "NAIVE_LOCAL_DATE_IN_TEST",
                 "message": (
-                    f"`{name}()` here returns the machine's LOCAL date/time, "
+                    f"`{spelled}()` returns the machine's LOCAL date/time, "
                     "while the application runs on UTC. The two differ for "
                     "part of every day, so any expected value computed from "
                     "this — a day count, a window boundary, a next "
@@ -206,14 +292,17 @@ def naive_date_diagnostics(
                     "Local-time call in a test against a UTC application."
                 ),
             })
-            break  # one finding per file is enough to act on
     return out
 
 
 def run_test_hygiene_checks(
-    workspace: str, *, limit: int = 12,
+    workspace: str, *, limit: int = 12, only: Optional[set[str]] = None,
 ) -> list[dict[str, Any]]:
-    """All hygiene diagnostics for ``workspace``. Never raises."""
+    """All hygiene diagnostics for ``workspace``. Never raises.
+
+    ``only`` restricts the findings to those files. The whole workspace is
+    still read: each check's precondition lives in production code.
+    """
     try:
         rels = _walk_python(workspace)
         if not rels:
@@ -223,4 +312,7 @@ def run_test_hygiene_checks(
     except Exception as exc:  # noqa: BLE001 — a checker must never block
         logger.debug("[test-hygiene] checks skipped: %s", exc)
         return []
+    if only is not None:
+        wanted = {os.path.normpath(r) for r in only}
+        found = [d for d in found if os.path.normpath(d["file"]) in wanted]
     return found[:limit]

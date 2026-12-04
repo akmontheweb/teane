@@ -1208,6 +1208,9 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # Clamped to [1, 30] in graph._resolve_patching_read_file_cap;
         # default 10.
         "patching_read_file_cap",
+        # Turns of already-answered searches before the search tools are
+        # withdrawn. Clamped to [1, 10] in graph._SearchLedger; default 2.
+        "repeated_search_turns",
         # Cap on patch-emission rounds (apply → tool_result →
         # re-dispatch) inside one tool-use patching turn. Clamped to
         # [1, 30] in graph._resolve_patching_emission_rounds; default
@@ -1292,6 +1295,9 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # pytest selectors before the full suite (default True). See
         # compiler_node's targeted-tests-first block.
         "targeted_tests_first",
+        # Repair rounds a static opinion about production code gets before it
+        # stops failing the build (harness/static_preflight.plan_findings).
+        "static_finding_repair_rounds",
         # ADR-0014: the frontend must build too (harness/client_build.py).
         "client_build_check", "client_build_timeout_seconds",
         "client_build_memory_limit",
@@ -1468,6 +1474,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # ADR-0010 step 4: bounds on the review of repair's test edits.
         "test_edit_max_files_per_round",
         "test_edit_max_diff_chars",
+        "test_edit_max_report_chars",
         # ADR-0010 step 2: the run_tests tool in repair's in-round loop.
         "run_tests_tool",
         "run_tests_max_per_round",
@@ -1503,6 +1510,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "security.diff_approval_required": (bool,),
     "compiler.run_prod_import_smoke_check": (bool,),
     "compiler.targeted_tests_first": (bool,),
+    "compiler.static_finding_repair_rounds": (int,),
     "compiler.client_build_check": (bool,),
     "compiler.client_build_timeout_seconds": (int,),
     "compiler.client_build_memory_limit": (str,),
@@ -1629,6 +1637,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "repair.structured_diagnostic_payload": (bool,),
     "repair.test_edit_max_files_per_round": (int,),
     "repair.test_edit_max_diff_chars": (int,),
+    "repair.test_edit_max_report_chars": (int,),
     "repair.run_tests_tool": (bool,),
     "repair.run_tests_max_per_round": (int,),
     "repair.run_tests_max_selectors": (int,),
@@ -1726,6 +1735,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "llm_dispatch.continue_on_length": (dict,),
     "llm_dispatch.max_continuation_cycles": (int,),
     "llm_dispatch.patching_read_file_cap": (int,),
+    "llm_dispatch.repeated_search_turns": (int,),
     "llm_dispatch.patching_emission_rounds": (int,),
     "llm_dispatch.repair_emission_rounds": (int,),
     "llm_dispatch.read_file_rounds": (int,),
@@ -2577,7 +2587,7 @@ def detect_node_test_runner(
     THE single source of truth for this question. It exists because the
     harness previously answered it in two places that disagreed: this module
     detected vitest correctly for the build command, while
-    ``harness.test_generation._STACK_TEST_COMMANDS`` hardcoded
+    ``harness.test_generation`` hardcoded
     ``npx --no-install jest --silent`` for every JS/TS workspace. On lumina
     session 01a079dc that put jest — plus four jest devDependencies, a
     ``jest.config.cjs``, a ``jest.setup.ts`` and a ``"jest"`` tsconfig type —
@@ -4742,6 +4752,21 @@ def _build_outside_harness_actions(
             "your manual edit): " + ", ".join(modified_files[:30])
         )
 
+    # Test edits the reviewer kept refusing. Said first: the other advice is
+    # derived from the trigger, which does not know this was the obstacle.
+    refused = (state.get("loop_counter") or {}).get(
+        "test_edit_refusals_per_file") or {}
+    for path, entry in sorted(refused.items(), reverse=True):
+        count = int(entry.get("count", 0) or 0)
+        if count < 2:
+            continue
+        actions.insert(0, (
+            f"The test reviewer refused {count} edits to `{path}` "
+            f"(latest: {entry.get('reason', '')}). If the test's expectation "
+            "is right, the production code is what has to change; if the "
+            "test is wrong, correct it by hand."
+        ))
+
     return actions
 
 
@@ -4771,6 +4796,45 @@ def _park_blocker_at_cap(
             exc_info=True,
         )
         return None
+
+
+def _stop_headless_run(
+    state: dict[str, Any], node_state: dict[str, Any], trigger: str,
+) -> None:
+    """End a run nobody is watching, keeping its work.
+
+    Always a suspend: abandoning rolls the changes back, and that is a
+    developer's decision to make. ``teane resume`` picks the session up.
+    """
+    node_state["hitl_suspend"] = True
+    node_state["suspended_from"] = "hitl_menu"
+    node_state["hitl_terminated_reason"] = trigger
+    node_state["hitl_active"] = False
+    node_state["hitl_awaiting_input"] = False
+    state["node_state"] = node_state
+
+
+def _headless_gate_report(
+    *, trigger: str, budget: float, cap: float, repairs: Any, exit_code: Any,
+    modified: int, diagnosis: str, errors: str, outside_actions: Any,
+) -> str:
+    """What the HITL menu would have told a developer, as one log record."""
+    lines = [
+        f"[HITL] Gate '{trigger}' reached with nobody to ask. Budget "
+        f"${budget:.4f} of ${cap:.2f}, repair rounds {repairs}, exit code "
+        f"{exit_code}, {modified} modified file(s).",
+    ]
+    if diagnosis:
+        lines += ["WHY THE LOOP STOPPED (LLM diagnosis):", diagnosis]
+    lines += ["CRITICAL INFORMATION:", errors]
+    if outside_actions:
+        # The advice is shared with the menu and names its keys.
+        lines.append(
+            "FIX OUTSIDE THE HARNESS, THEN RESUME (bracketed keys belong to "
+            "the interactive menu, which this run does not have):"
+        )
+        lines += [f"  {i}. {a}" for i, a in enumerate(outside_actions, 1)]
+    return "\n".join(lines)
 
 
 def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
@@ -4854,58 +4918,69 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
     # operator what broke; this tells them what to actually do.
     outside_actions = _build_outside_harness_actions(state, trigger)
 
+    # --hitl-repair=false / env auto-approve / no TTY: there is nobody to show
+    # a menu to.
+    headless = (
+        not _hitl_gate_enabled("repair") or _gatekeeper_auto_approves()
+    )
+    if headless:
+        logger.warning("%s", _headless_gate_report(
+            trigger=trigger, budget=budget_remaining, cap=budget_initial,
+            repairs=loop_counter.get("total_repairs", 0), exit_code=exit_code,
+            modified=len(modified_files), diagnosis=escalation_summary,
+            errors=error_text, outside_actions=outside_actions,
+        ))
+
     while True:
-        print()
-        print("=" * 80)
-        print(f"[HUMAN-IN-THE-LOOP INTERVENTION] Trigger: {trigger}")
-        print(f"  Budget: ${budget_remaining:.4f} / ${budget_initial:.2f} | Loop Counter: {loop_counter.get('total_repairs', 0)}")
-        print(f"  Exit Code: {exit_code}")
-        print(f"  Modified Files: {len(modified_files)}")
-        print("=" * 80)
-        if escalation_summary:
+        if not headless:
             print()
-            print("WHY THE LOOP STOPPED (LLM diagnosis):")
-            print(escalation_summary)
-        print()
-        print("CRITICAL INFORMATION:")
-        print(error_text)
-        if outside_actions:
+            print("=" * 80)
+            print(f"[HUMAN-IN-THE-LOOP INTERVENTION] Trigger: {trigger}")
+            print(f"  Budget: ${budget_remaining:.4f} / ${budget_initial:.2f} | Loop Counter: {loop_counter.get('total_repairs', 0)}")
+            print(f"  Exit Code: {exit_code}")
+            print(f"  Modified Files: {len(modified_files)}")
+            print("=" * 80)
+            if escalation_summary:
+                print()
+                print("WHY THE LOOP STOPPED (LLM diagnosis):")
+                print(escalation_summary)
             print()
-            print("-" * 80)
-            print("FIX OUTSIDE THE HARNESS, THEN RESUME:")
-            print("(the LLM can't make these changes itself — you need to)")
-            print("-" * 80)
-            for i, action in enumerate(outside_actions, 1):
-                # Indent wrapped lines so the bullet stays readable in
-                # narrow terminals. textwrap keeps long sentences from
-                # running off the side of the screen.
-                import textwrap as _textwrap
-                wrapped = _textwrap.fill(
-                    action, width=78, initial_indent=f"  {i}. ",
-                    subsequent_indent="     ",
-                )
-                print(wrapped)
-        print()
-        print("Options:")
-        for key, label in menu_options:
-            print(f"  [{key}] {label}")
-        print()
+            print("CRITICAL INFORMATION:")
+            print(error_text)
+            if outside_actions:
+                print()
+                print("-" * 80)
+                print("FIX OUTSIDE THE HARNESS, THEN RESUME:")
+                print("(the LLM can't make these changes itself — you need to)")
+                print("-" * 80)
+                for i, action in enumerate(outside_actions, 1):
+                    # Indent wrapped lines so the bullet stays readable in
+                    # narrow terminals. textwrap keeps long sentences from
+                    # running off the side of the screen.
+                    import textwrap as _textwrap
+                    wrapped = _textwrap.fill(
+                        action, width=78, initial_indent=f"  {i}. ",
+                        subsequent_indent="     ",
+                    )
+                    print(wrapped)
+            print()
+            print("Options:")
+            for key, label in menu_options:
+                print(f"  [{key}] {label}")
+            print()
 
         from harness.hitl import get_channel as _get_channel
-        # --hitl-repair=false / env auto-approve: take the [r] resume
-        # default (matches the existing HARNESS_AUTO_APPROVE behaviour
-        # — proceed when possible). Skips the prompt entirely.
+        # Headless: take the [r] resume default (matches the existing
+        # HARNESS_AUTO_APPROVE behaviour — proceed when possible).
         auto_resumed_this_round = False
-        if not _hitl_gate_enabled("repair") or _gatekeeper_auto_approves():
+        if headless:
             # A4 — non-resumable planning failures terminate on the FIRST
             # headless hit instead of auto-resuming N times. Re-running
             # decomposition against the same spec re-fails identically, so
             # the resume loop only wastes planning-LLM dispatches before the
-            # cap trips. Mirror the cap-hit clean-exit EXACTLY (set
-            # hitl_abandon so route_after_hitl → END, and
-            # hitl_auto_resume_cap_hit so a later `teane resume` stays
-            # recoverable via the resume-rewind path) but reach it with zero
-            # wasted re-runs.
+            # cap trips. Stop exactly as a spent cap does, with zero wasted
+            # re-runs; hitl_auto_resume_cap_hit tells a later `teane resume`
+            # to clear its per-file stuck trackers.
             if trigger in _HEADLESS_TERMINAL_TRIGGERS:
                 _session_id = str(state.get("session_id") or "unknown")
                 logger.warning(
@@ -4975,12 +5050,8 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                     print(_banner, file=sys.stderr, flush=True)
                 except Exception:  # noqa: BLE001
                     pass
-                node_state["hitl_abandon"] = True
                 node_state["hitl_auto_resume_cap_hit"] = True
-                node_state["hitl_terminated_reason"] = trigger
-                node_state["hitl_active"] = False
-                node_state["hitl_awaiting_input"] = False
-                state["node_state"] = node_state
+                _stop_headless_run(state, node_state, trigger)
                 try:
                     from harness.observability import log_failure as _lf
                     _lf(
@@ -4994,38 +5065,39 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                 except Exception:  # noqa: BLE001
                     pass
                 return state
-            # 2026-07-04 fix — budget_exhausted trigger MUST NOT auto-
-            # resume. The auto-resume path resets HITL trip counters
-            # but leaves ``budget_remaining_usd`` at 0, so the next
-            # dispatch immediately re-trips budget_exhausted and the
-            # loop grinds until manual kill. Terminate cleanly instead:
-            # choose ``q`` (abandon) so the graph exits with the
-            # budget-terminated marker set on state, and cmd_build
-            # returns the ``budget_exhausted`` exit code (3).
-            # Budget-family triggers: BOTH ``budget_exhausted`` (raw
-            # cap hit mid-dispatch) and ``budget_preflight`` (the
-            # ``BudgetTooLowError`` gate that fires before repair_node
-            # even dispatches — see graph.py where BudgetTooLowError
-            # is raised) must terminate instead of auto-resuming. The
-            # auto-resume path resets HITL trip counters but leaves
-            # ``budget_remaining_usd`` at 0, so the next dispatch/
-            # preflight check re-hits the same wall and the loop
-            # grinds at ~10 events/sec until the process is killed
-            # externally (session 4754c913 for budget_exhausted;
-            # budget_preflight was the sibling gap flagged by the
-            # 2026-07-07 repair-loop audit).
+            # Budget-family triggers: BOTH ``budget_exhausted`` (raw cap hit
+            # mid-dispatch) and ``budget_preflight`` (the ``BudgetTooLowError``
+            # gate that fires before repair_node even dispatches) must stop
+            # here. An auto-resume leaves ``budget_remaining_usd`` at 0, so
+            # the next check re-hits the same wall until the process is killed
+            # (session 4754c913; the 2026-07-07 repair-loop audit).
+            #
+            # It must not go through the [q] branch, whose confirmation is
+            # answered "no" with nobody to ask — which re-entered this block
+            # forever.
             if trigger in {"budget_exhausted", "budget_preflight"}:
-                choice = "q"
-                auto_resumed_this_round = False
                 logger.warning(
-                    "[HITL] %s in headless mode — terminating instead "
-                    "of auto-resuming (spending more requires an "
-                    "operator to raise token_budget.hard_cap_usd or "
-                    "press [b]).",
+                    "[HITL] %s with nobody to ask — stopping. The work is "
+                    "kept (nothing is rolled back). Resuming keeps this "
+                    "session's spent budget: spending more needs a new run "
+                    "with a higher token_budget.hard_cap_usd.",
                     trigger,
                 )
                 node_state["budget_terminated"] = True
-                state["node_state"] = node_state
+                _stop_headless_run(state, node_state, trigger)
+                try:
+                    from harness.observability import log_failure as _lf
+                    _lf(
+                        "hitl_gate_blocked",
+                        trigger=trigger,
+                        session_id=state.get("session_id", ""),
+                        loop_counter=loop_counter.get("total_repairs", 0),
+                        modified_files=len(modified_files),
+                        reason="budget_exhausted",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                return state
             else:
                 # Per-session cap on consecutive headless auto-resumes.
                 # See ``_HITL_AUTO_RESUME_CAP`` at module top for the
@@ -5231,11 +5303,11 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                     choice = "r"
                     auto_resumed_this_round = True
                 elif _cap_hit:
-                    # Direct-abandon: bypass the ``[q]`` handler's
-                    # confirmation prompt. In headless mode the confirm
+                    # Stop here rather than through the ``[q]`` handler and
+                    # its confirmation prompt. In headless mode the confirm
                     # channel returns False by default, so falling through
                     # to ``elif choice == "q":`` would just cancel the
-                    # abandon and re-enter this cap-check on the next
+                    # stop and re-enter this cap-check on the next
                     # ``while True:`` iteration — a tight loop that spams
                     # this WARNING millions of times per second (session
                     # cec4d124 hit 18M repetitions in ~10 minutes).
@@ -5294,6 +5366,12 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                         + "Auto-resumes by trigger:\n"
                         + "\n".join(_trig_lines) + "\n"
                         + "\n"
+                        + "The work is kept (nothing is rolled back). "
+                        "Resume with:\n"
+                        + f"  teane resume --session-id {_session_id}\n"
+                        + "A resume gets one more repair attempt; the "
+                        "auto-resume counts stay spent.\n"
+                        + "\n"
                         + "Recovery options:\n"
                         + "  1. Rerun with -y removed and a TTY so the "
                         "HITL menu is interactive.\n"
@@ -5315,10 +5393,7 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                     except Exception:  # noqa: BLE001
                         pass
                     node_state["hitl_auto_resume_cap_hit"] = True
-                    node_state["hitl_abandon"] = True
-                    node_state["hitl_active"] = False
-                    node_state["hitl_awaiting_input"] = False
-                    state["node_state"] = node_state
+                    _stop_headless_run(state, node_state, trigger)
                     try:
                         from harness.observability import log_failure as _lf
                         _lf(
@@ -5477,9 +5552,10 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
             from harness.graph import hitl_next_node as _hitl_next_node
             _next_node = _hitl_next_node(str(trigger or ""))
             logger.info(
-                "[HITL] Developer chose to resume. Iteration counters reset "
-                "(total_repairs=2 — one more repair attempt before HITL "
-                "re-fires). Routing to %s.",
+                "[HITL] %s. Iteration counters reset (total_repairs=2 — one "
+                "more repair attempt before HITL re-fires). Routing to %s.",
+                "Auto-resume" if auto_resumed_this_round
+                else "Developer chose to resume",
                 _next_node,
             )
             return state
@@ -9759,6 +9835,7 @@ async def cmd_resume(args: argparse.Namespace) -> int:
             gateway.session_tracker["total_output_tokens"] = prior.tokens_out
             gateway.session_tracker["total_cached_tokens"] = prior.cached_tokens
             gateway.session_tracker["total_cost_usd"] = prior.total_cost_usd
+            gateway.session_tracker["per_stage"] = prior.per_stage
             logger.info(
                 "[cli] Seeded gateway session tracker from prior log: "
                 "$%.6f across %d calls.",

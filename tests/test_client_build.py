@@ -311,3 +311,45 @@ class TestResumeBuildCommand:
     def test_a_brownfield_session_keeps_respecting_the_makefile(self, tmp_path):
         cp = {"channel_values": {"flow": "patch"}}
         assert cli._resume_build_command(cp, {}, self._ws(tmp_path)) == "make build"
+
+
+# Real output of ``vite build`` 5.4 for each way a module can be missing.
+def _vite_failure(line):
+    return (
+        "added 236 packages\n__CLIENT_INSTALL_OK__\nvite v5.4.21 building...\n"
+        f"error during build:\n{line}\n    at getRollupError (file:///x.js:355:41)\n")
+
+
+class TestUnresolvedModules:
+    """lumina 01a23d2a: a missing ``index.html`` was anchored on
+    ``client/package.json``, and repair spent 27 calls reading build configs."""
+
+    def _diag(self, line):
+        pkg = cb.ClientPackage("client", PKG, True)
+        (d,) = cb.diagnostics_from_output(_vite_failure(line), pkg)
+        return d
+
+    def test_a_missing_entry_file_is_the_file_to_create(self):
+        d = self._diag('Could not resolve entry module "index.html".')
+        assert d["file"] == "client/index.html"
+        assert "does not exist. Create it." in d["message"]
+
+    def test_a_missing_relative_import_names_both_files(self):
+        d = self._diag('Could not resolve "./App" from "src/main.tsx"')
+        assert d["file"] == "client/src/main.tsx"
+        assert "Create client/src/App.tsx (or .ts" in d["message"]
+
+    def test_a_missing_package_belongs_to_the_manifest(self):
+        d = self._diag(
+            '[vite]: Rollup failed to resolve import "@scope/pad/sub" from '
+            '"/tmp/teane-client/src/App.tsx".')
+        assert d["file"] == "client/package.json"
+        assert 'the package "@scope/pad" is not installed' in d["message"]
+        assert "client/src/App.tsx" in d["message"]
+
+    def test_a_missing_aliased_import(self):
+        d = self._diag(
+            "[vite:load-fallback] Could not load /tmp/teane-client/src/pages/Home "
+            "(imported by src/App.tsx): ENOENT: no such file or directory, open 'x'")
+        assert d["file"] == "client/src/App.tsx"
+        assert "Create client/src/pages/Home.tsx" in d["message"]

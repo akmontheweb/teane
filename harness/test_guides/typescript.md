@@ -2,17 +2,25 @@
 applies_to: [typescript]
 ---
 
-## TypeScript Test Generation Guide (Jest + ts-jest)
+## TypeScript Test Generation Guide (Vitest or Jest)
 
-Same conventions as the JavaScript guide — Jest, real implementations, no mocks. Adapt for TypeScript:
+Same conventions as the JavaScript guide — real implementations, no mocks. Adapt for TypeScript:
+
+### Which runner
+Write for the runner the package's `package.json` declares. A Vite app uses
+**Vitest**; use Jest only in a package that already declares it. Never add the
+other one. The examples below are Vitest; under Jest, `vi.` is `jest.` and
+there is no import from `vitest`.
 
 ### File placement
-- Co-locate next to source as `<name>.test.ts`, or under `__tests__/<name>.test.ts`.
+- Co-locate next to source as `<name>.test.ts` (`.test.tsx` for components), or under `__tests__/`.
 
 ### Imports & types
-- `import { divide } from '../src/calculator';` (ES modules form; `ts-jest` accepts it).
+- `import { describe, expect, it } from 'vitest';`
+- `import { divide } from './calculator';` (ES modules form).
 - Annotate the test data types when they aren't obvious from inference (e.g. `const cases: ReadonlyArray<[number, number, number]> = [...]`).
 - Avoid `any`. If the production code returns a discriminated union, narrow it with `if ('error' in result)` before asserting fields.
+- Import only packages `package.json` already lists. Adding one invalidates the lock file the image build installs from.
 
 ### Async
 - Use `async`/`await` test functions; do not return promises from sync test functions.
@@ -20,12 +28,16 @@ Same conventions as the JavaScript guide — Jest, real implementations, no mock
 
 ### Dates and times — a test must not depend on the day it runs
 A test whose expected value changes with the calendar passes today and fails
-months later with no code change. Jest's fake timers are the clock, not a mock,
-so the no-mocking rule does not forbid them.
+months later with no code change. Fake timers are the clock, not a mock, so the
+no-mocking rule does not forbid them. Fake only `Date`, or `findBy*` and
+`waitFor` hang:
 
 ```ts
-beforeEach(() => jest.useFakeTimers().setSystemTime(new Date('2026-03-01')));
-afterEach(() => jest.useRealTimers());
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-03-01T12:00:00'));
+});
+afterEach(() => vi.useRealTimers());
 ```
 
 Or assert the invariant rather than a literal arrangement:
@@ -41,43 +53,31 @@ expected value would differ were the test run in another month or timezone,
 freeze the clock or assert the rule.
 
 ### What NOT to do
-- No `jest.mock`, no `jest.fn`, no `ts-mockito`, no `sinon`.
+- No `vi.mock`, no `vi.fn` (nor their `jest.` forms), no `ts-mockito`, no `sinon`.
 - No assertion whose expected value depends on today's date — see "Dates and times" above.
 - Do not invent `Partial<T>` shapes to stand in for real values; construct full objects (use a factory function defined in the test file if the type has many required fields).
+- NEVER paper over missing types with `@ts-ignore`, `declare const expect`, or hand-rolled ambient declarations.
 
-### Test-environment scaffolding — create the config WITH the tests
-A `.test.ts(x)` file whose type environment is missing produces hundreds
-of `TS2304 Cannot find name 'expect'` / `TS2307 Cannot find module
-'@testing-library/react'` diagnostics that drown every real error. When
-you generate tests, verify the environment exists and patch it in the
-SAME response if it doesn't:
-- `package.json` devDependencies must include `jest`, `ts-jest`,
-  `@types/jest` — plus `@testing-library/react`,
-  `@testing-library/jest-dom`, and `jest-environment-jsdom` when testing
-  React components.
-- `tsconfig.json` `compilerOptions.types` must list `"jest"` (and
-  `"@testing-library/jest-dom"` if used), and `include` must cover the
-  test files.
-- Component tests need `testEnvironment: "jsdom"` in the jest config and
-  a `jest.setup.ts` importing `@testing-library/jest-dom`, wired via
-  `setupFilesAfterEnv` (NOT `setupFilesAfterEach` — that key does not
-  exist and jest silently ignores it, so the jest-dom matchers go
-  missing with no error).
-- NEVER paper over missing types with `@ts-ignore`, `declare const
-  expect`, or hand-rolled ambient declarations — fix the config.
+### Test environment
+The tests run with the package's own configuration. In a harness-built Vite app
+`vite.config.ts` is harness-owned and already sets `environment: 'jsdom'` and
+`globals: true`: do not edit it and do not write a second config. For the
+`toBeInTheDocument` family of matchers, put
+`import '@testing-library/jest-dom/vitest';` at the top of the test file.
 
 ### React components (@testing-library/react)
 - `render(<Panel {...props} />)` then query via `screen` by role or
   accessible text: `screen.getByRole('button', { name: /save/i })`.
   Do not assert on class names, DOM structure, or component internals.
-- Interactions through `@testing-library/user-event`
-  (`await userEvent.click(...)`) — not `fireEvent` — and `await
-  screen.findByText(...)` for anything that appears asynchronously.
+- Interactions through `@testing-library/user-event` when `package.json` lists
+  it, otherwise `fireEvent`; `await screen.findByText(...)` for anything that
+  appears asynchronously.
 - One render per test; no shared component instances across tests.
 
 ### Minimal example
 ```typescript
-import { divide } from '../src/calculator';
+import { describe, expect, it } from 'vitest';
+import { divide } from './calculator';
 
 describe('divide', () => {
   it('returns quotient for integers', () => {

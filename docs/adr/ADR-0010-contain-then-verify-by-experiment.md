@@ -93,6 +93,9 @@ live result of the step before it.
 
 ### Step 1 — Park the blocker and continue (shipped)
 
+*Amended 2026-12-04: where this step says the run terminates, it now stops as a
+resumable suspend with nothing rolled back.*
+
 When a headless auto-resume cap is exhausted, and the thing blocking the build
 is a bounded set of failing tests, quarantine those tests and resume instead of
 abandoning the run.
@@ -118,6 +121,18 @@ abandoning the run.
 - **Verification is empirical.** Nothing tries to prove in advance that the
   park will work. The resumed compile says so. If the same blocker returns,
   there is nothing new to park and the run terminates one cycle later.
+- **The chase is undone (2026-12-04).** While the same tests keep failing the
+  compile re-runs only those, so repair's edits are checked against nothing
+  else; lumina run 01a23d2a broke three tests that way over nine minutes and
+  saw it only after the park. Each red full-suite run of a batch is now
+  remembered with the failing tests it showed, together with what repair
+  overwrites afterwards. Before parking, the harness restores the remembered
+  state that fails nothing which is not failing now (fewest failures first) and
+  parks only the tests that failed in it. Only files repair patched are
+  restored, and nothing is restored when one of those has since been changed by
+  something else. A run whose tests all pass drops every remembered state. To keep those states honest, the targeted re-run
+  covers every failing test the run listed, not only the diagnosed ones, and
+  runs the full suite as soon as any of them passes.
 - **The record.** An acceptance test's criterion gets an `attributable`
   deferral, so the batch reports it unverified. Every parked test gets a
   `defects` row with severity `parked_at_hitl_cap`. The park is logged as a

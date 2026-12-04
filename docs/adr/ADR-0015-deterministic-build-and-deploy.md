@@ -167,6 +167,7 @@ Differences from the design:
 - **Pins live in `config.json` `build.*`**, changed by a reviewed edit; there is no update command.
 - **Sandbox parity** is the same lock and the same pinned test tools (plus `tzdata`, which the builder image lacks and the runtime image has). The sandbox image itself is still the harness builder image.
 - **The client build gate (ADR-0014) is kept.** The image is built only at the end of a run; without the per-compile gate a broken frontend would surface after every batch had been written.
+- **Entry files are seeded, not owned.** No story's scope named the client shell, so `index.html`, `src/main.tsx` and `src/index.css` are written when absent (added 2026-12-04 after lumina 01a23d2a's first frontend build failed on them). `src/App.tsx` is left to the model on purpose: a placeholder would let a UI with no mounted pages pass.
 - **The Makefile skills are kept** for existing repositories and Java, with a note that harness-built workspaces own their Makefile.
 - **`--cd-discovery` is accepted and ignored** with a warning, because saved presets and schedules store it.
 - **Lost:** a generated reverse proxy / TLS, every `deployment_defaults` field except the published port, and **deploy-file generation for any other stack** — Java, or a FastAPI app in another layout, now needs its own Dockerfile and compose file.

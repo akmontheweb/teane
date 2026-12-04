@@ -148,6 +148,96 @@ def _undefined_names(content: str) -> Optional[str]:
     )
 
 
+def _definitions(tree: ast.Module) -> list[tuple[tuple[str, str], str, int]]:
+    """``(key, name, line)`` for each module- and class-level definition.
+
+    Definitions inside ``if``/``try`` blocks are alternatives, not copies, and
+    are not listed. A decorated definition may register itself (a route, an
+    overload, a property setter), so only an identical copy of one counts.
+    """
+    found: list[tuple[tuple[str, str], str, int]] = []
+
+    def _walk(body: list, scope: str) -> None:
+        for node in body:
+            if not isinstance(node, (
+                ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+            )):
+                continue
+            name = f"{scope}{node.name}"
+            key = (name, ast.dump(node) if node.decorator_list else "")
+            found.append((key, name, node.lineno))
+            if isinstance(node, ast.ClassDef):
+                _walk(node.body, f"{name}.")
+
+    _walk(tree.body, "")
+    return found
+
+
+def _added_redefinition(pre: Optional[str], post: str) -> Optional[str]:
+    """A message when the change from ``pre`` to ``post`` defines something a
+    second time, else None.
+
+    Python lets the later definition silently replace the earlier, so the file
+    parses and runs while edits to the first copy do nothing. lumina 01a23d2a
+    stacked three copies of one helper by re-sending the same insertion.
+    """
+    try:
+        after = _definitions(ast.parse(post))
+        before = _definitions(ast.parse(pre)) if pre else []
+    except (SyntaxError, ValueError):
+        return None
+    had: dict[tuple[str, str], int] = {}
+    for key, _name, _line in before:
+        had[key] = had.get(key, 0) + 1
+    lines: dict[tuple[str, str], list[int]] = {}
+    names: dict[tuple[str, str], str] = {}
+    for key, name, line in after:
+        lines.setdefault(key, []).append(line)
+        names[key] = name
+    for key, at in lines.items():
+        if len(at) > 1 and len(at) > had.get(key, 0):
+            return (
+                f"`{names[key]}` would be defined {len(at)} times (lines "
+                f"{', '.join(str(n) for n in at)}). The later definition "
+                "silently replaces the earlier one."
+            )
+    return None
+
+
+def _whole_occurrences(content: str, text: str) -> int:
+    """How often ``text`` occurs without cutting a longer name in two.
+
+    ``import Birth, Pet`` is not present in ``import Birth, PetOwner``.
+    """
+    def _joins(inner: str, outer: str) -> bool:
+        return (inner.isalnum() or inner == "_") and (
+            outer.isalnum() or outer in ("_", ".")
+        )
+
+    count = 0
+    at = content.find(text)
+    while at != -1:
+        end = at + len(text)
+        if not (_joins(text[0], content[at - 1:at])
+                or _joins(text[-1], content[end:end + 1])):
+            count += 1
+        at = content.find(text, end)
+    return count
+
+
+def _already_applied(content: str, search: str, replace: str) -> bool:
+    """True when ``replace`` adds to ``search`` and the file already holds the
+    result everywhere ``search`` occurs.
+
+    Such an edit still matches after it lands, so sending it again stacks a
+    second copy of the addition.
+    """
+    if not search.strip() or search == replace or search not in replace:
+        return False
+    results = _whole_occurrences(content, replace)
+    return results > 0 and content.count(search) == results * replace.count(search)
+
+
 def _validate_syntax(filepath: str, content: str) -> Optional[str]:
     """Return an error-message string when ``content`` doesn't parse for
     the language implied by ``filepath``, otherwise None.
@@ -320,6 +410,9 @@ class PatchResult:
     # "nothing to do" so the repair loop's consecutive-zero tripwire is not
     # masked by the LLM repeatedly emitting already-applied patches.
     no_op: bool = False
+    # Refused because the file already holds the edit's result. Neither a
+    # search that missed nor the model claiming the file is correct.
+    already_applied: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -3557,6 +3650,11 @@ class HybridPatcher:
                     error=f"[protected] {refusal}",
                 )
 
+        if block.operation == OperationType.REPLACE_BLOCK:
+            repeat = self._refuse_repeat(block)
+            if repeat is not None:
+                return repeat
+
         patcher = self._select_patcher(block.file)
 
         if block.operation == OperationType.CREATE_FILE:
@@ -3603,6 +3701,38 @@ class HybridPatcher:
                 operation=block.operation,
                 error=f"Unknown operation: {block.operation}",
             )
+
+    def _refuse_repeat(self, block: PatchBlock) -> Optional[PatchResult]:
+        """A failed no-op result when this edit is already in the file."""
+        abs_path = _safe_resolve(self.workspace_root, block.file)
+        if abs_path is None or not os.path.isfile(abs_path):
+            return None
+        try:
+            with open(abs_path, encoding="utf-8") as f:
+                content = f.read()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if not _already_applied(content, block.search, block.replace):
+            return None
+        logger.info(
+            "[patcher] REPLACE_BLOCK on %s is already applied; refusing to add "
+            "a second copy.", block.file,
+        )
+        return PatchResult(
+            success=False,
+            file=block.file,
+            operation=OperationType.REPLACE_BLOCK,
+            error=(
+                f"REPLACE_BLOCK already applied: `{block.file}` already "
+                "contains your `replace` text exactly. Your `search` still "
+                "matches because the replacement includes it, so applying this "
+                "again would add a second copy. The change is in place and did "
+                "not fix what you are looking at: read the file and look for "
+                "the next cause."
+            ),
+            no_op=True,
+            already_applied=True,
+        )
 
     async def apply_all(self, blocks: list[PatchBlock]) -> list[PatchResult]:
         """
@@ -3659,6 +3789,21 @@ class HybridPatcher:
                 )
         return results
 
+    @staticmethod
+    def _restore(abs_path: str, pre_content: Optional[str], pre_existed: bool) -> None:
+        try:
+            if pre_existed and pre_content is not None:
+                with open(abs_path, "w", encoding="utf-8") as f:
+                    f.write(pre_content)
+            elif not pre_existed:
+                os.remove(abs_path)
+        except OSError as exc:
+            logger.warning(
+                "[patcher:validate] Rollback write failed for %s: %s. The "
+                "patched content stays on disk; the patch is reported as "
+                "failed anyway.", abs_path, exc,
+            )
+
     def _validate_and_maybe_rollback(
         self,
         block: PatchBlock,
@@ -3694,11 +3839,33 @@ class HybridPatcher:
         except (OSError, UnicodeDecodeError):
             return result
 
+        pre_content, pre_existed = pre_snapshot
+        # Checked on its own: a file with some unrelated error can still gain
+        # a second definition.
+        repeated = (
+            _added_redefinition(pre_content, new_content)
+            if block.file.endswith(".py") else None
+        )
+        if repeated is not None:
+            self._restore(abs_path, pre_content, pre_existed)
+            logger.info(
+                "[patcher:validate] Rolled back %s: %s", block.file, repeated)
+            return PatchResult(
+                success=False,
+                file=block.file,
+                operation=block.operation,
+                error=(
+                    f"Post-patch validation failed: {repeated} The patch was "
+                    "ROLLED BACK — the on-disk file is unchanged. Edit the "
+                    "existing definition instead of adding another, or delete "
+                    "it first."
+                ),
+            )
+
         post_err = _validate_syntax(block.file, new_content)
         if post_err is None:
             return result
 
-        pre_content, pre_existed = pre_snapshot
         pre_err = (
             _validate_syntax(block.file, pre_content) if pre_content is not None else None
         )
@@ -3714,18 +3881,7 @@ class HybridPatcher:
             return result
 
         # Pre-patch was clean; post-patch is broken. Roll back and report.
-        try:
-            if pre_existed and pre_content is not None:
-                with open(abs_path, "w", encoding="utf-8") as f:
-                    f.write(pre_content)
-            elif not pre_existed:
-                os.remove(abs_path)
-        except OSError as exc:
-            logger.warning(
-                "[patcher:validate] Rollback write failed for %s: %s. "
-                "File is left in broken state; patch reported as failed anyway.",
-                block.file, exc,
-            )
+        self._restore(abs_path, pre_content, pre_existed)
         logger.info(
             "[patcher:validate] Rolled back %s: patch left the file "
             "unparseable (%s). Reporting as patch failure so the LLM "
@@ -4441,6 +4597,10 @@ def _classify_patch_failure(error: str) -> str:
         return "no blocks parsed"
     if "duplicate" in e and "in this batch" in e:
         return "duplicate op in batch"
+    if "already applied" in e:
+        return "already applied"
+    if "would be defined" in e:
+        return "redefinition"
     if "multi-line replace_block on structural files" in e:
         return "structural file multiline"
     return "error"

@@ -59,6 +59,7 @@
         "structured_diagnostic_payload": false,
         "test_edit_max_files_per_round": 3,
         "test_edit_max_diff_chars": 12000,
+        "test_edit_max_report_chars": 2000,
         "guarded_test_window_head_lines": 40,
         "guarded_test_window_radius": 25,
         "run_tests_tool": true,
@@ -314,6 +315,7 @@
         "max_continuation_cycles": 5,
         "deliberation_head_chars": 4000,
         "patching_read_file_cap": 20,
+        "repeated_search_turns": 2,
         "patching_emission_rounds": 10,
         "repair_emission_rounds": 1,
         "read_file_rounds": 6,
@@ -520,6 +522,7 @@
     "compiler": {
         "run_prod_import_smoke_check": true,
         "targeted_tests_first": true,
+        "static_finding_repair_rounds": 2,
         "client_build_check": true,
         "client_build_timeout_seconds": 600,
         "client_build_memory_limit": "2g"

@@ -396,37 +396,21 @@ class TestJsRunnerDeclinesRatherThanFailing:
     """F7 — a declined resolver fell through to the command it replaced."""
 
     def test_workspace_with_no_js_package_reports_no_runner(self, tmp_path):
-        from harness.test_generation import _stack_test_command
+        from harness.test_generation import _plan_test_runs
         (tmp_path / "a.test.ts").write_text("")
-        assert _stack_test_command(
-            "typescript", str(tmp_path), ["a.test.ts"],
-        ) is None
+        assert _plan_test_runs(str(tmp_path), ["a.test.ts"]) == []
 
-    def test_mixed_python_react_window_reports_no_runner(self, tmp_path):
+    def test_mixed_python_react_window_runs_no_javascript(self, tmp_path):
         """The live condition: .tsx written, package.json not yet.
 
         lumina 01a15406 ran `npx --no-install jest --silent` here, exited 1 in
         0.58s with zero diagnostics, and had it triaged as a code gap.
         """
-        from harness.test_generation import _stack_test_command
+        from harness.test_generation import _plan_test_runs
         (tmp_path / "client" / "src").mkdir(parents=True)
         (tmp_path / "client" / "src" / "View.tsx").write_text("export {}")
-        (tmp_path / "server").mkdir()
-        (tmp_path / "server" / "test_x.py").write_text("def test_x(): pass")
-        assert _stack_test_command(
-            "typescript", str(tmp_path), ["client/src/View.test.tsx"],
-        ) is None
-
-    def test_workspaceless_call_keeps_back_compat(self):
-        from harness.test_generation import _stack_test_command
-        assert _stack_test_command("typescript") == (
-            "npx --no-install jest --silent"
-        )
-
-    def test_non_js_stacks_unaffected(self, tmp_path):
-        from harness.test_generation import _stack_test_command
-        assert _stack_test_command("java", str(tmp_path), []) == "mvn -q test"
-        assert "pytest" in _stack_test_command("python", str(tmp_path), [])
+        assert _plan_test_runs(
+            str(tmp_path), ["client/src/View.test.tsx"]) == []
 
 
 class TestResumeClearsEveryAutoResumeCeiling:

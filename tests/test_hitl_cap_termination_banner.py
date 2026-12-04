@@ -100,10 +100,11 @@ class TestCapHitBannerAndState:
         assert "Recovery options" in stderr
         assert "--hitl-repair" in stderr
         assert "auto_resume_cap" in stderr
-        # State reflects the abandon.
+        # State reflects a suspend: the work is kept.
         ns = result.get("node_state", {})
         assert ns.get("hitl_auto_resume_cap_hit") is True
-        assert ns.get("hitl_abandon") is True
+        assert ns.get("hitl_suspend") is True
+        assert not ns.get("hitl_abandon")
         assert ns.get("hitl_active") is False
 
     def test_banner_survives_missing_per_trigger(self, monkeypatch):

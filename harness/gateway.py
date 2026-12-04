@@ -3302,8 +3302,12 @@ class GatewayConfig:
     #                                         reviewer is asked to judge,
     #                                         [1000, 200000]; a larger edit
     #                                         is refused, not truncated
+    #   repair_test_edit_max_report_chars     how much of the file's current
+    #                                         failure the reviewer sees,
+    #                                         [0, 20000]
     repair_test_edit_max_files_per_round: int = 3
     repair_test_edit_max_diff_chars: int = 12000
+    repair_test_edit_max_report_chars: int = 2000
     # ADR-0010 step 2 — the ``run_tests`` tool in repair's in-round tool
     # loop. Until it existed the model could edit and read and nothing
     # else: a patch was a guess the next full outer cycle checked, and run
@@ -6503,6 +6507,13 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             ),
             name="repair.test_edit_max_diff_chars",
             default=12000, floor=1000, ceiling=200000,
+        ),
+        repair_test_edit_max_report_chars=_clamp_positive_int(
+            (config_dict.get("repair", {}) or {}).get(
+                "test_edit_max_report_chars", 2000,
+            ),
+            name="repair.test_edit_max_report_chars",
+            default=2000, floor=0, ceiling=20000,
         ),
         repair_run_tests_tool=bool(
             (config_dict.get("repair", {}) or {}).get("run_tests_tool", True)

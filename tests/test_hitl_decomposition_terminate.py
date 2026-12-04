@@ -8,7 +8,7 @@ headless run used to auto-resume it up to the whole auto-resume cap (N full
 planning dispatches, real money) before the cap-hit path terminated.
 
 ``hitl_menu_loop`` now terminates on the FIRST headless hit for these
-triggers, mirroring the cap-hit clean-exit (sets ``hitl_abandon`` so
+triggers, mirroring the cap-hit clean-exit (sets ``hitl_suspend`` so
 ``route_after_hitl`` → END, and ``hitl_auto_resume_cap_hit`` so a later
 ``teane resume`` stays recoverable) with zero wasted re-runs.
 """
@@ -60,13 +60,14 @@ class TestHeadlessDecompositionTermination:
     @pytest.mark.parametrize(
         "trigger", ["decomposition_validation_failed", "decomposition_missing"],
     )
-    def test_terminates_immediately_with_abandon_flags(self, trigger, monkeypatch):
+    def test_terminates_immediately_keeping_the_work(self, trigger, monkeypatch):
         _headless(monkeypatch)
         out = cli.hitl_menu_loop(_state(trigger))
         ns = out["node_state"]
-        # Clean exit: route_after_hitl → END via hitl_abandon.
-        assert ns["hitl_abandon"] is True
-        # Recoverable via `teane resume` (resume-rewind clears the pair).
+        # Clean exit: route_after_hitl → END via hitl_suspend.
+        assert ns["hitl_suspend"] is True
+        assert not ns.get("hitl_abandon")
+        # Recoverable via `teane resume`.
         assert ns["hitl_auto_resume_cap_hit"] is True
         # Honest reason for observability.
         assert ns["hitl_terminated_reason"] == trigger

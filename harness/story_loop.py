@@ -1166,6 +1166,7 @@ def batch_commit_node(state: dict[str, Any]) -> dict[str, Any]:
     # that should re-baseline against the next batch's starting budget.
     loop_counter["story_zero_patch_rounds"] = {}
     loop_counter.pop("progress_tracker", None)
+    loop_counter.pop("test_edit_refusals_per_file", None)
 
     # Phase K — pop the sealed batch's gate-progress entry so a future
     # batch with the same id (shouldn't happen, IDs are monotonic) or
@@ -1219,6 +1220,8 @@ def batch_commit_node(state: dict[str, Any]) -> dict[str, Any]:
         # here too means inspection tools (dashboard, traceability) see
         # a clean state even if no next batch ever runs.
         "batch_patched_story_keys": [],
+        # A recovery round owed to the sealed batch's build is moot.
+        "stuck_rewrite_signal_paths": [],
         "loop_counter": loop_counter,
         "node_state": {
             "current_node": "batch_commit",

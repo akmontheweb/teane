@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+from harness.blocker_parking import LC_REPAIR_WRITES, LC_VERIFIED_STATES
+
 logger = logging.getLogger(__name__)
 
 
@@ -1095,7 +1097,12 @@ async def inspect_session(
             budget_remaining_usd=float(budget_remaining) if budget_remaining is not None else 0.0,
             total_cost_usd=float(total_cost) if total_cost is not None else 0.0,
             modified_files=list(modified_files) if modified_files else [],
-            loop_counters=dict(loop_counters) if loop_counters else {},
+            # Shown to the operator: the whole source files parking keeps
+            # for a restore are not a counter.
+            loop_counters={
+                k: v for k, v in dict(loop_counters or {}).items()
+                if k not in (LC_VERIFIED_STATES, LC_REPAIR_WRITES)
+            },
             created_at=created_fmt,
             updated_at=updated_fmt,
             # is_active = "session is still in flight (no terminal exit)".

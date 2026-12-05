@@ -134,7 +134,7 @@ def _repeated_policy_copies(conn: Any, app: str, stories: list[dict]) -> set[int
         planned = bool(screen_files(story.get("scope_files") or []))
         for ac in story_state.list_acceptance_criteria(conn, app, story["id"]):
             text = str(ac.get("text") or "")
-            if text.startswith("[NFR:"):
+            if text.startswith("[NFR:") and not ac.get("manual"):
                 # Title and steps: a story may state its own criterion under a
                 # title the policy also uses.
                 same = " ".join(spec_criteria.statement(
@@ -194,7 +194,7 @@ def sync_checks(
                     checks.discard(CHECK_SCREEN)
                     checks.add(CHECK_API)
                 stored = story_state.add_ac_checks(conn, app, int(ac["id"]), checks)
-                if CHECK_SCREEN in stored:
+                if CHECK_SCREEN in stored and not ac.get("manual"):
                     screen.add(ac_key)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[screen] could not record criterion checks: %s", exc)

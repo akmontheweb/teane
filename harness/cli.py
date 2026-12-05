@@ -30,8 +30,8 @@ from harness import _platform
 from harness.loop_counter_keys import PER_BATCH_CAP_COUNTERS, STALL_TRIPWIRE_KEYS
 from harness.spec_files import (
     SPEC_FILE_EXTS,
+    consolidate_spec_files,
     list_spec_files,
-    read_spec_file,
 )
 
 # Configure logging for the CLI
@@ -891,6 +891,8 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset({
     "traceability",
     # ADR-0004 — decomposition-time planning behaviour (NFR embedding).
     "planning",
+    # ADR-0017 — the requirements spec is checked before anything is built.
+    "spec_check",
 })
 
 # Per-section known keys. Used to detect typos like
@@ -966,6 +968,9 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # READ_FILE them. Decides which dispatch the work lands in, not
         # whether it happens (lumina 01a21929: 94% overflow, 197 pulls).
         "preflight_section_char_cap",
+        # Characters of the product specification the requirements reviewer
+        # reads when looking for dropped requirements.
+        "spec_review_product_spec_chars",
         # 2026-07-04 — router hard-ceiling multiplier for total repair
         # rounds per compile phase. Combined with
         # ``max_patch_repair_iterations`` to compute the absolute cap.
@@ -1124,6 +1129,10 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "remediable_severities",
         # Phase-2 bounded AC remediation (ADR-0007).
         "quality_remediate",
+    }),
+    "spec_check": frozenset({
+        "enabled", "mode", "max_chars_per_call", "concurrency",
+        "max_findings", "max_correction_attempts", "max_product_spec_chars",
     }),
     "traceability": frozenset({
         "enforce", "enforce_reqs", "enforce_acs",
@@ -1567,6 +1576,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "node_throttle.max_consecutive_low_signal_rounds": (int,),
     "node_throttle.max_related_evidence_files": (int,),
     "node_throttle.preflight_section_char_cap": (int,),
+    "node_throttle.spec_review_product_spec_chars": (int,),
     "node_throttle.total_hard_cap_multiplier": (int,),
     "node_throttle.max_doc_review_cycles": (int,),
     "node_throttle.max_code_review_cycles": (int,),
@@ -1716,6 +1726,14 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "decomposition.quality_remediate": (bool,),
     "decomposition.max_stories_per_review": (int,),
     "decomposition.remediable_severities": (list,),
+    # ADR-0017 specification check.
+    "spec_check.enabled": (bool,),
+    "spec_check.mode": (str,),
+    "spec_check.max_chars_per_call": (int,),
+    "spec_check.concurrency": (int,),
+    "spec_check.max_findings": (int,),
+    "spec_check.max_correction_attempts": (int,),
+    "spec_check.max_product_spec_chars": (int,),
     # End-of-run traceability gate. See installation_doc_node.
     "traceability.enforce": (bool,),
     "traceability.enforce_reqs": (bool,),
@@ -6682,6 +6700,32 @@ async def _classify_and_tag_nfrs_in_spec(
     return budget_usd
 
 
+async def _check_requirements_spec(
+    spec_path: str,
+    gateway: Any,
+    config: dict[str, Any],
+    budget_usd: float,
+    *,
+    product_spec: str,
+    decide_conflicts: bool,
+    budget_floor_usd: float,
+) -> float:
+    """ADR-0017 — check the requirements specification before anything is built
+    from it. Returns the (possibly reduced) budget. Non-fatal."""
+    from harness import spec_check
+
+    if not os.path.isfile(spec_path):
+        return budget_usd
+    result = await spec_check.check_spec(
+        spec_path, gateway, budget_usd,
+        settings=spec_check.CheckSettings.from_config(config),
+        product_spec=product_spec,
+        decide_conflicts=decide_conflicts,
+        budget_floor_usd=budget_floor_usd,
+    )
+    return result.budget_remaining_usd
+
+
 async def interactive_review_loop(
     spec_path: str, gateway: Any, *, budget_remaining_usd: Optional[float] = None,
 ) -> str:
@@ -6925,28 +6969,7 @@ def _load_consolidated_product_spec(
         )
         return None
 
-    sections: list[str] = [
-        f"# Product Specification (consolidated from {len(spec_files)} file(s))",
-        "",
-        "Source files:",
-        *(f"  - {f}" for f in spec_files),
-        "",
-    ]
-    for fname in spec_files:
-        fpath = os.path.join(product_spec_dir, fname)
-        try:
-            content = read_spec_file(fpath)
-        except (OSError, ValueError) as exc:
-            logger.warning(
-                "[product_spec] Could not read %s: %s — skipping.", fpath, exc,
-            )
-            continue
-        sections.append("---")
-        sections.append(f"## {fname}")
-        sections.append("")
-        sections.append(content.rstrip())
-        sections.append("")
-    consolidated = "\n".join(sections)
+    consolidated = consolidate_spec_files(product_spec_dir)
     logger.info(
         "[product_spec] Consolidated %d file(s) from %s (%d chars).",
         len(spec_files), product_spec_dir, len(consolidated),
@@ -8647,6 +8670,11 @@ async def cmd_run(args: argparse.Namespace) -> int:
             spec_arch_path = os.path.join(
                 workspace_path, "docs", "SPEC_ARCHITECTURE.md",
             )
+            budget_usd = await _check_requirements_spec(
+                spec_req_path, gateway, config, budget_usd,
+                product_spec=preloaded_consolidated_spec or "",
+                decide_conflicts=False, budget_floor_usd=low_budget_skip_usd,
+            )
             _raw_spec = _read_spec_file(spec_req_path) or ""
             spec_override = _slim_spec_for_prompt(_raw_spec)
             logger.info(
@@ -8743,13 +8771,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
                     "running pre-flight spec review (up to %d cycle(s)).",
                     doc_reviewer_primary, max_review_cycles,
                 )
-                from harness.graph import (
-                    review_and_revise_spec,
-                    _read_product_spec_text,
-                )
-                # Read once — the source-of-truth product spec for the
-                # REQUIREMENTS drop-detection is constant across cycles.
-                _orig_product_spec = _read_product_spec_text(workspace_path)
+                from harness.graph import review_and_revise_spec
                 for cycle in range(1, max_review_cycles + 1):
                     # Budget gate matches spec_review_node's check at
                     # graph.py:3754 — stop revisiting the reviewer when the
@@ -8775,13 +8797,14 @@ async def cmd_run(args: argparse.Namespace) -> int:
                             preloaded_consolidated_spec,
                         ),
                         llm_dispatch_config=config.get("llm_dispatch", {}),
-                        original_product_spec=_orig_product_spec,
+                        original_product_spec=preloaded_consolidated_spec or "",
                     )
                     if review_result["ok"] and review_result.get("review_path"):
                         logger.info(
                             "[requirements] Cycle %d/%d: review written to %s; "
-                            "spec revised in place.",
+                            "spec %s.",
                             cycle, max_review_cycles, review_result["review_path"],
+                            "revised in place" if review_result.get("revised") else "left unrevised",
                         )
                         budget_usd = review_result["new_budget_usd"]
                     else:
@@ -8812,6 +8835,13 @@ async def cmd_run(args: argparse.Namespace) -> int:
                     getattr(args, "prompt", None),
                     preloaded_consolidated_spec,
                 ),
+            )
+            # ADR-0017 — before the review gate and the architecture, so both
+            # see the corrected specification.
+            budget_usd = await _check_requirements_spec(
+                spec_path, gateway, config, budget_usd,
+                product_spec=preloaded_consolidated_spec or "",
+                decide_conflicts=True, budget_floor_usd=low_budget_skip_usd,
             )
             logger.info("[requirements] Specification synthesized. Entering review loop.")
             _raw_reviewed_spec = await interactive_review_loop(
@@ -8879,8 +8909,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
                             if arch_review_result["ok"] and arch_review_result.get("review_path"):
                                 logger.info(
                                     "[architecture] Cycle %d/%d: review written to %s; "
-                                    "spec revised in place.",
+                                    "spec %s.",
                                     cycle, max_review_cycles, arch_review_result["review_path"],
+                                    "revised in place" if arch_review_result.get("revised") else "left unrevised",
                                 )
                                 budget_usd = arch_review_result["new_budget_usd"]
                             else:
@@ -9161,6 +9192,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
     _report_screen_criteria(
         final_state, workspace_path, getattr(args, "flow", "build"),
     )
+    _report_hand_checks(
+        final_state, workspace_path, getattr(args, "flow", "build"),
+    )
 
     # Archive consumed change-request files (.txt / .md / .pdf) into
     # <change_requests_dir>/applied/<session-id>/ along with a manifest.json.
@@ -9242,6 +9276,36 @@ def _report_screen_probe(final_state: dict[str, Any], workspace_path: str) -> No
     final_state["node_state"] = {
         **(final_state.get("node_state") or {}), "screens_broken": True,
     }
+
+
+def _report_hand_checks(
+    final_state: dict[str, Any], workspace_path: str, flow: str,
+) -> None:
+    """List what the build did not test (ADR-0017). An open contradiction makes
+    the run partial; the other kinds are a person's to check and do not."""
+    if flow not in ("build", "patch"):
+        return
+    node_state = final_state.get("node_state") or {}
+    if node_state.get("hitl_abandon"):
+        return
+    from harness import spec_criteria
+
+    rows = spec_criteria.hand_checks_in_workspace(workspace_path)
+    if not rows:
+        return
+    print()
+    print(f"CHECK BY HAND ({len(rows)}) — the build did not test these:")
+    for row in rows:
+        print(f"  {row.story_key or '-'}: {row.title} [{row.kind}]")
+    unresolved = [r for r in rows if r.kind == spec_criteria.OPEN_CONTRADICTION]
+    if unresolved:
+        logger.warning(
+            "[cli] %d contradiction(s) in the specification are open — the "
+            "run is partial. See docs/SPEC_CHECK.md.", len(unresolved),
+        )
+        final_state["node_state"] = {
+            **node_state, "spec_contradictions_open": len(unresolved),
+        }
 
 
 def _report_screen_criteria(
@@ -9392,8 +9456,8 @@ def _resolve_cli_exit_code(
         * ``budget_terminated`` on node_state → EXIT_BUDGET_EXHAUSTED
         * ``env_misconfig`` / ``build_command_cd_missing`` /
           ``llm_silent`` / connectivity flags → EXIT_INFRASTRUCTURE_FAILURE
-        * ``traceability_blocked``, ``screen_unverified`` or ``screens_broken``
-          on node_state
+        * ``traceability_blocked``, ``screen_unverified``, ``screens_broken``
+          or ``spec_contradictions_open`` on node_state
           → EXIT_PARTIAL_SUCCESS
         * ``hitl_abandon`` or ``hitl_suspend`` on node_state →
           EXIT_PARTIAL_SUCCESS
@@ -9430,7 +9494,8 @@ def _resolve_cli_exit_code(
     if any(node_state.get(f) for f in infra_flags):
         return EXIT_INFRASTRUCTURE_FAILURE
     if (node_state.get("traceability_blocked") or node_state.get("screen_unverified")
-            or node_state.get("screens_broken")):
+            or node_state.get("screens_broken")
+            or node_state.get("spec_contradictions_open")):
         return EXIT_PARTIAL_SUCCESS
     if node_state.get("hitl_abandon") or node_state.get("hitl_suspend"):
         return EXIT_PARTIAL_SUCCESS
@@ -10149,6 +10214,9 @@ async def cmd_resume(args: argparse.Namespace) -> int:
 
     logger.info("[resume] Session '%s' completed with exit code %d.", args.session_id, exit_code)
     _report_screen_criteria(
+        final_state, workspace_path, str(final_state.get("flow") or ""),
+    )
+    _report_hand_checks(
         final_state, workspace_path, str(final_state.get("flow") or ""),
     )
 

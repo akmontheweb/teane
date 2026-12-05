@@ -259,13 +259,10 @@ def canonicalize_ac_key(ac_key: str) -> str:
     Idempotent. Non-matching input returned unchanged so grep/replace
     callers don't have to guard the shape.
 
-    2026-07-04 addition: needed because
-    :func:`~harness.test_generation._parse_verifies_marker` sees raw
-    LLM output where the marker may cite either form
-    (``# @verifies: STORY-1.AC-1`` OR ``# @verifies: STORY-001.AC-1``),
-    while the DB always holds the canonical form. Without folding at
-    the boundary, the linkage lookup misses and the row is dropped as
-    "unknown ac_key".
+    2026-07-04 addition: model output may cite either form
+    (``STORY-1.AC-1`` OR ``STORY-001.AC-1``) while the DB always holds
+    the canonical one. Without folding at the boundary, the lookup
+    misses and the key is treated as unknown.
     """
     raw = normalize_dashes(ac_key).strip()
     if "." not in raw:

@@ -536,7 +536,9 @@ harness/
 ├── spec_criteria.py      # One criterion, the same in the spec and the story database (FR-099, §5.118)
 │   ├── parse_criteria() / statement()      # The only reader of the criterion markup; title + Given/When/Then
 │   ├── sync_from_spec() / sync_workspace() # Spec → database: criterion steps and requirement bodies, drift report
-│   └── rewrite() / rewrite_refusal()       # The only way a criterion is changed: in the spec, guarded and read back
+│   ├── rewrite() / rewrite_refusal()       # The only way a criterion is changed: in the spec, guarded and read back
+│   └── parse_hand_checks() / correction_refusal()  # The "Checked by hand" table; the guard for correcting a result
+├── spec_check.py         # Check the specification before building from it (FR-100, §5.119, ADR-0017)
 ├── acceptance_gen.py     # Acceptance generator: the checks each criterion needs, its API scenario, and the in-process client conftest (ADR-0006, ADR-0016)
 │   ├── generate_acceptance_scenarios()  # one dispatch per story; prompt states the DB / clock / credential contract
 │   ├── discover_db_override / discover_clock_override / discover_auth_contract  # what the conftest can promise
@@ -609,7 +611,6 @@ harness/
 │   ├── _plan_test_runs() / _run_tests()  # One sandbox run per stack with tests, each installing its own dependencies (§5.111)
 │   ├── route_after_test_generation()  # Conditional: HITL (llm_behavior / env_misconfig) / repair (TEST_FAILURE) / lintgate
 │   ├── _run_pre_repair_triage_gate() / _run_contradiction_gate() / _run_spec_consistency_gate()  # Generation-time gates
-│   ├── backfill_untested_nfr_acs() / sweep_verifies_links() / autofix_markers_by_body_reference()  # NFR stubs and @verifies upkeep
 │   └── _ensure_js_test_env() / _ensure_pytest_importlib_config()  # Per-stack test environment setup
 ├── test_regeneration.py  # Test-author regeneration of one defective file — a generation-time function, no longer a graph node (ADR-0001, ADR-0010 step 4)
 │   ├── test_regeneration_node()    # Function (not a graph node): rewrite one defective test file against its code contract
@@ -878,7 +879,9 @@ harness/
 ├── spec_files.py         # Shared product-spec / change-request file ingestion helpers
 │   ├── SPEC_FILE_EXTS            # .txt, .md, .pdf
 │   ├── is_spec_file() / list_spec_files()  # Extension filter; sorted basenames at the top of a folder
-│   └── read_spec_file()          # UTF-8 (errors=replace) for text; pypdf for PDF
+│   ├── read_spec_file()          # UTF-8 (errors=replace) for text; pypdf for PDF
+│   ├── consolidate_spec_files()  # A folder's spec files as one document, one `## <filename>` section each
+│   └── read_product_spec()       # The workspace's `product_spec_dir` as one document (FR-101)
 ├── spec_slice.py         # Per-call spec context assembly (ADR-0008 item 3)
 │   ├── tier1_preamble()          # Text before the first EPIC/FEAT/STORY heading
 │   ├── cross_cutting_context()   # Region minus each story's heading span (keeps trailing cross-cutting sections and the architecture doc)
@@ -923,7 +926,7 @@ harness/
 │   ├── _recover_batch_files()    # Rebuild a batch's modified files from disk (batches.started_at) after a resume
 │   └── STORY_ZERO_PATCH_CAP      # Default 3; overridable via state['story_zero_patch_cap']
 ├── story_state.py        # SQLite state store for stories, batches, requirements, ACs and their links
-│   ├── SCHEMA_VERSION            # 8; forward-only migrations (_migrate_v3_to_v4, v4_to_v5 are clean-slate; v5_to_v6, v6_to_v7 and v7_to_v8 are additive)
+│   ├── SCHEMA_VERSION            # 9; forward-only migrations (_migrate_v3_to_v4, v4_to_v5 are clean-slate; v5_to_v6 to v8_to_v9 are additive)
 │   ├── open_story_db() / state_db_path() / app_name_for_workspace()  # Global DB (~/.harness/state.db, TEANE_STATE_DB override); rows scoped by workspace basename
 │   ├── Features / requirements    # create_features, list_features, ensure_feature, create_requirements, list_requirements, ensure_requirement
 │   ├── Stories                    # create_stories, list_stories, get_story, get_planned_stories, mark_in_progress / mark_done / mark_blocked / mark_reopened
@@ -1258,7 +1261,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 |---|---|---|---|
 | `ingest_change_requests_node` | graph.ingest_change_requests_node | Reads `change_requests/` folder, replaces seed prompt with consolidated CR text | `messages`, `change_request_files`, `skip_discovery` (forced False), `stories_db_path`, `exit_code` (error path only) |
 | `reverse_engineer_architecture_node` | graph.reverse_engineer_architecture_node | One-shot synthesis of SPEC_ARCHITECTURE.md for a repo that lacks one (CR mode). PASS-THROUGH (file-stat only) when `docs/SPEC_ARCHITECTURE.md` already exists; budget-gated by `change_requests.reverse_engineer_budget_usd` | `spec_architecture_path`, `budget_remaining_usd` |
-| `reverse_spec_node` | graph.reverse_spec_node | flow=patch + `generate_specs`: reverse-engineer SPEC drafts from the codebase via planning LLM; appended to messages as a system note, NOT written to disk | `messages`, `budget_remaining_usd`, ns{error} |
+| `reverse_spec_node` | graph.reverse_spec_node | flow=patch + `generate_specs`: reverse-engineer SPEC drafts from the codebase and the product specification folder (`spec_files.read_product_spec`) via planning LLM; appended to messages as a system note, NOT written to disk | `messages`, `budget_remaining_usd`, ns{error} |
 | `patch_reconcile_node` | graph.patch_reconcile_node | flow=patch without CRs and without generate_specs: appends the "reconcile against existing tree" preamble (spec excerpts + workspace shape). Deterministic, no LLM | `messages` |
 | `planning_node` | graph.planning_node | Planning LLM produces an implementation blueprint. **Reachable ONLY via `patch_reconcile_node`; has no outgoing edge (implicit END)** | `messages`, `token_tracker`, `budget_remaining_usd`, lc{planning}, ns{current_node, plan_complete, inventory_diag_count, budget_exhausted, error} |
 | `story_reopen_node` | graph.story_reopen_node | Agile-patch: LLM re-classifies existing DONE stories (unaffected / reopen / new) against the revised spec; flips DONE→REOPENED in the DB | `budget_remaining_usd`, ns{story_reopen_verdicts, story_reopen_reopened} |
@@ -1272,7 +1275,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | `architecture_discovery_node` | graph.architecture_discovery_node | Same, for architecture (8 sectors) | same keys, `current_gate`="ARCHITECTURE" |
 | `discovery_interview_loop` | cli.discovery_interview_loop | Interactive stdin Q&A (Enter accepts suggested answer; DONE / SKIP / SUSPEND). Self-loops via router | `messages`, ns{discovery_complete, user_done_with_critical, discovery_critical_remaining, hitl_suspend/suspended_from on SUSPEND} |
 | `write_spec_node` | graph.write_spec_node | Serialises the Q&A transcript to `docs/SPEC_REQUIREMENTS.md` / `SPEC_ARCHITECTURE.md` by `current_gate` | `current_gate`, ONE of `spec_requirements_path` / `spec_architecture_path` (chosen by gate), ns{current_node, spec_written, spec_write_error} |
-| `spec_review_node` | graph.spec_review_node | Doc-reviewer LLM critiques the spec, planning model revises. PASS-THROUGH when `doc_reviewer_primary` is unset; DEPLOYMENT gate always short-circuits; only REQUIREMENTS/ARCHITECTURE reviewed | `reviewer_comments_requirements`, `reviewer_followups`, `discovery_questions`, `messages`, `token_tracker`, `budget_remaining_usd`, lc{review_spec}, ns{current_node, skipped} |
+| `spec_review_node` | graph.spec_review_node | Doc-reviewer LLM critiques the spec, planning model revises. For REQUIREMENTS both are also given the product specification (every `.txt`/`.md`/`.pdf` in `product_spec_dir`, cut at `node_throttle.spec_review_product_spec_chars`) to find and restore dropped requirements (FR-101). A cut-off rewrite is continued by whole lines (`_continue_on_length(document=True)` + `_join_document_chunks`, on `continue_on_length.planning`); one still incomplete is not written. PASS-THROUGH when `doc_reviewer_primary` is unset; DEPLOYMENT gate always short-circuits; only REQUIREMENTS/ARCHITECTURE reviewed | `reviewer_comments_requirements`, `reviewer_followups`, `discovery_questions`, `messages`, `token_tracker`, `budget_remaining_usd`, lc{review_spec}, ns{current_node, skipped} |
 | `human_gatekeeper_node` | cli.human_gatekeeper_node | Per-gate HITL review menu (REQUIREMENTS / ARCHITECTURE / STORIES / DEPLOYMENT): approve / refine / manual / suspend | `messages` (refine feedback), `loop_counter` (resets patching/repair/compiler/total_repairs), `current_gate`, ns{gatekeeper_action, hitl_suspend, suspended_from} |
 
 ### Agile decomposition / story / batch nodes
@@ -1327,7 +1330,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | **Orchestration** | LangGraph ≥ 0.4.0 (dev venv: 1.2.9) | Stateful graph execution with checkpointing; `StateGraph(AgentState)` typed state schema. Undeclared state keys are silently dropped by the channel layer, so every key a node reads/writes must be declared on `AgentState`. |
 | **Language** | Python ≥ 3.14 (`requires-python = ">=3.14"`) | Session/thread ids use stdlib `uuid.uuid7()` (time-ordered, new in 3.14); this replaced the abandoned third-party `uuid7` package, which is no longer a dependency. `teane doctor` fails below 3.14. |
 | **Checkpoint persistence** | `langgraph-checkpoint-sqlite` ≥ 2.0.0 (brings `aiosqlite` transitively) + WAL mode | `HarnessAsyncSqliteSaver` subclasses LangGraph's `AsyncSqliteSaver`: adds message redaction before write, TTL garbage collection, schema-version stamp, tracked/daemonised aiosqlite worker thread. Crash-safe, zero-config. |
-| **Application state stores** | stdlib `sqlite3` (synchronous), WAL + `busy_timeout=5000` | `state.db` (stories/traceability, schema v8), `web.db` (dashboard), `repo_index.db` (retrieval), `schedule.db` (job history). See §6.4–6.7. |
+| **Application state stores** | stdlib `sqlite3` (synchronous), WAL + `busy_timeout=5000` | `state.db` (stories/traceability, schema v9), `web.db` (dashboard), `repo_index.db` (retrieval), `schedule.db` (job history). See §6.4–6.7. |
 | **File I/O** | aiofiles ≥ 24.0 | Non-blocking disk ops in the patcher; lazily imported with a sync `open()` fallback when absent. |
 | **AST Parsing** | tree-sitter ≥ 0.23 + tree-sitter-language-pack ≥ 1.8 | One wheel covers the locked stack (Python / Java / JS / TS / TSX) plus surrounding grammars; used by the patcher, impact analysis, React contract tests and the CLI. |
 | **HTTP Client** | httpx ≥ 0.28 | Async client with connection pooling and per-call timeouts; used by every provider class and the embeddings backend. |
@@ -2222,6 +2225,11 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 **Policy copies (ADR-0004)**: decomposition decides which stories absorb a policy; the copies are the policy story's own scenarios (`nfr_policy_titles`), both at embedding and at reconcile, and take their steps from the policy block (a criterion the spec writes into a story keeps that story's steps). The copied steps are appended to the story's criteria text for the test writer and patching. Every copy owes its API check; a policy criterion owes one screen check, on its first copy in a story that plans a screen.
 **Trade-off**: The reviewer prompt is larger (about twice, on lumina). The guards cannot prove two wordings mean the same. A policy with more scenarios than decomposition would have written costs more checks (lumina: 40 copies, was 30). Screens of the other copies are not checked for the rule. Wording is carried over from decomposition only for a policy the spec gives no criteria, and is then reported as drift.
 
+### 5.119 The Specification Is Checked Before Anything Is Built From It (FR-100, ADR-0017)
+**Decision**: `spec_check.check_spec` runs in `cmd_run` after the requirements are synthesized (before the review gate) or loaded with `--reuse-specs`, and before architecture. It asks the planning role to work through every criterion (batched by `spec_check.max_chars_per_call`) and, once, the decomposition reviewer (planning if none) to find contradictions between the statements (shared rules and story text, without the criteria); with reasoning on, that one call used its whole output budget and returned nothing. A value an example does not mention is open, not absent. A finding must quote text that is there, and a second call that is not told the first conclusion must agree. Contradictions are settled one at a time, each seeing the decisions already made. Corrections and decisions are each retried with the reason for refusal; under `max_findings`, conflicts are cut first. In `resolve` mode a wrong expected result is corrected (`spec_criteria.correction_refusal`: Given and When unchanged, no fewer Then-clauses or exact values), a contradiction becomes an `ASM-NNN` assumption (not with a reused architecture, where it is only reported), and a criterion no build can verify, or a contradiction with no acceptable resolution, goes into the spec's `## Checked by hand` table. The table is mirrored into `acceptance_criteria.manual` by `sync_from_spec`; those criteria get no scenario, screen test or repair and are not gaps. The CLI lists them at the end; an `open-contradiction` row makes the run exit `1`. `docs/SPEC_CHECK.md` records every finding and carries the hash of the checked spec, so an unchanged one is not checked again. A failed check changes nothing and runs again next time.
+**Shared rules**: `acceptance_gen._cross_cutting_rules` uses `spec_slice.cross_cutting_context` (everything that is not a story body, minus the traceability matrix; assumptions survive trimming). The head above the first requirement heading was only the title when a spec opened with its epic.
+**Trade-off**: A model judges the spec; it can miss a contradiction, and a wrongly accepted mark takes a criterion out of the build. The reasons for a mark are a closed list and every one is printed.
+
 ## 6. Data Model Overview
 
 ### 6.1 AgentState (Primary State Object)
@@ -2523,7 +2531,7 @@ The Agile/story pipeline (decomposition, batches, per-batch verification, tracea
 
 **Key canonicalisation.** Story keys and requirement keys are stored zero-padded canonical (`STORY-001`, `FR-007`, `NFR-SEC-001`, `STORY-NFR-003`); AC keys as `<canonical story>.AC-<n>` (`STORY-003.AC-2`, tail not padded). `_canon` / `_canon_ac` (wrapping `harness.req_ids`) fold either spelling at every public helper boundary.
 
-**SCHEMA_VERSION = 8** (`schema_meta(key, value)` row `schema_version`). Fresh DBs are created straight at v8 from `_SCHEMA_SQL`. `open_story_db()` ensures `schema_meta`, runs `_apply_migrations` BEFORE `_SCHEMA_SQL` (the DDL's indexes reference v4+ columns), then `executescript(_SCHEMA_SQL)`. Forward-only registry `_MIGRATIONS = [(4, v3→v4), (5, v4→v5), (6, v5→v6), (7, v6→v7), (8, v7→v8)]`. v6→v7 adds `acceptance_criteria.checks` and turns a `deferred:needs-browser` row into a `screen` check with status `deferred:awaiting-screen`. v7→v8 adds `acceptance_criteria.detail`, filled from the specification by the next sync.
+**SCHEMA_VERSION = 9** (`schema_meta(key, value)` row `schema_version`). Fresh DBs are created straight at v9 from `_SCHEMA_SQL`. `open_story_db()` ensures `schema_meta`, runs `_apply_migrations` BEFORE `_SCHEMA_SQL` (the DDL's indexes reference v4+ columns), then `executescript(_SCHEMA_SQL)`. Forward-only registry `_MIGRATIONS = [(4, v3→v4), (5, v4→v5), (6, v5→v6), (7, v6→v7), (8, v7→v8), (9, v8→v9)]`. v6→v7 adds `acceptance_criteria.checks` and turns a `deferred:needs-browser` row into a `screen` check with status `deferred:awaiting-screen`. v7→v8 adds `acceptance_criteria.detail` and v8→v9 adds `acceptance_criteria.manual`, both filled from the specification by the next sync.
 
 | Version | Change | Migration behaviour |
 |---|---|---|
@@ -2533,7 +2541,7 @@ The Agile/story pipeline (decomposition, batches, per-batch verification, tracea
 | v5 | Industry-grade traceability: new `requirements`, `acceptance_criteria`, `story_satisfies_req`, `test_verifies_ac`; JSON `stories.acceptance_criteria` column dropped | `_migrate_v4_to_v5`: **destructive** — drops all v4 tables when `stories.acceptance_criteria` exists (re-decomposition required) |
 | v6 | ADR-0006: `test_verifies_ac.provenance`, new `acceptance_deferrals` table | `_migrate_v5_to_v6`: **additive** `ALTER TABLE test_verifies_ac ADD COLUMN provenance TEXT NOT NULL DEFAULT ''`, idempotent, preserves edges; `acceptance_deferrals` appears via the `CREATE IF NOT EXISTS` DDL |
 
-### Tables (14, plus `sqlite_sequence`) — verified against the live file at v6; v7 and v8 each add one column
+### Tables (14, plus `sqlite_sequence`) — verified against the live file at v6; v7, v8 and v9 each add one column
 
 ```
 state.db
@@ -2593,7 +2601,8 @@ state.db
 │   ├── ac_key TEXT NOT NULL           # "STORY-003.AC-2"; UNIQUE(story_id, ac_key)
 │   ├── text TEXT NOT NULL, ordinal INTEGER NOT NULL
 │   ├── checks TEXT NOT NULL DEFAULT ''   # v7: '' not decided, else 'api', 'screen' or 'api,screen' (ADR-0016); reset when text or steps change
-│   └── detail TEXT NOT NULL DEFAULT ''   # v8: the Given/When/Then under the title, as the spec states it (§5.118)
+│   ├── detail TEXT NOT NULL DEFAULT ''   # v8: the Given/When/Then under the title, as the spec states it (§5.118)
+│   └── manual TEXT NOT NULL DEFAULT ''   # v9: 'kind: why' from the spec's "Checked by hand" table (§5.119)
 ├── story_satisfies_req                # M:N story → requirement; PK(story_id, requirement_id); no workspace column
 │   ├── story_id → stories.id ON DELETE CASCADE
 │   └── requirement_id → requirements.id ON DELETE CASCADE
@@ -2601,7 +2610,7 @@ state.db
 │   ├── workspace NOT NULL
 │   ├── test_path TEXT NOT NULL, test_function_name TEXT NOT NULL DEFAULT ''   # '' = file-level marker (NOT NULL so the PK dedupes)
 │   ├── ac_id → acceptance_criteria.id ON DELETE CASCADE
-│   └── provenance TEXT NOT NULL DEFAULT ''   # '' legacy/unit @verifies marker | 'build' in-build API acceptance run | 'screen' a passing screen test (ADR-0016, §5.117) | 'test' older `teane test` pass
+│   └── provenance TEXT NOT NULL DEFAULT ''   # '' unit-test marker, no longer written | 'build' in-build API acceptance run | 'screen' a passing screen test (ADR-0016, §5.117) | 'test' older `teane test` pass
 └── acceptance_deferrals               # ADR-0006: ACs not verified this batch but NOT failed
     ├── workspace NOT NULL, ac_id → acceptance_criteria.id ON DELETE CASCADE   # PK(workspace, ac_id)
     ├── status TEXT NOT NULL           # a harness.acceptance_run STATUS_* value
@@ -2614,7 +2623,7 @@ Relationship summary: `features 1─* stories`; `features 1─* batches`; `batch
 ### The three tables the spec most needs to explain
 - **`defects`** — queryable record of stories that did not cleanly complete. `status` is `open` until a later seal resolves it (`resolve_defects_for_story`, or `seal_batch_atomically` when the story finally seals `done`). `severity` is a free-form category string. Values written today: `repair_cap_exceeded` (story_loop, legacy non-batch story mode, also marks the story `blocked`), `empty_batch_seal` (batch sealed with zero modified files; stories `blocked`), `nfr_deferred_to_functional_pack` (NFR/enabler story in an empty batch is sealed `done` with an open low-severity note; verification owed to `teane test`), `traceability_rollback` (stories sealed `done` with no `file_links` downgraded to `blocked` when the traceability gate fails the session), `parked_at_hitl_cap` (ADR-0010 step 1, `blocker_parking`: failing-test blocker quarantined at a headless HITL cap), `failed_at_birth` (ADR-0010 step 3, `unit_birth`: unit test failing at birth). `diagnostic_json` carries structured context (compiler errors, exit code, repair total).
 - **`acceptance_deferrals`** — written by `acceptance_node` for ACs it could not verify without failing them (prerequisite not built, needs a screen check, not runtime-testable, collection error, quarantined) and by `blocker_parking` (`deferred:quarantined`). A later batch re-attempts them (`list_acceptance_deferrals` feeds the next run); a pass clears the row (`clear_acceptance_deferral`), except that an API pass on a criterion that also needs the screen leaves it `deferred:awaiting-screen`; TRACEABILITY renders them as pending-not-failed. `status` takes `acceptance_run.STATUS_*` values: `passed`, `attributable`, `deferred:blocked-by-dependency`, `deferred:collection-error`, `deferred:awaiting-screen`, `deferred:not-runtime`, `test-bug`, `deferred:quarantined`. (Rows persisted are the deferral/attributable statuses; passes go to `test_verifies_ac`.)
-- **`test_verifies_ac`** — the edge from a test (file or function) to the acceptance criterion it verifies. Written by `test_generation` from `# @verifies: STORY-003.AC-2` markers (provenance `''`) and by `acceptance_node` for passing in-build scenarios (provenance `'build'`, `INSERT OR IGNORE` so an existing edge is not overwritten; `acs_verified_with_provenance(…,"build")` lets later batches skip already-verified ACs). A screen criterion counts as verified only with a `'screen'` edge (`_AC_VERIFIED_SQL`, ADR-0016). `screen_tests` writes provenance `'screen'` for a passing screen test; the `@verifies` sweep skips `tests/screen/`, so a marker there links nothing. Nothing writes `'test'` now (an older `teane test` pass did); it is still read.
+- **`test_verifies_ac`** — the edge from a test (file or function) to the acceptance criterion it verifies. Written by `acceptance_node` for passing in-build scenarios (provenance `'build'`, `INSERT OR IGNORE` so an existing edge is not overwritten; `acs_verified_with_provenance(…,"build")` lets later batches skip already-verified ACs). A screen criterion counts as verified only with a `'screen'` edge (`_AC_VERIFIED_SQL`, ADR-0016). `screen_tests` writes provenance `'screen'` for a passing screen test. A `@verifies` marker in a file links nothing by itself: only a passing run writes an edge, and unit tests never do (they carry `@tests`). Nothing writes `''` or `'test'` now (unit-test markers and an older `teane test` pass did); both are still read.
 
 ### Purge / lifecycle details
 `purge_state_db` deletes child tables first (`test_verifies_ac`, `story_satisfies_req`, `acceptance_criteria`, `file_links`, `test_runs`, `defects`, `commits`, `batch_stories`) then `batches`, `stories`, `requirements`, `features`, all scoped by workspace; `acceptance_deferrals` is not named in either purge list and relies on `ON DELETE CASCADE` from `acceptance_criteria` (foreign keys are ON per connection). `seal_batch_atomically` performs the whole batch seal (story status, defect resolve, `file_links` upsert, batch status/`committed_sha`, `commits` row) in ONE `BEGIN IMMEDIATE` transaction; the git commit itself happens first, outside it.
@@ -2715,7 +2724,7 @@ Relationship summary: `features 1─* stories`; `features 1─* batches`; `batch
 | `allow_network` | Default sandbox network permission (override per run with `--allow-network`) |
 | `sandbox` | Backend (`auto`/`docker`/`unshare`/`bare`), image, memory/CPU/PID limits, timeouts, cache volumes, read-only root, swallowed-exception report caps |
 | `token_budget` | Hard cap, context-window threshold, per-stage soft shares, synthesis/doc floors, `retry_charge`, budget `gates` |
-| `node_throttle` | Iteration/cycle caps and repair-loop circuit breakers (repair rounds, review cycles, discovery, gap-fill, end-of-session repair, stuck-target/no-progress limits) |
+| `node_throttle` | Iteration/cycle caps and repair-loop circuit breakers (repair rounds, review cycles, discovery, gap-fill, end-of-session repair, stuck-target/no-progress limits) and prompt sizes (preflight file content, product specification read by the reviewer) |
 | `hitl` | Default per-gate HITL switches; headless auto-resume caps; ADR-0010 blocker parking (`park_blocker_on_cap`, `max_parked_*`) |
 | `models` | Provider/model specs (override the shipped price catalogue) |
 | `model_routing` | Per-role primary/fallback/mode model selection (planning, patching, repair, doc_reviewer, code_reviewer, decomposition, decomposition_reviewer) plus `ollama_local_model` / `force_local_only` |

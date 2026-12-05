@@ -1785,6 +1785,14 @@ def _returned_dict_keys(node: Any) -> list[str]:
 _CROSS_CUTTING_MAX_CHARS = 12000
 
 
+def _with_hand_note(text: str, by_hand: list[str]) -> str:
+    """The criteria prose, naming the scenarios that are checked by hand."""
+    if not text or not by_hand:
+        return text
+    return (f"{text}\n\nWrite no scenario for these; they are checked by hand:\n"
+            + "\n".join(f"- {title}" for title in by_hand))
+
+
 def _story_criteria_text(
     workspace_path: str, story_key: str, *, max_chars: int = 6000,
 ) -> str:
@@ -1822,7 +1830,8 @@ def _story_criteria_text(
     parts.extend(
         f"Scenario: {ac['text']}\n  " + ac["detail"].replace("\n", "\n  ")
         for ac in rows
-        if str(ac.get("text") or "").startswith("[NFR:") and ac.get("detail"))
+        if str(ac.get("text") or "").startswith("[NFR:") and ac.get("detail")
+        and not ac.get("manual"))
     return "\n\n".join(part for part in parts if part)
 
 
@@ -1856,11 +1865,15 @@ def criterion_as_specified(
 def _cross_cutting_rules(
     workspace_path: str, *, max_chars: int = _CROSS_CUTTING_MAX_CHARS,
 ) -> str:
-    """The requirements document's cross-cutting head, or ``""``.
+    """The requirements document's shared rules, or ``""``.
 
-    Reuses ``spec_slice.tier1_preamble`` (ADR-0008) — everything above the
-    first EPIC/FEAT/STORY heading — so the acceptance generator and the
-    repair loop reason from the same rules instead of each seeing half.
+    Reuses ``spec_slice.cross_cutting_context`` (ADR-0008) — everything that is
+    not a story body — so the acceptance generator and the repair loop reason
+    from the same rules. This took only the text above the first
+    EPIC/FEAT/STORY heading, which in a spec that opens with its epic is the
+    document title: lumina's writer got 230 characters and none of the rules.
+    The traceability matrix is not a rule and is left out. When the text must
+    be cut, the assumptions are kept: they are where decisions are recorded.
     """
     path = os.path.join(workspace_path, "docs", "SPEC_REQUIREMENTS.md")
     if not os.path.isfile(path):
@@ -1871,10 +1884,22 @@ def _cross_cutting_rules(
     except OSError:
         return ""
     try:
-        from harness.spec_slice import tier1_preamble
-        head = tier1_preamble(text)
+        from harness.spec_slice import cross_cutting_context
+        head = cross_cutting_context(text)
     except Exception:  # noqa: BLE001 — discovery is best-effort
         return ""
+    head = _TRACE_MATRIX_RE.sub("", head)
+    if len(head) <= max_chars:
+        return head
+    decided = _ASSUMPTIONS_RE.search(head)
+    if decided and len(decided.group(0)) < max_chars:
+        kept = decided.group(0)
+        rest = head[:decided.start()] + head[decided.end():]
+        return _trim_at_section(rest, max_chars - len(kept)) + "\n" + kept
+    return _trim_at_section(head, max_chars)
+
+
+def _trim_at_section(head: str, max_chars: int) -> str:
     if len(head) <= max_chars:
         return head
     # Trim at a section boundary. A mid-section cut is worse than a shorter
@@ -1883,6 +1908,11 @@ def _cross_cutting_rules(
     cut = head.rfind("\n## ", 0, max_chars)
     return head[:cut] if cut > 0 else head[:max_chars]
 
+
+_TRACE_MATRIX_RE = re.compile(
+    r"^## Traceability matrix[ \t]*$.*?(?=^## |\Z)", re.M | re.S | re.I)
+_ASSUMPTIONS_RE = re.compile(
+    r"^## Assumptions[^\n]*$.*?(?=^## |\Z)", re.M | re.S | re.I)
 
 #: Budget for the architecture excerpt. Sibling of
 #: ``_CROSS_CUTTING_MAX_CHARS`` and sized the same way: large enough to carry
@@ -3422,8 +3452,11 @@ def gather_story_acceptance_context(
             logger.warning("[acceptance_gen] story %s not found in %s", story_key, app)
             return None
         acs = story_state.list_acceptance_criteria(conn, app, story["id"])
+        # A criterion checked by hand (ADR-0017) gets no scenario, so no
+        # repair is ever spent on one.
         ac_rows = [{"ac_key": a.get("ac_key"), "text": a.get("text", "")}
-                   for a in acs if a.get("ac_key")]
+                   for a in acs if a.get("ac_key") and not a.get("manual")]
+        by_hand = [str(a.get("text") or "") for a in acs if a.get("manual")]
     finally:
         try:
             conn.close()
@@ -3436,7 +3469,8 @@ def gather_story_acceptance_context(
         title=story.get("title", story_key),
         description=story.get("description", "") or "",
         acceptance_criteria=ac_rows,
-        criteria_as_specified=_story_criteria_text(workspace_path, story_key),
+        criteria_as_specified=_with_hand_note(
+            _story_criteria_text(workspace_path, story_key), by_hand),
         routes=_routes,
         response_models={
             # Declared models first; literals fill only the endpoints that

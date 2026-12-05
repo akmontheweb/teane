@@ -32,7 +32,7 @@ from typing_extensions import TypedDict
 
 from harness import _platform, screen_criteria
 from harness.sandbox import BUILDER_IMAGE
-from harness.spec_files import list_spec_files, read_spec_file
+from harness.spec_files import list_spec_files, read_product_spec, read_spec_file
 
 logger = logging.getLogger(__name__)
 
@@ -3783,6 +3783,47 @@ def _is_degenerate_repeat(text: str) -> bool:
     return _repetition_ratio(text) >= _DEGENERATE_REPEAT_RATIO
 
 
+#: Lines a continuation repeats are dropped only when together they are at
+#: least this long, so a legitimately repeated "```" or "}" survives.
+_REPEATED_LINES_MIN_CHARS = 20
+
+
+def _join_document_chunks(chunks: list[str]) -> str:
+    """Join the parts of one text document continued by whole lines.
+
+    Every part but the last ends at a line break. A model asked to continue
+    may still wrap its reply in a markdown fence, start the document again, or
+    repeat the last lines it sent; all three are taken out.
+    """
+    joined = chunks[0] if chunks else ""
+    title = next((ln for ln in joined.split("\n") if ln.strip()), "")
+    for chunk in chunks[1:]:
+        lines = chunk.split("\n")
+        filled = [i for i, ln in enumerate(lines) if ln.strip()]
+        if not filled:
+            continue
+        if lines[filled[0]].strip().lower() in ("```markdown", "```md"):
+            if len(filled) > 1 and lines[filled[-1]].strip() == "```":
+                del lines[filled[-1]]
+            del lines[filled[0]]
+        if title.startswith("#") and next(
+            (ln for ln in lines if ln.strip()), "",
+        ) == title:
+            joined = "\n".join(lines)  # started again from the top
+            continue
+        if joined and not joined.endswith("\n"):
+            joined += "\n"
+        done = joined.split("\n")[:-1]
+        for size in range(min(len(done), len(lines)), 0, -1):
+            if done[-size:] == lines[:size] and sum(
+                len(ln.strip()) for ln in lines[:size]
+            ) >= _REPEATED_LINES_MIN_CHARS:
+                lines = lines[size:]
+                break
+        joined += "\n".join(lines)
+    return joined
+
+
 async def _continue_on_length(
     *,
     initial_response: Any,
@@ -3794,6 +3835,7 @@ async def _continue_on_length(
     role_label: str,
     max_cycles: int = _MAX_CONTINUATION_CYCLES,
     json_output: bool = False,
+    document: bool = False,
 ) -> tuple[Any, float, list[str]]:
     """Run the finish_reason==length continuation loop for a node.
 
@@ -3835,6 +3877,13 @@ async def _continue_on_length(
         ``enabled`` says — see the shape gate below for why. Set this at the
         call site; it is a property of how the output is consumed, which the
         role-keyed config flag cannot express.
+    document:
+        True when the output is one text document the caller writes whole (a
+        rewritten specification). Such a reply never holds a patch block, so
+        the no-attempt gate does not apply. Each cut-off reply is cut back to
+        its last complete line, the next turn is told that line, and the
+        caller joins the chunks with :func:`_join_document_chunks`. A result
+        that may be incomplete keeps ``finish_reason == "length"``.
 
     Returns
     -------
@@ -3942,7 +3991,7 @@ async def _continue_on_length(
     # characters of "let me reconsider", zero blocks, 303 seconds apiece.
     # Same reasoning as the json_output gate above: a truncated attempt
     # degrades gracefully, a re-primed loop does not.
-    if getattr(initial_response, "finish_reason", "stop") == "length":
+    if not document and getattr(initial_response, "finish_reason", "stop") == "length":
         _partial = initial_response.content or ""
         try:
             from harness.patcher import parse_patch_blocks, parse_read_blocks
@@ -3975,22 +4024,32 @@ async def _continue_on_length(
     # (which historically omit finish_reason) on the non-continuation
     # path — only real gateway responses with an explicit "length"
     # trigger the loop.
+    replies = [initial_response.content or ""]  # as received
     while (
         getattr(response, "finish_reason", "stop") == "length"
         and continuation_cycles < max_cycles
     ):
+        sent = response.content or ""
+        prompt = continue_prompt
+        if document:
+            sent = sent[: sent.rfind("\n") + 1]
+            if not sent.strip():
+                break  # no complete line to continue from
+            accumulated_chunks[-1] = sent
+            prompt = (
+                f"{continue_prompt}\n\nThe last complete line received was:\n"
+                f"{sent.rstrip().rsplit(chr(10), 1)[-1]}\n"
+                "Reply with the document from the line after it: no preamble, "
+                "no code fence around the reply, nothing already sent."
+            )
         continuation_cycles += 1
         logger.info(
             "[%s] hit output token cap (cycle %d/%d) — requesting "
             "continuation.",
             role_label, continuation_cycles, max_cycles,
         )
-        messages.append(MessageDict(
-            role="assistant", content=response.content or "",
-        ))
-        messages.append(MessageDict(
-            role="user", content=continue_prompt,
-        ))
+        messages.append(MessageDict(role="assistant", content=sent))
+        messages.append(MessageDict(role="user", content=prompt))
         response, budget = await dispatch(messages, budget)
         accumulated_chunks.append(response.content or "")
         # A cycle that reproduces a chunk we already hold is the OTHER
@@ -4007,7 +4066,13 @@ async def _continue_on_length(
         # 0.000, because patch DSL repeats few whole LINES; the repetition
         # is across responses, not within one.
         latest = response.content or ""
-        if latest and latest in accumulated_chunks[:-1]:
+        if document and not latest.strip():
+            accumulated_chunks.pop()
+            response.finish_reason = "length"  # nothing more came
+            return response, budget, accumulated_chunks
+        repeated = bool(latest) and latest in replies
+        replies.append(latest)
+        if repeated:
             logger.warning(
                 "[%s] continuation cycle %d/%d returned content identical to "
                 "an earlier chunk (%d chars) — the model is re-emitting, not "
@@ -4029,6 +4094,8 @@ async def _continue_on_length(
             # blocks twice — a duplicated REPLACE_BLOCK is a guaranteed
             # no-op rejection on the second copy.
             accumulated_chunks.pop()
+            if document:
+                response.finish_reason = "length"  # still incomplete
             return response, budget, accumulated_chunks
         # A cycle can itself fall into the loop — re-check before paying
         # for the next one.
@@ -27154,7 +27221,7 @@ async def reverse_spec_node(state: AgentState) -> dict[str, Any]:
 
     Only fires when ``flow=patch`` and ``generate_specs`` resolved active
     (see ``route_after_start``). Runs a deterministic workspace-telemetry
-    scan, reads any ``product_spec/*.txt`` files, then synthesises an
+    scan, reads the product specification folder, then synthesises an
     operator-facing starting draft via the planning LLM. The draft is
     appended to ``messages`` as a system note so the downstream
     ``requirements_discovery_node`` / ``architecture_discovery_node``
@@ -27181,25 +27248,12 @@ async def reverse_spec_node(state: AgentState) -> dict[str, Any]:
         )
         telemetry = {"app_name": os.path.basename(workspace_path.rstrip(os.sep))}
 
-    # product_spec/*.txt is the operator's narrative starting point. When
-    # the folder is missing or empty we fall through to telemetry only.
-    product_spec_text = ""
-    try:
-        spec_dir = os.path.join(workspace_path, "product_spec")
-        if os.path.isdir(spec_dir):
-            chunks: list[str] = []
-            for name in sorted(os.listdir(spec_dir)):
-                if not name.endswith(".txt"):
-                    continue
-                path = os.path.join(spec_dir, name)
-                with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                    chunks.append(f"# === {name} ===\n{fh.read().rstrip()}")
-            product_spec_text = "\n\n".join(chunks)
-    except OSError as exc:
-        logger.info(
-            "[reverse_spec] product_spec/ scan skipped: %s "
-            "(telemetry-only synthesis).", exc,
-        )
+    # The product specification is the operator's narrative starting point.
+    # When there is none we fall through to telemetry only.
+    product_spec_text = read_product_spec(
+        workspace_path,
+        (state.get("harness_config") or {}).get("product_spec_dir", ""),
+    )
 
     gateway = get_gateway()
     if gateway is None:
@@ -27258,7 +27312,7 @@ async def reverse_spec_node(state: AgentState) -> dict[str, Any]:
         "so a thin honest draft beats a thick speculative one.\n\n"
         "## Workspace telemetry (deterministic scan)\n\n"
         f"```json\n{telemetry_json}\n```\n\n"
-        "## Operator-supplied narrative (product_spec/*.txt)\n\n"
+        "## Operator-supplied narrative (product specification)\n\n"
         f"{product_spec_text or '(none provided)'}\n\n"
         "Emit only the two delimited markdown documents in your reply."
     )
@@ -28174,36 +28228,25 @@ Output ONLY the revised Markdown — no preamble, no postscript, no code fences.
 """
 
 
-# Cap the original product-spec text injected into the review prompts so a
-# large narrative doesn't blow the doc-reviewer budget. The head carries the
-# vision + functional requirements + acceptance criteria that matter for
-# drop-detection; deep appendices rarely define user-visible requirements.
-_PRODUCT_SPEC_REVIEW_CHAR_CAP = 16000
+def _cap_product_spec_for_review(text: str) -> str:
+    """Cut the product specification to the configured review size
+    (``node_throttle.spec_review_product_spec_chars``), saying so."""
+    from harness.gateway import DEFAULT_SPEC_REVIEW_PRODUCT_SPEC_CHARS
 
-
-def _read_product_spec_text(workspace_path: str) -> str:
-    """Concatenate ``product_spec/*.txt`` (the operator's source-of-truth
-    narrative) for drop-detection during the REQUIREMENTS review. Mirrors
-    the reader in ``reverse_engineer_*``; returns "" when the folder is
-    absent/empty or unreadable. Capped to bound reviewer token cost.
-    """
+    cap = DEFAULT_SPEC_REVIEW_PRODUCT_SPEC_CHARS
     try:
-        spec_dir = os.path.join(workspace_path, "product_spec")
-        if not os.path.isdir(spec_dir):
-            return ""
-        chunks: list[str] = []
-        for name in sorted(os.listdir(spec_dir)):
-            if not name.endswith(".txt"):
-                continue
-            with open(os.path.join(spec_dir, name), "r",
-                      encoding="utf-8", errors="replace") as fh:
-                chunks.append(f"# === {name} ===\n{fh.read().rstrip()}")
-        text = "\n\n".join(chunks)
-    except OSError:
-        return ""
-    if len(text) > _PRODUCT_SPEC_REVIEW_CHAR_CAP:
-        text = text[:_PRODUCT_SPEC_REVIEW_CHAR_CAP] + "\n\n[... product spec truncated ...]"
-    return text
+        cfg = get_gateway_config() or getattr(get_gateway(), "config", None)
+        cap = int(getattr(cfg, "spec_review_product_spec_chars", cap))
+    except Exception:  # noqa: BLE001 — prompt sizing must never raise
+        pass
+    if len(text) <= cap:
+        return text
+    logger.warning(
+        "[spec_review] Product spec is %d chars; the reviewer reads the first "
+        "%d. Raise node_throttle.spec_review_product_spec_chars to check the "
+        "rest for dropped requirements.", len(text), cap,
+    )
+    return text[:cap] + "\n\n[... product spec truncated ...]"
 
 
 def _review_followups_to_discovery_shape(critique: dict[str, Any], gate: str) -> list[dict[str, Any]]:
@@ -28256,13 +28299,16 @@ async def review_and_revise_spec(
 
     Returns a dict with: ``review_path``, ``critique`` (parsed dict),
     ``new_budget_usd``, ``token_usage_list`` (list of provider Usage
-    objects for the caller to aggregate), ``ok`` (bool). On any
-    non-fatal failure ``ok=False`` and the caller falls through.
+    objects for the caller to aggregate), ``ok`` (bool) and ``revised``
+    (bool, the spec was rewritten; false when the rewrite was empty or cut
+    off at the output limit). On any non-fatal failure ``ok=False`` and the
+    caller falls through.
     """
     from harness.gateway import NodeRole
 
     result: dict[str, Any] = {
         "ok": False,
+        "revised": False,
         "review_path": None,
         "critique": None,
         "new_budget_usd": budget_remaining_usd,
@@ -28292,7 +28338,7 @@ async def review_and_revise_spec(
         product_spec_block = (
             "## Original Product Spec (SOURCE OF TRUTH — the refined spec "
             "must preserve every user-visible requirement here)\n"
-            f"{original_product_spec}\n\n"
+            f"{_cap_product_spec_for_review(original_product_spec)}\n\n"
         )
     # Cross-doc consistency (ARCHITECTURE gate): give the reviewer the
     # REQUIREMENTS spec as the behavioural source of truth so it can flag any
@@ -28333,11 +28379,9 @@ async def review_and_revise_spec(
         MessageDict(role="user", content=critique_user_prompt),
     ]
 
-    # Resolve the doc_reviewer continue_on_length flag. JSON critique
-    # continuation is RISKY — concatenating cycles often yields
-    # malformed JSON; the parse fallback below treats it as empty and
-    # skips revision. Default is False; see _llm_dispatch_comment in
-    # config/config.json.
+    # The critique's continue_on_length flag. It is parsed as JSON, so the
+    # call below refuses continuation whatever the flag says; the rewrite
+    # further down follows the planning flag.
     _doc_continue_enabled = False
     if isinstance(llm_dispatch_config, dict):
         _doc_continue_map = (
@@ -28524,14 +28568,18 @@ async def review_and_revise_spec(
                 "the revised spec markdown from where you stopped. "
                 "Do not restart from the top."
             ),
-            enabled=_doc_continue_enabled,
+            # A planning-role call, so the planning flag — not the
+            # doc_reviewer one, which stays off for the JSON critique.
+            enabled=_resolve_continue_on_length(
+                cast("AgentState", {"llm_dispatch_config": llm_dispatch_config or {}}),
+                "planning",
+            ),
             role_label="spec_review:revise",
             max_cycles=_resolve_max_continuation_cycles(llm_dispatch_config or {}),
+            document=True,
         )
         if len(_revise_chunks) > 1:
-            revised_response.content = "\n".join(
-                c for c in _revise_chunks if c
-            )
+            revised_response.content = _join_document_chunks(_revise_chunks)
         result["new_budget_usd"] = new_budget
         result["token_usage_list"].append(revised_response.usage)
     except Exception as exc:
@@ -28540,10 +28588,19 @@ async def review_and_revise_spec(
 
     if revised_response is not None:
         revised_text = revised_response.content.strip()
+        if getattr(revised_response, "finish_reason", "stop") == "length":
+            # Writing it would replace the specification with its first part.
+            logger.warning(
+                "[spec_review] The revised %s spec was cut off at the model's "
+                "output limit — keeping the unrevised spec. The findings in %s "
+                "are NOT applied.", gate, review_path,
+            )
+            revised_text = ""
         if revised_text:
             try:
                 with open(spec_path, "w", encoding="utf-8") as f:
                     f.write(revised_text)
+                result["revised"] = True
                 logger.info("[spec_review] Revised spec written to %s.", spec_path)
             except OSError as exc:
                 logger.warning("[spec_review] Failed to overwrite %s: %s", spec_path, exc)
@@ -28620,8 +28677,9 @@ async def spec_review_node(state: AgentState) -> dict[str, Any]:
         budget_remaining_usd=budget,
         user_goal=user_goal,
         llm_dispatch_config=state.get("llm_dispatch_config", {}),
-        original_product_spec=_read_product_spec_text(
-            str(state.get("workspace_path") or "")
+        original_product_spec=read_product_spec(
+            str(state.get("workspace_path") or ""),
+            (state.get("harness_config") or {}).get("product_spec_dir", ""),
         ),
     )
     if not review_result["ok"]:
@@ -31677,10 +31735,8 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
     # neither hitl_suspend nor hitl_abandon was set (the router bypassed
     # the HITL menu to prevent the ping-pong loop). The operator's
     # ``teane resume`` implies they took action outside the harness
-    # (populated story→req links, closed AC gaps, lowered
-    # ``traceability.enforce``, or — in the finsearch case —
-    # test_generation now emits NFR skip-stubs that satisfy the
-    # missing @verifies edges).
+    # (populated story→req links, closed AC gaps, or lowered
+    # ``traceability.enforce``).
     #
     # Rewind strategy: stamp as_node=installation_doc_node (the actual
     # last-run node — langgraph's aupdate_state(as_node=X) only works

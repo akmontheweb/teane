@@ -11,8 +11,11 @@ import asyncio
 import json
 import os
 
+import pytest
+
 from harness.gateway import NodeRole
-from harness.graph import _read_product_spec_text, review_and_revise_spec
+from harness.graph import _join_document_chunks, review_and_revise_spec
+from harness.spec_files import read_product_spec
 
 
 class _Resp:
@@ -51,13 +54,72 @@ def _doc_user_prompts(gw) -> list[str]:
     return out
 
 
-def test_reader_reads_product_spec(tmp_path):
+def test_reader_reads_every_spec_file_type(tmp_path):
+    # lumina's product spec is a .md file; a .txt-only reader never saw it.
     os.makedirs(tmp_path / "product_spec")
-    (tmp_path / "product_spec" / "product_spec.txt").write_text(
-        "Dashboard shows the next birthday date."
-    )
-    assert "next birthday date" in _read_product_spec_text(str(tmp_path))
-    assert _read_product_spec_text(str(tmp_path / "missing")) == ""
+    (tmp_path / "product_spec" / "a.txt").write_text("Dashboard shows the next birthday date.")
+    (tmp_path / "product_spec" / "b.md").write_text("Actions pre-fill a greeting template.")
+    (tmp_path / "product_spec" / "ignored.docx").write_text("not a spec file")
+    text = read_product_spec(str(tmp_path))
+    assert "next birthday date" in text and "greeting template" in text
+    assert "not a spec file" not in text
+    assert read_product_spec(str(tmp_path / "missing")) == ""
+    assert read_product_spec("") == ""
+
+
+def test_reader_reads_the_configured_folder(tmp_path):
+    os.makedirs(tmp_path / "briefs")
+    (tmp_path / "briefs" / "brief.md").write_text("Export contacts as vCard.")
+    assert "vCard" in read_product_spec(str(tmp_path), "briefs")
+    assert read_product_spec(str(tmp_path)) == ""
+
+
+def test_review_node_shows_the_reviewer_a_markdown_spec(tmp_path, monkeypatch):
+    from harness import graph
+
+    os.makedirs(tmp_path / "briefs")
+    (tmp_path / "briefs" / "brief.md").write_text("Actions pre-fill a greeting template.")
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text("# Refined")
+    seen = {}
+
+    async def _fake_review(spec_path, gate, **kwargs):
+        seen.update(kwargs)
+        return {"ok": False}
+
+    class _Config:
+        doc_reviewer_primary = "stub:reviewer"
+        max_doc_review_cycles = 1
+
+    monkeypatch.setattr(graph, "review_and_revise_spec", _fake_review)
+    monkeypatch.setattr(graph, "get_gateway_config", lambda: _Config())
+    monkeypatch.setattr(graph, "get_gateway", lambda: object())
+    asyncio.run(graph.spec_review_node({
+        "current_gate": "REQUIREMENTS",
+        "spec_requirements_path": str(spec),
+        "workspace_path": str(tmp_path),
+        "harness_config": {"product_spec_dir": "briefs"},
+        "budget_remaining_usd": 1.0,
+        "loop_counter": {},
+        "messages": [],
+    }))
+    assert "greeting template" in seen["original_product_spec"]
+
+
+def test_a_long_product_spec_is_cut_at_the_configured_size(tmp_path, monkeypatch, caplog):
+    from harness import graph
+
+    class _Config:
+        spec_review_product_spec_chars = 1000
+
+    monkeypatch.setattr(graph, "get_gateway_config", lambda: _Config())
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text("# Refined")
+    gw = _StubGateway(json.dumps({"followup_questions": []}), "# Revised")
+    _run(gw, str(spec), "REQUIREMENTS", product_spec="a" * 1000 + "PAST_THE_CUT")
+    prompt = _doc_user_prompts(gw)[0]
+    assert "product spec truncated" in prompt and "PAST_THE_CUT" not in prompt
+    assert "spec_review_product_spec_chars" in caplog.text
 
 
 def test_requirements_injects_product_spec_and_surfaces_drops(tmp_path):
@@ -78,6 +140,97 @@ def test_requirements_injects_product_spec_and_surfaces_drops(tmp_path):
     assert res["dropped_requirements"] == ["formatted next-birthday DATE not preserved"]
     # The revised spec was written back to disk.
     assert "restores the next-birthday date" in spec.read_text()
+    assert res["revised"]
+
+
+def test_a_cut_off_rewrite_never_replaces_the_spec(tmp_path, caplog):
+    class _CutOff(_StubGateway):
+        async def dispatch(self, messages, role, budget_remaining_usd, **kw):
+            resp, budget = await super().dispatch(messages, role, budget_remaining_usd, **kw)
+            if role == NodeRole.PLANNING:
+                resp.finish_reason = "length"
+            return resp, budget
+
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text("# Whole spec")
+    gw = _CutOff(json.dumps({"followup_questions": []}), "# Whole sp")
+    res = _run(gw, str(spec), "REQUIREMENTS")
+    assert res["ok"] and not res["revised"]
+    assert spec.read_text() == "# Whole spec"
+    assert "cut off" in caplog.text
+
+
+class _CutOffRewrite(_StubGateway):
+    """The rewrite arrives in parts; every part but the last hits the limit."""
+
+    def __init__(self, parts: list[str], last_reason: str = "stop") -> None:
+        super().__init__(json.dumps({"followup_questions": []}), "")
+        self._parts, self._last_reason = list(parts), last_reason
+
+    async def dispatch(self, messages, role, budget_remaining_usd, **_kw):
+        resp, budget = await super().dispatch(messages, role, budget_remaining_usd)
+        if role == NodeRole.PLANNING:
+            resp.content = self._parts.pop(0)
+            resp.finish_reason = "length" if self._parts else self._last_reason
+        return resp, budget
+
+
+def _revise(gw, spec, planning=True):
+    return asyncio.run(review_and_revise_spec(
+        str(spec), "REQUIREMENTS", gateway=gw, budget_remaining_usd=1.0, user_goal="x",
+        llm_dispatch_config={"continue_on_length": {"planning": planning}},
+    ))
+
+
+def test_a_long_cut_off_rewrite_is_continued_by_whole_lines(tmp_path):
+    # Longer than the no-patch-block gate that once refused every long reply.
+    body = "".join(f"- requirement number {n} stays\n" for n in range(300))
+    gw = _CutOffRewrite([f"# Spec\n{body}- the half-writ", "- the half-written line\n- last line"])
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text("# Old")
+    res = _revise(gw, spec)
+    assert res["revised"]
+    assert spec.read_text() == f"# Spec\n{body}- the half-written line\n- last line"
+    follow_up = gw.calls[-1][1]
+    assert follow_up[-2]["content"].endswith("- requirement number 299 stays\n")
+    assert "- requirement number 299 stays" in follow_up[-1]["content"]
+
+
+@pytest.mark.parametrize("second", ["", "# Spec\n## A\npart"])
+def test_a_continuation_that_adds_nothing_keeps_the_old_spec(tmp_path, second):
+    gw = _CutOffRewrite(["# Spec\n## A\npart", second])
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text("# Old")
+    assert not _revise(gw, spec)["revised"]
+    assert spec.read_text() == "# Old"
+
+
+def test_continuation_follows_the_planning_flag(tmp_path):
+    gw = _CutOffRewrite(["# Spec\nfirst\n", "second"])
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text("# Old")
+    assert not _revise(gw, spec, planning=False)["revised"]
+    assert [r for r, _ in gw.calls].count(NodeRole.PLANNING) == 1
+
+
+@pytest.mark.parametrize("second, expected", [
+    # carries straight on, keeping a blank line
+    ("\n## B\nmore", "# Spec\n## A\nthe last complete line\n\n## B\nmore"),
+    # repeats the line it had already sent
+    ("the last complete line\nmore", "# Spec\n## A\nthe last complete line\nmore"),
+    # wraps its reply in a fence
+    ("```markdown\nmore\n```", "# Spec\n## A\nthe last complete line\nmore"),
+    # starts again from the top
+    ("# Spec\nrewritten", "# Spec\nrewritten"),
+])
+def test_document_parts_join_cleanly(second, expected):
+    first = "# Spec\n## A\nthe last complete line\n"
+    assert _join_document_chunks([first, second]) == expected
+
+
+def test_a_short_repeated_line_is_kept():
+    first = "# Spec\n```gherkin\nGiven x\n```\n"
+    assert _join_document_chunks([first, "```\ncode\n```"]).count("```") == 4
 
 
 def test_architecture_gate_does_not_inject_product_spec(tmp_path):

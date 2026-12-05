@@ -24,9 +24,9 @@ applies it EVERYWHERE:
     ``_canon`` / ``_canon_ac`` so raw or canonical input both hit
     the canonical DB row.
   * ``spec_reconciler`` folds spec keys via ``_canon`` at insert.
-  * ``@verifies:`` marker parser folds via ``_canon_ac`` so raw
-    ``STORY-1.AC-1`` and canonical ``STORY-001.AC-1`` both land on
-    the same ``test_verifies_ac`` row.
+  * Acceptance-criterion keys fold via ``canonicalize_ac_key`` so raw
+    ``STORY-1.AC-1`` and canonical ``STORY-001.AC-1`` name the same
+    criterion.
 
 One canonical form, one storage convention, one code path.
 """
@@ -37,6 +37,8 @@ import os
 import tempfile
 
 import pytest
+
+from harness.req_ids import canonicalize_ac_key
 
 
 @pytest.fixture
@@ -187,25 +189,6 @@ class TestLinkStoryToRequirementsFoldsReqKeys:
         conn.close()
 
 
-class TestVerifiesMarkerFoldsAcKeys:
-    """The ``@verifies:`` marker parser folds every AC key to the
-    canonical storage form so both LLM-written shapes hit the same
-    ``test_verifies_ac`` row."""
-
-    def test_raw_marker_folded_to_canonical(self):
-        from harness.test_generation import _parse_verifies_marker
-        assert _parse_verifies_marker(
-            "# @verifies: STORY-1.AC-1, STORY-1.AC-2\n"
-        ) == ["STORY-001.AC-1", "STORY-001.AC-2"]
-
-    def test_canonical_marker_preserved(self):
-        from harness.test_generation import _parse_verifies_marker
-        assert _parse_verifies_marker(
-            "# @verifies: STORY-001.AC-1\n"
-        ) == ["STORY-001.AC-1"]
-
-    def test_mixed_forms_fold_consistently(self):
-        from harness.test_generation import _parse_verifies_marker
-        assert _parse_verifies_marker(
-            "# @verifies: STORY-1.AC-1, STORY-001.AC-2\n"
-        ) == ["STORY-001.AC-1", "STORY-001.AC-2"]
+@pytest.mark.parametrize("raw", ["STORY-1.AC-1", "STORY-01.AC-01", "STORY-001.AC-1"])
+def test_every_spelling_of_a_criterion_key_folds_to_one(raw):
+    assert canonicalize_ac_key(raw) == "STORY-001.AC-1"

@@ -2834,6 +2834,9 @@ DEFAULT_FANOUT_BUDGET_USD = 1.00          # default $ budget for the fanout tool
 DEFAULT_FORCE_LOCAL_BELOW_USD = 0.05      # switch to local model below this
 DEFAULT_REFUSE_EST_COST_FRACTION = 0.80   # warn/refuse when est_cost > frac × remaining
 DEFAULT_LOW_BUDGET_SKIP_USD = 0.10        # skip optional review / node work below this
+# Product-spec characters the requirements reviewer reads
+# (``node_throttle.spec_review_product_spec_chars``).
+DEFAULT_SPEC_REVIEW_PRODUCT_SPEC_CHARS = 16000
 DEFAULT_MIN_CALL_BUDGET_USD = 0.01        # minimum remaining to attempt a call
 # Charging for attempts the provider billed but whose response never reached
 # us (token_budget.retry_charge). On by default for read timeouts: those
@@ -3355,6 +3358,11 @@ class GatewayConfig:
     # the entire old 24,000-char budget. Spending more here to avoid even one
     # round trip is roughly 3:1 in its favour. Clamped [4000, 400000].
     preflight_section_char_cap: int = 48000
+    # How much of the product specification the requirements reviewer (and the
+    # revise pass after it) reads when looking for dropped requirements. The
+    # head holds the vision and functional requirements. Clamped
+    # [1000, 400000].
+    spec_review_product_spec_chars: int = DEFAULT_SPEC_REVIEW_PRODUCT_SPEC_CHARS
     # Sixth touchpoint (added alongside the saturation check): on each
     # discovery follow-up round, picks the 3-5 sectors most worth
     # re-auditing this round and splices them into the prompt's
@@ -6181,6 +6189,15 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             node_throttle.get("preflight_section_char_cap", 48000),
             name="node_throttle.preflight_section_char_cap",
             default=48000, floor=4000, ceiling=400000,
+        ),
+        spec_review_product_spec_chars=_clamp_positive_int(
+            node_throttle.get(
+                "spec_review_product_spec_chars",
+                DEFAULT_SPEC_REVIEW_PRODUCT_SPEC_CHARS,
+            ),
+            name="node_throttle.spec_review_product_spec_chars",
+            default=DEFAULT_SPEC_REVIEW_PRODUCT_SPEC_CHARS,
+            floor=1000, ceiling=400000,
         ),
         total_hard_cap_multiplier=_clamp_hard_cap_multiplier(
             node_throttle.get("total_hard_cap_multiplier", 4)

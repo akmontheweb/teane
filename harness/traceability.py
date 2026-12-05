@@ -10,9 +10,8 @@ to stories (``story_satisfies_req``) and tests
   1. Requirements with no satisfying story — the planner forgot
      to cover the spec requirement (or rejected it without operator
      consent).
-  2. Acceptance criteria with no verifying test — the test
-     generator didn't emit a ``@verifies`` marker for this AC, so
-     it ships uncovered by automated checks.
+  2. Acceptance criteria with no verifying test — no acceptance or
+     screen test of it has passed, so it ships unverified.
 
 The audit returns a :class:`TraceabilityReport` carrying both gap
 sets plus per-bucket coverage percentages. Render via
@@ -54,9 +53,7 @@ class UntestedCriterion:
     """An acceptance criterion with no verifying test.
 
     Attributes:
-        ac_key: The criterion identifier (``STORY-003.AC-2``) — the
-            same string the test-gen ``@verifies:`` marker is
-            expected to cite.
+        ac_key: The criterion identifier (``STORY-003.AC-2``).
         story_key: The owning story (``STORY-003``).
         text: The criterion's text body, capped at 200 chars in
             the report so the console block stays readable.
@@ -82,9 +79,8 @@ class TraceabilityReport:
             the requirement-side gaps to surface to the operator.
         total_acs: Count of ``acceptance_criteria`` rows for this
             workspace.
-        verified_acs: Subset with at least one row in
-            ``test_verifies_ac`` (a generated test claims to verify
-            this AC and that test passed its sandbox run).
+        verified_acs: Subset whose every needed check has passed
+            (``test_verifies_ac`` rows).
         untested_acs: List of :class:`UntestedCriterion` records —
             the AC-side gaps.
     """
@@ -209,7 +205,8 @@ def audit_workspace(
             for r in untraced_rows
         ]
         total_acs = conn.execute(
-            "SELECT COUNT(*) FROM acceptance_criteria WHERE workspace = ?",
+            "SELECT COUNT(*) FROM acceptance_criteria "
+            "WHERE workspace = ? AND manual = ''",
             (app_name,),
         ).fetchone()[0]
         untested_rows = story_state.acs_without_verifying_test(conn, app_name)
@@ -294,10 +291,9 @@ def format_report(report: TraceabilityReport) -> str:
             f"### Untested acceptance criteria ({len(report.untested_acs)})"
         )
         lines.append(
-            "These acceptance criteria have no test that cites them "
-            "via a `# @verifies: STORY-N.AC-N` marker. Either the "
-            "test was never generated, the marker is missing/malformed, "
-            "or the generated test failed and its link was dropped."
+            "No passing acceptance or screen test verifies these "
+            "acceptance criteria. Either the test was never written, it "
+            "failed, or it is waiting on something not built yet."
         )
         # ADR-0004 #4 — attribute embedded NFR constraints to their policy so
         # an under-verified shared constraint (e.g. sanitisation) is legible in

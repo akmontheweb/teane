@@ -135,7 +135,8 @@ def select(workspace: str, batch_keys: list[str]) -> tuple[list[Criterion], list
             for ac in story_state.list_acceptance_criteria(conn, app, story["id"]):
                 ac_key = ac["ac_key"]
                 checks = ac.get("checks") or set()
-                if screen_criteria.CHECK_SCREEN not in checks or ac_key in seen:
+                if (screen_criteria.CHECK_SCREEN not in checks or ac_key in seen
+                        or ac.get("manual")):
                     continue
                 if key not in batch_keys and ac_key not in waiting:
                     continue

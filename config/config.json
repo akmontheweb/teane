@@ -81,6 +81,7 @@
         "max_consecutive_low_signal_rounds": 5,
         "max_related_evidence_files": 6,
         "preflight_section_char_cap": 48000,
+        "spec_review_product_spec_chars": 16000,
         "total_hard_cap_multiplier": 4,
         "max_end_of_session_regression_cycles": 3,
         "end_of_session_repair_diagnostic_cap": 30,
@@ -506,6 +507,15 @@
         "quality_remediate": true,
         "max_stories_per_review": 60,
         "remediable_severities": ["high", "medium"]
+    },
+    "spec_check": {
+        "enabled": true,
+        "mode": "resolve",
+        "max_chars_per_call": 12000,
+        "concurrency": 4,
+        "max_findings": 30,
+        "max_correction_attempts": 2,
+        "max_product_spec_chars": 24000
     },
     "traceability": {
         "enforce": true

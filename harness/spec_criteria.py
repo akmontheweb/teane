@@ -9,6 +9,9 @@ title identifies it; the steps say what must be true. Both live in
 * :func:`sync_from_spec` brings the database up to the specification.
 * :func:`rewrite` is the only way a criterion is changed, so a change is made
   to the specification first and reaches the database through the sync.
+* :func:`parse_hand_checks` / :func:`write_hand_checks` hold the criteria the
+  build does not test (ADR-0017), in the specification's ``Checked by hand``
+  table; the sync mirrors it into ``acceptance_criteria.manual``.
 
 Before this the database held titles only. A reviewer judging "Invalid sort
 parameter" never saw that the specification already said HTTP 400 and
@@ -23,7 +26,7 @@ import logging
 import os
 import re
 import textwrap
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +174,87 @@ def _norm(title: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Criteria checked by hand
+# ---------------------------------------------------------------------------
+
+HAND_CHECK_HEADING = "## Checked by hand"
+#: The kind recorded for a contradiction the spec check could not resolve.
+#: Unlike the other kinds it makes the run partial.
+OPEN_CONTRADICTION = "open-contradiction"
+
+_HAND_SECTION_RE = re.compile(
+    r"^## Checked by hand[ \t]*\r?$.*?(?=^## |\Z)", re.M | re.S)
+_CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
+
+
+@dataclasses.dataclass(frozen=True)
+class HandCheck:
+    story_key: str    # "" when it concerns no single criterion
+    title: str
+    kind: str
+    why: str = ""
+
+
+def parse_hand_checks(spec_text: str) -> list[HandCheck]:
+    """The rows of the ``Checked by hand`` table."""
+    section = _HAND_SECTION_RE.search(spec_text)
+    if not section:
+        return []
+    rows: list[HandCheck] = []
+    for line in section.group(0).split("\n"):
+        line = line.strip()
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip().replace("\\|", "|")
+                 for c in _CELL_SPLIT_RE.split(line.strip("|"))]
+        if len(cells) < 3 or cells[0] == "Story" or set(cells[0]) <= {"-", ":"} and cells[0] != "-":
+            continue
+        story = "" if cells[0] in ("-", "—") else cells[0]
+        rows.append(HandCheck(story, cells[1], cells[2],
+                              cells[3] if len(cells) > 3 else ""))
+    return rows
+
+
+def _cell(value: str) -> str:
+    return " ".join((value or "").split()).replace("|", "\\|")
+
+
+def write_hand_checks(spec_text: str, rows: list[HandCheck]) -> str:
+    """``spec_text`` with its ``Checked by hand`` table replaced by ``rows``
+    (the section is removed when there are none)."""
+    cr = "\r" if "\r\n" in spec_text else ""
+    block = ""
+    if rows:
+        lines = [
+            HAND_CHECK_HEADING, "",
+            "The build does not test these. Check them yourself before release.", "",
+            "| Story | Criterion | Kind | Why |",
+            "| --- | --- | --- | --- |",
+        ]
+        lines += [f"| {_cell(r.story_key) or '—'} | {_cell(r.title)} | {_cell(r.kind)} "
+                  f"| {_cell(r.why)} |" for r in rows]
+        block = "".join(f"{line}{cr}\n" for line in lines) + f"{cr}\n"
+    existing = _HAND_SECTION_RE.search(spec_text)
+    if existing:
+        return spec_text[:existing.start()] + block + spec_text[existing.end():]
+    if not block:
+        return spec_text
+    before = re.search(r"^## Traceability matrix", spec_text, re.M | re.I)
+    if before:
+        return spec_text[:before.start()] + block + spec_text[before.start():]
+    return f"{spec_text.rstrip()}{cr}\n{cr}\n{block.rstrip()}{cr}\n"
+
+
+def hand_checks_in_workspace(workspace_path: str) -> list[HandCheck]:
+    try:
+        with open(os.path.join(workspace_path, SPEC_RELPATH), "r",
+                  encoding="utf-8", errors="replace") as fh:
+            return parse_hand_checks(fh.read())
+    except OSError:
+        return []
+
+
+# ---------------------------------------------------------------------------
 # Specification → database
 # ---------------------------------------------------------------------------
 
@@ -185,7 +269,8 @@ class SyncReport:
 
 
 def sync_from_spec(conn: Any, workspace: str, spec_path: str) -> SyncReport:
-    """Bring requirement bodies and criterion steps up to the specification.
+    """Bring requirement bodies, criterion steps and the by-hand marks up to
+    the specification.
 
     Titles, keys and the set of rows are the reconciler's business and are left
     alone, so this is safe where a reconcile (which wipes) is not.
@@ -207,6 +292,17 @@ def sync_from_spec(conn: Any, workspace: str, spec_path: str) -> SyncReport:
         by_story[key] = story["criteria"]
         if _is_nfr_story_key(key):
             by_policy[_norm_nfr_key(key)] = story["criteria"]
+
+    marks: dict[tuple[str, str], str] = {}
+    policy_marks: dict[tuple[str, str], str] = {}
+    for row in parse_hand_checks(text):
+        if not row.story_key:
+            continue
+        key = story_state._canon(row.story_key)
+        mark = f"{row.kind}: {row.why}".rstrip(": ")
+        marks[(key, _norm(row.title))] = mark
+        if _is_nfr_story_key(key):
+            policy_marks[(_norm_nfr_key(key), _norm(row.title))] = mark
 
     report = SyncReport()
     for story in story_state.list_stories(conn, workspace):
@@ -234,6 +330,14 @@ def sync_from_spec(conn: Any, workspace: str, spec_path: str) -> SyncReport:
             detail = found.detail if found else ""
             if detail != (ac.get("detail") or ""):
                 story_state.set_criterion_detail(conn, workspace, int(ac["id"]), detail)
+                report.updated += 1
+            mark = marks.get((key, _norm(title)), "")
+            if not mark and tag:
+                # A copy is checked by hand wherever its policy criterion is.
+                mark = policy_marks.get(
+                    (_norm_nfr_key(tag.group(1)), _norm(title[tag.end():])), "")
+            if mark != (ac.get("manual") or ""):
+                story_state.set_criterion_manual(conn, workspace, int(ac["id"]), mark)
                 report.updated += 1
         report.not_in_db.extend(f"{key}: {c.title}" for c in unclaimed)
         report.not_in_db.extend(
@@ -341,8 +445,57 @@ def rewrite_refusal(old: Criterion, new: str) -> str:
     return ""
 
 
+def _then_split(text: str) -> tuple[list[str], list[str]]:
+    """``(setup lines, expectation lines)`` of a criterion's steps."""
+    setup: list[str] = []
+    expected: list[str] = []
+    in_then = False
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        match = _STEP_RE.match(line)
+        word = match.group(1).casefold() if match else ""
+        if word in ("given", "when"):
+            in_then = False
+        elif word == "then":
+            in_then = True
+        (expected if in_then else setup).append(" ".join(line.split()))
+    return setup, expected
+
+
+def correction_refusal(old: Criterion, new: str) -> str:
+    """Why ``new`` may not correct ``old``'s expected result. "" when it may.
+
+    A correction changes what is expected and nothing else: the example stays
+    the same, and it must go on expecting at least as much.
+    """
+    if not old.detail:
+        return "it has no steps to correct"
+    if any(line.strip() and not _STEP_RE.match(line.strip())
+           for line in old.detail.split("\n")):
+        return "its steps hold more than Given/When/Then lines"
+    lines = [line.strip() for line in new.split("\n") if line.strip()]
+    if not lines:
+        return "it is empty"
+    if any(not _STEP_RE.match(line) for line in lines):
+        return "every line must be a Given/When/Then step"
+    old_setup, old_then = _then_split(old.detail)
+    new_setup, new_then = _then_split("\n".join(lines))
+    if old_setup != new_setup:
+        return "it changes the Given or When steps"
+    if len(new_then) < max(1, len(old_then)):
+        return "it expects less than before"
+    if len(_literals("\n".join(new_then))) < len(_literals("\n".join(old_then))):
+        return "it states fewer exact values"
+    if old_then == new_then:
+        return "it changes nothing"
+    return ""
+
+
 def rewrite(
     spec_text: str, changes: dict[tuple[str, str], str],
+    *, refusal: Optional[Callable[[Criterion, str], str]] = None,
 ) -> tuple[str, dict[tuple[str, str], str], dict[tuple[str, str], str]]:
     """Apply ``{(story_key, title): new steps}`` to the specification.
 
@@ -350,6 +503,10 @@ def rewrite(
     its steps replaced; a one-line criterion has its line replaced. ``applied``
     maps each change to the title it now has. If the result would not read back
     with the same stories and criteria, nothing is applied.
+
+    ``refusal`` decides which new wording may replace the old; the default,
+    :func:`rewrite_refusal`, is for rewording that keeps the meaning.
+    :func:`correction_refusal` is for correcting a wrong expected result.
     """
     from harness import story_state
     from harness.spec_reconciler import story_spans
@@ -375,7 +532,7 @@ def rewrite(
         if found is None:
             refused[change] = "the specification does not state it"
             continue
-        why = rewrite_refusal(found, new)
+        why = (refusal or rewrite_refusal)(found, new)
         if why:
             refused[change] = why
             continue

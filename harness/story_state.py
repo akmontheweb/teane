@@ -47,7 +47,7 @@ from typing import Any, Iterable, Optional
 logger = logging.getLogger(__name__)
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 """Bump when adding columns. Add a ``_migrate_to_vN`` function and
 register it in ``_MIGRATIONS`` below. Forward-only.
 
@@ -342,6 +342,9 @@ CREATE TABLE IF NOT EXISTS acceptance_criteria (
     -- The Given/When/Then under the title in ``text``, as the specification
     -- states it (harness/spec_criteria.py); '' for a one-line criterion.
     detail TEXT NOT NULL DEFAULT '',
+    -- ADR-0017: 'kind: reason' when the build does not test this criterion and
+    -- the specification lists it as checked by hand; '' otherwise.
+    manual TEXT NOT NULL DEFAULT '',
     UNIQUE(story_id, ac_key)
 );
 CREATE INDEX IF NOT EXISTS idx_ac_workspace ON acceptance_criteria(workspace);
@@ -608,12 +611,31 @@ def _migrate_v7_to_v8(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _migrate_v8_to_v9(conn: sqlite3.Connection) -> None:
+    """Additive migration: add ``manual`` to ``acceptance_criteria`` (ADR-0017).
+
+    Filled from the specification by ``spec_criteria.sync_from_spec``.
+    Idempotent.
+    """
+    try:
+        cols = conn.execute("PRAGMA table_info(acceptance_criteria)").fetchall()
+    except sqlite3.DatabaseError:
+        return
+    if not cols or any(c[1] == "manual" for c in cols):
+        return
+    conn.execute(
+        "ALTER TABLE acceptance_criteria ADD COLUMN manual TEXT NOT NULL DEFAULT ''"
+    )
+    conn.commit()
+
+
 _MIGRATIONS: list[tuple[int, Any]] = [
     (4, _migrate_v3_to_v4),
     (5, _migrate_v4_to_v5),
     (6, _migrate_v5_to_v6),
     (7, _migrate_v6_to_v7),
     (8, _migrate_v7_to_v8),
+    (9, _migrate_v8_to_v9),
 ]
 """(target_version, callable(conn) -> None). Append-only; never rewrite
 history. v1 → v2 and v2 → v3 only existed for per-workspace DBs that
@@ -1219,6 +1241,7 @@ def _row_to_ac(row: sqlite3.Row | tuple) -> dict[str, Any]:
         "ordinal": row[4],
         "checks": _split_checks(row[5]),
         "detail": row[6],
+        "manual": row[7],
     }
 
 
@@ -1281,6 +1304,7 @@ def screen_criteria_unverified(
         "LEFT JOIN acceptance_deferrals d "
         "  ON d.ac_id = ac.id AND d.workspace = ac.workspace "
         "WHERE ac.workspace = ? AND ac.checks LIKE '%screen%' "
+        "AND ac.manual = '' "
         f"AND NOT ({_AC_VERIFIED_SQL}) "
         "ORDER BY s.id, ac.ordinal",
         (workspace,),
@@ -1307,7 +1331,7 @@ def screen_criteria_unverified(
     return out
 
 
-_AC_COLS = "id, story_id, ac_key, text, ordinal, checks, detail"
+_AC_COLS = "id, story_id, ac_key, text, ordinal, checks, detail, manual"
 
 
 def create_acceptance_criteria(
@@ -1369,6 +1393,34 @@ def set_criterion_detail(
     conn.commit()
 
 
+def set_criterion_manual(
+    conn: sqlite3.Connection, workspace: str, ac_id: int, mark: str,
+) -> None:
+    """Mirror the specification's ``Checked by hand`` entry (ADR-0017);
+    ``""`` returns the criterion to the build."""
+    conn.execute(
+        "UPDATE acceptance_criteria SET manual = ? WHERE workspace = ? AND id = ?",
+        (mark, workspace, int(ac_id)),
+    )
+    conn.commit()
+
+
+def manual_criteria(
+    conn: sqlite3.Connection, workspace: str,
+) -> list[dict[str, str]]:
+    """Criteria the build does not test, to be checked by hand (ADR-0017)."""
+    rows = conn.execute(
+        "SELECT ac.ac_key, s.story_key, ac.text, ac.manual "
+        "FROM acceptance_criteria ac JOIN stories s ON s.id = ac.story_id "
+        "WHERE ac.workspace = ? AND ac.manual != '' ORDER BY s.id, ac.ordinal",
+        (workspace,),
+    ).fetchall()
+    return [
+        {"ac_key": r[0], "story_key": r[1], "text": r[2], "manual": r[3]}
+        for r in rows
+    ]
+
+
 def list_acceptance_criteria(
     conn: sqlite3.Connection, workspace: str, story_id: int,
 ) -> list[dict[str, Any]]:
@@ -1385,9 +1437,8 @@ def get_ac_by_key(
     conn: sqlite3.Connection, workspace: str, ac_key: str,
 ) -> Optional[dict[str, Any]]:
     """Resolve an ``ac_key`` (e.g. ``STORY-003.AC-2``) to its full row.
-    Returns None if no AC matches. Used by the test-gen marker parser
-    to convert ``@verifies: STORY-003.AC-2`` strings into FK ids before
-    inserting link rows.
+    Returns None if no AC matches. Used to turn a criterion key into its
+    row id before linking a passing test to it.
     """
     row = conn.execute(
         f"SELECT {_AC_COLS} FROM acceptance_criteria "
@@ -1410,7 +1461,8 @@ def link_test_to_ac(
     when a new row was inserted, False on duplicate.
 
     ``provenance`` (ADR-0006) records HOW the edge was verified: ``''`` for a
-    legacy/unit ``@verifies`` marker, ``'build'`` for an in-build acceptance run,
+    unit-test marker (no longer written; old databases hold them), ``'build'``
+    for an in-build acceptance run,
     ``'screen'`` for a passing screen test (ADR-0016). ``'test'`` was the
     post-deploy pass; it is still read. On a duplicate PK the row is left unchanged
     (INSERT OR IGNORE).
@@ -1590,14 +1642,16 @@ def acs_without_verifying_test(
 ) -> list[dict[str, Any]]:
     """Acceptance criteria not verified by every check they need — the
     untested-AC gap set. Each row carries the parent ``story_key`` so the audit
-    report can group by story without an extra join.
+    report can group by story without an extra join. Criteria checked by hand
+    (ADR-0017) are not gaps; :func:`manual_criteria` lists them.
     """
     rows = conn.execute(
         "SELECT ac.id, ac.story_id, ac.ac_key, ac.text, ac.ordinal, "
         "s.story_key, s.title "
         "FROM acceptance_criteria ac "
         "JOIN stories s ON s.id = ac.story_id "
-        f"WHERE ac.workspace = ? AND NOT ({_AC_VERIFIED_SQL}) "
+        "WHERE ac.workspace = ? AND ac.manual = '' "
+        f"AND NOT ({_AC_VERIFIED_SQL}) "
         "ORDER BY s.id, ac.ordinal",
         (workspace,),
     ).fetchall()
@@ -1723,9 +1777,8 @@ def create_stories(
         # AC moved to its own side table in v5. We accept the same
         # ``acceptance_criteria: list[str]`` input shape callers used
         # under v4 — each string is materialised as one row, with
-        # ``ac_key`` synthesised from the story key + ordinal so the
-        # test-gen ``@verifies`` marker contract has a stable PK to
-        # point at.
+        # ``ac_key`` synthesised from the story key + ordinal so tests
+        # have a stable key to point at.
         ac_strings = list(item.get("acceptance_criteria") or [])
         if ac_strings and story_id is not None:
             create_acceptance_criteria(
@@ -2553,6 +2606,7 @@ def _status_label(status: str) -> str:
 def _render_stories_md(
     stories: list[dict[str, Any]],
     unverified_screen: Optional[dict[str, int]] = None,
+    by_hand: Optional[dict[str, int]] = None,
 ) -> str:
     lines = [
         "# Stories",
@@ -2596,6 +2650,9 @@ def _render_stories_md(
                 status += (f", {pending} screen "
                            f"{'criterion' if pending == 1 else 'criteria'} "
                            "unverified")
+            held = (by_hand or {}).get(s["story_key"], 0)
+            if held:
+                status += f", {held} checked by hand"
             lines.append(
                 f"| {s['story_key']} | {status} | "
                 f"{s['title']} | {deps} | {ext} |"
@@ -2783,6 +2840,7 @@ def _render_ac_coverage(
     acs: list[dict[str, Any]],
     tests_by_ac_key: dict[str, list[str]],
     screen_pending: Optional[set[str]] = None,
+    by_hand: Optional[dict[str, str]] = None,
 ) -> list[str]:
     """Render the v5 Acceptance-criteria coverage table.
 
@@ -2798,9 +2856,9 @@ def _render_ac_coverage(
     lines: list[str] = [
         "## Acceptance-criteria coverage",
         "",
-        "_Each acceptance criterion paired with the tests that cite it "
-        "via a ``# @verifies: STORY-N.AC-N`` marker. A `gap` row means "
-        "no passing test claims to verify the criterion._",
+        "_Each acceptance criterion paired with the tests that have "
+        "passed for it. A `gap` row means no acceptance or screen test "
+        "of the criterion has passed._",
         "",
         "| Story | AC | Text | Tests |",
         "| --- | --- | --- | --- |",
@@ -2817,6 +2875,8 @@ def _render_ac_coverage(
             tests_cell = ", ".join(f"`{t}`" for t in tests)
         if ac["ac_key"] in (screen_pending or set()):
             tests_cell += " — screen not checked (gap)"
+        if ac["ac_key"] in (by_hand or {}):
+            tests_cell = "check by hand (" + by_hand[ac["ac_key"]].split(":")[0] + ")"
         lines.append(
             f"| {ac['story_key']} | `{ac['ac_key']}` | {text_cell} | "
             f"{tests_cell} |"
@@ -2837,6 +2897,7 @@ def _render_traceability_md(
     acs: Optional[list[dict[str, Any]]] = None,
     tests_by_ac_key: Optional[dict[str, list[str]]] = None,
     screen_pending: Optional[set[str]] = None,
+    by_hand: Optional[dict[str, str]] = None,
 ) -> str:
     lines = [
         "# Traceability matrix",
@@ -2899,7 +2960,7 @@ def _render_traceability_md(
         requirements or [], stories_by_req_key or {},
     ))
     lines.extend(_render_ac_coverage(
-        acs or [], tests_by_ac_key or {}, screen_pending,
+        acs or [], tests_by_ac_key or {}, screen_pending, by_hand,
     ))
     # Architecture coverage matrix, appended only when SPEC_ARCHITECTURE.md's
     # §11 summary is available. Bytes-identical TRACEABILITY.md output when
@@ -3064,7 +3125,11 @@ def regenerate_markdown_views(
     for row in pending_rows:
         unverified_screen[row["story_key"]] = (
             unverified_screen.get(row["story_key"], 0) + 1)
-    stories_md = _render_stories_md(stories, unverified_screen)
+    hand_rows = manual_criteria(conn, workspace)
+    held_by_story: dict[str, int] = {}
+    for row in hand_rows:
+        held_by_story[row["story_key"]] = held_by_story.get(row["story_key"], 0) + 1
+    stories_md = _render_stories_md(stories, unverified_screen, held_by_story)
     trace_md = _render_traceability_md(
         stories, files_by_story, defects_by_story, commits_by_story,
         arch_summary=arch_summary,
@@ -3073,6 +3138,7 @@ def regenerate_markdown_views(
         acs=acs,
         tests_by_ac_key=tests_by_ac_key,
         screen_pending={row["ac_key"] for row in pending_rows},
+        by_hand={row["ac_key"]: row["manual"] for row in hand_rows},
     )
 
     docs_dir = os.path.join(os.path.expanduser(workspace_path), "docs")

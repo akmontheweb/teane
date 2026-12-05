@@ -15,7 +15,7 @@ import pytest
 from harness import acceptance_gen as ag
 from harness import acceptance_node as an
 from harness import acceptance_run as ar
-from harness import sandbox, screen_criteria, story_state, test_generation, test_regeneration
+from harness import sandbox, screen_criteria, story_state, test_regeneration
 from harness import screen_probe as sp
 from harness import screen_probe_runner as runner
 from harness import screen_test_files as files
@@ -124,13 +124,6 @@ def test_other_pytest_runs_do_not_collect_screen_tests(tmp_path: Path) -> None:
     assert "test_unit.py::test_ok" in run.stdout and "screen.py::" not in run.stdout
     # ...and the dropped-test guard knows that is on purpose.
     assert sandbox._detect_dropped_test_files(run.stdout, "pytest -vv tests", ws) == []
-
-
-def test_a_screen_marker_alone_links_nothing(tmp_path: Path) -> None:
-    """Swept in, it would count as the criterion's API check."""
-    files.write_tests(str(tmp_path), "STORY-001", {"STORY-001.AC-1": _scenario("STORY-001.AC-1")})
-    _scanned, inserted, dropped = test_generation.sweep_verifies_links(str(tmp_path))
-    assert (inserted, dropped) == (0, 0)
 
 
 # --- inside the container ---------------------------------------------------

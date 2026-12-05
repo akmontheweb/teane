@@ -38,7 +38,7 @@ precisely the part that needs no judgment, while the part that genuinely
 needs judgment is quietly *not* where the deadlocks come from.
 
 **The seam already exists.** `test_generation_node` already interleaves
-deterministic test-code emission with the LLM pass — `_emit_nfr_stubs`
+deterministic test-code emission with the LLM pass — `_emit_nfr_stubs` (since removed)
 renders real `def test_ac_N()` bodies deterministically and records their
 markers; `_ensure_js_test_env` scaffolds the jest/type environment (603d3e8);
 `_ensure_pytest_importlib_config` writes pytest config. This ADR widens that
@@ -112,7 +112,7 @@ tests, so it cannot contradict the deterministic ones.
 
 ```
 test_generation_node
-   ├─ Tier 1/2/3 deterministic emit  (NEW; mirrors _emit_nfr_stubs)
+   ├─ Tier 1/2/3 deterministic emit  (NEW; mirrors _emit_nfr_stubs, since removed)
    │     → record @tests markers, note covered surfaces
    ├─ LLM dispatch (Tier 4)          (narrowed: "schema/API tests exist;
    │     write ONLY business-logic assertions for X, Y, Z")

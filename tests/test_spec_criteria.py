@@ -121,6 +121,7 @@ def test_changed_steps_are_classified_afresh(tmp_path):
 def test_a_database_from_before_gets_its_steps(tmp_path):
     ws, app, conn, _ = _workspace(tmp_path)
     conn.execute("ALTER TABLE acceptance_criteria DROP COLUMN detail")
+    conn.execute("ALTER TABLE acceptance_criteria DROP COLUMN manual")
     conn.execute("UPDATE schema_meta SET value = '7' WHERE key = 'schema_version'")
     conn.commit()
     conn.close()
@@ -130,7 +131,8 @@ def test_a_database_from_before_gets_its_steps(tmp_path):
     assert report is not None and report.updated == 2
     raw = sqlite3.connect(os.environ["TEANE_STATE_DB"])
     assert raw.execute(
-        "SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0] == "8"
+        "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+    ).fetchone()[0] == str(story_state.SCHEMA_VERSION)
     raw.close()
 
 

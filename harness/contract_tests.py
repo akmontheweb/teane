@@ -25,7 +25,7 @@ Two hard invariants:
 Pure module: AST + string rendering only, no harness imports, no I/O beyond
 the caller handing in source text. Fully unit-testable in isolation. The
 node-side writer (``emit_contract_tests``) is the only function that touches
-the filesystem and mirrors ``test_generation._emit_nfr_stubs``' shape.
+the filesystem.
 """
 
 from __future__ import annotations
@@ -563,8 +563,7 @@ def emit_contract_tests(
 ) -> tuple[list[str], dict[str, list[str]]]:
     """Write deterministic contract-test files for the Pydantic models in
     ``source_files``. Returns ``(rel_paths_written, tests_markers_by_file)``,
-    mirroring ``test_generation._emit_nfr_stubs`` so the caller reuses the
-    same marker-persistence path.
+    the second mapping each written test to the source files it covers.
 
     Python-only (Tier 1). Best-effort — IO / parse errors on one file skip it
     without failing the batch.

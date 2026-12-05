@@ -41,7 +41,6 @@ import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, cast, TYPE_CHECKING
 
-from harness.screen_test_files import is_generated_screen_suite
 from harness.test_contradiction import find_contradictions_across
 
 
@@ -181,314 +180,6 @@ _PYTEST_IMPORTLIB_INI = (
     "pythonpath = .\n"
     "asyncio_mode = auto\n"
 )
-
-
-# ---------------------------------------------------------------------------
-# NFR-only-batch stub emission
-# ---------------------------------------------------------------------------
-#
-# When a batch's scope is entirely NFR (SAFe enabler) stories, the
-# test-gen LLM reliably refuses to emit unit tests: NFRs like rate
-# limits, latency budgets, security posture and retention policies
-# aren't naturally unit-testable. Left alone, the LLM burns its zero-
-# emit re-prompt sub-cap and trips a HITL the operator can't
-# productively resolve (finsearch session 2026-07-10, 3 HITLs across
-# STORY-NFR-001 / STORY-NFR-004).
-#
-# The right shape: emit a deterministic stub test file per NFR story
-# with one ``@pytest.mark.skip`` test per acceptance criterion, each
-# carrying the ``# @verifies: STORY-NFR-N.AC-M`` marker. That closes
-# the traceability audit's ``@verifies:`` contract while making it
-# explicit that a human still owes an integration test. Mixed batches
-# (NFR + regular) still run the LLM path — the regular story anchors
-# the tests and NFR ACs ride along as ``@verifies:`` citations.
-
-_NFR_STUB_HEADER_PY = (
-    '"""NFR verification stub for {story_key} — {title}.\n'
-    "\n"
-    "STORY {story_key} is a SAFe enabler / non-functional requirement.\n"
-    "Unit tests are not a good fit — the harness auto-generated these\n"
-    "``@pytest.mark.skip`` placeholders so the traceability audit's\n"
-    "``@verifies:`` contract is satisfied. Replace each stub with a real\n"
-    "integration / performance / security test that verifies the linked\n"
-    "acceptance criterion.\n"
-    '"""\n'
-    "from __future__ import annotations\n"
-    "\n"
-    "import pytest\n"
-    "\n"
-)
-
-_NFR_STUB_HEADER_TS = (
-    "/**\n"
-    " * NFR verification stub for {story_key} — {title}.\n"
-    " *\n"
-    " * STORY {story_key} is a SAFe enabler / non-functional requirement.\n"
-    " * Unit tests are not a good fit — the harness auto-generated these\n"
-    " * ``it.skip`` placeholders so the traceability audit's\n"
-    " * ``@verifies:`` contract is satisfied. Replace each stub with a real\n"
-    " * integration / performance / security test that verifies the linked\n"
-    " * acceptance criterion.\n"
-    " */\n"
-    "\n"
-    'describe("{story_key} NFR stubs", () => {{\n'
-)
-
-
-def _slug_for_story_key(story_key: str) -> str:
-    """Filesystem-safe slug: STORY-NFR-004 → story_nfr_004 (Python) /
-    story-nfr-004 (TS). Kept lowercase to match the workspace's
-    conventional test-file casing on both stacks."""
-    return re.sub(r"[^A-Za-z0-9]+", "_", story_key.strip()).strip("_").lower()
-
-
-def _nfr_stub_rel_path(primary_stack: str, story_key: str) -> Optional[str]:
-    """Workspace-relative path for the NFR stub file. Returns None when
-    the stack has no supported stub convention (Java / unknown)."""
-    slug = _slug_for_story_key(story_key)
-    if not slug:
-        return None
-    if primary_stack == "python":
-        return f"tests/nfr/test_{slug}.py"
-    if primary_stack == "typescript":
-        return f"tests/nfr/{slug.replace('_', '-')}.nfr.test.ts"
-    return None
-
-
-def _render_nfr_stub_body(
-    primary_stack: str,
-    story_key: str,
-    story_title: str,
-    ac_keys_and_text: list[tuple[str, str]],
-) -> Optional[str]:
-    """Render the full stub body for one NFR story. Returns None for
-    unsupported stacks."""
-    if not ac_keys_and_text:
-        return None
-    safe_title = story_title.replace('"', "'").strip() or story_key
-    if primary_stack == "python":
-        parts = [_NFR_STUB_HEADER_PY.format(
-            story_key=story_key, title=safe_title,
-        )]
-        for ac_key, ac_text in ac_keys_and_text:
-            # Function name must be a valid Python identifier. Fall back
-            # to the AC ordinal when the AC key's tail isn't purely
-            # digits (never happens today; defensive).
-            m = re.match(r".*\.AC-(\d+)$", ac_key)
-            ordinal = m.group(1) if m else "n"
-            safe_ac_text = ac_text.replace('"""', "'''").strip() or ac_key
-            parts.append(
-                f'@pytest.mark.skip(reason="NFR AC — integration/performance test required")\n'
-                f"def test_ac_{ordinal}() -> None:\n"
-                f"    # @verifies: {ac_key}\n"
-                f'    """{safe_ac_text}"""\n'
-                f"    pass\n"
-                f"\n"
-            )
-        return "".join(parts)
-    if primary_stack == "typescript":
-        parts = [_NFR_STUB_HEADER_TS.format(
-            story_key=story_key, title=safe_title,
-        )]
-        for ac_key, ac_text in ac_keys_and_text:
-            safe_ac_text = ac_text.replace('"', "'").strip() or ac_key
-            # Emit the @verifies marker on its OWN line above it.skip so
-            # the parser (top-of-file scan window) picks it up. All ACs
-            # for the same story render into one file so all markers are
-            # within the scan window.
-            parts.append(
-                f"  // @verifies: {ac_key}\n"
-                f'  it.skip("{safe_ac_text}", () => {{\n'
-                f"    // NFR AC — integration/performance test required.\n"
-                f"  }});\n\n"
-            )
-        parts.append("});\n")
-        return "".join(parts)
-    return None
-
-
-def _emit_nfr_stubs(
-    workspace_path: str,
-    story_keys: list[str],
-    primary_stack: str,
-) -> tuple[list[str], dict[str, list[str]]]:
-    """Write one stub test file per NFR story into the workspace.
-    Returns ``(rel_paths_recorded, marker_keys_by_file)`` — the second
-    is directly consumable by :func:`_persist_verifies_links`.
-
-    Idempotent: if a stub file for a story already exists, it is NOT
-    overwritten (respects operator edits). The AC keys still land in
-    ``marker_keys_by_file`` so :func:`_persist_verifies_links` can
-    re-insert the edges — those inserts are themselves idempotent.
-
-    Silent on unsupported stacks / missing story rows / IO errors:
-    an empty (list, dict) tuple lets the caller fall back to
-    logging-and-skipping without failing the batch."""
-    written: list[str] = []
-    marker_keys_by_file: dict[str, list[str]] = {}
-    if primary_stack not in ("python", "typescript"):
-        return written, marker_keys_by_file
-    try:
-        from harness import story_state
-        app_name = story_state.app_name_for_workspace(workspace_path)
-        conn = story_state.open_story_db()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "[test_generation_node] NFR stub emit skipped (state.db open "
-            "failed): %s", exc,
-        )
-        return written, marker_keys_by_file
-    try:
-        for story_key in story_keys:
-            story = story_state.get_story(conn, app_name, story_key)
-            if not story:
-                logger.warning(
-                    "[test_generation_node] NFR stub skipped for %r: "
-                    "story not found in state.db.", story_key,
-                )
-                continue
-            acs = story_state.list_acceptance_criteria(
-                conn, app_name, story["id"],
-            )
-            if not acs:
-                logger.warning(
-                    "[test_generation_node] NFR stub skipped for %r: "
-                    "no acceptance criteria in state.db.", story_key,
-                )
-                continue
-            ac_pairs = [(ac["ac_key"], ac.get("text", "")) for ac in acs]
-            rel_path = _nfr_stub_rel_path(primary_stack, story_key)
-            if rel_path is None:
-                continue
-            abs_path = os.path.realpath(
-                os.path.join(workspace_path, rel_path),
-            )
-            # Defence in depth: refuse to write outside the workspace.
-            if not _inside_workspace(rel_path, workspace_path):
-                logger.warning(
-                    "[test_generation_node] NFR stub path escapes "
-                    "workspace boundary; dropping: %r", rel_path,
-                )
-                continue
-            if os.path.exists(abs_path):
-                # Respect an existing file (operator may have replaced
-                # the stub with a real integration test). Still expose
-                # the AC keys so links get re-persisted from whatever's
-                # on disk.
-                logger.info(
-                    "[test_generation_node] NFR stub for %r already "
-                    "exists at %r — not overwriting; re-persisting "
-                    "verifies links.", story_key, rel_path,
-                )
-                written.append(rel_path)
-                marker_keys_by_file[rel_path] = [k for k, _ in ac_pairs]
-                continue
-            body = _render_nfr_stub_body(
-                primary_stack, story_key, story.get("title", ""), ac_pairs,
-            )
-            if body is None:
-                continue
-            try:
-                os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-                with open(abs_path, "w", encoding="utf-8") as fh:
-                    fh.write(body)
-            except OSError as exc:
-                logger.warning(
-                    "[test_generation_node] NFR stub write failed for "
-                    "%r: %s", rel_path, exc,
-                )
-                continue
-            written.append(rel_path)
-            marker_keys_by_file[rel_path] = [k for k, _ in ac_pairs]
-    finally:
-        conn.close()
-    return written, marker_keys_by_file
-
-
-def backfill_untested_nfr_acs(
-    workspace_path: str,
-) -> tuple[list[str], int, int]:
-    """Sweep state.db for NFR stories whose acceptance criteria have no
-    ``test_verifies_ac`` link, emit skip-stub tests for them, and
-    persist the marker→ac edges.
-
-    Called by ``traceability_node`` before the end-of-batch / end-of-
-    session audit. The in-node ``test_generation_node`` NFR guard only
-    fires when a batch's scope is a fresh NFR story; sessions that
-    sealed the NFR batches before this guard existed (or where the
-    per-story split routed the NFRs through a path that skipped
-    test_generation) leave their AC edges empty. This backfill
-    reconciles those historical gaps at the traceability gate.
-
-    Returns ``(stub_paths, links_inserted, links_dropped)``. Empty
-    tuple + zeros when nothing needs backfilling; safe to call on
-    every batch (idempotent).
-    """
-    from harness.req_ids import STORY_NFR_ID_RE
-    try:
-        from harness import story_state
-        app_name = story_state.app_name_for_workspace(workspace_path)
-        conn = story_state.open_story_db()
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(
-            "[traceability] NFR backfill skipped (state.db open failed): %s",
-            exc,
-        )
-        return [], 0, 0
-    orphan_story_keys: list[str] = []
-    try:
-        stories = conn.execute(
-            "SELECT id, story_key FROM stories WHERE workspace = ?",
-            (app_name,),
-        ).fetchall()
-        for row in stories:
-            story_id, story_key = int(row[0]), str(row[1])
-            if not STORY_NFR_ID_RE.fullmatch(story_key):
-                continue
-            # Any AC on this story without a test_verifies_ac row?
-            missing = conn.execute(
-                "SELECT COUNT(*) FROM acceptance_criteria ac "
-                "WHERE ac.workspace = ? AND ac.story_id = ? "
-                "AND NOT EXISTS ("
-                "  SELECT 1 FROM test_verifies_ac tv "
-                "  WHERE tv.workspace = ac.workspace "
-                "    AND tv.ac_id = ac.id"
-                ")",
-                (app_name, story_id),
-            ).fetchone()
-            if missing and int(missing[0]) > 0:
-                orphan_story_keys.append(story_key)
-    finally:
-        conn.close()
-    if not orphan_story_keys:
-        return [], 0, 0
-    from harness.impact import _detect_workspace_stack
-    tags = _detect_workspace_stack(workspace_path) or set()
-    primary = _pick_primary_stack(tags)
-    if primary not in ("python", "typescript"):
-        logger.info(
-            "[traceability] NFR backfill: %d orphan NFR story/stories "
-            "with untested ACs (%s) but no supported stack detected "
-            "(primary=%r) — skipping.",
-            len(orphan_story_keys), ", ".join(orphan_story_keys), primary,
-        )
-        return [], 0, 0
-    stub_paths, stub_markers = _emit_nfr_stubs(
-        workspace_path, orphan_story_keys, primary,
-    )
-    if not stub_paths:
-        return [], 0, 0
-    links_inserted, links_dropped = _persist_verifies_links(
-        workspace_path, stub_markers,
-    )
-    logger.info(
-        "[traceability] NFR backfill: emitted %d stub file(s) for %d "
-        "orphan NFR story/stories (%s) — %d verifies-link(s) inserted, "
-        "%d dropped as unknown.",
-        len(stub_paths), len(orphan_story_keys),
-        ", ".join(orphan_story_keys), links_inserted, links_dropped,
-    )
-    return stub_paths, links_inserted, links_dropped
 
 
 def _workspace_has_python_tests(workspace_path: str) -> bool:
@@ -1553,49 +1244,22 @@ def _merge_corrected_tests(
     return merged, written
 
 
-# ---------------------------------------------------------------------------
-# v5 @verifies marker parser
-# ---------------------------------------------------------------------------
-
-# Permissive regex: leading whitespace + comment lead (``#`` for Python, ``//``
-# for JS/TS/Java) + optional spaces + ``@verifies:`` + AC key list. Case-
-# sensitive on keys (matches the spec/decomposition convention).
-# Captures the AC key list (everything after the colon up to end of line),
-# split + stripped by ``_parse_verifies_marker``.
-_VERIFIES_RE = re.compile(
-    r"^\s*(?:#|//)\s*@verifies:\s*(?P<keys>.+?)\s*$",
-    re.MULTILINE,
-)
-
-# Allowed AC key shape — STORY-N.AC-N *or* STORY-NFR-N.AC-N. Anchors avoid
-# matching substrings embedded in noise (e.g. ``foo-STORY-1.AC-2`` would not
-# match). The NFR variant is required for SAFe enabler stories: their
-# canonicalised AC keys carry the ``NFR-`` infix and would otherwise be
-# silently dropped by the parser — 16% AC coverage on the finsearch run
-# (2026-07-11) was partly this bug.
-_AC_KEY_RE = re.compile(r"^STORY-(?:NFR-)?\d+\.AC-\d+$")
-
-# How many lines we scan from the top of the file. The convention is that
-# the marker lives at the top (after module docstring / imports); a marker
-# buried at line 800 is almost certainly not what the LLM meant. 50 covers
-# any reasonable preamble depth (docstring + imports + a class header).
-_VERIFIES_SCAN_LINES = 50
-
 # Unit-test → code linkage marker. Build/patch test generation produces
 # PURE UNIT TESTS of the generated functions and classes — linked to the
-# source files under test, never to stories or acceptance criteria. AC
-# linkage (``@verifies``) belongs to the acceptance tests, never to these;
-# the parsers above stay for those. Same permissive comment-lead shape as
-# ``_VERIFIES_RE``; captures the comma-separated source-path list.
+# source files under test, never to stories or acceptance criteria (AC
+# linkage belongs to the acceptance and screen tests). Permissive comment
+# lead (``#`` or ``//``); captures the comma-separated source-path list.
 _TESTS_MARKER_RE = re.compile(
     r"^\s*(?:#|//)\s*@tests:\s*(?P<paths>.+?)\s*$",
     re.MULTILINE,
 )
 
+# How many lines from the top of a file the marker is looked for. 50 covers
+# any reasonable preamble (docstring, imports, a class header).
+_TESTS_MARKER_SCAN_LINES = 50
 
-# Map primary stack → the language-appropriate comment lead for the
-# ``@verifies: STORY-N.AC-N`` marker. Autofix uses this when it needs to
-# prepend a marker deterministically (rather than route to LLM repair).
+# Primary stack → the comment lead used when the marker is prepended
+# deterministically rather than routed to LLM repair.
 _MARKER_COMMENT_LEAD_BY_STACK: dict[str, str] = {
     "python": "#",
     "javascript": "//",
@@ -1604,72 +1268,9 @@ _MARKER_COMMENT_LEAD_BY_STACK: dict[str, str] = {
 }
 
 
-def _marker_line_for(
-    primary_stack: str, ac_keys: list[str],
-) -> Optional[str]:
-    """Render the ``# @verifies: STORY-N.AC-1, STORY-N.AC-2`` line for
-    ``primary_stack``, or ``None`` when no keys are supplied.
-
-    Comment lead is language-aware (Python ``#`` vs JS/TS/Java ``//``).
-    Keys are validated against ``_AC_KEY_RE`` — anything malformed is
-    dropped so the autofix can't inject a marker that will be
-    rejected by ``_persist_verifies_links``.
-    """
-    if not ac_keys:
-        return None
-    lead = _MARKER_COMMENT_LEAD_BY_STACK.get(primary_stack, "#")
-    valid = [k for k in ac_keys if isinstance(k, str) and _AC_KEY_RE.match(k)]
-    if not valid:
-        return None
-    return f"{lead} @verifies: {', '.join(valid)}"
-
-
-def _prepend_verifies_marker(abs_path: str, marker_line: str) -> bool:
-    """Insert ``marker_line`` at the top of the file at ``abs_path``,
-    respecting a shebang / encoding cookie if present. Idempotent — if
-    the same marker (or any ``@verifies:`` line) already exists in the
-    first ``_VERIFIES_SCAN_LINES`` lines, no write happens.
-
-    Returns True on write success (or already-present no-op), False on
-    read/write failure. The autofix caller re-parses the file after we
-    return to confirm the marker is now visible to
-    ``_parse_verifies_marker``.
-    """
-    try:
-        with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
-            body = fh.read()
-    except OSError as exc:
-        logger.warning(
-            "[test_generation_node] Autofix could not read %r: %s",
-            abs_path, exc,
-        )
-        return False
-    if _parse_verifies_marker(body):
-        return True
-    lines = body.splitlines(keepends=True)
-    insert_at = 0
-    if lines:
-        first = lines[0].lstrip()
-        if first.startswith("#!"):
-            insert_at = 1
-        elif first.startswith("#") and "coding" in first:
-            insert_at = 1
-    lines.insert(insert_at, marker_line + "\n")
-    try:
-        with open(abs_path, "w", encoding="utf-8") as fh:
-            fh.write("".join(lines))
-    except OSError as exc:
-        logger.warning(
-            "[test_generation_node] Autofix could not write %r: %s",
-            abs_path, exc,
-        )
-        return False
-    return True
-
-
 def _parse_tests_marker(body: str) -> list[str]:
     """Return the source-path list from the first ``@tests:`` marker in
-    ``body``'s first :data:`_VERIFIES_SCAN_LINES` lines.
+    ``body``'s first :data:`_TESTS_MARKER_SCAN_LINES` lines.
 
     Returns ``[]`` when no marker is found in the scan window or the
     path list is empty. Paths are stripped but otherwise taken as-is —
@@ -1678,7 +1279,7 @@ def _parse_tests_marker(body: str) -> list[str]:
     if not body:
         return []
     lines = body.splitlines()
-    head = "\n".join(lines[: _VERIFIES_SCAN_LINES])
+    head = "\n".join(lines[: _TESTS_MARKER_SCAN_LINES])
     match = _TESTS_MARKER_RE.search(head)
     if not match:
         return []
@@ -1699,8 +1300,9 @@ def _tests_marker_line_for(
 
 
 def _prepend_tests_marker(abs_path: str, marker_line: str) -> bool:
-    """``_prepend_verifies_marker`` for the ``@tests:`` code-linkage
-    marker. Idempotent; returns True on success or already-present."""
+    """Write the ``@tests:`` marker at the top of a test file that has none,
+    after a shebang or coding line. Idempotent; returns True on success or
+    already-present."""
     try:
         with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
             body = fh.read()
@@ -1762,154 +1364,6 @@ def _guess_sources_for_test(
     return list(source_files[:cap])
 
 
-def _fetch_ac_keys_for_current_story(
-    workspace_path: str, current_story_id: str,
-) -> list[str]:
-    """Look up the AC keys for ``current_story_id`` from ``state.db``.
-    Returns an empty list when the story isn't found or the DB is
-    unavailable — the autofix caller then falls through to the
-    LLM-repair path unchanged. Silent-fail on any error class.
-    """
-    if not current_story_id or not workspace_path:
-        return []
-    try:
-        from harness import story_state as _sst
-        app_name = _sst.app_name_for_workspace(workspace_path)
-        conn = _sst.open_story_db()
-        try:
-            story = _sst.get_story(conn, app_name, current_story_id)
-            if story is None:
-                return []
-            ac_rows = _sst.list_acceptance_criteria(
-                conn, app_name, story["id"],
-            )
-            return [
-                r["ac_key"] for r in ac_rows
-                if isinstance(r.get("ac_key"), str)
-            ]
-        finally:
-            conn.close()
-    except Exception:  # noqa: BLE001 — autofix is best-effort
-        return []
-
-
-def _persist_verifies_links(
-    workspace_path: str,
-    marker_keys_by_file: dict[str, list[str]],
-) -> tuple[int, int]:
-    """Insert ``test_verifies_ac`` edges for every (test_path, ac_key)
-    pair the marker parser surfaced.
-
-    Returns ``(links_inserted, unknown_keys_dropped)``. Unknown ``ac_key``s
-    (the LLM cited an AC that isn't in the workspace's
-    ``acceptance_criteria`` table) are logged and dropped — Phase 4's
-    audit gate will still flag uncovered ACs, so the failure mode is
-    "missing coverage" not "silently wrong link". Soft-fails on DB
-    errors: a broken state.db must not block a passing test run.
-    """
-    if not marker_keys_by_file:
-        return (0, 0)
-    try:
-        from harness import story_state
-        app_name = story_state.app_name_for_workspace(workspace_path)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "[test_generation_node] @verifies persist skipped (workspace=%r): %s",
-            workspace_path, exc,
-        )
-        return (0, 0)
-    inserted = 0
-    dropped = 0
-    try:
-        conn = story_state.open_story_db()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "[test_generation_node] @verifies persist skipped (open_story_db "
-            "failed): %s", exc,
-        )
-        return (0, 0)
-    try:
-        # Resolve every cited ac_key to its row id in one batch SELECT
-        # so the per-link inserts don't N+1 the DB.
-        all_keys = sorted({
-            k for keys in marker_keys_by_file.values() for k in keys
-        })
-        ac_rows: dict[str, int] = {}
-        if all_keys:
-            placeholders = ",".join(["?"] * len(all_keys))
-            for row in conn.execute(
-                f"SELECT ac_key, id FROM acceptance_criteria "
-                f"WHERE workspace = ? AND ac_key IN ({placeholders})",
-                (app_name, *all_keys),
-            ):
-                ac_rows[row[0]] = int(row[1])
-        for test_path, keys in marker_keys_by_file.items():
-            for key in keys:
-                ac_id = ac_rows.get(key)
-                if ac_id is None:
-                    logger.warning(
-                        "[test_generation_node] @verifies marker in %r cites "
-                        "unknown ac_key %r; dropping link (Phase 4 audit "
-                        "will still flag uncovered ACs).",
-                        test_path, key,
-                    )
-                    dropped += 1
-                    continue
-                if story_state.link_test_to_ac(
-                    conn, app_name, test_path, ac_id,
-                ):
-                    inserted += 1
-    finally:
-        conn.close()
-    return (inserted, dropped)
-
-
-# Directory names that never contain generated tests. Prevents the
-# sweep helper from walking node_modules / .venv / dist / etc. on
-# large workspaces.
-_SWEEP_IGNORED_DIRS = frozenset({
-    "__pycache__", "node_modules", ".git", ".venv", "venv",
-    ".pytest_cache", ".mypy_cache", "dist", "build",
-    ".tox", ".nox", ".next", "target",
-})
-
-# File extensions the sweep considers "test files". Mirrors what
-# test_generation_node actually writes for each supported stack.
-_SWEEP_TEST_EXTENSIONS = (".py", ".ts", ".tsx", ".js", ".jsx", ".java")
-
-
-def _looks_like_test_file(rel_path: str) -> bool:
-    """Filter to test files by conventional naming — matches Python
-    ``test_*.py`` / ``*_test.py``, JS/TS ``*.test.tsx`` / ``*.spec.ts``,
-    and Java ``*Test.java`` / ``*Tests.java``. Skips source files even
-    if they happen to carry a stray ``@verifies:`` comment."""
-    base = os.path.basename(rel_path)
-    stem, ext = os.path.splitext(base)
-    ext_l = ext.lower()
-    if ext_l not in _SWEEP_TEST_EXTENSIONS:
-        return False
-    if ext_l == ".py":
-        return stem.startswith("test_") or stem.endswith("_test")
-    if ext_l in (".ts", ".tsx", ".js", ".jsx"):
-        return (
-            ".test." in base.lower()
-            or ".spec." in base.lower()
-        )
-    if ext_l == ".java":
-        return stem.endswith("Test") or stem.endswith("Tests")
-    return False
-
-
-# Matches STORY-N or STORY-N.AC-M references anywhere in a comment /
-# docstring / prose. Used by ``autofix_markers_by_body_reference`` to
-# rescue patcher-emitted test files that mention the story informally
-# (e.g. a docstring "STORY-002: Filing Index Construction") but forgot
-# the exact ``@verifies: STORY-N.AC-N`` syntax the audit demands.
-_STORY_REFERENCE_RE = re.compile(
-    r"\bSTORY-(?:NFR-)?\d+(?:\.AC-\d+)?\b"
-)
-
-
 def _stack_from_test_path(rel_path: str) -> str:
     """Pick the marker comment lead based on the test file's extension.
     Falls back to Python (# lead) for unknown extensions. Used by the
@@ -1922,246 +1376,6 @@ def _stack_from_test_path(rel_path: str) -> str:
     if ext == ".java":
         return "java"
     return "python"
-
-
-def autofix_markers_by_body_reference(workspace_path: str) -> tuple[int, int]:
-    """For every test file lacking a ``@verifies:`` marker, scan its body
-    for ``STORY-N`` mentions in comments / docstrings, look up the
-    referenced ACs in state.db, and prepend a well-formed ``@verifies:``
-    marker. Returns ``(files_scanned, files_patched)``.
-
-    Called at ``batch_commit_node`` before ``sweep_verifies_links`` so
-    patcher-emitted test files (which bypass ``test_generation_node``'s
-    marker gate entirely) get retroactive AC linkage from whatever
-    story they informally reference. Idempotent — files that already
-    carry a valid ``@verifies:`` marker are skipped.
-
-    Root cause fix (2026-07-11, finsearch): ``patching_node`` writes
-    test files as part of a story's scope; those tests bypass
-    ``test_generation_node`` and its ``@verifies:`` autofix. In the
-    finsearch run, 20/26 untested ACs were on tests that DID reference
-    the story in a docstring (``# STORY-002: Filing Index...``) but
-    forgot the ``@verifies:`` line — the sweep saw no markers and the
-    audit correctly reported the ACs as untested.
-    """
-    if not workspace_path or not os.path.isdir(workspace_path):
-        return (0, 0)
-    try:
-        from harness import story_state
-        app_name = story_state.app_name_for_workspace(workspace_path)
-        conn = story_state.open_story_db()
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(
-            "[test_generation] marker autofix skipped (state.db open "
-            "failed): %s", exc,
-        )
-        return (0, 0)
-    from harness.req_ids import canonicalize_ac_key, canonicalize_req_key
-    scanned = 0
-    patched = 0
-    story_ac_cache: dict[str, list[str]] = {}
-    try:
-        for root, dirs, files in os.walk(workspace_path):
-            dirs[:] = [d for d in dirs if d not in _SWEEP_IGNORED_DIRS]
-            for name in files:
-                abs_path = os.path.join(root, name)
-                rel = os.path.relpath(abs_path, workspace_path)
-                if not _looks_like_test_file(rel):
-                    continue
-                scanned += 1
-                try:
-                    with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
-                        body = fh.read()
-                except OSError:
-                    continue
-                if _parse_verifies_marker(body) or is_generated_screen_suite(body):
-                    continue
-                # Scan only the top of the file — story mentions elsewhere
-                # (e.g. a mocked fixture name that coincidentally matches
-                # the STORY-N pattern) shouldn't drive the inference.
-                head = "\n".join(body.splitlines()[: _VERIFIES_SCAN_LINES])
-                mentions = _STORY_REFERENCE_RE.findall(head)
-                if not mentions:
-                    continue
-                referenced_stories: set[str] = set()
-                specific_acs: set[str] = set()
-                for m in mentions:
-                    if ".AC-" in m:
-                        specific_acs.add(canonicalize_ac_key(m))
-                    else:
-                        referenced_stories.add(canonicalize_req_key(m))
-                ac_keys: set[str] = set(specific_acs)
-                for sk in referenced_stories:
-                    if sk not in story_ac_cache:
-                        story = story_state.get_story(conn, app_name, sk)
-                        if story is None:
-                            story_ac_cache[sk] = []
-                        else:
-                            acs = story_state.list_acceptance_criteria(
-                                conn, app_name, story["id"],
-                            )
-                            story_ac_cache[sk] = [
-                                a["ac_key"] for a in acs
-                                if isinstance(a.get("ac_key"), str)
-                            ]
-                    ac_keys.update(story_ac_cache[sk])
-                if not ac_keys:
-                    continue
-                stack = _stack_from_test_path(rel)
-                marker = _marker_line_for(stack, sorted(ac_keys))
-                if not marker:
-                    continue
-                if _prepend_verifies_marker(abs_path, marker):
-                    patched += 1
-                    logger.info(
-                        "[test_generation] Autofixed @verifies marker on "
-                        "%r via body reference (stack=%s, keys=%s).",
-                        rel, stack, ", ".join(sorted(ac_keys)),
-                    )
-    finally:
-        conn.close()
-    return (scanned, patched)
-
-
-def sweep_verifies_links(workspace_path: str) -> tuple[int, int, int]:
-    """Walk the workspace, parse ``@verifies:`` markers from every test
-    file, and persist the corresponding ``test_verifies_ac`` edges.
-
-    Ciod session 523e86a7 sealed 5 batches with tests passing but the
-    audit reported ``test_verifies_ac`` was empty. Root cause:
-    ``_persist_verifies_links`` only fires inside ``test_generation_node``
-    when the sandbox run passes on THAT one invocation, but in practice
-    the LLM's tests fail the initial marker gate or fail their run, and
-    repair fixes them via ``compiler_node`` — which never routes back
-    to ``test_generation_node``. Markers land on disk but the link
-    table stays empty.
-
-    This helper is called from ``batch_commit_node`` (the natural point
-    where "this batch is verified done" is known) and rescans EVERY
-    test file the batch touched. Idempotent — reuses
-    ``story_state.link_test_to_ac``'s (test_path, ac_id) INSERT OR
-    IGNORE contract, so a marker whose link was already written by an
-    earlier batch's sweep is a silent no-op.
-
-    Returns ``(files_scanned, links_inserted, unknown_keys_dropped)``.
-    """
-    if not workspace_path or not os.path.isdir(workspace_path):
-        return (0, 0, 0)
-    try:
-        from harness import story_state
-        app_name = story_state.app_name_for_workspace(workspace_path)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "[test_generation] verifies sweep skipped (workspace=%r): %s",
-            workspace_path, exc,
-        )
-        return (0, 0, 0)
-
-    marker_keys_by_file: dict[str, list[str]] = {}
-    files_scanned = 0
-    for root, dirs, files in os.walk(workspace_path):
-        dirs[:] = [d for d in dirs if d not in _SWEEP_IGNORED_DIRS]
-        for name in files:
-            abs_path = os.path.join(root, name)
-            rel = os.path.relpath(abs_path, workspace_path)
-            if not _looks_like_test_file(rel):
-                continue
-            files_scanned += 1
-            try:
-                with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
-                    body = fh.read()
-            except OSError:
-                continue
-            # A screen test's link is recorded only when it passes (ADR-0016);
-            # a marker alone would count as the criterion's API check.
-            if is_generated_screen_suite(body):
-                continue
-            keys = _parse_verifies_marker(body)
-            if keys:
-                marker_keys_by_file[rel] = keys
-
-    if not marker_keys_by_file:
-        return (files_scanned, 0, 0)
-
-    try:
-        conn = story_state.open_story_db()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "[test_generation] verifies sweep skipped (open_story_db "
-            "failed): %s", exc,
-        )
-        return (files_scanned, 0, 0)
-    inserted = 0
-    dropped = 0
-    try:
-        all_keys = sorted({
-            k for keys in marker_keys_by_file.values() for k in keys
-        })
-        ac_rows: dict[str, int] = {}
-        if all_keys:
-            placeholders = ",".join(["?"] * len(all_keys))
-            for row in conn.execute(
-                f"SELECT ac_key, id FROM acceptance_criteria "
-                f"WHERE workspace = ? AND ac_key IN ({placeholders})",
-                (app_name, *all_keys),
-            ):
-                ac_rows[row[0]] = int(row[1])
-        for test_path, keys in marker_keys_by_file.items():
-            for key in keys:
-                ac_id = ac_rows.get(key)
-                if ac_id is None:
-                    dropped += 1
-                    continue
-                if story_state.link_test_to_ac(
-                    conn, app_name, test_path, ac_id,
-                ):
-                    inserted += 1
-    finally:
-        conn.close()
-    return (files_scanned, inserted, dropped)
-
-
-def _parse_verifies_marker(body: str) -> list[str]:
-    """Return the AC key list from the first ``@verifies:`` marker in
-    ``body``'s first :data:`_VERIFIES_SCAN_LINES` lines.
-
-    Returns ``[]`` when:
-      - no marker found in the scan window
-      - marker found but the key list is empty
-      - marker found but no element matches the ``STORY-N.AC-N`` shape
-
-    The shape filter is lenient on whitespace and trailing commas but
-    strict on the key form — a malformed key fails the gate the same
-    way a missing marker does, so the LLM's repair pass sees a single
-    "missing or malformed marker" failure mode rather than a separate
-    "key didn't match the regex" mode.
-    """
-    if not body:
-        return []
-    # Limit the haystack to the scan window so a buried marker far
-    # below imports / setup doesn't satisfy the gate.
-    lines = body.splitlines()
-    head = "\n".join(lines[: _VERIFIES_SCAN_LINES])
-    match = _VERIFIES_RE.search(head)
-    if not match:
-        return []
-    raw = match.group("keys") or ""
-    candidates = [c.strip() for c in raw.split(",")]
-    # Fold every AC key to the DB storage form so the downstream
-    # lookup matches regardless of which form the LLM wrote
-    # (``STORY-1.AC-1`` vs. ``STORY-001.AC-1``). The story_state
-    # module holds keys in the raw form; ``_canon_ac`` strips leading
-    # zeros so both incoming shapes hit the same row (2026-07-04
-    # canonicalisation-boundary fix).
-    from harness.story_state import _canon_ac
-    keys: list[str] = []
-    for c in candidates:
-        if not c:
-            continue
-        folded = _canon_ac(c)
-        if _AC_KEY_RE.match(folded):
-            keys.append(folded)
-    return keys
 
 
 # ---------------------------------------------------------------------------
@@ -3002,11 +2216,8 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
     # zero-emit re-prompt sub-cap, and trips a HITL the operator can't
     # productively resolve.
     #
-    # An intermediate iteration of this guardrail emitted @verifies
-    # skip-stubs here to appease the traceability audit's AC gate. Both
-    # halves of that are gone: build/patch unit tests link to CODE (the
-    # @tests marker), never to ACs, and the AC-coverage gate does not
-    # apply to build/patch (see traceability.has_ac_gap).
+    # Nothing is owed in their place: unit tests link to CODE (the @tests
+    # marker), never to acceptance criteria.
     #
     # Mixed batches (NFR alongside a regular story) still run the LLM
     # path — the regular story's source files anchor the unit tests.
@@ -3696,8 +2907,7 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
             # resolved primary to a JS flavour and this autofix wrote
             # `// @tests:` into tests/__init__.py — a SyntaxError that
             # took out collection for the whole tests package (lumina
-            # session 019f7054). Same rule the @verifies autofix already
-            # follows via _stack_from_test_path.
+            # session 019f7054).
             marker_line = _tests_marker_line_for(
                 _stack_from_test_path(rel), guessed,
             )

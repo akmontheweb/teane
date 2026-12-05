@@ -44,6 +44,7 @@ from harness import contract_probe as cp
 from harness import screen_criteria
 from harness import screen_probe as sp
 from harness import screen_tests
+from harness import spec_criteria
 from harness import story_state
 
 #: How many per-story scenario-generation dispatches may be in flight at once.
@@ -223,6 +224,9 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
     integ_dir_rel = str(cfg.get("integration_dir", "tests/acceptance"))
 
     # --- 1. resolve the batch's stories + their API scenarios ------------------
+    # The by-hand marks (ADR-0017) come from the spec; have them before
+    # deciding what to write.
+    spec_criteria.sync_workspace(workspace)
     try:
         app_name = story_state.app_name_for_workspace(workspace)
         conn = story_state.open_story_db(workspace_path=workspace)
@@ -790,6 +794,8 @@ async def _generate_batch_scenarios(
         )
         if ctx is None:
             continue
+        if not ctx.acceptance_criteria:
+            continue  # every criterion is checked by hand (ADR-0017)
         if _passed:
             _before = len(ctx.acceptance_criteria)
             # Same shape as the regeneration path, which has always narrowed

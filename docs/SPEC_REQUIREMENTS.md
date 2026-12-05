@@ -869,6 +869,28 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - Given a story and a policy with the same scenario title and different steps, each keeps its own.
 - Given criteria the database holds and the specification does not state, or the reverse, they are reported.
 
+### FR-100: The Specification Is Checked Before Anything Is Built From It (ADR-0017)
+- **Description:** After the requirements are written or reused, and before architecture, every acceptance criterion MUST be worked through against the shared rules, and the statements of the specification checked against each other. Nothing may be changed on a finding that does not quote the specification or that a second, independent reading does not confirm. A wrong expected result MUST be corrected without changing the example or expecting less. A contradiction between statements MUST be settled by a recorded assumption that removes no requirement, except with a reused architecture, where it is only reported. A criterion no build can verify, or a contradiction that cannot be settled, MUST be listed in the specification for checking by hand; the build MUST still implement it, MUST NOT write tests or spend repair on it, and MUST list it at the end of the run. An unsettled contradiction MUST make the run partial. The product specification MUST NOT be edited. A failure of the check MUST NOT stop the build. (`harness/spec_check.py`)
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given an example whose expected result a rule contradicts, the Then-clauses are corrected and the Given and When are unchanged.
+  - Given an example that does not mention a value its expected result depends on, it is not treated as wrong.
+  - Given a finding the second reading does not confirm, the specification is unchanged and the finding is recorded as not confirmed.
+  - Given a usability criterion that needs people, it is listed as checked by hand and gets no acceptance scenario.
+  - Given a criterion that needs a particular date, it is not listed for hand checking.
+  - Given `--reuse-specs` and two contradicting rules, both are reported and neither is changed.
+  - Given an unchanged specification already checked, no model call is made.
+
+### FR-101: The Requirements Reviewer Reads the Whole Product Specification Folder
+- **Description:** When the doc reviewer critiques a generated requirements specification, it and the revise pass MUST be given the operator's product specification: every `.txt`, `.md` and `.pdf` file in `product_spec_dir`, read as the build reads it (`harness/spec_files.py`). The same reader MUST serve the drafting of specifications from existing code. The text given to the reviewer is cut at `node_throttle.spec_review_product_spec_chars` (default 16000), and a cut MUST be logged.
+- **Priority:** Should Have
+- **Acceptance Criteria:**
+  - Given a product specification that is a `.md` file, the requirements review prompt contains it.
+  - Given `product_spec_dir` names another folder, that folder is read.
+  - Given a specification longer than the limit, the prompt says it was cut and a warning names the config key.
+  - Given a revised specification cut off at the model's output limit and `llm_dispatch.continue_on_length.planning` true, it is continued from its last complete line and the joined document is written.
+  - Given a revised specification still incomplete (continuation off, exhausted or adding nothing), the unrevised specification is kept and a warning says the findings were not applied.
+
 ---
 
 ## 3. System Scope

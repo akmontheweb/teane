@@ -1298,11 +1298,6 @@ def traceability_node(state: dict[str, Any]) -> dict[str, Any]:
         from harness.arch_summary import load_arch_summary
         arch_summary_dict = load_arch_summary(workspace_path) or {}
 
-    # NOTE (unit-test model): the NFR AC skip-stub backfill that ran
-    # here is gone. Build / patch unit tests never carry AC linkage,
-    # and the AC-coverage gate does not apply to these flows, so there is
-    # no audit block to appease with placeholder stubs.
-
     # Record which criteria need a screen before the views are written, so a
     # story is not shown as done and complete when its screen was never
     # checked (ADR-0016). Covers runs where the acceptance node did not.

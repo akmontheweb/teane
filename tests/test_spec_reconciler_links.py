@@ -234,3 +234,48 @@ def test_traceability_audit_reports_full_coverage_after_reconcile(
         f"got {[u.req_id for u in story_reqs_untraced]}. "
         f"This is the ciod 523e86a7 loop regression."
     )
+
+
+def test_the_planners_dependencies_and_requirement_links_survive(
+    isolated_state_db, tmp_path, caplog,
+):
+    """Review of 2026-12-08: the wipe erased what decomposition wrote. Every
+    story was re-inserted with ``depends_on = []``, and the planner's
+    requirement links were read from a ``requirement_keys`` field the stored
+    story never had, so none were carried."""
+    from harness import spec_reconciler, story_state
+    from harness.decomposition import _ingest_requirements
+
+    spec_path = _write_spec(str(tmp_path))
+    with open(spec_path) as f:
+        _ingest_requirements("ws-D", "ws-D", f.read())
+
+    conn = story_state.open_story_db()
+    try:
+        story_state.create_features(
+            conn, "ws-D", [{"feature_key": "FEAT-001", "name": "A feature"}])
+        # Stored under other keys: matched to the spec by title, so the
+        # dependency must be renamed to the spec keys.
+        story_state.create_stories(conn, "ws-D", [
+            {"story_key": "STORY-005", "title": "First story", "feature": "FEAT-001"},
+            {"story_key": "STORY-007", "title": "Second story", "feature": "FEAT-001",
+             "depends_on": ["STORY-005", "STORY-050"]},
+            {"story_key": "STORY-050", "title": "Hallucinated feature",
+             "feature": "FEAT-001"},
+        ])
+        first = story_state.get_story(conn, "ws-D", "STORY-005")
+        story_state.link_story_to_requirements(conn, "ws-D", first["id"], ["STORY-002"])
+
+        summary = spec_reconciler.reconcile_workspace_from_spec(conn, "ws-D", spec_path)
+
+        assert story_state.get_story(conn, "ws-D", "STORY-002")["depends_on"] == ["STORY-001"]
+        assert story_state.get_story(conn, "ws-D", "STORY-001")["depends_on"] == []
+        assert summary["depends_on_carried"] == 1 and summary["depends_on_dropped"] == 1
+        assert "STORY-002 → STORY-050" in caplog.text
+        links = story_state.requirement_keys_by_story(conn, "ws-D")
+        story_001 = story_state.get_story(conn, "ws-D", "STORY-001")
+        # Its own key, its feature and epic, and the link the planner made.
+        assert set(links[story_001["id"]]) == {
+            "STORY-001", "STORY-002", "FEAT-001", "EPIC-001"}
+    finally:
+        conn.close()

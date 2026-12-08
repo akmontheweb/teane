@@ -131,6 +131,8 @@ class FakeGateway:
         return SimpleNamespace(content=json.dumps(self._answer(prompt))), budget_remaining_usd - 0.01
 
     def _answer(self, prompt):
+        if prompt.startswith("Reply with the JSON object"):
+            return {}
         if prompt.startswith("Find acceptance criteria"):
             results = []
             for ident, title in re.findall(r"^(C\d+): (.+)$", prompt, re.M):
@@ -310,14 +312,6 @@ async def test_the_rules_reading_asks_only_for_contradictions_and_states_a_limit
     assert '{"conflicts": []}' in prompt
 
 
-@pytest.mark.asyncio
-async def test_rules_rows_over_the_limit_are_not_kept(spec_path):
-    other = {**CONFLICT, "quote_b": "Single user."}
-    result = await _run(spec_path, FakeGateway(conflicts=[CONFLICT, other]), max_findings=1)
-
-    assert len([f for f in result.findings if f.kind == spec_check.CONFLICT]) <= 1
-
-
 class CutOffGateway(FakeGateway):
     """The rules reading stops mid-row, as at the output limit."""
 
@@ -379,21 +373,41 @@ class TimedGateway(FakeGateway):
 
 
 @pytest.mark.asyncio
-async def test_the_first_reading_finishes_before_the_rest_start(spec_path):
+async def test_a_primer_finishes_before_the_readings_start_together(spec_path):
+    # lumina 01a25661: readings started 10 s after a first reading that took
+    # three minutes all missed the cache; the cache is filled once a request
+    # carrying the system message has finished.
     gateway = TimedGateway()
     await _run(spec_path, gateway, cache_warmup_seconds=5)
 
-    assert gateway.events[:3] == [("start", "spec_check:examples"),
-                                  ("end", "spec_check:examples"),
-                                  ("start", "spec_check:rules")]
+    assert gateway.events[:2] == [("start", "spec_check:primer"),
+                                  ("end", "spec_check:primer")]
+    assert gateway.events[2:4] == [("start", "spec_check:examples"),
+                                   ("start", "spec_check:rules")]
+    primer_system = gateway.systems[0]
+    assert all(system == primer_system for system in gateway.systems)
 
 
 @pytest.mark.asyncio
-async def test_without_a_warm_up_the_readings_start_together(spec_path):
+async def test_without_a_warm_up_no_primer_is_sent(spec_path):
     gateway = TimedGateway()
     await _run(spec_path, gateway, cache_warmup_seconds=0)
 
     assert [e for e, _ in gateway.events[:2]] == ["start", "start"]
+    assert all(family != "spec_check:primer" for _, family in gateway.events)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_primer_leaves_the_check_complete(spec_path):
+    class PrimerFails(FakeGateway):
+        async def dispatch(self, *, messages, **kw):
+            if messages[-1]["content"].startswith("Reply with the JSON object"):
+                raise RuntimeError("timeout")
+            return await super().dispatch(messages=messages, **kw)
+
+    await _run(spec_path, PrimerFails())
+
+    assert "spec-check incomplete" not in _report(spec_path).split("\n")[0]
 
 
 @pytest.mark.asyncio
@@ -401,9 +415,169 @@ async def test_conflicts_are_what_the_cap_cuts(spec_path):
     result = await _run(spec_path, FakeGateway(conflicts=[CONFLICT]), max_findings=2)
 
     outcomes = {f.kind: f.outcome for f in result.findings}
-    assert outcomes[spec_check.CONFLICT] == spec_check.REPORTED
+    assert outcomes[spec_check.CONFLICT] == spec_check.OVER_LIMIT
+    assert "Over spec_check.max_findings, not confirmed (1)" in _report(spec_path)
+    assert "Found and left unchanged" not in _report(spec_path)
     assert outcomes[spec_check.UNVERIFIABLE] == spec_check.MARKED
     assert outcomes[spec_check.WRONG] == spec_check.CORRECTED
+    # Unconfirmed findings are unread work: the next run checks again.
+    assert _report(spec_path).startswith("<!-- spec-check incomplete -->")
+    assert any("over spec_check.max_findings (2)" in i for i in result.not_checked)
+
+
+OK_EXAMPLES = {"Age bucket": {"verdict": "ok"}, "People are quick": {"verdict": "ok"}}
+
+
+@pytest.mark.asyncio
+async def test_rows_the_reading_found_consistent_do_not_use_up_the_limit(spec_path):
+    # Review of 2026-12-08: the cap was applied before the self-check, so
+    # consistent rows at the top pushed a genuine contradiction out.
+    consistent = {**CONFLICT, "quote_a": "Single user.", "both_can_hold": True}
+    same = {**CONFLICT, "requires_a": "a 400", "requires_b": "A 400."}
+    gateway = FakeGateway(examples=OK_EXAMPLES, conflicts=[consistent, same, CONFLICT])
+    result = await _run(spec_path, gateway, max_findings=1)
+
+    decided = [f for f in result.findings if f.outcome == spec_check.DECIDED]
+    assert len(decided) == 1 and decided[0].quote_a == CONFLICT["quote_a"]
+    assert result.count(spec_check.OVER_LIMIT) == 0
+
+
+@pytest.mark.asyncio
+async def test_genuine_rows_past_the_limit_are_kept_as_over_the_limit(spec_path):
+    other = {**CONFLICT, "quote_b": "Single user."}
+    result = await _run(spec_path, FakeGateway(examples=OK_EXAMPLES,
+                                               conflicts=[CONFLICT, other]),
+                        max_findings=1)
+
+    over = [f for f in result.findings if f.outcome == spec_check.OVER_LIMIT]
+    assert [f.quote_b for f in over] == ["Single user."]
+    assert "Over spec_check.max_findings, not confirmed (1)" in _report(spec_path)
+
+
+def test_a_dropped_copy_does_not_hide_one_still_to_confirm():
+    dropped = spec_check.Finding(kind=spec_check.CONFLICT, quote_a="a rule", quote_b="b rule",
+                                 outcome=spec_check.DROPPED)
+    live = spec_check.Finding(kind=spec_check.CONFLICT, quote_a="b rule", quote_b="a rule")
+    assert spec_check._unique([dropped, live]) == [live]
+
+
+def _with_rows(path, rows):
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(spec_criteria.write_hand_checks(SPEC, rows))
+
+
+OPEN_AGE = spec_criteria.HandCheck(
+    "STORY-001", "Age bucket", spec_criteria.OPEN_CONTRADICTION, "turns 17")
+OPEN_RULES = spec_criteria.HandCheck(
+    "", f"{CONFLICT['quote_b']} / {CONFLICT['quote_a']}",
+    spec_criteria.OPEN_CONTRADICTION, "first request")
+OPEN_GONE = spec_criteria.HandCheck(
+    "STORY-001", "A criterion since removed", spec_criteria.OPEN_CONTRADICTION, "-")
+
+
+@pytest.mark.asyncio
+async def test_an_open_contradiction_not_raised_again_stays(spec_path):
+    # Review of 2026-12-08: a row was erased whenever its story was read
+    # again, so a run whose first reading did not raise it lost it.
+    _with_rows(spec_path, [OPEN_AGE, OPEN_RULES, OPEN_GONE])
+    await _run(spec_path, FakeGateway(examples=OK_EXAMPLES))
+
+    rows = spec_criteria.parse_hand_checks(_read(spec_path))
+    assert OPEN_AGE in rows and OPEN_RULES in rows
+    # A row whose story no longer has that criterion goes.
+    assert OPEN_GONE not in rows
+
+
+@pytest.mark.asyncio
+async def test_an_open_contradiction_this_check_settles_goes(spec_path):
+    _with_rows(spec_path, [OPEN_AGE, OPEN_RULES])
+    await _run(spec_path, FakeGateway(conflicts=[CONFLICT]))
+
+    rows = spec_criteria.parse_hand_checks(_read(spec_path))
+    assert OPEN_AGE not in rows      # corrected
+    assert OPEN_RULES not in rows    # decided, quotations in the other order
+
+
+@pytest.mark.asyncio
+async def test_an_open_contradiction_a_second_reading_rejects_goes(spec_path):
+    _with_rows(spec_path, [OPEN_AGE])
+    await _run(spec_path, FakeGateway(wrong_holds=True))
+
+    assert OPEN_AGE not in spec_criteria.parse_hand_checks(_read(spec_path))
+
+
+@pytest.mark.parametrize("reading, fault", [
+    ({"fault": "input", "follows_rules": False}, spec_check.FAULT_INPUT),
+    ({"follows_rules": True, "tests_title": False}, spec_check.FAULT_INPUT),
+    ({"tests_title": False}, spec_check.FAULT_INPUT),
+    ({"follows_rules": False, "tests_title": True}, spec_check.FAULT_RESULT),
+    ({"follows_rules": False, "tests_title": False}, "fallback"),
+    (None, "fallback"),
+])
+def test_the_fault_follows_the_verdicts_when_it_is_not_named(reading, fault):
+    assert spec_check._fault_of(reading, "fallback") == fault
+
+
+@pytest.mark.asyncio
+async def test_a_short_quotation_from_the_criterion_itself_is_evidence(spec_path):
+    gateway = FakeGateway(examples={"Age bucket": {**WRONG_ROW, "quote_example": "2010"}})
+    result = await _run(spec_path, gateway)
+
+    assert {f.title: f.outcome for f in result.findings}["Age bucket"] == spec_check.CORRECTED
+
+
+@pytest.mark.asyncio
+async def test_a_reading_that_succeeds_on_its_retry_leaves_the_check_complete(spec_path):
+    class FirstReadingFails(FakeGateway):
+        failed_once = False
+
+        async def dispatch(self, *, messages, **kw):
+            if (messages[-1]["content"].startswith("Find acceptance criteria")
+                    and not self.failed_once):
+                self.failed_once = True
+                raise RuntimeError("timeout")
+            return await super().dispatch(messages=messages, **kw)
+
+    result = await _run(spec_path, FirstReadingFails())
+
+    assert not result.not_checked
+    assert "spec-check incomplete" not in _report(spec_path).split("\n")[0]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_confirmation_still_makes_the_check_incomplete(spec_path):
+    class ConfirmFails(FakeGateway):
+        async def dispatch(self, *, messages, **kw):
+            if messages[-1]["content"].startswith("Can an automated build"):
+                raise RuntimeError("timeout")
+            return await super().dispatch(messages=messages, **kw)
+
+    await _run(spec_path, ConfirmFails())
+
+    assert _report(spec_path).startswith("<!-- spec-check incomplete -->")
+
+
+@pytest.mark.asyncio
+async def test_a_slow_primer_is_stopped_once_the_readings_are_done(spec_path):
+    import asyncio
+
+    class SlowPrimer(FakeGateway):
+        cancelled = False
+
+        async def dispatch(self, *, messages, **kw):
+            if messages[-1]["content"].startswith("Reply with the JSON object"):
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    self.cancelled = True
+                    raise
+            return await super().dispatch(messages=messages, **kw)
+
+    gateway = SlowPrimer()
+    await asyncio.wait_for(_run(spec_path, gateway, cache_warmup_seconds=0.05), 10)
+
+    assert gateway.cancelled
+    assert "spec-check incomplete" not in _report(spec_path).split("\n")[0]
 
 
 @pytest.mark.asyncio
@@ -674,3 +848,215 @@ def test_example_correction_refusal_accepts_either_half_but_not_both():
     assert spec_criteria.example_correction_refusal(old, RESULT_FIXED) == ""
     both = INPUT_FIXED.replace("404", "422")
     assert "as an input correction" in spec_criteria.example_correction_refusal(old, both)
+
+
+# ---------------------------------------------------------------------------
+# Steps written as a bulleted list, and a value the expected result repeats
+# (lumina 01a25661)
+# ---------------------------------------------------------------------------
+
+BULLET_SPEC = """# Spec
+
+## Epic: EPIC-001 — App
+
+## Product decisions
+
+| R1 | Contact ids are UUIDs. |
+
+## Feature: FEAT-001 — Directory
+
+### Story: STORY-001 — Delete
+
+**Acceptance Criteria:**
+
+**Scenario: Confirmed deletion removes the record**
+- Given a contact exists with `id=bc2`
+- When the user confirms the deletion
+- Then the request is sent to `DELETE /api/v1/birthdays/bc2`
+- And the system returns HTTP 204
+
+**Scenario: Unknown id returns not found**
+- Given no contact exists with `id=missing-id`
+- When the user sends `DELETE /api/v1/birthdays/missing-id`
+- Then the system returns HTTP 404 with error code `NOT_FOUND`
+"""
+
+DELETE_FIXED = ("Given a contact exists with `id=" + UUID + "`\n"
+                "When the user confirms the deletion\n"
+                "Then the request is sent to `DELETE /api/v1/birthdays/" + UUID + "`\n"
+                "And the system returns HTTP 204")
+MISSING_FIXED = ("Given no contact exists with `id=" + UUID + "`\n"
+                 "When the user sends `DELETE /api/v1/birthdays/" + UUID + "`\n"
+                 "Then the system returns HTTP 404 with error code `NOT_FOUND`")
+
+
+def _criterion(spec, title):
+    for story in spec_reconciler.parse_spec_requirements(spec)["stories"]:
+        for criterion in story["criteria"]:
+            if criterion.title == title:
+                return criterion
+    raise AssertionError(title)
+
+
+def test_an_input_correction_of_bulleted_steps_may_drop_the_bullets():
+    old = _criterion(BULLET_SPEC, "Unknown id returns not found")
+    assert old.detail.startswith("- Given")
+    assert spec_criteria.input_correction_refusal(old, MISSING_FIXED) == ""
+
+
+def test_a_result_correction_of_bulleted_steps_may_drop_the_bullets():
+    old = _criterion(BULLET_SPEC, "Unknown id returns not found")
+    new = old.detail.replace("- ", "").replace("404 with error code `NOT_FOUND`",
+                                               "400 with error code `INVALID_ID`")
+    assert spec_criteria.correction_refusal(old, new) == ""
+
+
+def test_a_value_the_expected_result_repeats_changes_there_too():
+    old = _criterion(BULLET_SPEC, "Confirmed deletion removes the record")
+    assert spec_criteria.input_correction_refusal(old, DELETE_FIXED) == ""
+
+
+def test_a_repeated_value_left_unchanged_in_the_result_is_refused():
+    old = _criterion(BULLET_SPEC, "Confirmed deletion removes the record")
+    kept = DELETE_FIXED.replace("birthdays/" + UUID, "birthdays/bc2")
+    assert "must change there the same way" in spec_criteria.input_correction_refusal(old, kept)
+
+
+def test_an_input_correction_may_not_change_the_result_otherwise():
+    old = _criterion(BULLET_SPEC, "Confirmed deletion removes the record")
+    changed = DELETE_FIXED.replace("HTTP 204", "HTTP 200")
+    assert "beyond the input values" in spec_criteria.input_correction_refusal(old, changed)
+
+
+def test_one_value_changed_into_two_is_refused():
+    old = spec_criteria.Criterion(
+        title="t", detail="Given a contact `bc2`\nAnd another contact `bc2`\nThen it works")
+    new = "Given a contact `x1`\nAnd another contact `y2`\nThen it works"
+    assert "two different values" in spec_criteria.input_correction_refusal(old, new)
+
+
+def test_a_value_inside_a_longer_one_is_not_substituted():
+    old = spec_criteria.Criterion(
+        title="t", detail="Given a contact `bc2`\nThen the list shows `bc20` and `bc2`")
+    good = "Given a contact `bc3`\nThen the list shows `bc20` and `bc3`"
+    bad = "Given a contact `bc3`\nThen the list shows `bc30` and `bc3`"
+    assert spec_criteria.input_correction_refusal(old, good) == ""
+    assert spec_criteria.input_correction_refusal(old, bad) != ""
+
+
+@pytest.mark.parametrize("detail, new, why", [
+    # A decimal is one value, changed everywhere it is repeated.
+    ("Given an amount of 10.50\nThen the total is 10.50",
+     "Given an amount of 10.75\nThen the total is 10.75", ""),
+    ("Given an amount of 10.50\nThen the total is 10.50",
+     "Given an amount of 10.75\nThen the total is 10.50", "must change there the same way"),
+    # So is a time.
+    ("Given the reminder time is 09:30\nThen a reminder is sent at 09:30",
+     "Given the reminder time is 10:00\nThen a reminder is sent at 10:00", ""),
+    # A short number may recur in the result by coincidence and stay.
+    ("Given 3 contacts\nWhen the page loads\nThen page 3 of 30 is shown",
+     "Given 4 contacts\nWhen the page loads\nThen page 3 of 30 is shown", ""),
+    # The request method is the request, not a value.
+    ("Given a contact `bc2`\nWhen the user sends `DELETE /x/bc2`\nThen 404",
+     "Given a contact `bc2`\nWhen the user sends `GET /x/bc2`\nThen 404", "request method"),
+    # Two values may not become one.
+    ("Given a contact `bc2`\nAnd a contact `bc7`\nThen both are listed",
+     "Given a contact `bc3`\nAnd a contact `bc3`\nThen both are listed", "the same value"),
+    # Two changes inside one quoted value are two changes, both carried through.
+    ("Given a note `users/bc2/notes/n1`\nThen `GET /users/bc2/notes/n1` returns 200",
+     "Given a note `users/bc3/notes/n2`\nThen `GET /users/bc3/notes/n2` returns 200", ""),
+    ("Given a note `users/bc2/notes/n1`\nThen `GET /users/bc2/notes/n1` returns 200",
+     "Given a note `users/bc3/notes/n2`\nThen `GET /users/bc3/notes/n1` returns 200",
+     "must change there the same way"),
+    # A value changed in one step and kept in another is two values now.
+    ("Given a contact `bc2`\nAnd a note for `bc2`\nThen it is listed",
+     "Given a contact `bc3`\nAnd a note for `bc2`\nThen it is listed", "keeps it in another"),
+])
+def test_input_corrections_change_whole_values_consistently(detail, new, why):
+    refusal = spec_criteria.input_correction_refusal(
+        spec_criteria.Criterion(title="t", detail=detail), new)
+    if why:
+        assert why in refusal
+    else:
+        assert refusal == ""
+
+
+def test_a_correction_without_bullets_is_written_as_a_list():
+    text, applied, refused = spec_criteria.rewrite(
+        BULLET_SPEC, {("STORY-001", "Unknown id returns not found"): MISSING_FIXED},
+        refusal=spec_criteria.example_correction_refusal)
+
+    assert not refused and applied
+    detail = _criterion(text, "Unknown id returns not found").detail
+    assert detail.split("\n") == ["- " + line for line in MISSING_FIXED.split("\n")]
+    assert _criterion(text, "Confirmed deletion removes the record").detail.startswith("- Given")
+
+
+class BulletGateway(FakeGateway):
+    """The model's quotation and corrections leave the bullets out."""
+
+    def __init__(self):
+        super().__init__(examples={
+            "Unknown id returns not found": {
+                "verdict": "wrong_expectation", "working": "not a UUID", "fault": "input",
+                "quote_rule": "Contact ids are UUIDs.",
+                "quote_example": ("Given no contact exists with `id=missing-id` When the "
+                                  "user sends `DELETE /api/v1/birthdays/missing-id`"),
+                "corrected_steps": MISSING_FIXED},
+            "Confirmed deletion removes the record": {
+                "verdict": "wrong_expectation", "working": "not a UUID", "fault": "input",
+                "quote_rule": "Contact ids are UUIDs.",
+                "quote_example": "Given a contact exists with `id=bc2`",
+                "corrected_steps": DELETE_FIXED}})
+
+    def _answer(self, prompt):
+        if prompt.startswith("Decide whether one example is right"):
+            example = prompt.split("# Example")[1]
+            if UUID in example:
+                return {"follows_rules": True, "tests_title": True}
+            return {"follows_rules": False, "tests_title": False, "fault": "input",
+                    "required_result": "a UUID id"}
+        return super()._answer(prompt)
+
+
+@pytest.mark.asyncio
+async def test_bulleted_examples_with_input_faults_are_corrected(tmp_path):
+    docs = tmp_path / "app" / "docs"
+    docs.mkdir(parents=True)
+    path = docs / "SPEC_REQUIREMENTS.md"
+    path.write_text(BULLET_SPEC, encoding="utf-8")
+
+    result = await _run(str(path), BulletGateway())
+
+    assert {f.outcome for f in result.findings} == {spec_check.CORRECTED}
+    text = _read(str(path))
+    assert "bc2" not in text and "missing-id" not in text
+    assert f"- Then the request is sent to `DELETE /api/v1/birthdays/{UUID}`" in text
+
+
+# ---------------------------------------------------------------------------
+# The rules reading states each side's requirement and its own verdict
+# (lumina 01a25661: 26 of 32 rows were pairs its own working said agree)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_rows_the_reading_itself_found_consistent_are_not_confirmed(spec_path):
+    agrees = {**CONFLICT, "quote_b": "Single user.", "both_can_hold": True}
+    same = {**CONFLICT,
+            "quote_a": "The age filter uses the age the contact turns on their next birthday.",
+            "quote_b": "Single user.",
+            "requires_a": "HTTP 400", "requires_b": "http 400", "both_can_hold": False}
+    real = {**CONFLICT, "requires_a": "UTC is used", "requires_b": "HTTP 400",
+            "both_can_hold": False}
+    gateway = FakeGateway(conflicts=[agrees, same, real])
+    result = await _run(spec_path, gateway)
+
+    notes = sorted(f.note for f in result.findings
+                   if f.kind == spec_check.CONFLICT and f.outcome == spec_check.DROPPED)
+    assert notes == ["its two statements require the same result",
+                     "the reading itself found both can hold"]
+    confirms = [p for p in gateway.prompts if p.startswith("Can one implementation")]
+    assert len(confirms) == 1
+    rules = next(p for p in gateway.prompts if p.startswith("Find contradictions"))
+    assert '"both_can_hold"' in rules and '"requires_a"' in rules

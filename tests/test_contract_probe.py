@@ -142,7 +142,9 @@ class TestAuthConfigurable:
         _write(tmp_path, "server/app/api/deps.py", LUMINA_DEPS)
         (f,) = cp.check_auth_configurable(str(tmp_path), None)
         assert f.error_code == cp.CODE_AUTH_ENV
-        assert f.file == "server/app/api/deps.py" and f.line == 6
+        # Anchored where the credential is read: the Authorization parameter.
+        assert f.file == "server/app/api/deps.py" and f.line == 4
+        assert "`Authorization` header" in f.message
         assert "environment value take precedence" in f.message
 
     def test_a_discovered_contract_is_fine(self, tmp_path):
@@ -360,6 +362,30 @@ class TestBehaviouralAuthProbe:
         findings = _probe(_app(tmp_path, ANY_VALUE), fastapi_python)
         assert [f.error_code for f in findings] == [cp.CODE_AUTH_ANY]
         assert "/api/things" in findings[0].message
+
+    def test_an_app_that_ignores_the_configured_credential_is_caught(
+            self, tmp_path, fastapi_python):
+        # Its own generated key wins over the environment (a key file):
+        # anonymous and wrong are rejected, but so is the conftest's credential.
+        own_key = CORRECT.replace('get_settings().api_token or ""', '"generated-at-install"')
+        findings = _probe(_app(tmp_path, own_key), fastapi_python)
+        assert [f.error_code for f in findings] == [cp.CODE_AUTH_VALID]
+        assert "take precedence" in findings[0].message
+
+    def test_an_x_api_key_header_parameter_is_probed(self, tmp_path, fastapi_python):
+        root = _app(tmp_path, CORRECT)
+        (root / "server/app/main.py").write_text(MAIN.replace(
+            "from fastapi import Depends, FastAPI, HTTPException",
+            "from fastapi import Depends, FastAPI, Header, HTTPException").replace(
+            "_bearer = HTTPBearer(auto_error=False)\n", "").replace(
+            "def require_auth(creds: HTTPAuthorizationCredentials | None = Depends(_bearer)):",
+            "def require_auth(x_api_key: str | None = Header(default=None, alias=\"X-Api-Key\")):",
+        ).format(AUTH='''    expected = get_settings().api_token or ""
+    if x_api_key is None or not hmac.compare_digest(x_api_key, expected):
+        raise HTTPException(status_code=401, detail="unauthorized")'''))
+        assert ag.discover_auth_contract(str(root)) == ag.AuthContract(
+            "APP_API_TOKEN", "X-Api-Key", "")
+        assert _probe(root, fastapi_python) == []
 
     def test_the_bypass_is_also_found_statically_when_the_branch_is_explicit(self, tmp_path):
         root = _app(tmp_path, BYPASS.replace(

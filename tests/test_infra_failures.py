@@ -708,3 +708,24 @@ class TestResumeSemantics:
         assert final["log"] == ["plan", "build"]
         assert runs == {"plan": 1, "build": 2}       # plan NOT re-run; build re-run
         assert final["repairs"] == 0                 # no repair round was consumed
+
+
+def test_a_call_re_issued_after_an_outage_keeps_its_stable_prefix(monkeypatch):
+    # Review of 2026-12-08: the re-issued call dropped ``stable_messages``, so
+    # the drift check compared a different prefix than the caller declared.
+    from harness.gateway import Gateway, NodeRole
+
+    monkeypatch.setattr(infra, "probe_network", _probe_fn(False, True))
+    gw, prov = _gateway([httpx.ConnectTimeout("t"), _ok_response()])
+    seen: list[object] = []
+
+    async def recording(**kw):
+        seen.append(kw.get("stable_messages"))
+        return await Gateway.dispatch(gw, **kw)
+
+    gw.dispatch = recording  # type: ignore[method-assign]
+    resp, _ = asyncio.run(gw.dispatch(
+        messages=[{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}],
+        role=NodeRole.PLANNING, budget_remaining_usd=5.0, stable_messages=1))
+    assert resp.content == "done" and prov.calls == 2
+    assert seen == [1, 1]

@@ -380,7 +380,8 @@ it:
 - `acceptance_gen.discover_auth_contract` reads the app's source for BOTH halves
   of a contract — an environment variable the app reads its credential from (a
   `BaseSettings` field named like a token, or a literal `os.environ` read) and a
-  presentation scheme (`HTTPBearer`, or `APIKeyHeader(name=...)`). Secrets the
+  presentation scheme (`HTTPBearer`, or `APIKeyHeader(name=...)`; since
+  2026-12-08 any credential read `find_auth_schemes` sees, ADR-0013). Secrets the
   app keeps for itself (`jwt_secret`, `csrf_token_secret`, `refresh_token`,
   signing keys) and `token_ttl`-style fields are excluded. Half a contract is
   none: the fixture must not promise an authentication it cannot give.

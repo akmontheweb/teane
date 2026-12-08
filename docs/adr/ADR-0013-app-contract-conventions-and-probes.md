@@ -38,6 +38,7 @@ Four skills (`harness/skills/contract_auth.md`, `contract_database.md`, `contrac
 | the business-logic layer reads the wall clock directly | static | `CONTRACT_TIME_DIRECT_READ` |
 | a request with **no** credential is accepted on every probed route | behavioural | `CONTRACT_AUTH_NOT_ENFORCED` |
 | a request with a **wrong** credential is accepted where none is | behavioural | `CONTRACT_AUTH_ACCEPTS_ANY_CREDENTIAL` |
+| the credential the environment configures is rejected where none is | behavioural | `CONTRACT_AUTH_REJECTS_CONFIGURED_CREDENTIAL` |
 
 The behavioural probe writes an ephemeral pytest module and the real acceptance conftest to `tests/_contract_probe/`, runs it in the sandbox with the acceptance run's own provisioning, and deletes the directory. It uses the real `client` and `client.anonymous()` against up to `contract_probe_max_routes` parameterless GET routes, so it tests the credential the harness will actually use.
 
@@ -74,3 +75,15 @@ Compare, per run, against the baselines (`01a226da` 3/16 stories; `01a21db1` 0/1
 - The time check is scoped to the business-logic layer (`services/`, `api/`, routers) to avoid flagging legitimate audit timestamps elsewhere; logic placed in other directories is not covered.
 - The conventions are FastAPI/Python. Other stacks are unaffected until they get their own.
 - Not yet exercised on a live build.
+
+## Amendment (2026-12-08): every way a FastAPI app reads a credential
+
+Discovery and the static check only recognised the scheme objects (`HTTPBearer`, `APIKeyHeader`) and a `startswith("Bearer")`. lumina 01a25661's architecture puts `X-Api-Key` on every route and keeps the key in a settings field and a key file. Read through a `Header(alias="X-Api-Key")` parameter or `request.headers.get(...)`, it would have been invisible to both: no contract, no `CONTRACT_AUTH_NOT_CONFIGURABLE`, and every scenario rejected with 401.
+
+Both now use one reading, `acceptance_gen.find_auth_schemes`. It finds:
+- bearer scheme calls (`HTTPBearer(...)`, `OAuth2PasswordBearer(...)`);
+- `APIKeyHeader(name=...)`;
+- `Header` parameters, aliased, named after the header, or inside `Annotated`;
+- `request.headers` reads of a credential-named header.
+
+A docstring that mentions "bearer" no longer counts. When the app reads several credentials, the env var named like the header is chosen. The behavioural probe gains a third check: the credential the environment configures must be accepted where an anonymous request is rejected (`CONTRACT_AUTH_REJECTS_CONFIGURED_CREDENTIAL`). Otherwise an app whose own generated or stored key wins over the environment passes both earlier checks and then fails every scenario.

@@ -513,6 +513,9 @@
         "max_stories_per_review": 60,
         "remediable_severities": ["high", "medium"]
     },
+    "architecture": {
+        "enabled": true
+    },
     "spec_check": {
         "enabled": true,
         "mode": "resolve",
@@ -521,7 +524,7 @@
         "max_findings": 30,
         "max_correction_attempts": 2,
         "max_product_spec_chars": 24000,
-        "cache_warmup_seconds": 10
+        "cache_warmup_seconds": 30
     },
     "traceability": {
         "enforce": true

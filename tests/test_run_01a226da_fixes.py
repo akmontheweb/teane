@@ -254,6 +254,91 @@ _bearer = HTTPBearer()
             "BIRTHDAY_TRACKER_TOKEN"
         )
 
+    # lumina 01a25661's architecture puts X-Api-Key on every route; an app
+    # may read it without APIKeyHeader, and discovery saw none of these.
+
+    @pytest.mark.parametrize("security", [
+        # A Header parameter with an alias.
+        '''from fastapi import Header
+
+def require_key(key: str | None = Header(default=None, alias="X-Api-Key")):
+    return key
+''',
+        # A Header parameter whose name is the header.
+        '''from fastapi import Header
+
+def require_key(x_api_key: str | None = Header(default=None)):
+    return x_api_key
+''',
+        # Annotated.
+        '''from typing import Annotated
+from fastapi import Header
+
+def require_key(key: Annotated[str | None, Header(alias="X-Api-Key")] = None):
+    return key
+''',
+        # Middleware reading the request.
+        '''async def check(request, call_next):
+    if request.headers.get("X-Api-Key") is None:
+        raise ValueError("no")
+    return await call_next(request)
+''',
+    ])
+    def test_an_api_key_header_read_any_way_is_a_scheme(self, tmp_path, security):
+        root = tmp_path / "w"
+        _write(root, "app/config.py", '''\
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="BIRTHDAY_TRACKER_")
+    api_key: str | None = None
+    api_key_file: str = "./data/local_api_key"
+''')
+        _write(root, "app/deps.py", security)
+        found = ag.discover_auth_contract(str(root))
+        assert found is not None and found.env_var == "BIRTHDAY_TRACKER_API_KEY"
+        assert found.header.lower() == "x-api-key" and found.scheme == ""
+
+    def test_a_bearer_read_from_the_authorization_header_is_a_scheme(self, tmp_path):
+        root = tmp_path / "w"
+        _write(root, "app/config.py", CONFIG_PY)
+        _write(root, "app/deps.py", '''from fastapi import Header
+
+def require(authorization: str | None = Header(default=None)):
+    return authorization.removeprefix("Bearer ")
+''')
+        assert ag.discover_auth_contract(str(root)) == ag.AuthContract(
+            "BIRTHDAY_TRACKER_TOKEN", "Authorization", "Bearer ")
+
+    def test_the_credential_named_like_the_header_is_chosen(self, tmp_path):
+        root = tmp_path / "w"
+        _write(root, "app/config.py", '''\
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    github_token: str = ""
+    api_key: str = ""
+''')
+        _write(root, "app/deps.py", '''from fastapi.security import APIKeyHeader
+
+scheme = APIKeyHeader(name="X-API-Key")
+''')
+        assert ag.discover_auth_contract(str(root)).env_var == "API_KEY"
+
+    def test_a_docstring_that_mentions_bearer_is_not_a_scheme(self, tmp_path):
+        root = tmp_path / "w"
+        _write(root, "app/config.py", CONFIG_PY)
+        _write(root, "app/x.py", '''"""Accepts a bearer token one day."""\nx = 1\n''')
+        assert ag.discover_auth_contract(str(root)) is None
+
+    def test_a_csrf_header_is_not_a_credential(self, tmp_path):
+        root = tmp_path / "w"
+        _write(root, "app/config.py", CONFIG_PY)
+        _write(root, "app/x.py", '''def f(request):
+    return request.headers.get("X-CSRF-Token")
+''')
+        assert ag.discover_auth_contract(str(root)) is None
+
     def test_tests_are_not_scanned(self, tmp_path):
         root = tmp_path / "w"
         _write(root, "tests/config.py", CONFIG_PY)

@@ -1228,6 +1228,24 @@ def link_story_to_requirements(
     return inserted
 
 
+def requirement_keys_by_story(
+    conn: sqlite3.Connection, workspace: str,
+) -> dict[int, list[str]]:
+    """``{story_id: [req_key, ...]}``: the requirements each story of
+    ``workspace`` satisfies, from ``story_satisfies_req``. Stories with no
+    link are absent."""
+    out: dict[int, list[str]] = {}
+    for story_id, req_key in conn.execute(
+        "SELECT ssr.story_id, rq.req_key FROM story_satisfies_req ssr "
+        "JOIN stories s ON s.id = ssr.story_id "
+        "JOIN requirements rq ON rq.id = ssr.requirement_id "
+        "WHERE s.workspace = ? ORDER BY ssr.story_id, rq.id",
+        (workspace,),
+    ).fetchall():
+        out.setdefault(int(story_id), []).append(str(req_key))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Acceptance-criteria CRUD (v5)
 # ---------------------------------------------------------------------------
@@ -1689,8 +1707,10 @@ def _assign_story_keys(
     out-of-order one its neighbour's key, and the spec reconciler, which
     matches on key, gave each the neighbour's files (lumina 01a255c8).
     """
+    # Canonical, like the keys compared against it: a legacy row stored raw
+    # (``STORY-1``) holds ``STORY-001`` too.
     taken = {
-        str(r[0]) for r in conn.execute(
+        _canon(str(r[0])) for r in conn.execute(
             "SELECT story_key FROM stories WHERE workspace = ?", (workspace,),
         ).fetchall()
     }
@@ -1757,7 +1777,7 @@ def create_stories(
         cr_ids_json = _serialise_cr_ids(cr_ids)
     items = list(items)
     existing = {
-        str(r[0]) for r in conn.execute(
+        _canon(str(r[0])) for r in conn.execute(
             "SELECT story_key FROM stories WHERE workspace = ?", (workspace,),
         ).fetchall()
     }

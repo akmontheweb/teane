@@ -517,7 +517,7 @@ create. Schema:
 This block is parsed by the harness and cross-checked against the \
 planning manifest. Use workspace-relative paths. Include every artifact \
 the operator will see — HTML, CSS, TypeScript, configuration, README, \
-Makefile. Every path follows the Locked Core Technology Stack. \
+Makefile. \
 Do NOT list `node_modules/`, generated build output, or test fixtures.
 
 **Required: workspace layout block.** Immediately after the file \
@@ -546,8 +546,7 @@ create source code under. Use a **single-segment** directory name (e.g. \
 implicitly covered by the `client` root.
   * `purpose` is a short human description (≤8 words). `stack` is a tech \
 hint the system prompt uses to guide new-file placement in later turns \
-and that the harness checks against the locked stack (`react`, `fastapi`, \
-`spring-boot`).
+(`react`, `fastapi`, `spring-boot`).
   * `test_placement` is one of `"co-located"` (tests next to source, e.g. \
 `Foo.test.tsx` beside `Foo.tsx`), `"centralized"` (tests in a top-level \
 `tests/` / `test/` / `__tests__/` directory), or `"mixed"`. The harness \
@@ -559,6 +558,16 @@ files are rejected unless they match the harness's built-in safe list \
   * For single-language workspaces with one source root, emit a single \
 `roots` entry (e.g. `{"path": "src", "purpose": "library code", \
 "stack": "python"}`).
+"""
+
+# For an architecture the harness designs (greenfield), not one it reads
+# off an existing codebase: a brownfield snapshot describes the stack the
+# code is in, and told to follow the locked stack it would misdescribe it
+# (review of 2026-12-08).
+GREENFIELD_STACK_INVENTORY_RULE = """\
+Every path and every `stack` hint follows the Locked Core Technology \
+Stack; the harness checks both against it and sends back a document that \
+departs from it.
 """
 
 PLANNING_INVENTORY_INSTRUCTION = """\

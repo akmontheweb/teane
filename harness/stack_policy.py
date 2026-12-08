@@ -39,7 +39,9 @@ FORBIDDEN_BACKEND: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Ruby / Rails", ("ruby", "rails")),
     ("Go", ("go", "golang", "gin")),
     ("PHP / Laravel", ("php", "laravel")),
-    (".NET / C#", ("dotnet", "aspnet", "csharp")),
+    # ``_tokens`` drops dots, so ".NET" reads as "net" and "ASP.NET" as
+    # "aspnet"; "C#" keeps its "#".
+    (".NET / C#", ("dotnet", "aspnet", "net", "csharp", "c#")),
     ("Rust", ("rust", "actix", "axum")),
     ("Elixir", ("elixir", "phoenix")),
     ("Scala", ("scala",)),
@@ -48,7 +50,22 @@ FORBIDDEN_BACKEND: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Bun", ("bun",)),
 )
 
-# The backend the operator did NOT pick, by the one they did.
+# Runtimes that also run a frontend's build and test tools. In a root that
+# declares frontend tooling, "node" is the toolchain ("react-vite (node
+# toolchain)", "playwright/node"), not a Node.js backend (review of
+# 2026-12-08: both were reported as Node.js / Express).
+_TOOLCHAIN_RUNTIMES = frozenset({"node", "nodejs", "bun"})
+# Only words a Node.js backend would not use of itself: "typescript", "npm"
+# or "jest" describe a Node.js API as well, and must not excuse one.
+_FRONTEND_TOOLING = frozenset({
+    "react", "vite", "tailwind", "tailwindcss", "playwright", "vitest",
+    "cypress", "frontend", "spa", "e2e",
+})
+
+# The backend the operator did NOT pick, by the one they did. One-sided on
+# purpose for Python: the harness writes its acceptance tests in Python
+# (pytest) whatever the backend, so ``.py`` files in a Java build's inventory
+# are not a departure, while ``.java`` files in a Python build are.
 _OTHER_BACKEND: dict[str, tuple[str, tuple[str, ...]]] = {
     "Python": ("Java / Spring Boot", ("java", "spring", "springboot")),
     "Java": ("Python / FastAPI", ("python", "fastapi", "flask", "django")),
@@ -103,6 +120,8 @@ def architecture_stack_violations(spec_md: str, backend_language: str) -> list[s
         forbidden.append(_OTHER_BACKEND[backend_language])
     for root in layout.roots:
         tokens = _tokens(root.stack)
+        if tokens & _FRONTEND_TOOLING:
+            tokens -= _TOOLCHAIN_RUNTIMES
         for label, words in forbidden:
             if tokens & set(words):
                 violations.append(

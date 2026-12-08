@@ -445,8 +445,23 @@ def rewrite_refusal(old: Criterion, new: str) -> str:
     return ""
 
 
+#: A list marker before a step (``- Given …``).
+_STEP_MARKER_RE = re.compile(r"^[-*+][ \t]+")
+
+
+def _step_text(line: str) -> str:
+    """A step as compared: without its list marker or bold markup, and with
+    its spacing normalised. The specification may write steps as a bulleted
+    list while a corrected example comes back without the bullets (lumina
+    01a25661: seven right corrections refused as changing the expected result,
+    because ``- Then …`` was compared with ``Then …``)."""
+    line = _STEP_MARKER_RE.sub("", line.strip())
+    return " ".join(line.replace("**", "").split())
+
+
 def _then_split(text: str) -> tuple[list[str], list[str]]:
-    """``(setup lines, expectation lines)`` of a criterion's steps."""
+    """``(setup lines, expectation lines)`` of a criterion's steps, each as
+    :func:`_step_text` gives it."""
     setup: list[str] = []
     expected: list[str] = []
     in_then = False
@@ -460,7 +475,7 @@ def _then_split(text: str) -> tuple[list[str], list[str]]:
             in_then = False
         elif word == "then":
             in_then = True
-        (expected if in_then else setup).append(" ".join(line.split()))
+        (expected if in_then else setup).append(_step_text(line))
     return setup, expected
 
 
@@ -493,13 +508,110 @@ def correction_refusal(old: Criterion, new: str) -> str:
     return ""
 
 
+def _values(line: str) -> list[tuple[int, int]]:
+    """Where the literal values of a step are, in order: quoted text, and
+    anything carrying a number, a path, an assignment or an identifier."""
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    for quoted in [*_QUOTED_RE.finditer(line), None]:
+        stop = quoted.start() if quoted else len(line)
+        spans += [(pos + m.start(), pos + m.end())
+                  for m in _TOKEN_RE.finditer(line[pos:stop])
+                  if m.group(0).strip(".,:;?")]
+        if quoted:
+            spans.append(quoted.span())
+            pos = quoted.end()
+    return spans
+
+
 def _skeleton(line: str) -> str:
     """A step with its literal values blanked: what may not change when only
     the values of an example's input are corrected."""
-    text = _QUOTED_RE.sub("§", line)
-    text = _TOKEN_RE.sub(
-        lambda m: "§" if m.group(0).strip(".,:;?") else m.group(0), text)
-    return " ".join(text.split())
+    out, pos = [], 0
+    for start, end in _values(line):
+        out += [line[pos:start], "§"]
+        pos = end
+    out.append(line[pos:])
+    return " ".join("".join(out).split())
+
+
+#: A value token: word characters, with ``.``, ``:`` and ``-`` allowed inside
+#: it, so ``1.5``, ``10:30``, ``2026-03-10``, ``missing-id`` and ``Zoë1`` stay
+#: whole, while ``/``, ``=``, ``?``, ``&``, quotes and spaces separate tokens
+#: (``bc2`` in ``/api/v1/birthdays/bc2?days=0``).
+_VALUE_TOKEN_RE = re.compile(r"\w(?:[\w.:-]*\w)?")
+
+#: Changing one of these changes the request, not a value in it.
+_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+
+#: A value short enough to recur by coincidence: a count, a page, a day. One
+#: changed in the input need not change where an expected result happens to
+#: contain the same number ("Given 3 contacts … Then page 3 of 30").
+_COINCIDENTAL_RE = re.compile(r"\d{1,2}")
+
+
+def _tokens(line: str) -> tuple[list[str], list[str]]:
+    """``(value tokens, the text between them)`` of a step."""
+    tokens: list[str] = []
+    between: list[str] = []
+    pos = 0
+    for m in _VALUE_TOKEN_RE.finditer(line):
+        between.append(" ".join(line[pos:m.start()].split()))
+        tokens.append(m.group(0))
+        pos = m.end()
+    between.append(" ".join(line[pos:].split()))
+    return tokens, between
+
+
+def _changed_values(old: list[str], new: list[str]) -> tuple[dict[str, str], str]:
+    """``({old value: new value}, why not)`` for two lists of steps with the
+    same skeletons. A step must keep its shape: the same tokens in the same
+    places, so a changed value is a whole token and two changes inside one
+    quoted value are two changes."""
+    changed: dict[str, str] = {}
+    for a, b in zip(old, new):
+        (ta, sa), (tb, sb) = _tokens(a), _tokens(b)
+        if sa != sb or len(ta) != len(tb):
+            return {}, "it changes the shape of a Given or When step, not only its values"
+        for x, y in zip(ta, tb):
+            if x == y:
+                continue
+            if x.upper() in _HTTP_METHODS or y.upper() in _HTTP_METHODS:
+                return {}, "it changes the request method, not a value"
+            if changed.setdefault(x, y) != y:
+                return {}, f"it changes the input value {x} into two different values"
+    # A value changed in one place and kept in another is two values now.
+    for a, b in zip(old, new):
+        for x, y in zip(_tokens(a)[0], _tokens(b)[0]):
+            if x == y and x in changed and not _COINCIDENTAL_RE.fullmatch(x):
+                return {}, (f"it changes the input value {x} in one place and "
+                            f"keeps it in another; change it to {changed[x]} "
+                            "everywhere")
+    if len(set(changed.values())) < len(changed):
+        return {}, ("it changes two different input values into the same "
+                    "value; give each its own valid value")
+    return changed, ""
+
+
+def _then_refusal(old_then: list[str], new_then: list[str], changed: dict[str, str]) -> str:
+    """Why the new expected result is not the old one with the changed input
+    values carried through. "" when it is."""
+    if len(old_then) != len(new_then):
+        return "it changes the expected result"
+    for a, b in zip(old_then, new_then):
+        (ta, sa), (tb, sb) = _tokens(a), _tokens(b)
+        if sa != sb or len(ta) != len(tb):
+            return "it changes the expected result beyond the input values it changed"
+        for x, y in zip(ta, tb):
+            if x == y:
+                if x in changed and not _COINCIDENTAL_RE.fullmatch(x):
+                    return (f"the input value {x} it changes also appears in a "
+                            f"Then line and must change there the same way, to "
+                            f"{changed[x]}")
+                continue
+            if changed.get(x) != y:
+                return "it changes the expected result beyond the input values it changed"
+    return ""
 
 
 def input_correction_refusal(old: Criterion, new: str) -> str:
@@ -507,10 +619,15 @@ def input_correction_refusal(old: Criterion, new: str) -> str:
 
     For an example whose input breaks a rule, so it cannot test what its title
     says (lumina 01a255c8: ``missing-999`` as the id of a missing record, where
-    ids are UUIDs). Only literal values in the Given and When steps change; the
-    wording of every step and every expected result stay as they were.
-    Correcting the expected result instead turned "missing record returns not
-    found" into a test of a malformed id.
+    ids are UUIDs). Only values in the Given and When steps change, whole
+    values and not the request method, and the wording of every step stays as
+    it was. Correcting the expected result instead turned "missing record
+    returns not found" into a test of a malformed id.
+
+    A value the expected result repeats changes there the same way (lumina
+    01a25661: ``id=bc2`` set up, ``DELETE …/bc2`` expected); a short number
+    may also just happen to recur there and stay. Nothing else in the
+    expected result may change.
     """
     if not old.detail:
         return "it has no steps to correct"
@@ -524,15 +641,16 @@ def input_correction_refusal(old: Criterion, new: str) -> str:
         return "every line must be a Given/When/Then step"
     old_setup, old_then = _then_split(old.detail)
     new_setup, new_then = _then_split("\n".join(lines))
-    if old_then != new_then:
-        return "it changes the expected result"
     if len(old_setup) != len(new_setup):
         return "it adds or removes a Given or When step"
     if any(_skeleton(a) != _skeleton(b) for a, b in zip(old_setup, new_setup)):
         return "it changes the wording of a Given or When step, not only its values"
     if old_setup == new_setup:
-        return "it changes nothing"
-    return ""
+        return "it changes nothing in the Given or When steps"
+    changed, why = _changed_values(old_setup, new_setup)
+    if why:
+        return why
+    return _then_refusal(old_then, new_then, changed)
 
 
 def example_correction_refusal(old: Criterion, new: str) -> str:
@@ -595,6 +713,12 @@ def rewrite(
         if found.detail:
             first, end = offset + found.first, offset + found.end
             prefix = re.match(r"^((?:[ \t]*>[ \t]?)*[ \t]*)", lines[first]).group(1)  # type: ignore[union-attr]
+            # Steps written as a list stay a list: a correction that comes
+            # back without the bullets takes the old steps' marker.
+            marker = _STEP_MARKER_RE.match(lines[first][len(prefix):])
+            if marker:
+                steps = [step if _STEP_MARKER_RE.match(step) else marker.group(0) + step
+                         for step in steps]
             edits.append((first, end, [f"{prefix}{step}{cr}" for step in steps]))
             applied[change] = found.title
             expected[(story_key, _norm(found.title))] = (found.title, "\n".join(steps))

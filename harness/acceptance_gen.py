@@ -2211,7 +2211,17 @@ _ENV_READ_RE = re.compile(
 _API_KEY_HEADER_RE = re.compile(
     r"""APIKeyHeader\s*\(\s*(?:name\s*=\s*)?["']([^"']+)["']"""
 )
-_BEARER_RE = re.compile(r"HTTPBearer\b|\bbearer\b", re.IGNORECASE)
+#: A bearer scheme object: ``HTTPBearer(...)``, ``OAuth2PasswordBearer(...)``.
+#: A call, so a docstring that says "bearer token" is not one.
+_BEARER_CALL_RE = re.compile(r"\b\w*Bearer\s*\(")
+#: ``Header(..., alias="X-Api-Key")``.
+_HEADER_ALIAS_RE = re.compile(
+    r"""\bHeader\s*\([^()]*?\balias\s*=\s*["']([A-Za-z0-9_-]+)["']"""
+)
+#: ``request.headers.get("X-Api-Key")`` / ``request.headers["X-Api-Key"]``.
+_HEADERS_READ_RE = re.compile(
+    r"""\bheaders\s*(?:\.get\s*\(|\[)\s*["']([A-Za-z0-9_-]+)["']"""
+)
 
 
 @dataclass(frozen=True)
@@ -2237,6 +2247,142 @@ def _is_credential_name(name: str) -> bool:
         _CREDENTIAL_NAME_RE.search(name)
         and not _CREDENTIAL_EXCLUDE_RE.search(name)
     )
+
+
+def _header_core(header: str) -> str:
+    """``X-Api-Key`` → ``api_key``: the header as a settings-style name."""
+    name = header.strip().lower().replace("-", "_")
+    return name[2:] if name.startswith("x_") else name
+
+
+def _is_credential_header(header: str) -> bool:
+    core = _header_core(header)
+    return core == "authorization" or _is_credential_name(core)
+
+
+@dataclass(frozen=True)
+class AuthScheme:
+    """Where the app reads the credential a client presents, and how."""
+
+    header: str
+    scheme: str
+    file: str   # workspace-relative
+    line: int
+
+
+def _header_params(text: str) -> list[tuple[str, int]]:
+    """``(header, line)`` for each endpoint or dependency parameter that
+    FastAPI fills from a request header: ``x_api_key: str = Header(...)`` or
+    ``Annotated[str, Header(alias="X-Api-Key")]``. A parameter without an
+    alias reads the header its name gives, underscores as hyphens."""
+    import ast
+
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+
+    def header_call(node: Optional[ast.AST]) -> Optional[ast.Call]:
+        for sub in ast.walk(node) if node is not None else ():
+            if isinstance(sub, ast.Call):
+                func = sub.func
+                name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+                if name == "Header":
+                    return sub
+        return None
+
+    out: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        args = node.args
+        positional = [*args.posonlyargs, *args.args]
+        defaults: dict[str, ast.AST] = dict(zip(
+            [a.arg for a in positional[len(positional) - len(args.defaults):]],
+            args.defaults))
+        defaults.update({a.arg: d for a, d in zip(args.kwonlyargs, args.kw_defaults) if d})
+        for arg in [*positional, *args.kwonlyargs]:
+            call = header_call(defaults.get(arg.arg)) or header_call(arg.annotation)
+            if call is None:
+                continue
+            alias = next((k.value.value for k in call.keywords
+                          if k.arg == "alias" and isinstance(k.value, ast.Constant)
+                          and isinstance(k.value.value, str)), None)
+            out.append((alias or arg.arg.replace("_", "-"), arg.lineno))
+    return out
+
+
+def auth_schemes_in(text: str, rel: str = "") -> list[AuthScheme]:
+    """Every place in one Python source file that reads a client credential.
+
+    The scheme objects (``HTTPBearer``, ``APIKeyHeader``) are only one way to
+    do it. An app may take the header as a parameter (``Header(alias=...)``)
+    or read ``request.headers`` in a dependency or middleware; seeing only the
+    scheme objects left the suite without a credential while the app demanded
+    one (lumina 01a25661's architecture puts ``X-Api-Key`` on every route).
+    """
+    found: list[AuthScheme] = []
+    seen: set[str] = set()
+
+    def line_of(offset: int) -> int:
+        return text.count("\n", 0, offset) + 1
+
+    def add(header: str, line: int) -> None:
+        if not _is_credential_header(header) or header.lower() in seen:
+            return
+        seen.add(header.lower())
+        # The Authorization header carries a scheme; by convention, Bearer.
+        scheme = "Bearer " if _header_core(header) == "authorization" else ""
+        found.append(AuthScheme(
+            "Authorization" if scheme else header, scheme, rel, line))
+
+    marks: list[tuple[int, str]] = []
+    marks += [(line_of(m.start()), "Authorization") for m in _BEARER_CALL_RE.finditer(text)]
+    marks += [(line_of(m.start()), m.group(1)) for m in _API_KEY_HEADER_RE.finditer(text)]
+    marks += [(line_of(m.start()), m.group(1)) for m in _HEADER_ALIAS_RE.finditer(text)]
+    marks += [(line_of(m.start()), m.group(1)) for m in _HEADERS_READ_RE.finditer(text)]
+    marks += [(line, header) for header, line in _header_params(text)]
+    for line, header in sorted(marks):
+        add(header, line)
+    return found
+
+
+def _production_py_files(workspace_path: str, max_files: int) -> list[tuple[str, str]]:
+    """``(path, workspace-relative path)`` of the app's Python files, in a
+    stable order, skipping tests and dependencies."""
+    skip = {"node_modules", ".venv", ".git", "__pycache__", "tests", "test"}
+    out: list[tuple[str, str]] = []
+    for root, dirs, files in os.walk(workspace_path):
+        dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+        for name in sorted(files):
+            if not name.endswith(".py") or name.startswith("test_") or name == "conftest.py":
+                continue
+            if len(out) >= max_files:
+                return out
+            path = os.path.join(root, name)
+            out.append((path, os.path.relpath(path, workspace_path)))
+    return out
+
+
+def find_auth_schemes(workspace_path: str, *, max_files: int = 300) -> list[AuthScheme]:
+    """Every place the app reads a client credential, bearer schemes first."""
+    found: list[AuthScheme] = []
+    for path, rel in _production_py_files(workspace_path, max_files):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                found += auth_schemes_in(fh.read(), rel)
+        except OSError:
+            continue
+    return sorted(found, key=lambda s: s.scheme == "")
+
+
+def _credential_var_for(env_vars: list[str], header: str) -> str:
+    """The env var that holds what ``header`` carries: ``X-Api-Key`` takes
+    ``…_API_KEY`` before any other credential the app reads."""
+    core = _header_core(header)
+    core = "token" if core == "authorization" else core
+    suffix = core.upper().replace("APIKEY", "API_KEY")
+    return next((v for v in env_vars if v.upper().endswith(suffix)), env_vars[0])
 
 
 def _settings_credential_vars(text: str) -> list[str]:
@@ -2280,9 +2426,13 @@ def discover_auth_contract(
 
     Needs BOTH halves and returns None without either: an env var the app
     reads its credential from (a ``BaseSettings`` field named like a token, or
-    a literal ``os.environ`` read of one), and a presentation scheme
-    (``HTTPBearer``, or ``APIKeyHeader(name=...)``). Half a contract would
-    tell the generator to rely on an authentication the fixture cannot give.
+    a literal ``os.environ`` read of one), and a place the app reads the
+    credential from a request (:func:`find_auth_schemes`: a bearer scheme, an
+    ``APIKeyHeader``, a ``Header`` parameter or a ``request.headers`` read).
+    The env var chosen is the one named like the header (``X-Api-Key`` takes
+    ``…_API_KEY``). Half a contract would tell the generator to rely on an
+    authentication the fixture cannot give; ``contract_probe`` reports that
+    case instead.
 
     Exists because the generated suite had NO authentication contract at all.
     The app required a bearer token on every endpoint (the spec's NFR), the
@@ -2294,44 +2444,28 @@ def discover_auth_contract(
     of them. Who owns the credential is a property of the test environment,
     so the test environment owns it.
     """
-    _skip = {"node_modules", ".venv", ".git", "__pycache__", "tests", "test"}
     env_vars: list[str] = []
-    header: Optional[tuple[str, str]] = None
-    bearer = False
-    scanned = 0
-    for root, dirs, files in os.walk(workspace_path):
-        dirs[:] = [d for d in dirs if d not in _skip and not d.startswith(".")]
-        for name in sorted(files):
-            if not name.endswith(".py"):
-                continue
-            if scanned >= max_files:
-                break
-            scanned += 1
-            try:
-                with open(os.path.join(root, name), "r", encoding="utf-8",
-                          errors="replace") as fh:
-                    text = fh.read()
-            except OSError:
-                continue
-            for v in _settings_credential_vars(text):
-                if v not in env_vars:
-                    env_vars.append(v)
-            for m in _ENV_READ_RE.finditer(text):
-                v = m.group(1)
-                if _is_credential_name(v) and v not in env_vars:
-                    env_vars.append(v)
-            if _BEARER_RE.search(text):
-                bearer = True
-            hm = _API_KEY_HEADER_RE.search(text)
-            if hm and header is None:
-                header = (hm.group(1), "")
+    for path, _rel in _production_py_files(workspace_path, max_files):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        for v in _settings_credential_vars(text):
+            if v not in env_vars:
+                env_vars.append(v)
+        for m in _ENV_READ_RE.finditer(text):
+            v = m.group(1)
+            if _is_credential_name(v) and v not in env_vars:
+                env_vars.append(v)
     if not env_vars:
         return None
-    if bearer:
-        return AuthContract(env_vars[0], "Authorization", "Bearer ")
-    if header is not None:
-        return AuthContract(env_vars[0], header[0], header[1])
-    return None
+    schemes = find_auth_schemes(workspace_path, max_files=max_files)
+    if not schemes:
+        return None
+    scheme = schemes[0]
+    return AuthContract(
+        _credential_var_for(env_vars, scheme.header), scheme.header, scheme.scheme)
 
 
 def auth_contract_from_conftest(conftest_text: str) -> Optional[AuthContract]:
@@ -3768,6 +3902,7 @@ __all__ = [
     "discover_app_factory", "render_acceptance_conftest", "discover_db_env_var",
     "discover_db_override", "DbOverride", "DB_VALUE_PATH", "DB_VALUE_URL",
     "AuthContract", "ACCEPTANCE_CREDENTIAL", "discover_auth_contract",
+    "AuthScheme", "auth_schemes_in", "find_auth_schemes",
     "auth_contract_from_conftest",
     "GENERATED_CONFTEST_MARKER",
     # Seed generator

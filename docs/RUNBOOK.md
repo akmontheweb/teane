@@ -945,8 +945,11 @@ How to read them:
   **`no credential mechanism discovered`** — whether the suite owns a credential
   for this app (FR-087). A lot of `UNAUTHORIZED` failures under the second line
   mean discovery did not see the app's token setting: check that the settings
-  class is a `BaseSettings` subclass with a token-named field and that a
-  `HTTPBearer` / `APIKeyHeader` scheme exists.
+  class is a `BaseSettings` subclass with a token- or api_key-named field and
+  that the app reads the credential where `find_auth_schemes` can see it (a
+  bearer scheme, `APIKeyHeader`, a `Header` parameter or a `request.headers`
+  read). `CONTRACT_AUTH_REJECTS_CONFIGURED_CREDENTIAL` means the app's own
+  key wins over the environment's.
 - **`[HITL] … trigger 'zero_patch_loop'`** with `patches=1 succeed=0 no_op=1` —
   repair is re-emitting an edit already on disk. Before 2026-11-29 this was
   mislabelled `all_allowlist_rejected` and told the model its paths were outside

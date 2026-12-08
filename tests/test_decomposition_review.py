@@ -334,6 +334,7 @@ class TestRemediableSelection:
         ("overlap", "merge"),
         ("dependency", "add_dependency"),
         ("balance", "resize"),
+        ("ac_quality", "split_ac"),
     ])
     def test_structural_dimensions_are_never_auto_applied(self, dim, action):
         f = dr._finding("STORY-001", dim, "high", "x", action, source="llm")
@@ -798,3 +799,133 @@ def test_the_review_doc_shows_each_finding_s_outcome():
     f["remediation"] = "not addressed: the model proposed no change for it"
     doc = dr.render_review_doc([f], 1)
     assert "| Remediation |" in doc and "proposed no change" in doc
+
+
+# lumina 01a25661: 13 of 21 eligible findings said a criterion "bundles" the
+# outcomes of one action; the one-for-one rewrite rightly changed none.
+
+
+def test_several_outcomes_of_one_action_are_one_behaviour():
+    rubric = dr._QUALITY_RUBRIC
+    assert "ATOMIC means one scenario: one setup and one action" in rubric
+    assert "NOT a finding, however many Then/And lines it has" in rubric
+    assert 'Its remedy is "split_ac"' in rubric
+
+
+@pytest.mark.asyncio
+async def test_a_split_ac_finding_is_kept_and_advisory():
+    payload = json.dumps([{
+        "story_key": "STORY-1", "dimension": "ac_quality", "severity": "medium",
+        "problem": "covers Call, Message and Email", "suggested_action": "split_ac",
+        "criteria": ["A title"]}])
+    findings, _ = await dr.review_decomposition_quality(
+        _FakeGateway(payload), [_story("STORY-1")], 1.0)
+    assert findings[0]["suggested_action"] == "split_ac"
+    assert dr._remediable_findings(findings) == []
+
+
+def test_the_review_doc_says_structural_findings_are_advisory():
+    rewrite = dr._finding("STORY-001", "ac_quality", "high", "p", "rewrite_ac", source="llm")
+    rewrite["remediation"] = "rewrote STORY-001.AC-1"
+    split = dr._finding("STORY-002", "ac_quality", "medium", "q", "split_ac", source="llm")
+    doc = dr.render_review_doc([rewrite, split], 2)
+    row = next(line for line in doc.splitlines() if line.startswith("| STORY-002"))
+    assert row.endswith("| advisory: not applied automatically |")
+
+
+# Review of 2026-12-08: remediation findings.
+
+
+def _crit(title, key="STORY-001.AC-1"):
+    return {"ac_key": key, "text": title, "detail": ""}
+
+
+class TestNamedCriteria:
+    EDITABLE = [_crit("Delete a missing contact"), _crit("Delete confirmation", "STORY-001.AC-2")]
+    TAGGED = _crit("[NFR:NFR-002] Response time under 200 ms", "STORY-001.AC-3")
+
+    def test_named_criteria_are_picked(self):
+        f = {"criteria": ["Delete confirmation"], "problem": "x"}
+        assert dr._named_criteria(f, self.EDITABLE, self.EDITABLE + [self.TAGGED]) == (
+            [self.EDITABLE[1]], "")
+
+    def test_a_named_criterion_remediation_may_not_rewrite_is_not_replaced_by_all(self):
+        f = {"criteria": [self.TAGGED["text"]], "problem": "x"}
+        picked, why = dr._named_criteria(f, self.EDITABLE, self.EDITABLE + [self.TAGGED])
+        assert picked == [] and "not ones remediation may rewrite" in why
+
+    def test_a_criterion_the_story_does_not_have_picks_nothing(self):
+        f = {"criteria": ["A title nobody wrote"], "problem": "vague"}
+        picked, why = dr._named_criteria(f, self.EDITABLE, self.EDITABLE)
+        assert picked == [] and "not among the story's criteria" in why
+
+    def test_a_paraphrased_name_falls_back_to_the_title_in_the_problem(self):
+        f = {"criteria": ["Deleting a missing one"],
+             "problem": "'Delete confirmation' is vague"}
+        assert dr._named_criteria(f, self.EDITABLE, self.EDITABLE)[0] == [self.EDITABLE[1]]
+
+    def test_with_nothing_named_or_quoted_every_editable_criterion_is_sent(self):
+        f = {"problem": "the criteria are vague"}
+        assert dr._named_criteria(f, self.EDITABLE, self.EDITABLE) == (self.EDITABLE, "")
+
+
+@pytest.mark.asyncio
+async def test_a_finding_naming_no_criterion_of_the_story_is_not_sent(tmp_path):
+    ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+    gateway = _RecordingGateway("[]")
+    finding = dr._finding("STORY-001", "ac_quality", "high", "vague", "rewrite_ac",
+                          source="llm", criteria=["A title nobody wrote"])
+
+    n, _ = await _remediate(gateway, ws, app, conn, [finding])
+
+    assert n == 0 and gateway.messages is None
+    assert finding["remediation"] == (
+        "not addressed: the criteria it names are not among the story's criteria")
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_of_two_rewrites_of_one_criterion_the_cross_story_one_is_used(tmp_path):
+    ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+    plain = dr._finding("STORY-001", "ac_quality", "high",
+                        "'Delete a missing contact' should return not found.",
+                        "rewrite_ac", source="llm", criteria=["Delete a missing contact"])
+    cross = _conflict_finding(criteria=["Delete a missing contact"])
+    reply = json.dumps([
+        {"finding": "F1", "ac_key": "STORY-001.AC-1", "text": FIXED_404},
+        {"finding": "F2", "ac_key": "STORY-001.AC-1", "text": FIXED_404},
+    ])
+
+    n, _ = await _remediate(_FakeGateway(reply), ws, app, conn, [plain, cross])
+
+    # Under the plain finding's rule the correction would have been refused.
+    assert n == 1 and cross["remediated"]
+    assert not plain.get("remediated")
+    assert plain["remediation"].startswith(
+        "not addressed: STORY-001.AC-1 was rewritten for the finding \"'Delete a missing")
+    assert "not written" not in plain["remediation"]
+    assert _acs(conn, app)[0]["detail"] == FIXED_404
+    conn.close()
+
+
+class TestUnremediatedFindingsSayWhy:
+    def _f(self, sev="high", **kw):
+        return dr._finding("STORY-001", "ac_quality", sev, "p", "rewrite_ac",
+                           source="llm", **kw)
+
+    def test_each_reason(self):
+        low, fixed, kept = self._f("low"), self._f(remediable=False), self._f()
+        done = self._f()
+        done["remediation"] = "rewrote STORY-001.AC-1"
+        dr._explain_unremediated([low, fixed, kept, done], True, ("high", "medium"))
+        assert "severity low is outside decomposition.remediable_severities" in low["remediation"]
+        assert "the specification must be changed" in fixed["remediation"]
+        assert "stopped before it reached" in kept["remediation"]
+        assert done["remediation"] == "rewrote STORY-001.AC-1"
+
+    def test_when_remediation_did_not_run(self):
+        f = self._f()
+        dr._explain_unremediated([f], False, ("high",))
+        assert "remediation did not run" in f["remediation"]
+        doc = dr.render_review_doc([f], 1)
+        assert "remediation did not run" in doc

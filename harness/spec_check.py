@@ -64,6 +64,7 @@ DECIDED = "decided"
 MARKED = "marked"
 OPEN = "open"
 REPORTED = "reported"
+OVER_LIMIT = "over_limit"
 DROPPED = "dropped"
 
 #: The ``not_checked`` entry for the reading of rule against rule.
@@ -143,7 +144,7 @@ class CheckSettings:
     max_findings: int = 30
     max_correction_attempts: int = 2
     max_product_spec_chars: int = 24000
-    cache_warmup_seconds: float = 10.0
+    cache_warmup_seconds: float = 30.0
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "CheckSettings":
@@ -292,10 +293,17 @@ def _batches(stories: list[_Story], max_chars: int) -> list[list[_Story]]:
     return out
 
 
+_LINE_MARKER_RE = re.compile(r"(?m)^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
+
+
 def _flat(text: str) -> str:
     """Text as compared when looking for a quotation: markup, line breaks and
     typographic variants do not count."""
     text = spec_criteria.strip_blockquotes(text or "")
+    # A list marker at the start of a line is layout, not wording: a model
+    # quoting bulleted steps joins them without the bullets (lumina 01a25661:
+    # a genuine finding dropped as "not in the specification").
+    text = _LINE_MARKER_RE.sub("", text)
     text = text.translate(str.maketrans({
         "‘": "'", "’": "'", "“": '"', "”": '"',
         "‐": "-", "‑": "-", "‒": "-", "–": "-", "—": "-", "−": "-"}))
@@ -305,11 +313,16 @@ def _flat(text: str) -> str:
 
 #: Shorter than this, a "quotation" would be found in almost any text.
 _MIN_QUOTE_CHARS = 8
+#: A quotation from the one criterion being judged: a few lines, so a short
+#: value such as ``id=bc2`` is still evidence (lumina 01a25661: a wrong input
+#: whose whole quotation was that value was dropped as "not in the
+#: specification").
+_MIN_EXAMPLE_QUOTE_CHARS = 3
 
 
-def _quoted(source_flat: str, quote: str) -> bool:
+def _quoted(source_flat: str, quote: str, minimum: int = _MIN_QUOTE_CHARS) -> bool:
     flat = _flat(quote).strip(' ."\'')
-    return len(flat) >= _MIN_QUOTE_CHARS and flat in source_flat
+    return len(flat) >= minimum and flat in source_flat
 
 
 # ---------------------------------------------------------------------------
@@ -360,6 +373,7 @@ class _Model:
 
     async def ask(
         self, prompt: str, family: str, *, wide: bool = False, rows_key: str = "",
+        essential: bool = True,
     ) -> Optional[dict[str, Any]]:
         """The model's JSON object, or None. Never raises.
 
@@ -370,6 +384,11 @@ class _Model:
 
         ``rows_key`` names a list in the reply. When the reply does not parse,
         its complete rows are kept and ``"_cut_off": True`` is set.
+
+        A call that is not ``essential`` leaves the check complete when it
+        fails: the cache primer, and the readings that find candidates, whose
+        caller records what went unread in ``not_checked`` and asks again, so
+        a failure followed by a successful retry loses nothing.
         """
         from harness.decomposition import strip_json_fence
         from harness.gateway import NodeRole
@@ -379,7 +398,7 @@ class _Model:
             role = NodeRole.DECOMPOSITION_REVIEWER
         async with self._slots:
             if self.budget <= self.floor:
-                self.failed += 1
+                self.failed += essential
                 return None
             before = self.budget
             try:
@@ -400,7 +419,7 @@ class _Model:
                 raw = strip_json_fence(getattr(response, "content", "") or "")
             except Exception as exc:  # noqa: BLE001 — never stop a build
                 logger.warning("[spec-check] %s call failed: %s", family, exc)
-                self.failed += 1
+                self.failed += essential
                 return None
         try:
             data = json.loads(raw)
@@ -408,14 +427,14 @@ class _Model:
             rows = _salvage_rows(raw, rows_key) if rows_key else []
             if not rows:
                 logger.warning("[spec-check] %s call failed: %s", family, exc)
-                self.failed += 1
+                self.failed += essential
                 return None
             logger.warning(
                 "[spec-check] %s reply did not parse (%s); keeping its %d "
                 "complete row(s).", family, exc, len(rows))
             return {rows_key: rows, "_cut_off": True}
         if not isinstance(data, dict):
-            self.failed += 1
+            self.failed += essential
             return None
         return data
 
@@ -488,9 +507,11 @@ def _examples_prompt(batch: list[_Story]) -> str:
         'exactly from the criterion) and "corrected_steps" (all its '
         "Given/When/Then lines, one per line). For a fault in the result, the "
         "Given and When lines stay unchanged and only the expected result is "
-        "corrected. For a fault in the input, the Then lines stay unchanged "
-        "and only the values in the Given and When lines change, with the "
-        "same wording, so the example tests what its title says.\n"
+        "corrected. For a fault in the input, only the values in the Given "
+        "and When lines change, with the same wording, so the example tests "
+        "what its title says; the Then lines stay as they are except that a "
+        "value you change is changed the same way wherever a Then line "
+        "repeats it.\n"
         f'For "{CONFLICT}" add "quote_a" and "quote_b" (copied exactly), '
         '"example" (one concrete input for which they demand different '
         'results) and "decision" (one or two sentences that settle it).\n'
@@ -508,26 +529,33 @@ def _story_statements(stories: list[_Story]) -> str:
 
 
 def _rules_prompt(stories: list[_Story], max_rows: int) -> str:
-    # Only contradictions, with no field for "these agree", and a stated
-    # limit: a row format that allowed "contradiction": false had the model
-    # list agreeing pairs, then repeat them until its output ran out (lumina
-    # 01a255c8: 208 rows, 23 distinct pairs, 203 of them false).
+    # This reading goes to a model without a reasoning channel, so it works
+    # out each candidate pair in its reply. Each row therefore states what
+    # each statement requires for the input and ends with the model's own
+    # verdict; rows it found consistent are discarded without another call
+    # (lumina 01a25661: 32 rows, 26 of them pairs whose own working said they
+    # agree). The row limit keeps the reply short (lumina 01a255c8: 208 rows
+    # until the output ran out).
     return (
         "Find contradictions in this requirements specification: pairs of "
-        "statements for which there is a concrete input where one demands a "
-        "result the other forbids. Check each default and each data-model "
-        "constraint against the rules that depend on it.\n\n"
+        "statements for which there is a concrete input where one requires a "
+        "result the other forbids. Defaults and data-model constraints are "
+        "where they most often hide.\n\n"
         f"# Statements of the stories\n{_story_statements(stories)}\n\n"
         f"{_SETTLED}\n\n{_PRECEDENCE}\n\n"
         "Return ONLY a JSON object:\n"
         '{"conflicts": [{"quote_a": "...", "quote_b": "...", "example": '
-        '"<concrete input>", "working": "<what each demands for it>", '
+        '"<one concrete input>", "requires_a": "<the result statement A '
+        'requires for that input>", "requires_b": "<the result statement B '
+        'requires for that input>", "both_can_hold": false, '
         '"decision": "<one or two sentences that settle it>"}]}\n'
-        "Every row is a contradiction you have worked through for its input. "
-        "Never add a row for a pair that agrees, and never list the same pair "
-        f"twice. List at most {max_rows} rows, the most certain first, and "
-        f"stop there. {_QUOTING} A consistent specification has none: an "
-        'empty list, {"conflicts": []}, is the expected answer.'
+        '"both_can_hold" is your verdict after writing the two requirements: '
+        "true when one implementation could meet both for that input. Rows "
+        "where it is true are discarded, so add a row only for a pair you "
+        "expect to contradict, and never list the same pair twice. List at "
+        f"most {max_rows} rows, the most certain first, and stop there. "
+        f"{_QUOTING} A consistent specification has none: an empty list, "
+        '{"conflicts": []}, is the expected answer.'
     )
 
 
@@ -544,7 +572,7 @@ async def _find_examples(
                  for s in batch]
         data = await model.ask(
             _examples_prompt([s for s in asked if s.entries]),
-            "examples")
+            "examples", essential=False)
         rows = (data or {}).get("results")
         for row in rows if isinstance(rows, list) else []:
             if isinstance(row, dict) and str(row.get("id")) in entries:
@@ -568,7 +596,8 @@ async def _find_examples(
             finding.quote_b = _text(row, "quote_example")
             finding.new_steps = _text(row, "corrected_steps")
             if not (_quoted(source_flat, finding.quote_a)
-                    and _quoted(_flat(entry.statement), finding.quote_b)):
+                    and _quoted(_flat(entry.statement), finding.quote_b,
+                                _MIN_EXAMPLE_QUOTE_CHARS)):
                 finding.outcome, finding.note = DROPPED, "its quotations are not in the specification"
         elif verdict == CONFLICT:
             finding.quote_a = _text(row, "quote_a")
@@ -592,7 +621,7 @@ async def _find_rule_conflicts(
     max_rows: int,
 ) -> list[Finding]:
     data = await model.ask(_rules_prompt(stories, max_rows), "rules", wide=True,
-                           rows_key="conflicts")
+                           rows_key="conflicts", essential=False)
     rows = (data or {}).get("conflicts")
     if not isinstance(rows, list):
         result.not_checked.append(RULES_ITEM)
@@ -606,35 +635,60 @@ async def _find_rule_conflicts(
         result.not_checked.append(
             f"{RULES_ITEM} (the reply was cut off after {len(rows)} complete row(s))")
     findings = []
-    for row in rows[:max_rows]:
+    for row in rows:
         if not isinstance(row, dict):
             continue
+        requires_a, requires_b = _text(row, "requires_a"), _text(row, "requires_b")
         finding = Finding(
             kind=CONFLICT, quote_a=_text(row, "quote_a"), quote_b=_text(row, "quote_b"),
-            example=_text(row, "example"), working=_text(row, "working"),
+            example=_text(row, "example"),
+            working=(f"A requires: {requires_a} B requires: {requires_b}"
+                     if requires_a or requires_b else _text(row, "working")),
             decision=_text(row, "decision"))
-        if not (_quoted(source_flat, finding.quote_a)
-                and _quoted(source_flat, finding.quote_b) and finding.example):
+        if row.get("both_can_hold") is True:
+            finding.outcome, finding.note = DROPPED, "the reading itself found both can hold"
+        elif requires_a and requires_b and _flat(requires_a) == _flat(requires_b):
+            finding.outcome, finding.note = DROPPED, "its two statements require the same result"
+        elif not (_quoted(source_flat, finding.quote_a)
+                  and _quoted(source_flat, finding.quote_b) and finding.example):
             finding.outcome, finding.note = DROPPED, "its quotations are not in the specification"
         findings.append(finding)
-    if len(rows) > max_rows:
+    consistent = sum(f.note == "the reading itself found both can hold" for f in findings)
+    if consistent:
+        logger.info(
+            "[spec-check] the rules reading found %d of its %d row(s) consistent "
+            "on its own working; they are not confirmed.", consistent, len(findings))
+    # The limit counts the rows that remain findings, after the reading's own
+    # verdicts: capping first let rows it found consistent take the places of
+    # genuine contradictions further down.
+    genuine = [f for f in findings if not f.outcome]
+    for finding in genuine[max_rows:]:
+        finding.outcome = OVER_LIMIT
+        finding.note = "over spec_check.max_findings"
+    if len(genuine) > max_rows:
         logger.warning(
-            "[spec-check] the rules reading returned %d rows; the first %d are kept "
-            "(spec_check.max_findings).", len(rows), max_rows)
+            "[spec-check] the rules reading returned %d possible contradictions; "
+            "the first %d are confirmed (spec_check.max_findings).",
+            len(genuine), max_rows)
     return findings
 
 
 def _unique(findings: list[Finding]) -> list[Finding]:
-    seen: set[Any] = set()
+    """One finding per pair of statements or per criterion. Of copies, the
+    first still to be confirmed is kept: a copy dropped on the reading's own
+    verdict must not hide one it did not drop."""
+    kept: dict[Any, int] = {}
     out: list[Finding] = []
     for finding in findings:
         if finding.kind == CONFLICT:
             key: Any = (CONFLICT, frozenset((_flat(finding.quote_a), _flat(finding.quote_b))))
         else:
             key = (finding.kind, finding.story_key, finding.title)
-        if key not in seen:
-            seen.add(key)
+        if key not in kept:
+            kept[key] = len(out)
             out.append(finding)
+        elif out[kept[key]].outcome == DROPPED and not finding.outcome:
+            out[kept[key]] = finding
     return out
 
 
@@ -664,8 +718,19 @@ def _outcome_prompt(entry: _Entry, steps: str) -> str:
 
 
 def _fault_of(reading: dict[str, Any] | None, fallback: str) -> str:
-    fault = _text(reading or {}, "fault")
-    return fault if fault in FAULTS else fallback
+    """The half of the example a reading puts the fault in: its ``fault``
+    when it names one, otherwise what its two verdicts imply, and only when
+    they do not say, ``fallback``."""
+    reading = reading or {}
+    fault = _text(reading, "fault")
+    if fault in FAULTS:
+        return fault
+    follows, tests = reading.get("follows_rules"), reading.get("tests_title")
+    if tests is False and follows is not False:
+        return FAULT_INPUT
+    if follows is False and tests is not False:
+        return FAULT_RESULT
+    return fallback
 
 
 def _correct_prompt(entry: _Entry, fault: str, required: str, problem: str) -> str:
@@ -674,8 +739,10 @@ def _correct_prompt(entry: _Entry, fault: str, required: str, problem: str) -> s
             "A value in this example's input breaks a rule, so the example "
             "cannot test what its title says. Change only the values in its "
             "Given and When lines so that they follow the rules and the "
-            "example tests its title; keep the wording of every line and keep "
-            "every Then line exactly as it is.")
+            "example tests its title, and keep the wording of every line. "
+            "Keep every Then line as it is, except that where a Then line "
+            "repeats a value you changed (an id in a request path, a name "
+            "on a card), change it there to the same new value.")
     else:
         task = (
             "Correct the expected result of this example. Keep every Given "
@@ -837,15 +904,44 @@ def _add_decisions(spec: str, decided: list[Finding]) -> str:
     return f"{spec[:end]}{cr}\n{block.rstrip()}{spec[end:]}"
 
 
+def _resolved(finding: Finding) -> bool:
+    """Whether this check settled the finding: corrected, decided, or found
+    not to hold by a reading of it alone. A finding the first reading did not
+    raise again, or dropped for its quotations, is not settled: the readings
+    vary from run to run."""
+    return finding.outcome in (CORRECTED, DECIDED) or (
+        finding.outcome == DROPPED and finding.note.startswith("a second reading"))
+
+
+def _row_keys(finding: Finding) -> list[tuple[str, str]]:
+    """The keys a hand-check row for this finding is written under."""
+    if finding.title:
+        return [(finding.story_key, " ".join(finding.title.split()))]
+    a, b = " ".join(finding.quote_a.split()), " ".join(finding.quote_b.split())
+    return [("", f"{a} / {b}"), ("", f"{b} / {a}")]
+
+
 def _hand_rows(
-    spec: str, findings: list[Finding], checked_stories: set[str], rules_checked: bool,
+    spec: str, findings: list[Finding], criteria: dict[str, set[str]],
 ) -> list[spec_criteria.HandCheck]:
-    """The table after this check: rows already there stay (a person may have
-    added them), except open contradictions this check looked at again."""
+    """The table after this check.
+
+    Rows already there stay (a person may have added them). An open
+    contradiction goes only when this check settled it, or when its story is
+    still in the specification and no longer has that criterion. Looking at
+    a story again and not finding the fault is not enough (lumina 01a25661
+    review: a row disappeared on a run whose first reading happened not to
+    raise it again).
+    """
+    settled = {key for f in findings if _resolved(f) for key in _row_keys(f)}
     rows: dict[tuple[str, str], spec_criteria.HandCheck] = {}
     for row in spec_criteria.parse_hand_checks(spec):
+        key = (row.story_key, " ".join(row.title.split()))
         if row.kind == spec_criteria.OPEN_CONTRADICTION:
-            if row.story_key in checked_stories or (not row.story_key and rules_checked):
+            if key in settled:
+                continue
+            titles = criteria.get(row.story_key)
+            if row.story_key and titles is not None and key[1] not in titles:
                 continue
         rows[(row.story_key, row.title)] = row
     for finding in findings:
@@ -881,6 +977,7 @@ _HEADINGS = (
     (MARKED, "Left to be checked by hand"),
     (OPEN, "Open contradictions"),
     (REPORTED, "Found and left unchanged"),
+    (OVER_LIMIT, "Over spec_check.max_findings, not confirmed"),
     (DROPPED, "Not confirmed (no action)"),
 )
 
@@ -919,22 +1016,41 @@ def _report(result: CheckResult, stamp: str, mode: str) -> str:
     return "\n".join(lines)
 
 
+#: The primer's question: anything short, so the call finishes in seconds.
+_PRIMER_PROMPT = 'Reply with the JSON object {} and nothing else.'
+
+
 async def _find_all(
     model: _Model, stories: list[_Story], batches: list[list[_Story]],
     source_flat: str, result: CheckResult, settings: CheckSettings,
 ) -> list[list[Finding]]:
-    """Run the readings. The first one goes alone for up to
-    ``cache_warmup_seconds`` so the provider has the shared system message in
-    its cache before the rest start; started together, every call paid for
-    it in full (lumina 01a255c8: 0 cached tokens on all six calls)."""
+    """Run the readings, all at once, after a primer.
+
+    The provider serves the shared system message from its cache only once a
+    request carrying it has finished. Started together, every reading paid
+    for it in full (lumina 01a255c8: 0 cached tokens on all six calls), and
+    so did readings started ten seconds after the first, which took three
+    minutes (lumina 01a25661). A one-line question with the same system
+    message finishes in seconds; the readings start when it has, or after
+    ``cache_warmup_seconds`` at most.
+    """
     jobs = [_find_examples(model, b, source_flat, result) for b in batches]
     jobs.append(_find_rule_conflicts(model, stories, source_flat, result,
                                      settings.max_findings))
-    first = asyncio.ensure_future(jobs[0])
-    if len(jobs) > 1 and settings.cache_warmup_seconds > 0:
-        await asyncio.wait({first}, timeout=settings.cache_warmup_seconds)
-    rest = await asyncio.gather(*jobs[1:])
-    return [await first, *rest]
+    primer = None
+    try:
+        if len(jobs) > 1 and settings.cache_warmup_seconds > 0:
+            primer = asyncio.ensure_future(
+                model.ask(_PRIMER_PROMPT, "primer", essential=False))
+            await asyncio.wait({primer}, timeout=settings.cache_warmup_seconds)
+        found = await asyncio.gather(*jobs)
+    finally:
+        # A primer still running once the readings are done has nothing left
+        # to warm; it holds a concurrency slot and budget, so stop it.
+        if primer is not None and not primer.done():
+            primer.cancel()
+            await asyncio.gather(primer, return_exceptions=True)
+    return list(found)
 
 
 async def check_spec(
@@ -1018,8 +1134,18 @@ async def _check(
     order = {WRONG: 0, UNVERIFIABLE: 1, CONFLICT: 2}
     pending = sorted((f for f in result.findings if not f.outcome), key=lambda f: order[f.kind])
     for finding in pending[settings.max_findings:]:
-        finding.outcome = REPORTED
-        finding.note = "over spec_check.max_findings; not confirmed"
+        finding.outcome, finding.note = OVER_LIMIT, "over spec_check.max_findings"
+    over = result.count(OVER_LIMIT)
+    if over:
+        # Unconfirmed findings are unread work: the check is incomplete, so
+        # the next run reads the specification again instead of skipping it
+        # as already checked.
+        logger.warning(
+            "[spec-check] %d finding(s) were over spec_check.max_findings (%d) "
+            "and were not confirmed; raise it to have them confirmed.",
+            over, settings.max_findings)
+        result.not_checked.append(
+            f"{over} finding(s) over spec_check.max_findings ({settings.max_findings})")
     jobs = []
     conflicts: list[tuple[Finding, str]] = []
     for finding in pending[:settings.max_findings]:
@@ -1054,13 +1180,9 @@ async def _check(
                 if finding.outcome == CORRECTED and why:
                     finding.outcome, finding.note = OPEN, f"the correction could not be written: {why}"
         updated = _add_decisions(updated, [f for f in result.findings if f.outcome == DECIDED])
-        # After a failed call, an earlier open contradiction may simply not
-        # have been looked at again: keep it.
-        checked = set() if model.failed else {s.key for s in stories} - {
-            item.split(":", 1)[0] for item in result.not_checked}
-        rules_checked = not model.failed and not any(
-            item.startswith(RULES_ITEM) for item in result.not_checked)
-        rows = _hand_rows(updated, result.findings, checked, rules_checked)
+        criteria = {s.key: {" ".join(e.criterion.title.split()) for e in s.entries}
+                    for s in stories}
+        rows = _hand_rows(updated, result.findings, criteria)
         if rows != spec_criteria.parse_hand_checks(updated):
             updated = spec_criteria.write_hand_checks(updated, rows)
         if updated != spec:
@@ -1079,10 +1201,11 @@ async def _check(
     _write_atomic(report_path, _report(result, stamp, settings.mode))
     logger.info(
         "[spec-check] %d criteria: %d corrected, %d settled by an assumption, "
-        "%d to check by hand, %d open, %d reported, %d not confirmed%s. See %s.",
+        "%d to check by hand, %d open, %d reported, %d over the limit, "
+        "%d not confirmed%s. See %s.",
         result.criteria, result.count(CORRECTED), result.count(DECIDED),
         result.count(MARKED), result.count(OPEN), result.count(REPORTED),
-        result.count(DROPPED),
+        result.count(OVER_LIMIT), result.count(DROPPED),
         f", {len(result.not_checked)} not checked" if result.not_checked else "",
         report_path)
     try:
@@ -1092,7 +1215,8 @@ async def _check(
             "spec_check", mode=settings.mode, criteria=result.criteria,
             corrected=result.count(CORRECTED), decided=result.count(DECIDED),
             by_hand=result.count(MARKED), open=result.count(OPEN),
-            reported=result.count(REPORTED), dropped=result.count(DROPPED),
+            reported=result.count(REPORTED), over_limit=result.count(OVER_LIMIT),
+            dropped=result.count(DROPPED),
             not_checked=len(result.not_checked),
             cost_usd=round(budget_usd - model.budget, 6))
     except Exception:  # noqa: BLE001 — telemetry must not block

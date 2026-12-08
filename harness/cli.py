@@ -762,6 +762,10 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset({
     "acceptance",
     # ADR-0007 decomposition-quality review (deterministic gate + LLM review).
     "decomposition",
+    # The architecture step (SPEC_ARCHITECTURE.md). Read by cmd_run and
+    # _reusable_architecture; validation used to reject the key, so
+    # ``architecture.enabled`` could not be set.
+    "architecture",
     # ADR-0011 infrastructure failures: probes, in-place wait, suspend/resume.
     "infra",
     # ADR-0015 deterministic build and deploy: pinned images, locks,
@@ -1133,6 +1137,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # Phase-2 bounded AC remediation (ADR-0007).
         "quality_remediate",
     }),
+    "architecture": frozenset({"enabled"}),
     "spec_check": frozenset({
         "enabled", "mode", "max_chars_per_call", "concurrency",
         "max_findings", "max_correction_attempts", "max_product_spec_chars",
@@ -1732,6 +1737,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "decomposition.quality_remediate": (bool,),
     "decomposition.max_stories_per_review": (int,),
     "decomposition.remediable_severities": (list,),
+    "architecture.enabled": (bool,),
     # ADR-0017 specification check.
     "spec_check.enabled": (bool,),
     "spec_check.mode": (str,),
@@ -2306,6 +2312,34 @@ def validate_config_strict(config: dict[str, Any], source: str) -> None:
                         f"'llm_dispatch.continue_on_length.{role_name}' "
                         f"is not a known NodeRole value{hint}. "
                         f"Valid: {sorted(valid_role_names)}"
+                    )
+
+        # Same rule for the per-role stall watchdog: a misspelt role would
+        # leave that role on the global watchdog, unnoticed.
+        stall_map = dispatch_cfg.get("stall_watchdog_seconds_per_role", {})
+        if isinstance(stall_map, dict):
+            try:
+                from harness.gateway import NodeRole as _NodeRole
+                stall_roles = {r.value for r in _NodeRole}
+            except Exception:  # noqa: BLE001 — fail open if import breaks
+                stall_roles = set()
+            for role_name, seconds in stall_map.items():
+                label = f"'llm_dispatch.stall_watchdog_seconds_per_role.{role_name}'"
+                if stall_roles and role_name not in stall_roles:
+                    import difflib as _difflib
+                    suggestion = _difflib.get_close_matches(
+                        str(role_name), stall_roles, n=1, cutoff=0.6,
+                    )
+                    hint = f" (did you mean {suggestion[0]!r}?)" if suggestion else ""
+                    errors.append(
+                        f"{label} is not a known NodeRole value{hint}. "
+                        f"Valid: {sorted(stall_roles)}"
+                    )
+                if (isinstance(seconds, bool)
+                        or not isinstance(seconds, (int, float)) or seconds < 0):
+                    errors.append(
+                        f"{label} must be a number of seconds >= 0 (0 turns the "
+                        f"watchdog off for that role), got {seconds!r}."
                     )
 
     # --- 4b. Locked core-technology selection ---
@@ -5888,7 +5922,7 @@ async def synthesize_requirements(
 
     logger.info("[requirements] SPEC_REQUIREMENTS.md written to %s (%d chars, cost=$%.6f).",
                  spec_path, len(content), cost_total)
-    return spec_path
+    return spec_path, cost_total
 
 
 def _read_spec_file(spec_path: str) -> str:
@@ -6154,7 +6188,9 @@ async def synthesize_architecture(
     ``node_throttle.architecture_stack_fix_attempts`` times.
 
     Returns:
-        Absolute path to the generated SPEC_ARCHITECTURE.md file.
+        ``(path to the written SPEC_ARCHITECTURE.md, cost in USD)``. Every
+        call is given what is left of ``budget_remaining_usd`` after the calls
+        before it.
 
     Raises:
         FileNotFoundError: If requirements_path does not exist.
@@ -6182,7 +6218,10 @@ async def synthesize_architecture(
     )
 
     from harness.gateway import DEFAULT_ARCHITECTURE_STACK_FIX_ATTEMPTS, NodeRole
-    from harness.architecture_inventory import ARCHITECTURE_INVENTORY_INSTRUCTION
+    from harness.architecture_inventory import (
+        ARCHITECTURE_INVENTORY_INSTRUCTION,
+        GREENFIELD_STACK_INVENTORY_RULE,
+    )
     from harness.graph import (
         _configured_backend_language,
         _render_core_languages_directive,
@@ -6193,7 +6232,8 @@ async def synthesize_architecture(
 
     prompt = _ARCHITECTURE_SYNTHESIS_PROMPT.format(
         requirements=requirements,
-        inventory_instruction=ARCHITECTURE_INVENTORY_INSTRUCTION,
+        inventory_instruction=(
+            ARCHITECTURE_INVENTORY_INSTRUCTION + GREENFIELD_STACK_INVENTORY_RULE),
     )
     # The stack rule every planning and coding prompt carries. Without it the
     # architecture picks its own frontend (lumina 01a255c8: vanilla JS), and
@@ -6206,14 +6246,19 @@ async def synthesize_architecture(
         {"role": "user", "content": prompt},
     ]
 
+    envelope = _resolve_synth_budget(
+        budget_remaining_usd, gateway, "synthesis_envelope_usd")
+    cost_total = 0.0
+
     async def _write_document(msgs: list[dict[str, str]], label: str) -> tuple[str, float]:
         try:
             raw, cost = await _dispatch_with_continuation(
                 gateway=gateway,
                 messages=msgs,
                 role=NodeRole.PLANNING,
-                budget_remaining_usd=_resolve_synth_budget(
-                    budget_remaining_usd, gateway, "synthesis_envelope_usd"),
+                # What is left after the calls before it: each stack-fix
+                # rewrite was once given the whole budget again.
+                budget_remaining_usd=envelope - cost_total,
                 log_label=label,
                 cache_family=f"planning:{label.replace(':', '_')}_synthesis",
             )
@@ -6274,7 +6319,7 @@ async def synthesize_architecture(
         "[architecture] SPEC_ARCHITECTURE.md written to %s (%d chars, cost=$%.6f).",
         spec_path, len(content), cost_total,
     )
-    return spec_path
+    return spec_path, cost_total
 
 
 async def _synthesize_reviewed_architecture(
@@ -6295,13 +6340,14 @@ async def _synthesize_reviewed_architecture(
     """
     from harness.graph import get_gateway_config, review_and_revise_spec
 
-    arch_path = await synthesize_architecture(
+    arch_path, synth_cost = await synthesize_architecture(
         requirements_path=requirements_path,
         output_dir=output_dir,
         gateway=gateway,
         budget_remaining_usd=budget_usd,
         config=config,
     )
+    budget_usd -= synth_cost
     # Same adversarial doc-reviewer pass we run on requirements — the
     # architecture spec drives every downstream patch, so skipping the
     # critique was the difference between a layout the patching LLM follows
@@ -6363,6 +6409,13 @@ async def _synthesize_reviewed_architecture(
             "revised in place" if review.get("revised") else "left unrevised",
         )
         budget_usd = review["new_budget_usd"]
+        if review.get("stack_violations"):
+            # The review writes no off-stack rewrite and the synthesis
+            # writes no off-stack document, so this is a defect: never build
+            # from an architecture for another stack.
+            raise RuntimeError(
+                "the reviewed architecture departs from the locked technology "
+                "stack: " + "; ".join(review["stack_violations"]))
     return arch_path, budget_usd
 
 
@@ -6376,32 +6429,72 @@ async def _reusable_architecture(
     config: dict[str, Any],
     low_budget_skip_usd: float,
     user_goal: str,
-) -> str:
-    """The architecture text a ``--reuse-specs`` run may build from.
+) -> tuple[str, float]:
+    """``(the architecture text a --reuse-specs run may build from, budget)``.
 
     An architecture kept from an earlier run is reused only when it is on the
     locked technology stack. One that departs from it (written before the
     architecture step was told the stack) is written again from the reused
-    requirements; if that fails the run builds without an architecture rather
-    than from one for another stack.
+    requirements, and what that costs comes off the budget returned. When it
+    cannot be written again, the run builds without an architecture rather
+    than from one for another stack, and the off-stack document is moved
+    aside as ``SPEC_ARCHITECTURE.off_stack.md``. The next run finds it there
+    and tries again: moved aside, it once read as "no architecture to reuse"
+    on every later run.
+
+    With ``architecture.enabled`` false nothing is written: an on-stack
+    document is still reused, an off-stack one is moved aside.
     """
     from harness.graph import _configured_backend_language
     from harness.stack_policy import architecture_stack_violations
 
+    backend = _configured_backend_language(config)
+    current = os.path.join(output_dir, "SPEC_ARCHITECTURE.md")
+    aside = os.path.join(output_dir, "SPEC_ARCHITECTURE.off_stack.md")
+    if not arch_content and os.path.isfile(aside):
+        arch_content = _read_spec_file(aside) or ""
+        if arch_content:
+            logger.info(
+                "[architecture] %s holds an off-stack architecture whose rewrite "
+                "failed on an earlier run — trying the rewrite again.", aside,
+            )
     if not arch_content:
-        return arch_content
-    violations = architecture_stack_violations(
-        arch_content, _configured_backend_language(config),
-    )
+        return "", budget_usd
+    violations = architecture_stack_violations(arch_content, backend)
     if not violations:
-        return arch_content
+        return arch_content, budget_usd
+
+    def _set_aside(reason: str) -> tuple[str, float]:
+        # Later steps read docs/SPEC_ARCHITECTURE.md from disk (the patcher's
+        # directory allowlist among them), so an off-stack document must not
+        # stay under that name.
+        kept = ""
+        if os.path.isfile(current):
+            try:
+                os.replace(current, aside)
+                kept = aside
+            except OSError:
+                kept = ""
+        elif os.path.isfile(aside):
+            kept = aside
+        logger.warning(
+            "[architecture] %s. Continuing without SPEC_ARCHITECTURE.md%s.",
+            reason, f" (the off-stack one is kept as {kept})" if kept else "",
+        )
+        return "", budget_usd
+
+    summary = "; ".join(v[:160] for v in violations)
+    if not (config.get("architecture", {}) or {}).get("enabled", True):
+        return _set_aside(
+            "The reused SPEC_ARCHITECTURE.md departs from the locked technology "
+            f"stack and architecture.enabled is false, so it is not written "
+            f"again: {summary}")
     logger.warning(
         "[architecture] The reused SPEC_ARCHITECTURE.md departs from the locked "
-        "technology stack — writing it again: %s",
-        "; ".join(v[:160] for v in violations),
+        "technology stack — writing it again: %s", summary,
     )
     try:
-        arch_path, _ = await _synthesize_reviewed_architecture(
+        arch_path, budget_usd = await _synthesize_reviewed_architecture(
             requirements_path=requirements_path,
             output_dir=output_dir,
             gateway=gateway,
@@ -6411,22 +6504,28 @@ async def _reusable_architecture(
             user_goal=user_goal,
         )
     except Exception as exc:  # noqa: BLE001 — same fallback as a fresh run
-        # Later steps read docs/SPEC_ARCHITECTURE.md from disk (the patcher's
-        # directory allowlist among them), so the off-stack document must not
-        # stay under that name.
-        stale = os.path.join(output_dir, "SPEC_ARCHITECTURE.md")
-        aside = os.path.join(output_dir, "SPEC_ARCHITECTURE.off_stack.md")
-        try:
-            os.replace(stale, aside)
-        except OSError:
-            aside = ""
-        logger.warning(
-            "[architecture] Architecture synthesis failed: %s. Continuing "
-            "without SPEC_ARCHITECTURE.md%s.", exc,
-            f" (the off-stack one is kept as {aside})" if aside else "",
-        )
-        return ""
-    return _read_spec_file(arch_path) or ""
+        # A failure after the new document was written (in its review) leaves
+        # an on-stack document: keep it. Only an off-stack one is moved aside.
+        written = _read_spec_file(current) if os.path.isfile(current) else ""
+        if written and not architecture_stack_violations(written, backend):
+            logger.warning(
+                "[architecture] The architecture was written again but its "
+                "review failed (%s); building from the new, on-stack document.",
+                exc,
+            )
+            _discard_aside(aside)
+            return written, budget_usd
+        return _set_aside(f"Architecture synthesis failed: {exc}")
+    _discard_aside(aside)
+    return _read_spec_file(arch_path) or "", budget_usd
+
+
+def _discard_aside(aside: str) -> None:
+    """The off-stack architecture has been replaced: drop the copy kept aside."""
+    try:
+        os.remove(aside)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -8923,7 +9022,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 _read_spec_file(spec_arch_path)
                 if os.path.exists(spec_arch_path) else ""
             )
-            arch_content = await _reusable_architecture(
+            arch_content, budget_usd = await _reusable_architecture(
                 arch_content,
                 requirements_path=spec_req_path,
                 output_dir=os.path.dirname(spec_arch_path),
@@ -8976,7 +9075,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
             # The standalone --output-dir flag was dropped; the only
             # writable root is the workspace itself.
             output_dir = os.path.join(workspace_path, "docs")
-            spec_path = await synthesize_requirements(
+            spec_path, _synth_cost = await synthesize_requirements(
                 manifest_path=manifest_path,
                 output_dir=output_dir,
                 gateway=gateway,
@@ -8991,6 +9090,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 workspace_path=workspace_path,
                 budget_remaining_usd=budget_usd,
             )
+            # The synthesis call was paid from this budget too; every later
+            # gate reads it.
+            budget_usd -= _synth_cost
             # Pre-flight spec review: fire whenever doc_reviewer_primary is
             # configured, regardless of whether --spec-discovery was passed.
             # Previously the reviewer only ran inside the discovery flow

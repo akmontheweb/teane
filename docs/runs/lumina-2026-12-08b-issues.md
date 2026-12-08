@@ -1,0 +1,136 @@
+# lumina build — second run of 2026-12-08
+
+| | |
+|---|---|
+| Session | `01a25661` |
+| Harness commit | `2b0c7a1` |
+| Started | Tue 2026-12-08 21:29 IST (off-peak) |
+| Command | `teane build -w ~/Projects/lumina --reuse-specs false --agile true -y` |
+| Log | stdout: scratchpad `lumina-build.log`; session log `~/.harness/logs/01a25661-5351-74ae-93a3-e878a7a24987.jsonl` |
+| Budget | $12.00 session cap |
+| Status | **stopped** 22:17 IST by request, in batch 114 acceptance repair, $1.85 spent |
+
+First build with all eight fixes from the [first run of the day](lumina-2026-12-08-issues.md) (issues 7–8 in `c4baffd`, 1–6 in `2b0c7a1`). lumina was wiped to `product_spec/` first, so the specs are fresh.
+
+"Confirmed" means checked in code or in the generated files; "likely" means inferred from logs. All seven issues are fixed (uncommitted, 2026-12-08); none is yet proven by a build. Replayed against this run's own spec, 10 of the 12 input corrections in SPEC_CHECK.md are now accepted. The other 2, the soft and hard deletes, now get "must change there the same way" back on their retry instead of a wrong reason.
+
+## Checks for the eight fixes
+
+| # | Fix | What to look for | Result |
+|---|---|---|---|
+| 1 | Spec-check prompt cache | spec-check calls after the first show cache hits; no "cache prefix drift" warnings | **Mostly works.** No drift warnings from the spec check. Every confirm/correct call hit 3,712–4,480 cached tokens. The four finding calls launched after the 10 s warm-up all missed (issue 4). |
+| 2 | Per-role stall watchdog | no stall warnings on healthy planning / code_reviewer calls | **Works.** No watchdog warnings so far, including the 3–5 min spec-check and architecture calls. |
+| 3 | Contradictions pass | short row list, not cut off; SPEC_CHECK.md not stamped incomplete | **Half works.** Not cut off and the report is complete, but the reply had 32 rows (cap 30), of which 26 were not confirmed (issue 3). |
+| 4 | Input-fault corrections | missing-record examples corrected in the input, still expect 404 (`Fault: in the input`) | **Mostly blocked.** The faults are classified right (9 × `Fault: in the input`), but only 1 correction was written. 7 were refused by a bullet-formatting bug and 1 by a design gap (issues 1–2). |
+| 5 | Architecture review | logs structural gaps, not requirement drops | **Half works.** It logs structural gaps, not drops, but most of the 15 gaps are UI wiring detail and the architecture grew 39k → 57k chars (issue 5). |
+| 6 | Finding-scoped remediation | DECOMPOSITION_REVIEW.md has a Remediation column with real fixes | **Works as reporting; fixes little.** The column is there and honest: 1 of 21 eligible findings fixed, 13 "the model proposed no change" (issue 6). |
+| 7 | Story keys | reconcile line "N matched by key, M by title", files/criteria on the right story | **Works.** "15 matched by key, 0 by title, 0 spec stories unmatched". |
+| 8 | Locked stack | architecture uses React; no stack-rewrite loop | **Works.** The first architecture draft was already a React SPA, so no rewrite was needed; `client/src` is `.tsx`. |
+
+## What worked
+
+- **Story keys (fix 7):** all 15 stories matched by key; coding batch 1 is STORY-001/002/003/011 with files on the right stories.
+- **Stack (fix 8):** React + Vite client and FastAPI server from the first draft.
+- **No stall warnings (fix 2)** on any call, including ones of 3–5 minutes.
+- **Spec-check fault classification (fix 4, first half):** every id-format fault was recognised as a fault in the input, with a correct "the 404 is right, the id is wrong" explanation. The one correction that got through (STORY-007 "Deleting unknown id returns not found") is exactly the intended fix: a valid UUID, still expecting 404.
+- **Spec-check report is complete:** no `spec-check incomplete` stamp, rules pass not cut off.
+- **Remediation reporting (fix 6):** DECOMPOSITION_REVIEW.md now says per finding whether it was fixed.
+- **First coding batch compiled** after 4 repair rounds on `client/src/index.css`, then moved to acceptance tests.
+
+## Timeline
+
+| IST | Step | Cost (cumulative) |
+|---|---|---|
+| 21:29 | Build started | $0.00 |
+| 21:31–21:36 | Requirements synthesis + review/revise (one 26k-token rewrite) | $0.07 |
+| 21:36–21:50 | Spec check: 74 criteria, 6 finding calls + confirm/correct | $0.56 |
+| 21:50–21:56 | Architecture (hit the output cap once, one continuation) | $0.65 |
+| 21:56–22:01 | Architecture review (15 structural gaps) + rewrite (27.7k tokens out) | $0.65 |
+| 22:01–22:04 | Decomposition, reconcile, decomposition review + remediation | ~$0.75 |
+| 22:05–22:11 | Batch 1 (STORY-001/002/003/011) coding, 4 repair rounds, build green | $1.41 |
+| 22:11–22:13 | Batch 114 acceptance: 21 criteria, 0 verified (18 attributable, 3 awaiting a screen test) | $1.47 |
+| 22:13 | Acceptance repair round 1/2. Cause is a genuine app bug: the SQLAlchemy `Enum` stores the value `Friend` but reads by name (`FRIEND`), so every read is a 500. The diagnostics enrichment surfaced the swallowed `LookupError` with its traceback. | |
+
+## Issues
+
+### 1. Input corrections are refused because the spec writes steps as bullets — high, confirmed
+
+The spec writes every Gherkin step as a markdown bullet (`- Given …`, `- Then …`). The model's corrections drop the `- `. `spec_criteria._then_split` keeps the bullet in each line, so `input_correction_refusal` sees `- Then the system returns HTTP 404…` ≠ `Then the system returns HTTP 404…` and refuses with "it changes the expected result", even though the Then lines are word-for-word the same.
+
+- 7 of 9 input-fault findings ended in "Open contradictions" with `no correction was accepted (it changes the expected result)`. The one that was accepted (STORY-007 "Deleting unknown id…") is the one where the model happened to keep the bullets.
+- `correction_refusal` has the same flaw for its Given/When comparison.
+- Same root cause, second symptom: the example's quotation check (`_flat` / `_quoted`) keeps the `- ` too, so a model quoting the steps on one line without bullets is "not in the specification". **STORY-004 "Valid record is persisted"** (`birth_year=1815` against the rule "`birth_year` … between `1900` and the current local year") was dropped that way. It is a genuine fault and its correction (`birth_year=1991`, still 201) was right.
+- Effect: the spec goes into the build with ids `bc1`, `bc2`, `bc3`, `missing-id` where ids are UUID/Int, and with a `1815` example the rules forbid. Acceptance tests built from these either use invalid ids or invent their own. Issue 7 is what the 1815 one did next.
+
+**Fixed:** `spec_criteria._step_text` compares steps without list markers or bold; `spec_check._flat` drops line markers before matching a quotation; `rewrite` writes a correction in the old steps' list style.
+
+### 2. An input value that the expected result repeats cannot be corrected — high, confirmed
+
+"Confirmed soft deletion…" sets up `id=bc2` and expects `DELETE /api/v1/birthdays/bc2`. An input correction must leave every Then line unchanged, so the id cannot change consistently; the model changed the Given and left `bc2` in the Then, which is wrong either way. Affects STORY-007 soft/hard delete and "Unconfirmed deletion" (3 of the 8 open ones), independently of issue 1.
+
+The rule should be: a Then line may change only by substituting the same old → new values that the Given/When lines changed. The correction prompt should say to substitute every occurrence.
+
+**Fixed:** `input_correction_refusal` accepts Then lines that equal the old ones with each changed input value substituted (`_changed_values`, `_core_change`, `_substitute`); a Then line left with the old value is refused with a reason the retry is given; the correction prompts say to change a repeated value everywhere.
+
+### 3. The contradictions pass still returns mostly non-contradictions — medium, confirmed
+
+The reply had 32 rows despite "List at most 30 rows" and "an empty list is the expected answer". After confirmation: 4 "found and left unchanged", 26 "not confirmed". Each row costs a confirm call. Not cut off this time, so fix 3's main goal held; the stated limit was ignored and the pass's precision is poor.
+
+**Fixed:** each row states `requires_a`/`requires_b` for its input and ends with the model's own `both_can_hold`; rows it found consistent or with equal requirements are dropped without a confirming call. Over-limit findings are now `over_limit` ("Over spec_check.max_findings, not confirmed"), not "Found and left unchanged".
+
+### 4. The cache warm-up wait is too short to help the finding calls — low, confirmed
+
+The first finding call took 3 min (21:36:14 → 21:39:22). The other four started at 21:36:24 after the 10 s warm-up and all had `cache_hit=0`; the first spec-check call to hit the cache was at 21:41:36, after the first call had finished. DeepSeek appears to make the prefix usable only once the request that wrote it completes. The cost is small (~30k uncached input tokens). Every confirm/correct call later hit 3.7k–4.5k cached tokens, so the shared system message works.
+
+**Fixed:** a one-line primer with the shared system message is sent first; the readings start when it finishes or after `spec_check.cache_warmup_seconds` (now 30). A failed primer does not make the check incomplete.
+
+### 5. The architecture review asks for UI wiring and the architecture grows 46% — medium, confirmed
+
+All 15 structural gaps are framed the right way, as missing components. Most are implementation detail a coder adds anyway: "no explicit toggle component or state field", "no hook that triggers the tel: URL on tap", "no explicit sort control". The rewrite (27,740 output tokens) took the architecture from 39,013 to 57,123 chars. That text goes into every coding and repair prompt: the system spec is 122k chars, and the repair scoper keeps a 68,789-char preamble.
+
+Two genuine ones were in the list: the rate limiter and the audit-log call from export.
+
+**Fixed:** the review prompt says a named component's controls, state, props, handlers, calls and log statements are never gaps; the rewrite is told to close each gap with the smallest addition and leave unnamed sections as they are; the size before and after is logged. The rewrite still regenerates the whole document, so growth is now measured, not bounded.
+
+### 6. Most decomposition findings are ones remediation cannot act on — medium, confirmed
+
+21 findings were eligible and 1 was fixed (STORY-010.AC-7). 13 were "not addressed: the model proposed no change for it". Almost all of the 13 are "bundles X with Y, non-atomic" complaints. The remediation contract is one rewrite per criterion and cannot split a criterion in two, so the model rightly proposes nothing. The reviewer keeps producing findings that the only automatic fix cannot apply. The 5 high "missing dependency on STORY-003" findings are not remediation-eligible at all.
+
+**Fixed:** the rubric defines atomic as one setup and one action, however many outcomes are checked; several scenarios in one criterion is `split_ac`, advisory like the other structural actions; the review doc marks structural findings "advisory: not applied automatically".
+
+### 7. The architecture review "fixed" a requirements rule by contradicting it — high, confirmed
+
+The architecture review listed as a contradiction: requirements allow `birth_year=1815` (the STORY-004 example), the data model says 1900–current. The rewrite resolved it in the architecture by changing the rule to "`birth_year` may be from `1` to the current local year … `birth_year=1815` is valid" (SPEC_ARCHITECTURE.md:151, :451). SPEC_REQUIREMENTS.md still says 1900–current in four places (:48, :70, :600, :611 `INVALID_YEAR`). Coding and acceptance prompts now get both.
+
+The spec check should have corrected the example (issue 1 dropped it). The architecture should not redefine a requirements rule.
+
+**Fixed:** issue 1's fix lets the spec check correct the `1815` example before the architecture is written. The architecture review lists as contradictions only places where the architecture disagrees with a stated requirements rule, marks a requirements-internal disagreement `REQUIREMENTS-INTERNAL`, and the rewrite is told never to change a rule to fit an example.
+
+## Review of the day's fixes (2026-12-08, after the run)
+
+Three reviews read `c4baffd`, `2b0c7a1` and the uncommitted fixes above, and ran most findings against lumina's data. Every finding below is **fixed** (uncommitted, 2026-12-08) and covered by tests; none is yet proven by a build.
+
+| # | Finding | Severity | Fix |
+|---|---|---|---|
+| A | The reconciler's key-match guard dropped a correct match whenever another spec title was slightly closer: STORY-006 "Edit a birthday record" lost its files, criteria and links to STORY-008 | medium | Refuse a key match only on evidence of a swap (`_belongs_elsewhere`) |
+| B | Input corrections matched values by characters: `1.5` → `2.5` read as `1` → `2`; times, short numbers, a changed `GET`/`DELETE`, two ids merged into one, and two changes in one path were all judged wrongly | high | Whole-token values (`_tokens`, `_changed_values`, `_then_refusal`) |
+| C | The rules row cap was applied before the reading's own consistency verdicts, so 26 consistent rows could push a genuine contradiction out | high | Cap after the drops; genuine rows past it are `over_limit` |
+| D | Over-limit findings never made the check incomplete; an open contradiction was erased whenever its story was read again | medium | Over-limit marks the check incomplete; table rows stay until settled or their criterion is gone |
+| E | Remediation fell back to every criterion when a finding's named ones matched none, so an unrelated rewrite could mark a high finding fixed; a second rewrite of the same criterion was dropped and misreported | medium | `_named_criteria` returns nothing with a reason; duplicates prefer the cross-story rewrite and say which was used |
+| F | The stack check called `react-vite (node toolchain)` and `playwright/node` a Node backend, and missed `C# / .NET` | medium | Runtimes in a frontend-tooling root are the toolchain; `.NET`/`C#` caught; `.py` in Java builds documented as allowed |
+| G | Three network-recovery redispatch paths dropped `stable_messages`, giving false cache-drift warnings | low | Passed through |
+| H | `stall_watchdog_seconds_per_role` accepted misspelt roles and string values silently | low | Rejected by config validation; the gateway warns on what it drops |
+| I | A `--reuse-specs` architecture rebuild: cost not subtracted, ran with `architecture.enabled` false, renamed a new on-stack file aside when only its review failed, never retried after a failure; stack-fix rewrites got the whole budget again | low | All fixed; `architecture.enabled` is now a valid config key (validation used to reject it); requirements synthesis cost is subtracted too |
+| J | The spec check ignored the second reading's verdicts without a `fault`, dropped a quotation of just the faulty value (`bc2`), marked a retried-then-successful reading incomplete, and waited on a hung primer | low | `_fault_of` infers; 3-character minimum within the criterion; finding calls non-essential; primer cancelled |
+| K | The planner's `depends_on` and requirement links never survived the reconciler (older than today): every story was re-written with `depends_on = []` and links read from a field stored stories lack | high | Read before the wipe, carried onto the matched spec story, dependencies renamed to spec keys |
+| L | The brownfield architecture snapshot was told to follow the locked stack | low | `GREENFIELD_STACK_INVENTORY_RULE`, greenfield only |
+| M | Legacy raw keys (`STORY-1`) did not count as taken, so `STORY-001` could be duplicated | low | Compared canonically |
+| O | The review's `stack_violations` were returned and never read | low | `spec_review_node` logs them and adds them to the follow-up questions; the CLI review path raises on them |
+| P | The review doc left the Remediation cell blank for `rewrite_ac` findings the pass never took up | low | `_explain_unremediated` gives the reason |
+
+**What to look for in the next build:**
+- The reconcile log line ends "N dependencies carried, M dropped" with N > 0.
+- `stories.depends_on` is non-empty for planned dependencies.
+- `story_satisfies_req` includes the planner's FR links, not only identity, feature and epic links.
+- SPEC_CHECK.md lists over-limit findings under "Not checked" if there are more than 30.
+- DECOMPOSITION_REVIEW.md has no blank Remediation cells.

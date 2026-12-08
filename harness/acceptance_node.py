@@ -1012,6 +1012,11 @@ _IMPORT_OK_MARKER = "__ACCEPTANCE_APP_IMPORT_OK__"
 
 
 def _auth_anchor_file(workspace: str) -> str:
+    """Where repair should look for the credential check: the file that reads
+    it, else the usual places."""
+    schemes = ag.find_auth_schemes(workspace)
+    if schemes:
+        return schemes[0].file
     for cand in ("server/app/api/deps.py", "server/app/security.py",
                  "app/api/deps.py", "app/security.py", "api/deps.py", "security.py"):
         if os.path.isfile(os.path.join(workspace, cand)):

@@ -28249,34 +28249,65 @@ _SPEC_REVIEW_SYSTEM_PROMPT = _SPEC_REVIEW_PROMPT_TEMPLATE.format(
 #: in: lumina 01a255c8 grew SPEC_ARCHITECTURE.md from 23,094 to 38,956
 #: characters with a second copy of each behaviour, free to drift from the
 #: first.
+#:
+#: Asked for structural gaps, the reviewer still listed the inside of
+#: components the architecture does have: "no explicit toggle component or
+#: state field", "no hook that triggers the tel: URL on tap" (lumina
+#: 01a25661: 13 of 15 gaps), and the rewrite grew the architecture from
+#: 39,013 to 57,123 characters. A gap is a behaviour with no owner at all.
+#:
+#: The same run's reviewer reported the requirements disagreeing with
+#: themselves (an example using ``birth_year=1815`` where the rules allow
+#: 1900 onwards) as a contradiction of the architecture, and the rewrite
+#: changed the architecture's rule to fit the example. The architecture
+#: follows the rules the requirements state; it does not settle their
+#: internal disagreements.
 _ARCHITECTURE_REVIEW_SYSTEM_PROMPT = _SPEC_REVIEW_PROMPT_TEMPLATE.format(
     document="architecture specification",
     source_key="structural_gaps",
     source_item=(
-        "STORY-id: behaviour the Requirements Specification fixes that no "
-        "component, endpoint, data field, job or screen of this architecture "
-        "would implement, and what is missing"),
+        "STORY-id: behaviour the Requirements Specification fixes that has "
+        "no owner in this architecture at all, and what kind of owner is "
+        "missing"),
     source_rule=(
         "The Requirements Specification, when supplied, is the SOURCE OF "
         "TRUTH for behaviour. The architecture is the design that implements "
-        "it and refers to it by story id; it is NOT meant to repeat it. Put "
-        'into "structural_gaps" only behaviour the architecture gives no '
-        "place to: no component, endpoint, data field, job or screen that "
-        "would carry it. Screen text, labels, messages, option lists, sort "
-        "orders and acceptance criteria that the architecture does not "
-        "restate are not gaps: never list them, here or under "
-        "\"completeness\". An architecture statement "
-        "that disagrees with the requirements goes under \"contradictions\"."),
+        "it and refers to it by story id; it is NOT meant to repeat it, and "
+        "it is not a detailed design. Put into \"structural_gaps\" only "
+        "behaviour that NO component, endpoint, data field, job or screen of "
+        "the architecture would own. When a named component is the natural "
+        "owner, the behaviour is covered, even if the architecture does not "
+        "list that component's controls, state fields, props, handlers, "
+        "internal calls or log statements: those are the implementer's "
+        "choices, never gaps. Screen text, labels, messages, option lists, "
+        "sort orders and acceptance criteria that the architecture does not "
+        "restate are not gaps either: never list them, here or under "
+        "\"completeness\".\n\n"
+        "Under \"contradictions\" list only places where the architecture "
+        "disagrees with a rule the Requirements Specification states (its "
+        "data model, validation rules, endpoints, defaults); the requirements "
+        "are right and the architecture must change. When the requirements "
+        "disagree with themselves (an example that breaks a stated rule, or "
+        "two rules), the architecture must not pick a side: start that item "
+        "with \"REQUIREMENTS-INTERNAL:\" and name both statements."),
     source_why="a behaviour with nowhere to live cannot be built",
 )
 
 _ARCHITECTURE_REVISE_RULE = (
-    "Close each structural gap in the critique by adding the component, "
-    "endpoint, field, job or screen that implements it, and name the story it "
+    "Close each structural gap in the critique with the smallest addition "
+    "that gives the behaviour an owner, usually one line in the section of "
+    "the component, endpoint or screen that owns it, and name the story it "
     "serves by id (\"implements STORY-006\"). Do NOT copy requirement text, "
     "screen wording, messages or acceptance criteria into the architecture: "
     "SPEC_REQUIREMENTS.md holds them, and a second copy drifts from the "
-    "first.\n\n"
+    "first. Keep every section the critique does not name as it is: do not "
+    "expand, re-explain or re-format it.\n\n"
+    "Where the critique reports a contradiction between the architecture and "
+    "the requirements, change the architecture to follow the rule the "
+    "requirements state. Never change a rule to fit an example. Items marked "
+    "REQUIREMENTS-INTERNAL are not the architecture's to settle: keep "
+    "following the rule the requirements state (data model, validation "
+    "rules), not an example that breaks it.\n\n"
 )
 
 
@@ -28738,7 +28769,12 @@ async def review_and_revise_spec(
                 with open(spec_path, "w", encoding="utf-8") as f:
                     f.write(revised_text)
                 result["revised"] = True
-                logger.info("[spec_review] Revised spec written to %s.", spec_path)
+                # The rewrite regenerates the whole document; its growth is
+                # what every later prompt that carries the document pays for.
+                growth = (len(revised_text) - len(original_spec)) / max(1, len(original_spec))
+                logger.info(
+                    "[spec_review] Revised spec written to %s (%d → %d chars, %+.0f%%).",
+                    spec_path, len(original_spec), len(revised_text), growth * 100)
             except OSError as exc:
                 logger.warning("[spec_review] Failed to overwrite %s: %s", spec_path, exc)
 
@@ -28829,6 +28865,16 @@ async def spec_review_node(state: AgentState) -> dict[str, Any]:
     new_budget = review_result["new_budget_usd"]
     review_path = review_result["review_path"]
     critique = review_result["critique"] or {}
+    # An architecture still off the locked stack after its review is built
+    # from by every later prompt. Its departures are already in the critique
+    # (so in the follow-up questions); say so where the operator looks too.
+    stack_violations = list(review_result.get("stack_violations") or [])
+    if stack_violations:
+        logger.warning(
+            "[spec_review] SPEC_ARCHITECTURE.md still departs from the locked "
+            "technology stack after its review; added to the follow-up "
+            "questions: %s", "; ".join(v[:160] for v in stack_violations),
+        )
 
     # Aggregate token tracker across whichever dispatches actually fired.
     token_tracker = state.get("token_tracker", {})
@@ -28841,6 +28887,16 @@ async def spec_review_node(state: AgentState) -> dict[str, Any]:
     # reads state["discovery_questions"], so populate that. We also reset the
     # discovery counters so the loop renders these as a fresh round.
     followups = _review_followups_to_discovery_shape(critique, gate)
+    if stack_violations:
+        followups.append({
+            "name": "Locked technology stack (Architecture)",
+            "questions": [
+                {"id": f"STACK{i + 1}", "critical": False,
+                 "text": (f"The architecture departs from the locked technology "
+                          f"stack: {v}. The next revision will use the locked "
+                          f"stack instead — reply only if that is wrong.")}
+                for i, v in enumerate(stack_violations)],
+        })
     discovery_payload: dict[str, Any] = {
         "modules": followups,
         "complete": False,
@@ -28866,6 +28922,7 @@ async def spec_review_node(state: AgentState) -> dict[str, Any]:
             "discovery_critical_remaining": 0,
             "discovery_complete": False,
             "discovery_question_count": 0,
+            "stack_violations": stack_violations,
         },
     }
     if gate == "REQUIREMENTS":

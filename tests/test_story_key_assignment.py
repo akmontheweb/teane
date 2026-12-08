@@ -106,3 +106,53 @@ class TestReconcilerKeyMatchNeedsTheTitle:
         matches = _match_llm_to_spec(self._SPEC, stored)
         assert matches["STORY-004"]["story_key"] == "STORY-004"
         assert matches["STORY-013"]["story_key"] == "STORY-013"
+
+    def test_a_reworded_title_closer_to_another_spec_story_keeps_its_key(self, caplog):
+        # lumina 01a25661 review: the planner's own STORY-006, reworded, is a
+        # little closer to spec STORY-008's title than to its own, but not
+        # close enough to be STORY-008's, and STORY-008 has its own story.
+        spec = [
+            {"story_key": "STORY-006",
+             "title": "Update an existing record and refresh dashboard data"},
+            {"story_key": "STORY-008", "title": "View individual record details"},
+        ]
+        stored = [
+            {"story_key": "STORY-006", "title": "Edit a birthday record"},
+            {"story_key": "STORY-008", "title": "View individual record details"},
+        ]
+        matches = _match_llm_to_spec(spec, stored)
+        assert matches["STORY-006"]["title"] == "Edit a birthday record"
+        assert matches["STORY-008"]["story_key"] == "STORY-008"
+        assert "not matched by key" not in caplog.text
+
+    def test_a_closer_spec_story_that_has_its_own_match_does_not_take_it(self):
+        spec = [
+            {"story_key": "STORY-001", "title": "Change a birthday record"},
+            {"story_key": "STORY-002", "title": "Edit a birthday record inline"},
+        ]
+        stored = [
+            {"story_key": "STORY-001", "title": "Edit a birthday record in place"},
+            {"story_key": "STORY-002", "title": "Edit a birthday record inline"},
+        ]
+        from harness.spec_reconciler import _title_similarity as sim
+        hit = stored[0]["title"]
+        assert sim(spec[1]["title"], hit) > max(sim(spec[0]["title"], hit), 0.55)
+        matches = _match_llm_to_spec(spec, stored)
+        assert matches["STORY-001"]["story_key"] == "STORY-001"
+        assert matches["STORY-002"]["story_key"] == "STORY-002"
+
+
+def test_a_legacy_raw_key_counts_as_taken(conn):
+    # Review of 2026-12-08: keys in use were compared raw, so a row stored as
+    # STORY-1 did not stop a new STORY-001.
+    conn.execute(
+        "INSERT INTO stories(workspace, story_key, feature_id, title, depends_on,"
+        " scope_files, status, build_kind, created_at) SELECT 'ws', 'STORY-1', id,"
+        " 'Legacy', '[]', '[]', 'done', 'greenfield', '2026-01-01' FROM features"
+        " WHERE workspace='ws'")
+    keys = story_state.create_stories(conn, "ws", [
+        _story("STORY-001", "New"), _story("STORY-009", "Other", depends_on=["STORY-001"]),
+    ])
+    assert keys == ["STORY-010", "STORY-009"]
+    # A dependency on the legacy story's key still names that story.
+    assert story_state.get_story(conn, "ws", "STORY-009")["depends_on"] == ["STORY-001"]

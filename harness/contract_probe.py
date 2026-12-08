@@ -44,6 +44,7 @@ CODE_TIME = "CONTRACT_TIME_DIRECT_READ"
 CODE_AUTH_ENV = "CONTRACT_AUTH_NOT_CONFIGURABLE"
 CODE_AUTH_OPEN = "CONTRACT_AUTH_NOT_ENFORCED"
 CODE_AUTH_ANY = "CONTRACT_AUTH_ACCEPTS_ANY_CREDENTIAL"
+CODE_AUTH_VALID = "CONTRACT_AUTH_REJECTS_CONFIGURED_CREDENTIAL"
 
 DEFAULT_MAX_ROUTES = 6
 DEFAULT_MAX_SITES = 5
@@ -190,11 +191,6 @@ def check_db_configurable(
 # 2b. Authentication exists, so its credential must be suppliable
 # ---------------------------------------------------------------------------
 
-# Real authentication code, not a comment that mentions it.
-_AUTH_USE_RE = re.compile(
-    r"""\bHTTPBearer\b|\bAPIKeyHeader\b|startswith\(\s*["']Bearer\b""")
-
-
 def check_auth_configurable(workspace: str, auth: Any) -> list[Finding]:
     """The app authenticates requests but the harness cannot give a test a credential.
 
@@ -206,24 +202,28 @@ def check_auth_configurable(workspace: str, auth: Any) -> list[Finding]:
     """
     if auth is not None:
         return []
-    for path, rel in _py_files(workspace):
-        text = _read(path)
-        m = _AUTH_USE_RE.search(text)
-        if m:
-            line = text.count("\n", 0, m.start()) + 1
-            return [Finding(
-                "auth_configurable", CODE_AUTH_ENV, rel, line,
-                f"{rel}:{line} — the app authenticates requests, but the "
-                "credential cannot be supplied through the environment, so a "
-                "test has no way to provide one. Hold the credential in a "
-                "`pydantic_settings.BaseSettings` field whose name ends in "
-                "`token` or `api_key` (for example `api_token`), read from the "
-                "environment, and let the environment value take precedence "
-                "over any token the app generates or stores itself. Compare "
-                "it with `hmac.compare_digest` in one dependency applied to "
-                "every non-public route.",
-            )]
-    return []
+    # The same reading of the code that discovery uses, so the two cannot
+    # disagree about whether the app authenticates (lumina 01a25661: a
+    # ``Header`` parameter or ``request.headers`` read was invisible to both).
+    from harness.acceptance_gen import find_auth_schemes
+
+    schemes = find_auth_schemes(workspace)
+    if not schemes:
+        return []
+    scheme = schemes[0]
+    rel, line = scheme.file, scheme.line
+    return [Finding(
+        "auth_configurable", CODE_AUTH_ENV, rel, line,
+        f"{rel}:{line} — the app reads a credential from the "
+        f"`{scheme.header}` header, but the credential cannot be supplied "
+        "through the environment, so a test has no way to provide one. Hold "
+        "the credential in a `pydantic_settings.BaseSettings` field whose name "
+        "ends in `token` or `api_key` (for example `api_token`), read from the "
+        "environment, and let the environment value take precedence over any "
+        "token the app generates or stores itself. Compare it with "
+        "`hmac.compare_digest` in one dependency applied to every non-public "
+        "route.",
+    )]
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +343,16 @@ def test_contract_auth_blocks_anonymous(client):
     )
 
 
+def test_contract_auth_accepts_configured_credential(client):
+    seen = _statuses(client)
+    refused = [p for p, (a, _b, g) in seen.items()
+               if a in _REJECTED and g in _REJECTED]
+    assert not refused, (
+        "CONTRACT_AUTH_REJECTS_CONFIGURED_CREDENTIAL: these routes reject the "
+        "credential the environment configures: " + repr({{p: seen[p] for p in refused}})
+    )
+
+
 def test_contract_auth_rejects_wrong_credential(client):
     seen = _statuses(client)
     loose = [p for p, (a, b, _g) in seen.items()
@@ -382,16 +392,27 @@ def findings_from_outcomes(
         msg = getattr(o, "message", "") or ""
         m = _PROBE_FAIL_RE.search(msg)
         code = m.group(1) if m else (
-            CODE_AUTH_OPEN if "blocks_anonymous" in nodeid else CODE_AUTH_ANY)
+            CODE_AUTH_OPEN if "blocks_anonymous" in nodeid
+            else CODE_AUTH_VALID if "accepts_configured" in nodeid else CODE_AUTH_ANY)
         raw = (m.group(2) if m else msg).strip()
         detail = raw.splitlines()[0][:600] if raw else ""
+        if code == CODE_AUTH_VALID:
+            what = (
+                "the app rejects the credential its environment variable "
+                f"configures. {detail} The value set in the environment must "
+                "be the credential the app accepts: let it take precedence "
+                "over any key the app generates, stores in a file or caches. "
+                "Do not relax the check for tests.")
+        else:
+            what = (
+                "the app declares a credential mechanism but does not enforce "
+                f"it. {detail} Enforce the credential on every non-public "
+                "route with one shared dependency and compare it to the "
+                "configured value; reject a missing or wrong credential with "
+                "401. Do not relax the check for tests.")
         out.append(Finding(
             "auth_enforced", code, security_file or "server/app/security.py", 0,
-            f"{code.replace('CONTRACT_', '')}: the app declares a credential "
-            f"mechanism but does not enforce it. {detail} Enforce the "
-            "credential on every non-public route with one shared dependency "
-            "and compare it to the configured value; reject a missing or "
-            "wrong credential with 401. Do not relax the check for tests.",
+            f"{code.replace('CONTRACT_', '')}: {what}",
         ))
     return out
 

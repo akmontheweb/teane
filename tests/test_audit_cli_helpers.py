@@ -167,3 +167,63 @@ def test_continue_on_length_rejects_unknown_role():
     assert "continue_on_length.planing" in msg
     # difflib suggestion guides the operator.
     assert "did you mean" in msg
+
+
+@pytest.mark.parametrize("entry, expected", [
+    ({"planing": 600}, "stall_watchdog_seconds_per_role.planing' is not a known NodeRole"),
+    ({"planning": -5}, "must be a number of seconds >= 0"),
+    ({"planning": True}, "must be a number of seconds >= 0"),
+    ({"planning": "600"}, "must be a number of seconds >= 0"),
+])
+def test_stall_watchdog_per_role_rejects_unusable_entries(entry, expected):
+    # Review of 2026-12-08: unknown roles and bad values were dropped silently.
+    bad_config = {
+        "models": {"any": {"provider": "deepseek", "model_id": "x", "api_key": ""}},
+        "model_routing": {
+            "planning_primary": "any",
+            "patching_primary": "any",
+            "repair_primary": "any",
+        },
+        "persistence": {"db_path": "~/.harness/x.db"},
+        "token_budget": {"hard_cap_usd": 1.0},
+        "sandbox": {"backend": "bare"},
+        "product_spec_dir": "product_spec",
+        "llm_dispatch": {"stall_watchdog_seconds_per_role": entry},
+    }
+    with pytest.raises(cli_mod.ConfigError) as ex:
+        cli_mod.validate_config_strict(bad_config, source="<test>")
+    assert expected in str(ex.value)
+
+
+def test_the_gateway_warns_on_the_entries_it_drops(caplog):
+    from harness.gateway import _stall_watchdog_per_role
+
+    assert _stall_watchdog_per_role(
+        {"planning": 900, "planing": 3, "repair": -1, "patching": 1e9}) == {
+        "planning": 900.0, "patching": 86400.0}
+    assert "planing is not a role" in caplog.text
+    assert "repair must be a number" in caplog.text
+
+
+def _minimal(**extra):
+    return {
+        "models": {"any": {"provider": "deepseek", "model_id": "x", "api_key": ""}},
+        "model_routing": {
+            "planning_primary": "any", "patching_primary": "any",
+            "repair_primary": "any",
+        },
+        "persistence": {"db_path": "~/.harness/x.db"},
+        "token_budget": {"hard_cap_usd": 1.0},
+        "sandbox": {"backend": "bare"},
+        "product_spec_dir": "product_spec",
+        **extra,
+    }
+
+
+def test_the_architecture_step_can_be_switched_off():
+    # Review of 2026-12-08: cmd_run read architecture.enabled, but validation
+    # rejected the key, so it could not be set.
+    cli_mod.validate_config_strict(_minimal(architecture={"enabled": False}), source="<t>")
+    with pytest.raises(cli_mod.ConfigError) as ex:
+        cli_mod.validate_config_strict(_minimal(architecture={"enabled": "no"}), source="<t>")
+    assert "architecture.enabled" in str(ex.value)

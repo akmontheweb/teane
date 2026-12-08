@@ -345,3 +345,83 @@ def test_an_architecture_critique_s_dropped_list_is_not_reported_as_drops(tmp_pa
 
     assert "dropped_requirements" not in res
     assert "original product spec" not in caplog.text
+
+
+# lumina 01a25661: 13 of 15 "gaps" were the inside of components the
+# architecture has, the architecture grew 46%, and the rewrite changed the
+# architecture's rule to fit an example that broke the requirements' rule.
+
+
+def test_the_inside_of_a_component_is_not_a_structural_gap(tmp_path):
+    spec = tmp_path / "SPEC_ARCHITECTURE.md"
+    spec.write_text("# Architecture")
+    gw = _StubGateway(json.dumps({"followup_questions": []}), "# Revised")
+    _run(gw, str(spec), "ARCHITECTURE")
+
+    [system] = _system_prompts(gw, NodeRole.DOC_REVIEWER)
+    assert "the behaviour is covered" in system
+    assert "never gaps" in system
+    [revise] = [m[1]["content"] for r, m in gw.calls if r == NodeRole.PLANNING]
+    assert "smallest addition" in revise
+    assert "Keep every section the critique does not name as it is" in revise
+
+
+def test_the_architecture_follows_the_requirements_rules(tmp_path):
+    spec = tmp_path / "SPEC_ARCHITECTURE.md"
+    spec.write_text("# Architecture")
+    gw = _StubGateway(json.dumps({"followup_questions": []}), "# Revised")
+    _run(gw, str(spec), "ARCHITECTURE")
+
+    [system] = _system_prompts(gw, NodeRole.DOC_REVIEWER)
+    assert "REQUIREMENTS-INTERNAL:" in system
+    assert "the requirements are right and the architecture must change" in system
+    [revise] = [m[1]["content"] for r, m in gw.calls if r == NodeRole.PLANNING]
+    assert "Never change a rule to fit an example" in revise
+
+
+def test_the_growth_of_a_revised_spec_is_logged(tmp_path, caplog):
+    import logging
+    spec = tmp_path / "SPEC_ARCHITECTURE.md"
+    spec.write_text("# Architecture\n" + "x" * 98)
+    gw = _StubGateway(json.dumps({"followup_questions": []}), "# Revised\n" + "y" * 140)
+    with caplog.at_level(logging.INFO):
+        _run(gw, str(spec), "ARCHITECTURE")
+    assert "(113 → 150 chars, +33%)" in caplog.text
+
+
+def test_an_architecture_still_off_stack_after_review_is_asked_about(tmp_path, monkeypatch):
+    # Review of 2026-12-08: the review's ``stack_violations`` were returned and
+    # never read.
+    from harness import graph
+
+    spec = tmp_path / "SPEC_ARCHITECTURE.md"
+    spec.write_text("# Architecture")
+
+    async def _fake_review(spec_path, gate, **kwargs):
+        return {"ok": True, "new_budget_usd": 0.9, "review_path": "r.md",
+                "critique": {}, "token_usage_list": [],
+                "stack_violations": ["root `client` declares stack `vue`"]}
+
+    class _Config:
+        doc_reviewer_primary = "stub:reviewer"
+        max_doc_review_cycles = 1
+
+    class _Gateway:
+        def aggregate_tokens(self, tracker, usage):
+            return tracker
+
+    monkeypatch.setattr(graph, "review_and_revise_spec", _fake_review)
+    monkeypatch.setattr(graph, "get_gateway_config", lambda: _Config())
+    monkeypatch.setattr(graph, "get_gateway", lambda: _Gateway())
+    delta = asyncio.run(graph.spec_review_node({
+        "current_gate": "ARCHITECTURE",
+        "spec_architecture_path": str(spec),
+        "workspace_path": str(tmp_path),
+        "harness_config": {},
+        "budget_remaining_usd": 1.0,
+        "loop_counter": {},
+        "messages": [],
+    }))
+    assert delta["node_state"]["stack_violations"] == ["root `client` declares stack `vue`"]
+    questions = delta["discovery_questions"]["modules"][-1]["questions"]
+    assert "`vue`" in questions[0]["text"]

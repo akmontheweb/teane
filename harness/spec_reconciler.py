@@ -25,7 +25,10 @@ that this reconciler contains:
    nominates).
 
 The reconciler eliminates all three by making the spec authoritative
-for structure. LLM output is retained for path hints only.
+for structure. The planner's output is retained for what the spec does not
+say: each matched story's ``scope_files``, its ``depends_on`` (renamed to
+spec keys) and the requirements it cited (its ``story_satisfies_req``
+links).
 """
 
 from __future__ import annotations
@@ -310,6 +313,46 @@ def _title_similarity(a: str, b: str) -> float:
     return 0.5 * jacc + 0.5 * seq
 
 
+def _belongs_elsewhere(
+    spec: dict[str, Any],
+    hit: dict[str, Any],
+    spec_stories: list[dict[str, Any]],
+    llm_by_key: dict[str, dict[str, Any]],
+) -> bool:
+    """Whether ``hit``, stored under ``spec``'s key, is another spec story's.
+
+    Only evidence of a swap counts: another spec story whose title is closer
+    to ``hit``'s, close enough to match it by title, and that has no stored
+    story under its own key agreeing with it as well. A planner that rewords
+    a title keeps its key (create_stories keeps planner keys), so a closer
+    title alone is not enough: lumina 01a25661 review, "Edit a birthday
+    record" stored as STORY-006 lost its key match to spec STORY-008 "View
+    individual record details", then cleared no title threshold, and spec
+    STORY-006 "Update an existing record and refresh dashboard data" was
+    left with no files.
+    """
+    own = _title_similarity(spec["title"], hit["title"])
+    for other in spec_stories:
+        if other is spec:
+            continue
+        theirs = _title_similarity(other["title"], hit["title"])
+        if theirs <= own or theirs < _MATCH_THRESHOLD:
+            continue
+        their_hit = llm_by_key.get(other["story_key"])
+        if their_hit is not None and their_hit is not hit and _title_similarity(
+                other["title"], their_hit["title"]) >= theirs:
+            continue
+        logger.warning(
+            "[spec_reconciler] stored %s %r matches spec %s %r by title "
+            "(%.2f) better than spec %s %r (%.2f), and %s has no closer story "
+            "of its own — not matched by key; matching by title instead.",
+            hit["story_key"], hit["title"], other["story_key"], other["title"],
+            theirs, spec["story_key"], spec["title"], own, other["story_key"],
+        )
+        return True
+    return False
+
+
 def _match_llm_to_spec(
     spec_stories: list[dict[str, Any]],
     llm_stories: list[dict[str, Any]],
@@ -318,12 +361,11 @@ def _match_llm_to_spec(
 
     Match precedence:
 
-    1. Exact ``story_key`` match, when the stored story's title is closer
-       to this spec story's title than to any other spec story's. The key
-       alone is not trusted: a story stored under another story's key
-       (lumina 01a255c8, where stories were numbered in the planner's
-       order) would hand each spec story its neighbour's files, criteria
-       and requirement links.
+    1. Exact ``story_key`` match, unless :func:`_belongs_elsewhere` finds
+       the stored story is another spec story's. The key alone is not
+       trusted: a story stored under another story's key (lumina 01a255c8,
+       where stories were numbered in the planner's order) would hand each
+       spec story its neighbour's files, criteria and requirement links.
     2. Best fuzzy title similarity above ``_MATCH_THRESHOLD``.
     3. No match (spec story keeps empty ``scope_files``).
     """
@@ -335,21 +377,7 @@ def _match_llm_to_spec(
         hit = llm_by_key.get(spec["story_key"])
         if hit is None:
             continue
-        own = _title_similarity(spec["title"], hit["title"])
-        closer = max(
-            (s for s in spec_stories if s is not spec),
-            key=lambda s: _title_similarity(s["title"], hit["title"]),
-            default=None,
-        )
-        if closer is not None and _title_similarity(
-                closer["title"], hit["title"]) > own:
-            logger.warning(
-                "[spec_reconciler] stored %s %r is closer by title to spec %s "
-                "%r than to spec %s %r — not matched by key; matching by "
-                "title instead.",
-                hit["story_key"], hit["title"], closer["story_key"],
-                closer["title"], spec["story_key"], spec["title"],
-            )
+        if _belongs_elsewhere(spec, hit, spec_stories, llm_by_key):
             continue
         by_key[spec["story_key"]] = hit
         if hit in llm_unused:
@@ -465,19 +493,58 @@ def _insert_story(
     description: str,
     scope_files: list[str],
     now: str,
+    depends_on: Optional[list[str]] = None,
 ) -> int:
     cur = conn.execute(
         "INSERT INTO stories("
         " workspace, story_key, feature_id, title, description,"
         " depends_on, scope_files, status, external_ref, build_kind, cr_ids,"
         " created_at"
-        ") VALUES(?, ?, ?, ?, ?, '[]', ?, 'planned', NULL, 'greenfield', NULL, ?)",
+        ") VALUES(?, ?, ?, ?, ?, ?, ?, 'planned', NULL, 'greenfield', NULL, ?)",
         (
             workspace, story_key, feature_id, title, description,
+            json.dumps(list(depends_on or [])),
             json.dumps(list(scope_files or [])), now,
         ),
     )
     return int(cur.lastrowid)
+
+
+def _carried_dependencies(
+    parsed_stories: list[dict[str, Any]],
+    matches: dict[str, dict[str, Any]],
+) -> tuple[dict[str, list[str]], list[str]]:
+    """``({spec story key: its dependencies in spec keys}, [dropped])``.
+
+    The planner's ``depends_on`` names stored stories; each stored story the
+    reconciler matched is now its spec story, so each dependency is renamed
+    to that spec key. A dependency on a stored story no spec story matched,
+    or on a spec story not being written, cannot be kept and is reported.
+    Before, every story was rewritten with ``depends_on = []`` and the
+    planner's ordering was lost on every build.
+    """
+    canon = story_state._canon
+    written = {canon(s["story_key"]) for s in parsed_stories}
+    spec_of_stored = {
+        canon(hit["story_key"]): canon(spec_key)
+        for spec_key, hit in matches.items()
+        if canon(spec_key) in written
+    }
+    out: dict[str, list[str]] = {}
+    dropped: list[str] = []
+    for spec_key, hit in matches.items():
+        own = canon(spec_key)
+        if own not in written:
+            continue
+        deps: list[str] = []
+        for dep in hit.get("depends_on") or []:
+            target = spec_of_stored.get(canon(str(dep)))
+            if target is None:
+                dropped.append(f"{own} → {dep}")
+            elif target != own and target not in deps:
+                deps.append(target)
+        out[own] = deps
+    return out, dropped
 
 
 def _insert_acs(
@@ -652,6 +719,17 @@ def reconcile_workspace_from_spec(
         if not s["feature"] or s["feature"] not in feature_keys
     ]
 
+    # The planner's requirement links and dependencies, read before the wipe
+    # below cascades them away, and carried onto the spec stories they match.
+    llm_req_keys = story_state.requirement_keys_by_story(conn, workspace)
+    carried_deps, dropped_deps = _carried_dependencies(parsed["stories"], matches)
+    if dropped_deps:
+        logger.warning(
+            "[spec_reconciler] %d planner dependency(ies) name a story no spec "
+            "story matched and are not kept: %s",
+            len(dropped_deps), ", ".join(dropped_deps[:10]),
+        )
+
     now = story_state._utcnow_iso()
     with conn:
         _wipe_workspace(conn, workspace)
@@ -710,6 +788,7 @@ def reconcile_workspace_from_spec(
                 description=spec["description"],
                 scope_files=scope_files,
                 now=now,
+                depends_on=carried_deps.get(spec_key, []),
             )
             # ADR-0004: re-attach the folded [NFR:...] ACs decomposition wrote
             # onto this functional story so the embedded constraint survives the
@@ -762,7 +841,10 @@ def reconcile_workspace_from_spec(
             # ``requirement STORY-N``) mirrors the SAFe spec convention
             # where every story heading is itself a requirement; when
             # the LLM's story cites additional ``requirement_keys``
-            # (FEAT-*, FR-*, NFR-*), they are added on top. Missing
+            # (FEAT-*, FR-*, NFR-*), they are added on top: decomposition
+            # wrote them as links, read above before the wipe (they were
+            # once read from a ``requirement_keys`` field the stored story
+            # never had, so none survived). Missing
             # requirement rows (rare — happens when the spec was
             # revised between ingest and reconcile) are logged but
             # do not abort — a broken spec must never poison the run.
@@ -770,7 +852,7 @@ def reconcile_workspace_from_spec(
             self_ref = spec["story_key"]
             if self_ref in req_id_by_key:
                 candidate_req_keys.add(self_ref)
-            for llm_key in ((llm_hit or {}).get("requirement_keys") or []):
+            for llm_key in (llm_req_keys.get(llm_hit["id"], []) if llm_hit else []):
                 canonical = canonicalize_req_key(str(llm_key))
                 if canonical in req_id_by_key:
                     candidate_req_keys.add(canonical)
@@ -817,6 +899,8 @@ def reconcile_workspace_from_spec(
         "features_written": len(feature_id_by_key),
         "stories_written": stories_written,
         "story_satisfies_req_written": links_written,
+        "depends_on_carried": sum(len(d) for d in carried_deps.values()),
+        "depends_on_dropped": len(dropped_deps),
         "spec_features_seen": len(parsed["features"]),
         "spec_stories_seen": len(parsed["stories"]),
         "orphan_stories": len(orphan_stories_after),
@@ -835,12 +919,13 @@ def reconcile_workspace_from_spec(
         "[spec_reconciler] wrote %d features, %d stories, %d "
         "story_satisfies_req edges from spec; LLM had %d stories "
         "(%d matched by key, %d by title, %d spec stories unmatched); "
-        "orphaned %d",
+        "%d dependencies carried, %d dropped; orphaned %d",
         summary["features_written"], summary["stories_written"],
         summary["story_satisfies_req_written"],
         summary["llm_before"]["story_count"], summary["key_matched"],
         summary["fuzzy_matched"] - summary["key_matched"],
-        summary["unmatched_spec_stories"], summary["orphan_stories"],
+        summary["unmatched_spec_stories"], summary["depends_on_carried"],
+        summary["depends_on_dropped"], summary["orphan_stories"],
     )
     return summary
 

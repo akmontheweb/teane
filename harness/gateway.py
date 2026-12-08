@@ -4984,6 +4984,7 @@ class Gateway:
                         force_local=force_local, model_override=model_override,
                         tools=tools, tool_choice=tool_choice,
                         cache_family=cache_family,
+                        stable_messages=stable_messages,
                         _thinking_override=_thinking_override, **llm_kwargs,
                     ),
                 )
@@ -5111,6 +5112,7 @@ class Gateway:
                         force_local=force_local, model_override=model_override,
                         tools=tools, tool_choice=tool_choice,
                         cache_family=cache_family,
+                        stable_messages=stable_messages,
                         _thinking_override=_thinking_override, **llm_kwargs,
                     ),
                 )
@@ -5142,6 +5144,7 @@ class Gateway:
                         force_local=force_local, model_override=model_override,
                         tools=tools, tool_choice=tool_choice,
                         cache_family=cache_family,
+                        stable_messages=stable_messages,
                         _thinking_override=_thinking_override, **llm_kwargs,
                     ),
                 )
@@ -5816,6 +5819,37 @@ def _find_closest_match(target: str, candidates: set[str]) -> Optional[str]:
     return None
 
 
+def _stall_watchdog_per_role(raw: Any) -> dict[str, float]:
+    """``llm_dispatch.stall_watchdog_seconds_per_role`` as the gateway uses
+    it: known role names to seconds in [0, 86400]. An entry that cannot be
+    used is dropped with a warning, never silently (review of 2026-12-08: a
+    misspelt role name left that role on the global watchdog unnoticed).
+    ``teane`` config validation rejects the same entries up front."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        logger.warning(
+            "[gateway] llm_dispatch.stall_watchdog_seconds_per_role must be an "
+            "object of role name to seconds; got %s — ignored.", type(raw).__name__)
+        return {}
+    roles = {r.value for r in NodeRole}
+    out: dict[str, float] = {}
+    for key, value in raw.items():
+        name = str(key)
+        if name not in roles:
+            logger.warning(
+                "[gateway] llm_dispatch.stall_watchdog_seconds_per_role.%s is not "
+                "a role (%s) — ignored.", name, ", ".join(sorted(roles)))
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            logger.warning(
+                "[gateway] llm_dispatch.stall_watchdog_seconds_per_role.%s must be "
+                "a number of seconds >= 0; got %r — ignored.", name, value)
+            continue
+        out[name] = min(float(value), 86400.0)
+    return out
+
+
 def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
     """
     Build a Gateway instance from a .harness_config.json dictionary.
@@ -6442,14 +6476,9 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             default=DEFAULT_STALL_WATCHDOG_SECONDS,
             floor=0.0, ceiling=86400.0,
         ),
-        stall_watchdog_seconds_per_role={
-            str(k): min(float(v), 86400.0)
-            for k, v in (
-                llm_dispatch.get("stall_watchdog_seconds_per_role") or {}
-            ).items()
-            if isinstance(v, (int, float)) and not isinstance(v, bool)
-            and float(v) >= 0
-        },
+        stall_watchdog_seconds_per_role=_stall_watchdog_per_role(
+            llm_dispatch.get("stall_watchdog_seconds_per_role"),
+        ),
         stall_watchdog_repeat_seconds=_clamp_positive_float(
             llm_dispatch.get(
                 "stall_watchdog_repeat_seconds",

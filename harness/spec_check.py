@@ -13,8 +13,11 @@ Three steps, run after the requirements are written and before architecture:
 2. **Confirm.** A finding must quote the specification, and the quotes are
    checked to be there. A second call, which is not told what the first one
    concluded, has to reach the same conclusion. Anything in doubt is dropped.
-3. **Resolve.** A wrong expected result is corrected (the example itself is
-   never changed). A contradiction between rules is settled by a recorded
+3. **Resolve.** A wrong expected result is corrected; when the fault is in
+   the example's input instead (a value that breaks a format rule, so the
+   example cannot test what its title says), only that value is corrected and
+   the expected result is kept. Either correction must still test what the
+   title says. A contradiction between rules is settled by a recorded
    assumption. A criterion the build cannot verify, or a contradiction that
    cannot be settled without weakening the specification, goes into its
    ``Checked by hand`` table.
@@ -50,6 +53,11 @@ WRONG = "wrong_expectation"
 CONFLICT = "conflict"
 UNVERIFIABLE = "unverifiable"
 
+#: Where a wrong example's fault lies.
+FAULT_RESULT = "result"
+FAULT_INPUT = "input"
+FAULTS = (FAULT_RESULT, FAULT_INPUT)
+
 #: What happened to a finding.
 CORRECTED = "corrected"
 DECIDED = "decided"
@@ -57,6 +65,9 @@ MARKED = "marked"
 OPEN = "open"
 REPORTED = "reported"
 DROPPED = "dropped"
+
+#: The ``not_checked`` entry for the reading of rule against rule.
+RULES_ITEM = "the rules against each other"
 
 #: Why a criterion may be left to a person. Anything else is the build's job.
 MANUAL_KINDS: dict[str, str] = {
@@ -104,6 +115,16 @@ _QUOTING = (
     "without ellipses and without a label or table name you added."
 )
 
+_FAULT = (
+    "Decide where the fault lies. It is in the RESULT when the example's input "
+    "is valid and the rules give another outcome. It is in the INPUT when a "
+    "value in the Given or When breaks a rule (a format, a range, a required "
+    "field), so the example cannot reach what its title says it tests: a "
+    "\"missing record returns not found\" example whose id is not a valid id "
+    "tests a malformed id, not a missing record. Then the value is what is "
+    "wrong, and the expected result follows the title."
+)
+
 _SETTLED = (
     "A disagreement that an assumption in the specification already settles is "
     "not a contradiction. Differences of wording, missing detail and matters "
@@ -122,6 +143,7 @@ class CheckSettings:
     max_findings: int = 30
     max_correction_attempts: int = 2
     max_product_spec_chars: int = 24000
+    cache_warmup_seconds: float = 10.0
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "CheckSettings":
@@ -142,12 +164,15 @@ class CheckSettings:
                 1, int(raw.get("max_correction_attempts", base.max_correction_attempts))),
             max_product_spec_chars=max(
                 0, int(raw.get("max_product_spec_chars", base.max_product_spec_chars))),
+            cache_warmup_seconds=max(
+                0.0, float(raw.get("cache_warmup_seconds", base.cache_warmup_seconds))),
         )
 
 
 @dataclasses.dataclass
 class Finding:
     kind: str
+    fault: str = ""       # WRONG only: FAULT_RESULT or FAULT_INPUT
     story_key: str = ""
     title: str = ""
     quote_a: str = ""
@@ -245,7 +270,9 @@ def _read_stories(text: str) -> list[_Story]:
     return stories
 
 
-def _shared_rules(text: str) -> str:
+def shared_rules(text: str) -> str:
+    """The specification's project-wide rules, data model and assumptions:
+    what every criterion is judged against."""
     from harness.spec_slice import cross_cutting_context
 
     return _OMIT_RE.sub("", cross_cutting_context(text)).strip()
@@ -290,16 +317,49 @@ def _quoted(source_flat: str, quote: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _salvage_rows(text: str, key: str) -> list[Any]:
+    """The complete objects at the start of the ``key`` list of a JSON reply
+    that does not parse, usually because it was cut off at the output limit.
+
+    The rules pass once lost all 208 of its rows to one unterminated string at
+    the end (lumina 01a255c8).
+    """
+    match = re.search(r'"%s"\s*:\s*\[' % re.escape(key), text)
+    if not match:
+        return []
+    decoder = json.JSONDecoder()
+    rows: list[Any] = []
+    at = match.end()
+    while True:
+        while at < len(text) and text[at] in " \t\r\n,":
+            at += 1
+        if at >= len(text) or text[at] != "{":
+            return rows
+        try:
+            row, at = decoder.raw_decode(text, at)
+        except ValueError:
+            return rows
+        rows.append(row)
+
+
 class _Model:
-    def __init__(self, gateway: Any, budget: float, floor: float, concurrency: int):
+    def __init__(
+        self, gateway: Any, budget: float, floor: float, concurrency: int,
+        system: str,
+    ):
         self.gateway = gateway
         self.budget = budget
         self.floor = floor
         self._slots = asyncio.Semaphore(concurrency)
         self.failed = 0
+        # The same first message for every call of the check, so the
+        # provider's prefix cache serves the rules and the product
+        # specification after the first call (lumina 01a255c8: every call put
+        # them inside one user message after call-specific text, and missed).
+        self.system = system
 
     async def ask(
-        self, prompt: str, family: str, *, wide: bool = False,
+        self, prompt: str, family: str, *, wide: bool = False, rows_key: str = "",
     ) -> Optional[dict[str, Any]]:
         """The model's JSON object, or None. Never raises.
 
@@ -307,6 +367,9 @@ class _Model:
         reasoning on it spent its whole output budget thinking and returned
         nothing (lumina, twice: about seven minutes each, then the answer in
         seconds without it), so it goes to the reviewer role when one is set.
+
+        ``rows_key`` names a list in the reply. When the reply does not parse,
+        its complete rows are kept and ``"_cut_off": True`` is set.
         """
         from harness.decomposition import strip_json_fence
         from harness.gateway import NodeRole
@@ -321,19 +384,36 @@ class _Model:
             before = self.budget
             try:
                 response, after = await self.gateway.dispatch(
-                    messages=[{"role": "user", "content": prompt}],
+                    messages=[
+                        {"role": "system", "content": self.system},
+                        {"role": "user", "content": prompt},
+                    ],
                     role=role,
                     budget_remaining_usd=before,
                     cache_family=f"spec_check:{family}",
+                    # Only the system message is shared between calls; the
+                    # user message is each call's own question.
+                    stable_messages=1,
                 )
                 # Calls run side by side: take off what this one spent.
                 self.budget -= max(0.0, before - float(after))
-                data = json.loads(strip_json_fence(
-                    getattr(response, "content", "") or ""))
+                raw = strip_json_fence(getattr(response, "content", "") or "")
             except Exception as exc:  # noqa: BLE001 — never stop a build
                 logger.warning("[spec-check] %s call failed: %s", family, exc)
                 self.failed += 1
                 return None
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            rows = _salvage_rows(raw, rows_key) if rows_key else []
+            if not rows:
+                logger.warning("[spec-check] %s call failed: %s", family, exc)
+                self.failed += 1
+                return None
+            logger.warning(
+                "[spec-check] %s reply did not parse (%s); keeping its %d "
+                "complete row(s).", family, exc, len(rows))
+            return {rows_key: rows, "_cut_off": True}
         if not isinstance(data, dict):
             self.failed += 1
             return None
@@ -349,6 +429,17 @@ def _product(product_spec: str) -> str:
     return f"\n\n# Product specification (highest authority)\n{product_spec}" if product_spec else ""
 
 
+def _system_prompt(rules: str, product_spec: str) -> str:
+    """The first message of every call: the same text each time, so after the
+    first call the provider serves it from its prefix cache."""
+    return (
+        "You are checking a software requirements specification before it is "
+        "built. Each request below asks one question about it; answer only "
+        "that question, in the JSON it asks for.\n\n"
+        f"# Shared rules\n{rules}{_product(product_spec)}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # 1. Find
 # ---------------------------------------------------------------------------
@@ -358,7 +449,7 @@ def _manual_kinds() -> str:
     return "\n".join(f'- "{k}": {v}' for k, v in MANUAL_KINDS.items())
 
 
-def _examples_prompt(rules: str, batch: list[_Story], product_spec: str) -> str:
+def _examples_prompt(batch: list[_Story]) -> str:
     kinds = _manual_kinds()
     stories = []
     for story in batch:
@@ -367,10 +458,8 @@ def _examples_prompt(rules: str, batch: list[_Story], product_spec: str) -> str:
         stories.append(f"## {story.key}\n{story.entries[0].context}\n\n"
                        f"### Criteria of {story.key} to judge\n{listed}")
     return (
-        "You are checking a software requirements specification before it is "
-        "built. Find acceptance criteria that no correct implementation could "
-        "pass, and criteria this build cannot verify.\n\n"
-        f"# Shared rules\n{rules}{_product(product_spec)}\n\n"
+        "Find acceptance criteria that no correct implementation could pass, "
+        "and criteria this build cannot verify.\n\n"
         "# Stories\n" + "\n\n".join(stories) + "\n\n"
         "# Task\n"
         "Work through EVERY listed criterion. Take its Given and When as exact "
@@ -380,22 +469,28 @@ def _examples_prompt(rules: str, batch: list[_Story], product_spec: str) -> str:
         f"by step. {_UNSTATED}\n\n"
         "Verdicts:\n"
         '- "ok"\n'
-        f'- "{WRONG}": the rules require a different result than the Then states.\n'
-        f'- "{CONFLICT}": two statements (two rules, a default and a rule, or '
-        "the example's setup and a rule) cannot both hold.\n"
+        f'- "{WRONG}": the rules require a different result than the Then '
+        "states, or a value in the example's input breaks a rule so the "
+        "example cannot test what its title says.\n"
+        f'- "{CONFLICT}": two statements (two rules, or a default and a rule) '
+        "cannot both hold. An example's own input value breaking a rule is "
+        f'not a conflict: it is "{WRONG}" with fault "{FAULT_INPUT}".\n'
         f'- "{UNVERIFIABLE}": nothing in the expected result can be checked by '
         "this build, for one of the reasons listed.\n\n"
-        f"{_SETTLED}\n\n{_PRECEDENCE}\n\n"
+        f"{_FAULT}\n\n{_SETTLED}\n\n{_PRECEDENCE}\n\n"
         f"What the build can do: {_CAPABILITIES}\n{_NOT_UNVERIFIABLE}\n"
         f"Reasons:\n{kinds}\n\n"
         "Return ONLY a JSON object, one result per listed criterion:\n"
         '{"results": [{"id": "C1", "working": "<the calculation, briefly>", '
         '"verdict": "ok"}]}\n'
-        f'For "{WRONG}" add "quote_rule" (copied exactly from a rule), '
-        '"quote_example" (copied exactly from the criterion) and '
-        '"corrected_steps" (all its Given/When/Then lines, one per line, with '
-        "the Given and When lines unchanged and only the expected result "
-        "corrected).\n"
+        f'For "{WRONG}" add "fault" ("{FAULT_RESULT}" or "{FAULT_INPUT}"), '
+        '"quote_rule" (copied exactly from a rule), "quote_example" (copied '
+        'exactly from the criterion) and "corrected_steps" (all its '
+        "Given/When/Then lines, one per line). For a fault in the result, the "
+        "Given and When lines stay unchanged and only the expected result is "
+        "corrected. For a fault in the input, the Then lines stay unchanged "
+        "and only the values in the Given and When lines change, with the "
+        "same wording, so the example tests what its title says.\n"
         f'For "{CONFLICT}" add "quote_a" and "quote_b" (copied exactly), '
         '"example" (one concrete input for which they demand different '
         'results) and "decision" (one or two sentences that settle it).\n'
@@ -404,37 +499,40 @@ def _examples_prompt(rules: str, batch: list[_Story], product_spec: str) -> str:
     )
 
 
-def _rules_text(rules: str, stories: list[_Story]) -> str:
-    """The statements of the specification. Each criterion is examined on its
-    own, so they are left out of the reading of rule against rule."""
-    parts = [rules]
-    parts.extend(
+def _story_statements(stories: list[_Story]) -> str:
+    """The stories' statements without their criteria. Each criterion is
+    examined on its own, so they are left out of the reading of rule against
+    rule; the shared rules are in the system message."""
+    return "\n\n".join(
         f"## {s.key}\n{s.entries[0].context}" for s in stories if s.entries)
-    return "\n\n".join(parts)
 
 
-def _rules_prompt(spec: str, product_spec: str) -> str:
+def _rules_prompt(stories: list[_Story], max_rows: int) -> str:
+    # Only contradictions, with no field for "these agree", and a stated
+    # limit: a row format that allowed "contradiction": false had the model
+    # list agreeing pairs, then repeat them until its output ran out (lumina
+    # 01a255c8: 208 rows, 23 distinct pairs, 203 of them false).
     return (
         "Find contradictions in this requirements specification: pairs of "
         "statements for which there is a concrete input where one demands a "
         "result the other forbids. Check each default and each data-model "
         "constraint against the rules that depend on it.\n\n"
-        f"# Requirements specification\n{spec}{_product(product_spec)}\n\n"
+        f"# Statements of the stories\n{_story_statements(stories)}\n\n"
         f"{_SETTLED}\n\n{_PRECEDENCE}\n\n"
         "Return ONLY a JSON object:\n"
         '{"conflicts": [{"quote_a": "...", "quote_b": "...", "example": '
         '"<concrete input>", "working": "<what each demands for it>", '
-        '"contradiction": true or false, "decision": "<one or two sentences '
-        'that settle it>"}]}\n'
-        "List only pairs that cannot both hold; never list a pair to show that "
-        "it agrees. Set \"contradiction\" to false if your working shows both "
-        f"can hold. {_QUOTING} An empty list is a good answer."
+        '"decision": "<one or two sentences that settle it>"}]}\n'
+        "Every row is a contradiction you have worked through for its input. "
+        "Never add a row for a pair that agrees, and never list the same pair "
+        f"twice. List at most {max_rows} rows, the most certain first, and "
+        f"stop there. {_QUOTING} A consistent specification has none: an "
+        'empty list, {"conflicts": []}, is the expected answer.'
     )
 
 
 async def _find_examples(
-    model: _Model, rules: str, batch: list[_Story], product_spec: str,
-    source_flat: str, result: CheckResult,
+    model: _Model, batch: list[_Story], source_flat: str, result: CheckResult,
 ) -> list[Finding]:
     entries = {e.ident: e for story in batch for e in story.entries}
     verdicts: dict[str, dict[str, Any]] = {}
@@ -445,7 +543,7 @@ async def _find_examples(
         asked = [dataclasses.replace(s, entries=[e for e in s.entries if e.ident in missing])
                  for s in batch]
         data = await model.ask(
-            _examples_prompt(rules, [s for s in asked if s.entries], product_spec),
+            _examples_prompt([s for s in asked if s.entries]),
             "examples")
         rows = (data or {}).get("results")
         for row in rows if isinstance(rows, list) else []:
@@ -464,6 +562,8 @@ async def _find_examples(
             kind=verdict, story_key=entry.story_key, title=entry.criterion.title,
             working=_text(row, "working"), old_steps=entry.criterion.detail)
         if verdict == WRONG:
+            fault = _text(row, "fault")
+            finding.fault = fault if fault in FAULTS else FAULT_RESULT
             finding.quote_a = _text(row, "quote_rule")
             finding.quote_b = _text(row, "quote_example")
             finding.new_steps = _text(row, "corrected_steps")
@@ -488,17 +588,26 @@ async def _find_examples(
 
 
 async def _find_rule_conflicts(
-    model: _Model, spec: str, product_spec: str, source_flat: str,
-    result: CheckResult,
+    model: _Model, stories: list[_Story], source_flat: str, result: CheckResult,
+    max_rows: int,
 ) -> list[Finding]:
-    data = await model.ask(_rules_prompt(spec, product_spec), "rules", wide=True)
+    data = await model.ask(_rules_prompt(stories, max_rows), "rules", wide=True,
+                           rows_key="conflicts")
     rows = (data or {}).get("conflicts")
     if not isinstance(rows, list):
-        result.not_checked.append("the rules against each other")
+        result.not_checked.append(RULES_ITEM)
         return []
+    if (data or {}).get("_cut_off"):
+        # The rows that did arrive are real findings; the rest of the reading
+        # is missing, so the check is recorded as incomplete.
+        logger.warning(
+            "[spec-check] the reading of the rules against each other was cut "
+            "off; %d complete row(s) kept.", len(rows))
+        result.not_checked.append(
+            f"{RULES_ITEM} (the reply was cut off after {len(rows)} complete row(s))")
     findings = []
-    for row in rows:
-        if not isinstance(row, dict) or row.get("contradiction") is not True:
+    for row in rows[:max_rows]:
+        if not isinstance(row, dict):
             continue
         finding = Finding(
             kind=CONFLICT, quote_a=_text(row, "quote_a"), quote_b=_text(row, "quote_b"),
@@ -508,6 +617,10 @@ async def _find_rule_conflicts(
                 and _quoted(source_flat, finding.quote_b) and finding.example):
             finding.outcome, finding.note = DROPPED, "its quotations are not in the specification"
         findings.append(finding)
+    if len(rows) > max_rows:
+        logger.warning(
+            "[spec-check] the rules reading returned %d rows; the first %d are kept "
+            "(spec_check.max_findings).", len(rows), max_rows)
     return findings
 
 
@@ -530,69 +643,110 @@ def _unique(findings: list[Finding]) -> list[Finding]:
 # ---------------------------------------------------------------------------
 
 
-def _outcome_prompt(rules: str, entry: _Entry, steps: str, product_spec: str) -> str:
+def _outcome_prompt(entry: _Entry, steps: str) -> str:
     return (
-        "Decide whether the expected result of one example is what the rules "
-        "require. Start from its Given and When, apply the rules, work out "
-        "the result step by step, and only then read the Then. "
-        f"{_UNSTATED}\n\n"
-        f"# Shared rules\n{rules}{_product(product_spec)}\n\n"
+        "Decide whether one example is right: its expected result must be what "
+        "the rules require for its input, and its input must let it test what "
+        "its title says. Start from its Given and When, check each value "
+        "against the rules, work out the result step by step, and only then "
+        f"read the Then. {_UNSTATED}\n\n{_FAULT}\n\n"
         f"# Story {entry.story_key}\n{entry.context}\n\n"
         f"# Example\n{entry.criterion.title}\n{steps}\n\n"
         "Return ONLY a JSON object: "
         '{"working": "<the calculation>", "required_result": "<what the rules '
-        'require>", "follows_rules": true or false}. Answer false only when '
-        "an implementation that obeys the rules would fail this example."
+        'require for this input>", "follows_rules": true or false, '
+        '"tests_title": true or false, "fault": "result" or "input"}. '
+        '"follows_rules" is false only when an implementation that obeys the '
+        "rules would fail this example. \"tests_title\" is false only when a "
+        "value in the input keeps the example from testing what its title "
+        'says. Give "fault" only when one of them is false.'
     )
 
 
+def _fault_of(reading: dict[str, Any] | None, fallback: str) -> str:
+    fault = _text(reading or {}, "fault")
+    return fault if fault in FAULTS else fallback
+
+
+def _correct_prompt(entry: _Entry, fault: str, required: str, problem: str) -> str:
+    if fault == FAULT_INPUT:
+        task = (
+            "A value in this example's input breaks a rule, so the example "
+            "cannot test what its title says. Change only the values in its "
+            "Given and When lines so that they follow the rules and the "
+            "example tests its title; keep the wording of every line and keep "
+            "every Then line exactly as it is.")
+    else:
+        task = (
+            "Correct the expected result of this example. Keep every Given "
+            "and When line exactly as it is. Keep the checks as specific as "
+            "before.")
+    return (
+        f"{task}\n\n{_FAULT}\n\n"
+        f"# Story {entry.story_key}\n{entry.context}\n\n"
+        f"# Example\n{entry.criterion.title}\n{entry.criterion.detail}\n\n"
+        f"# What the rules require\n{required}\n\n"
+        + (f"# Why the last correction was not accepted\n{problem}\n\n" if problem else "")
+        + 'Return ONLY a JSON object: {"corrected_steps": "<all the '
+        'Given/When/Then lines, one per line>"}'
+    )
+
+
+def _correction_refusal(fault: str, old: spec_criteria.Criterion, steps: str) -> str:
+    if fault == FAULT_INPUT:
+        return spec_criteria.input_correction_refusal(old, steps)
+    return spec_criteria.correction_refusal(old, steps)
+
+
 async def _confirm_wrong(
-    model: _Model, rules: str, entry: _Entry, finding: Finding,
-    product_spec: str, attempts: int,
+    model: _Model, entry: _Entry, finding: Finding, attempts: int,
 ) -> None:
-    second = await model.ask(
-        _outcome_prompt(rules, entry, entry.criterion.detail, product_spec), "confirm")
-    if (second or {}).get("follows_rules") is not False:
+    second = await model.ask(_outcome_prompt(entry, entry.criterion.detail), "confirm")
+    reading = second or {}
+    if reading.get("follows_rules") is not False and reading.get("tests_title") is not False:
         finding.outcome, finding.note = DROPPED, "a second reading did not find it wrong"
         return
-    required = _text(second or {}, "required_result")
-    steps = finding.new_steps
+    # The second reading looked at this example alone; where it names the
+    # fault, it decides which half of the example is corrected.
+    fault = _fault_of(reading, finding.fault or FAULT_RESULT)
+    required = _text(reading, "required_result")
+    # The first reading's correction is only of use when it fixed the same half.
+    steps = finding.new_steps if fault == (finding.fault or FAULT_RESULT) else ""
     problem = ""
     for attempt in range(attempts):
-        if attempt:
+        if attempt or not steps:
             revised = await model.ask(
-                "Correct the expected result of this example. Keep every Given "
-                "and When line exactly as it is. Keep the checks as specific "
-                "as before.\n\n"
-                f"# Shared rules\n{rules}{_product(product_spec)}\n\n"
-                f"# Story {entry.story_key}\n{entry.context}\n\n"
-                f"# Example\n{entry.criterion.title}\n{entry.criterion.detail}\n\n"
-                f"# What the rules require\n{required}\n\n"
-                f"# Why the last correction was not accepted\n{problem}\n\n"
-                'Return ONLY a JSON object: {"corrected_steps": "<all the '
-                'Given/When/Then lines, one per line>"}', "correct")
+                _correct_prompt(entry, fault, required, problem), "correct")
             steps = _text(revised or {}, "corrected_steps")
-        problem = spec_criteria.correction_refusal(entry.criterion, steps)
+        problem = _correction_refusal(fault, entry.criterion, steps)
         if problem:
             continue
-        check = await model.ask(
-            _outcome_prompt(rules, entry, steps, product_spec), "confirm")
-        if (check or {}).get("follows_rules") is True:
-            finding.new_steps, finding.outcome = steps, CORRECTED
+        check = await model.ask(_outcome_prompt(entry, steps), "confirm")
+        check = check or {}
+        if check.get("follows_rules") is True and check.get("tests_title") is True:
+            finding.new_steps, finding.outcome, finding.fault = steps, CORRECTED, fault
             return
-        problem = "a second reading found it still wrong: " + _text(check or {}, "required_result")
+        if (fault == FAULT_RESULT and check.get("follows_rules") is True
+                and check.get("tests_title") is False):
+            # The result now follows from the input, but the input still does
+            # not test the title: the input was at fault all along.
+            fault = FAULT_INPUT
+            problem = ("its expected result follows the rules, but its input "
+                       "does not test what its title says: " + _text(check, "working"))
+            continue
+        problem = "a second reading found it still wrong: " + _text(check, "required_result")
+    finding.fault = fault
     finding.outcome = OPEN
     finding.note = f"no correction was accepted ({problem})"
 
 
 async def _confirm_conflict(
-    model: _Model, rules: str, context: str, finding: Finding,
-    product_spec: str, decide: bool, attempts: int, settled: list[str],
+    model: _Model, context: str, finding: Finding,
+    decide: bool, attempts: int, settled: list[str],
 ) -> None:
     base = (
-        f"# Shared rules\n{rules}{_product(product_spec)}\n\n"
-        + ("# Decisions already recorded\n"
-           + "\n".join(f"- {d}" for d in settled) + "\n\n" if settled else "")
+        ("# Decisions already recorded\n"
+         + "\n".join(f"- {d}" for d in settled) + "\n\n" if settled else "")
         + (f"# Story\n{context}\n\n" if context else "")
         + f"# Statement A\n{finding.quote_a}\n\n# Statement B\n{finding.quote_b}\n\n"
         f"# Input\n{finding.example}\n\n"
@@ -746,6 +900,8 @@ def _report(result: CheckResult, stamp: str, mode: str) -> str:
             name = f"{f.story_key} — {f.title}" if f.story_key else "Between rules"
             lines += [f"### {name}", "", f"- Finding: {f.kind}"]
             for label, value in (
+                    ("Fault", f"in the {'input' if f.fault == FAULT_INPUT else 'expected result'}"
+                     if f.kind == WRONG else ""),
                     ("Statement", f.quote_a), ("Against", f.quote_b),
                     ("Example", f.example), ("Working", f.working),
                     ("Decision", f.decision if f.kind == CONFLICT else ""),
@@ -761,6 +917,24 @@ def _report(result: CheckResult, stamp: str, mode: str) -> str:
         lines += [f"## Not checked ({len(result.not_checked)})", ""]
         lines += [f"- {item}" for item in result.not_checked] + [""]
     return "\n".join(lines)
+
+
+async def _find_all(
+    model: _Model, stories: list[_Story], batches: list[list[_Story]],
+    source_flat: str, result: CheckResult, settings: CheckSettings,
+) -> list[list[Finding]]:
+    """Run the readings. The first one goes alone for up to
+    ``cache_warmup_seconds`` so the provider has the shared system message in
+    its cache before the rest start; started together, every call paid for
+    it in full (lumina 01a255c8: 0 cached tokens on all six calls)."""
+    jobs = [_find_examples(model, b, source_flat, result) for b in batches]
+    jobs.append(_find_rule_conflicts(model, stories, source_flat, result,
+                                     settings.max_findings))
+    first = asyncio.ensure_future(jobs[0])
+    if len(jobs) > 1 and settings.cache_warmup_seconds > 0:
+        await asyncio.wait({first}, timeout=settings.cache_warmup_seconds)
+    rest = await asyncio.gather(*jobs[1:])
+    return [await first, *rest]
 
 
 async def check_spec(
@@ -827,17 +1001,17 @@ async def _check(
         logger.warning("[spec-check] %s; the specification was not checked.", result.skipped)
         return
 
-    model = _Model(gateway, budget_usd, floor, settings.concurrency)
-    rules = _shared_rules(spec)
+    rules = shared_rules(spec)
+    # Every call starts with the same system message, the shared rules and
+    # the product specification, so the provider's prefix cache serves it
+    # after the first call.
+    model = _Model(gateway, budget_usd, floor, settings.concurrency,
+                   system=_system_prompt(rules, product_spec))
     source_flat = _flat(spec) + " " + _flat(product_spec)
     batches = _batches(stories, settings.max_chars_per_call)
     logger.info("[spec-check] examining %d criteria in %d call(s).",
                 result.criteria, len(batches) + 1)
-    found = await asyncio.gather(
-        *(_find_examples(model, rules, b, product_spec, source_flat, result)
-          for b in batches),
-        _find_rule_conflicts(model, _rules_text(rules, stories), product_spec,
-                             source_flat, result))
+    found = await _find_all(model, stories, batches, source_flat, result, settings)
     result.findings = _unique([f for group in found for f in group])
 
     # Conflicts last: they are the most numerous, and what the cap cuts.
@@ -851,7 +1025,7 @@ async def _check(
     for finding in pending[:settings.max_findings]:
         entry = entries.get((finding.story_key, finding.title))
         if finding.kind == WRONG and entry:
-            jobs.append(_confirm_wrong(model, rules, entry, finding, product_spec,
+            jobs.append(_confirm_wrong(model, entry, finding,
                                        settings.max_correction_attempts))
         elif finding.kind == CONFLICT:
             conflicts.append((finding, entry.context if entry else ""))
@@ -863,8 +1037,7 @@ async def _check(
     settled: list[str] = []
     for finding, context in conflicts:
         await _confirm_conflict(
-            model, rules, context, finding, product_spec, decide,
-            settings.max_correction_attempts, settled)
+            model, context, finding, decide, settings.max_correction_attempts, settled)
         if finding.outcome == DECIDED:
             settled.append(finding.decision)
     result.budget_remaining_usd = model.budget
@@ -875,7 +1048,7 @@ async def _check(
                    for f in result.findings if f.outcome == CORRECTED}
         if changes:
             updated, _applied, refused = spec_criteria.rewrite(
-                updated, changes, refusal=spec_criteria.correction_refusal)
+                updated, changes, refusal=spec_criteria.example_correction_refusal)
             for finding in result.findings:
                 why = refused.get((finding.story_key, finding.title))
                 if finding.outcome == CORRECTED and why:
@@ -885,9 +1058,9 @@ async def _check(
         # have been looked at again: keep it.
         checked = set() if model.failed else {s.key for s in stories} - {
             item.split(":", 1)[0] for item in result.not_checked}
-        rows = _hand_rows(updated, result.findings, checked,
-                          not model.failed
-                          and "the rules against each other" not in result.not_checked)
+        rules_checked = not model.failed and not any(
+            item.startswith(RULES_ITEM) for item in result.not_checked)
+        rows = _hand_rows(updated, result.findings, checked, rules_checked)
         if rows != spec_criteria.parse_hand_checks(updated):
             updated = spec_criteria.write_hand_checks(updated, rows)
         if updated != spec:

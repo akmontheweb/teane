@@ -77,7 +77,8 @@ def _gather_stories(conn: Any, workspace: str) -> list[dict[str, Any]]:
 
 def _finding(story_key: str, dimension: str, severity: str, problem: str,
              suggested_action: str, *, source: str,
-             remediable: bool = True) -> dict[str, Any]:
+             remediable: bool = True,
+             criteria: Sequence[str] = ()) -> dict[str, Any]:
     """``remediable=False`` marks a finding the Phase-2 pass must not act
     on even though its ``suggested_action`` says otherwise.
 
@@ -86,6 +87,9 @@ def _finding(story_key: str, dimension: str, severity: str, problem: str,
     do not exist. Remediation then selects it and finds nothing to rewrite,
     dispatching an LLM call that can only no-op. The outcome is correct but
     accidental; this makes the exclusion explicit.
+
+    ``criteria`` are the titles of the criteria the problem is in, as the
+    reviewer names them; remediation rewrites only those.
     """
     return {
         "story_key": story_key,
@@ -95,6 +99,7 @@ def _finding(story_key: str, dimension: str, severity: str, problem: str,
         "suggested_action": suggested_action,
         "source": source,
         "remediable": remediable,
+        "criteria": [str(c) for c in criteria if str(c).strip()],
     }
 
 
@@ -231,7 +236,12 @@ Return ONLY a JSON array (no prose, no code fence). One element per problem foun
 {"story_key": "<STORY-key or the first of a pair>", "dimension": \
 "right_sizing"|"overlap"|"ac_quality"|"dependency"|"balance", \
 "severity": "high"|"medium"|"low", "problem": "<one sentence>", \
-"suggested_action": "split"|"merge"|"rewrite_ac"|"add_dependency"|"resize"}
+"suggested_action": "split"|"merge"|"rewrite_ac"|"add_dependency"|"resize", \
+"criteria": ["<title of each criterion the problem is in, copied exactly>"]}
+For an ac_quality finding, "criteria" names the criteria of that story the \
+problem is in, and only those: they are what will be rewritten. When a \
+criterion disagrees with a criterion of another story, say so in "problem" \
+and name that story's key.
 
 SEVERITY — judge IMPACT, never the dimension. Any dimension can be any \
 severity; an ac_quality finding is high when the criterion cannot be \
@@ -359,9 +369,11 @@ async def review_decomposition_quality(
                 "across stories on purpose.", sk,
             )
             continue
+        named = item.get("criteria")
         findings.append(_finding(
             sk, dim, sev, str(item.get("problem") or "").strip(), action,
-            source="llm"))
+            source="llm",
+            criteria=[str(c) for c in named] if isinstance(named, list) else ()))
     return findings, budget
 
 
@@ -391,9 +403,18 @@ async def review_decomposition_quality(
 #     UPSERTed on (story_id, ac_key)), so every ``test_verifies_ac`` edge
 #     stays and the traceability audit (`teane audit`, which gates CI) sees
 #     no change.
+#   * Each finding goes to the model with only the criteria it names, and the
+#     model says which finding each rewrite fixes. Sent every criterion of a
+#     flagged story without the finding, it could only tidy criteria nobody
+#     flagged (lumina 01a255c8: 9 rewrites, all of them quote marks around
+#     text already there, none of the 11 flagged problems touched).
 #   * A rewrite that drops a stated value (quoted string, number, path, field
 #     name), expects less than before, or would change how the specification
-#     reads back is refused and logged.
+#     reads back is refused and logged. The one exception is a finding that a
+#     criterion disagrees with another story's criterion: that story's
+#     criteria are shown read-only, and the rewrite may correct the expected
+#     result, or a value in the input, the way the specification check does
+#     (spec_criteria.example_correction_refusal).
 #   * The AC COUNT per story never changes, and ordinals are preserved.
 #     Adding or dropping an AC would silently change coverage denominators.
 #   * ``[NFR:...]``-tagged criteria are never touched. ADR-0004 owns that
@@ -407,30 +428,41 @@ async def review_decomposition_quality(
 #     text exactly as it was.
 
 _REMEDIATION_PROMPT = """\
-You are tightening acceptance criteria that a quality review flagged as \
-not testable or ambiguous.
+You are fixing acceptance criteria that a quality review found a problem with.
 
-Each item has a `title` (a fixed name you cannot change) and a `text`: either \
-its Given/When/Then steps, one per line, or, for a one-line criterion, the \
-criterion itself. Rewrite ONLY `text` so it names a concrete, observable \
-outcome — a status code, a rendered string, a stored value, a specific error. \
-Keep the original intent exactly; do not broaden it, do not narrow it, and do \
-not split one criterion into several.
+Each finding gives a story, the problem the review found, and the criteria of \
+that story the problem concerns. Each criterion has an `ac_key`, a `title` (a \
+fixed name you cannot change) and a `text`: its Given/When/Then steps, one per \
+line, or, for a one-line criterion, the criterion itself. A finding may also \
+show criteria of other stories it cites. Those, and the shared rules, are \
+read-only.
+
+Fix the problem the finding names, and nothing else. Return a row only for a \
+criterion you changed to fix it. Return no row for a finding you cannot fix \
+without inventing a requirement. Putting quote marks around text, or other \
+tidying, does not fix anything.
 
 Rules:
 - Steps stay steps: every line starts with Given, When, Then, And or But. A \
 one-line criterion stays one line. No markdown, no commentary.
 - Keep every value the original states (quoted strings, numbers, dates, paths, \
 field names) and every expected result. You may add precision, never remove it.
-- If a criterion is already fine, or you cannot improve it without inventing a \
-requirement that is not implied, return its ORIGINAL text unchanged.
+- One exception: when the problem is that this criterion disagrees with a \
+criterion of another story shown to you, you may make it agree. Correct \
+either its expected result (the Then lines), keeping every Given and When \
+line, or, when a value in its input breaks a rule, only that value, keeping \
+the wording of every line and the expected result. The shared rules decide \
+which result is right; where they say nothing, agree with the other story.
 - Never invent a threshold, timeout, or numeric limit that the criterion does \
 not already imply. "Fast" becomes an observable outcome, not "under 200ms" \
 unless 200ms was already stated.
 
 Return ONLY a JSON array (no prose, no code fence):
-[{"ac_key": "<unchanged>", "text": "<rewritten text, newlines as \\n>"}]
+[{"finding": "<finding id>", "ac_key": "<unchanged>", \
+"text": "<rewritten text, newlines as \\n>"}]
 """
+
+_STORY_KEY_RE = re.compile(r"\bSTORY-(?:NFR-)?\d+\b", re.IGNORECASE)
 
 
 # Severities that qualify an ``ac_quality`` finding for rewriting, widest
@@ -483,6 +515,71 @@ def _ac_is_remediable(text: str) -> bool:
     return not _NFR_TAG_RE.match(text.strip())
 
 
+def _named_criteria(
+    finding: dict[str, Any], criteria: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """The criteria ``finding`` is about: those the reviewer named, else those
+    whose title its problem quotes, else (nothing to go on) all of them."""
+    named = {_normalize_title(t) for t in finding.get("criteria") or []}
+    picked = [c for c in criteria if _normalize_title(c["text"]) in named]
+    if picked:
+        return picked
+    problem = f" {_normalize_title(str(finding.get('problem') or ''))} "
+    picked = [c for c in criteria
+              if len(_normalize_title(c["text"])) >= 8
+              and f" {_normalize_title(c['text'])} " in problem]
+    return picked or list(criteria)
+
+
+def _cited_stories(finding: dict[str, Any], known: set[str]) -> list[str]:
+    """Other stories the finding's problem names, in the order it names them."""
+    from harness import story_state
+
+    own = story_state._canon(str(finding.get("story_key") or ""))
+    out: list[str] = []
+    for raw in _STORY_KEY_RE.findall(str(finding.get("problem") or "")):
+        key = story_state._canon(raw.upper())
+        if key != own and key in known and key not in out:
+            out.append(key)
+    return out
+
+
+def _cross_story_refusal(old: spec_criteria.Criterion, new: str) -> str:
+    """For a finding that a criterion disagrees with another story's: a
+    rewording that keeps every value, or a correction of the expected result
+    or of the input's values."""
+    as_rewording = spec_criteria.rewrite_refusal(old, new)
+    if not as_rewording:
+        return ""
+    as_correction = spec_criteria.example_correction_refusal(old, new)
+    if not as_correction:
+        return ""
+    return f"as a rewording, {as_rewording}; {as_correction}"
+
+
+def _remediation_payload(work: list[dict[str, Any]], rules: str) -> str:
+    findings = []
+    for w in work:
+        row: dict[str, Any] = {
+            "id": w["id"],
+            "story": f"{w['story_key']} — {w['story_title']}",
+            "problem": w["finding"].get("problem") or "",
+            "criteria": [{"ac_key": i["ac_key"], "title": i["text"],
+                          "text": i["detail"] or i["text"]} for i in w["items"]],
+        }
+        if w["related"]:
+            row["other_stories"] = [
+                {"story": f"{key} — {title}",
+                 "criteria": [{"title": c["text"], "text": c["detail"] or c["text"]}
+                              for c in crits]}
+                for key, title, crits in w["related"]]
+        findings.append(row)
+    return (
+        (f"# Shared rules (read-only)\n{rules}\n\n" if rules else "")
+        + "# Findings\n" + json.dumps(findings, indent=1, ensure_ascii=False)
+    )
+
+
 async def remediate_acceptance_criteria(
     gateway: Any,
     conn: Any,
@@ -494,15 +591,21 @@ async def remediate_acceptance_criteria(
     *,
     workspace_path: str,
 ) -> tuple[int, float]:
-    """Rewrite flagged acceptance criteria. Returns (count, budget).
+    """Fix flagged acceptance criteria. Returns (criteria rewritten, budget).
 
-    A rewrite is made in the specification and reaches the database from there,
-    so the two cannot differ and the next run starts from the rewritten text.
-    A finding whose criteria were all dealt with is marked ``remediated``.
+    Each finding goes to the model with the criteria it names, the criteria
+    of any other story it cites (read-only) and the shared rules; the model
+    says which finding each rewrite fixes. A rewrite is made in the
+    specification and reaches the database from there, so the two cannot
+    differ and the next run starts from the rewritten text.
+
+    A finding is marked ``remediated`` only when a rewrite made for it was
+    written and none was refused; every finding's outcome is logged and kept
+    in ``finding["remediation"]``.
 
     Fail-open: returns ``(0, budget)`` unchanged on any problem.
     """
-    from harness import story_state
+    from harness import spec_check, story_state
 
     targets = _remediable_findings(findings, severities)
     if not targets:
@@ -516,62 +619,58 @@ async def remediate_acceptance_criteria(
         return 0, budget
     # The steps being rewritten must be the specification's current ones.
     spec_criteria.sync_from_spec(conn, workspace, spec_path)
-    flagged_keys = {f.get("story_key") for f in targets}
 
     # Build the work list from the DB, not from the finding text — the
-    # finding says WHICH story is weak, the DB says what its criteria
-    # actually are and which row each one is.
-    items: list[dict[str, Any]] = []
+    # finding says WHICH story is weak and what is wrong, the DB says what
+    # its criteria actually are and which row each one is.
     try:
         db_stories = story_state.list_stories(conn, workspace)
+        story_by_key = {s.get("story_key"): s for s in db_stories if s.get("story_key")}
+        criteria_of: dict[str, list[dict[str, Any]]] = {}
+        for key, story in story_by_key.items():
+            criteria_of[key] = [
+                {"ac_key": ac.get("ac_key"), "text": str(ac.get("text") or ""),
+                 "detail": str(ac.get("detail") or ""), "story_id": int(story["id"]),
+                 "ordinal": ac.get("ordinal"), "story_key": key}
+                for ac in story_state.list_acceptance_criteria(conn, workspace, int(story["id"]))
+                if str(ac.get("text") or "")
+            ]
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "[decomposition_review] remediation skipped — story read "
             "failed: %s", exc,
         )
         return 0, budget
-    story_by_key = {s.get("story_key"): s for s in db_stories}
-    for skey in sorted(k for k in flagged_keys if k):
-        story = story_by_key.get(skey)
-        if not story:
+
+    work: list[dict[str, Any]] = []
+    for finding in targets:
+        key = story_state._canon(str(finding.get("story_key") or ""))
+        own = [c for c in criteria_of.get(key, []) if _ac_is_remediable(c["text"])]
+        if not own:
+            finding["remediation"] = "not addressed: no criterion it may rewrite"
             continue
-        try:
-            acs = story_state.list_acceptance_criteria(
-                conn, workspace, int(story["id"]),
-            )
-        except Exception:  # noqa: BLE001
-            continue
-        for ac in acs:
-            text = str(ac.get("text") or "")
-            if not text or not _ac_is_remediable(text):
-                continue
-            items.append({
-                "ac_key": ac.get("ac_key"),
-                "text": text,
-                "detail": str(ac.get("detail") or ""),
-                "story_id": int(story["id"]),
-                "ordinal": ac.get("ordinal"),
-                "story_key": skey,
-                "title": story.get("title") or "",
-            })
-    if not items:
+        related = [
+            (other, story_by_key[other].get("title") or "", criteria_of.get(other, []))
+            for other in _cited_stories(finding, set(story_by_key))
+        ]
+        work.append({
+            "id": f"F{len(work) + 1}", "finding": finding, "story_key": key,
+            "story_title": story_by_key[key].get("title") or "",
+            "items": _named_criteria(finding, own), "related": related,
+        })
+    if not work:
         return 0, budget
 
-    payload = json.dumps(
-        [
-            {"ac_key": i["ac_key"], "story": i["title"], "title": i["text"],
-             "text": i["detail"] or i["text"]}
-            for i in items
-        ],
-        indent=1,
-    )
+    with open(spec_path, "r", encoding="utf-8", newline="") as fh:
+        spec_text = fh.read()
     from harness.decomposition import strip_json_fence
     from harness.gateway import NodeRole
     try:
         response, budget = await gateway.dispatch(
             messages=[
                 {"role": "system", "content": _REMEDIATION_PROMPT},
-                {"role": "user", "content": payload},
+                {"role": "user", "content": _remediation_payload(
+                    work, spec_check.shared_rules(spec_text))},
             ],
             role=NodeRole.DECOMPOSITION_REVIEWER,
             budget_remaining_usd=budget,
@@ -596,14 +695,20 @@ async def remediate_acceptance_criteria(
     if not isinstance(data, list):
         return 0, budget
 
-    by_key = {i["ac_key"]: i for i in items}
-    changes: dict[tuple[str, str], str] = {}
-    changed_items: dict[tuple[str, str], dict[str, Any]] = {}
+    by_id = {w["id"]: w for w in work}
+    # change -> (new text, the work entry it was made for, the criterion)
+    proposed: dict[tuple[str, str], tuple[str, dict[str, Any], dict[str, Any]]] = {}
     for entry in data:
         if not isinstance(entry, dict):
             continue
-        item = by_key.get(str(entry.get("ac_key") or "").strip())
+        ac_key = str(entry.get("ac_key") or "").strip()
         new_text = str(entry.get("text") or "").strip()
+        owner = by_id.get(str(entry.get("finding") or "").strip())
+        if owner is None:
+            # A reply without a finding id: the finding whose criteria hold it.
+            owner = next((w for w in work
+                          if any(i["ac_key"] == ac_key for i in w["items"])), None)
+        item = next((i for i in owner["items"] if i["ac_key"] == ac_key), None) if owner else None
         if item is None or not new_text:
             continue
         current = item["detail"] or item["text"]
@@ -615,19 +720,23 @@ async def remediate_acceptance_criteria(
             # ADR-0004 ownership onto a criterion the embedder did not
             # place.
             continue
-        change = (item["story_key"], item["text"])
-        changes[change] = new_text
-        changed_items[change] = item
-    if not changes:
-        return 0, budget
+        proposed.setdefault((item["story_key"], item["text"]), (new_text, owner, item))
 
-    with open(spec_path, "r", encoding="utf-8", newline="") as fh:
-        spec_text = fh.read()
-    new_spec, applied, refused = spec_criteria.rewrite(spec_text, changes)
+    # A finding that cites another story may correct an expected result; any
+    # other finding may only add precision. Applied in two passes so each
+    # change is judged by its own finding's rule.
+    plain = {c: t for c, (t, w, _) in proposed.items() if not w["related"]}
+    cross = {c: t for c, (t, w, _) in proposed.items() if w["related"]}
+    new_spec, applied, refused = spec_criteria.rewrite(spec_text, plain)
+    if cross:
+        new_spec, applied_x, refused_x = spec_criteria.rewrite(
+            new_spec, cross, refusal=_cross_story_refusal)
+        applied.update(applied_x)
+        refused.update(refused_x)
     for change, why in refused.items():
         logger.warning(
             "[decomposition_review] AC %s left unchanged — %s.",
-            changed_items[change]["ac_key"], why,
+            proposed[change][2]["ac_key"], why,
         )
     if applied:
         tmp = spec_path + ".tmp"
@@ -636,7 +745,7 @@ async def remediate_acceptance_criteria(
         os.replace(tmp, spec_path)
         renamed = False
         for change, title in applied.items():
-            item = changed_items[change]
+            new_text, _owner, item = proposed[change]
             if title != item["text"]:
                 # A one-line criterion is its own title. Same ac_key, same
                 # ordinal → UPSERT preserves the row id, so every
@@ -650,25 +759,38 @@ async def remediate_acceptance_criteria(
             logger.info(
                 "[decomposition_review] AC %s rewritten in the specification:\n"
                 "    was: %s\n    now: %s", item["ac_key"],
-                item["detail"] or item["text"], changes[change],
+                item["detail"] or item["text"], new_text,
             )
         spec_criteria.sync_from_spec(conn, workspace, spec_path)
         if renamed:
             story_state.regenerate_markdown_views(conn, workspace_path)
 
-    refused_stories = {story_key for story_key, _ in refused}
-    done_stories = {story_key for story_key, _ in applied} - refused_stories
-    for finding in targets:
-        if finding.get("story_key") in done_stories:
+    addressed = 0
+    for w in work:
+        mine = [c for c, (_, owner, _) in proposed.items() if owner is w]
+        written = [proposed[c][2]["ac_key"] for c in mine if c in applied]
+        refusals = [f"{proposed[c][2]['ac_key']}: {refused[c]}" for c in mine if c in refused]
+        finding = w["finding"]
+        if written and not refusals:
             finding["remediated"] = True
-
-    if applied:
-        logger.warning(
-            "[decomposition_review] Remediated %d acceptance criterion(s) in "
-            "%s and the story database, across %d flagged story(ies). Row ids "
-            "and ordinals preserved — traceability edges are intact.",
-            len(applied), spec_criteria.SPEC_RELPATH, len(flagged_keys),
-        )
+            finding["remediation"] = "rewrote " + ", ".join(written)
+            addressed += 1
+        elif refusals:
+            finding["remediation"] = "not addressed: rewrite refused (" + "; ".join(refusals) + ")"
+        elif mine:
+            finding["remediation"] = "not addressed: the rewrite could not be written"
+        else:
+            finding["remediation"] = "not addressed: the model proposed no change for it"
+        log = logger.info if finding.get("remediated") else logger.warning
+        log("[decomposition_review] %s finding on %s %s: %s",
+            finding.get("severity"), w["story_key"], finding["remediation"],
+            finding.get("problem"))
+    logger.warning(
+        "[decomposition_review] Remediation addressed %d of %d finding(s); %d "
+        "acceptance criterion(s) rewritten in %s and the story database. Row "
+        "ids and ordinals preserved — traceability edges are intact.",
+        addressed, len(targets), len(applied), spec_criteria.SPEC_RELPATH,
+    )
     return len(applied), budget
 
 
@@ -704,21 +826,24 @@ def render_review_doc(
             "place by Phase-2 auto-remediation after this review ran "
             "(`decomposition.quality_remediate`).** The findings below are the "
             "reviewer's verdict on the decomposition *as authored*; the "
-            "criteria for `ac_quality` / `rewrite_ac` rows have since been "
-            "replaced with testable wording in the story DB, which is what "
-            "test generation reads.",
+            "Remediation column says which of them the rewrite fixed. Test "
+            "generation reads the rewritten criteria.",
             "",
         ]
     if not findings:
         lines.append("No quality findings — decomposition is well-formed.")
         return "\n".join(lines) + "\n"
-    lines.append("| Story | Dimension | Severity | Source | Problem | Action |")
-    lines.append("|---|---|---|---|---|---|")
+    outcomes = any(f.get("remediation") for f in findings)
+    lines.append("| Story | Dimension | Severity | Source | Problem | Action |"
+                 + (" Remediation |" if outcomes else ""))
+    lines.append("|---|---|---|---|---|---|" + ("---|" if outcomes else ""))
     for f in sorted(findings, key=lambda x: (x["severity"] != "high", x["story_key"])):
         prob = f["problem"].replace("|", "\\|")
+        outcome = str(f.get("remediation") or "").replace("|", "\\|")
         lines.append(
             f"| {f['story_key']} | {f['dimension']} | {f['severity']} | "
-            f"{f['source']} | {prob} | {f['suggested_action']} |")
+            f"{f['source']} | {prob} | {f['suggested_action']} |"
+            + (f" {outcome} |" if outcomes else ""))
     return "\n".join(lines) + "\n"
 
 

@@ -424,3 +424,50 @@ def test_create_gateway_from_config_defaults_to_cache_on_when_key_missing():
         },
     })
     assert gw.config.prompt_cache_enabled is True
+
+
+@pytest.mark.asyncio
+async def test_a_family_may_declare_only_its_system_message_stable(monkeypatch):
+    """The specification check shares one system message across calls and
+    asks each call's own question in the user message. Hashed as two stable
+    messages, every call of it reported drift (lumina 01a255c8), though the
+    system prefix was what the provider cached. With ``stable_messages=1`` a
+    new question is not drift, and a changed system message still is."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr("harness.observability.emit_event",
+                        lambda name, **fields: events.append((name, fields)))
+    monkeypatch.setattr("harness.observability.get_active_session_id",
+                        lambda: "sid-stable-1")
+    spec = ModelSpec(provider="stub", model_id="st-test", context_window=128_000,
+                     input_cost_per_1m=0.5, output_cost_per_1m=1.0,
+                     api_base_url="", api_key="x")
+    register_model("stub:st-test", spec)
+    gw = Gateway(GatewayConfig(planning_primary="stub:st-test",
+                               patching_primary="stub:st-test",
+                               repair_primary="stub:st-test"))
+
+    class _Stub:
+        api_key = "x"
+
+        async def chat_completion(self, **_kwargs: Any) -> LLMResponse:
+            return LLMResponse(content="ok", model="stub:st-test", usage=TokenUsage(
+                input_tokens=1, output_tokens=1, model_name="stub:st-test", cost_usd=0.0))
+
+        async def close(self) -> None:
+            return None
+
+    _Stub.spec = spec
+    gw._providers["stub:st-test"] = _Stub()  # type: ignore[assignment]
+
+    async def ask(system: str, question: str) -> None:
+        await gw.dispatch(
+            messages=[{"role": "system", "content": system},
+                      {"role": "user", "content": question}],
+            role=NodeRole.PLANNING, budget_remaining_usd=2.0,
+            cache_family="spec_check:examples", stable_messages=1)
+
+    await ask("rules", "batch 1")
+    await ask("rules", "batch 2")
+    assert not [n for n, _ in events if n == "cache_prefix_drift"]
+    await ask("other rules", "batch 3")
+    assert [n for n, _ in events if n == "cache_prefix_drift"]

@@ -493,6 +493,61 @@ def correction_refusal(old: Criterion, new: str) -> str:
     return ""
 
 
+def _skeleton(line: str) -> str:
+    """A step with its literal values blanked: what may not change when only
+    the values of an example's input are corrected."""
+    text = _QUOTED_RE.sub("§", line)
+    text = _TOKEN_RE.sub(
+        lambda m: "§" if m.group(0).strip(".,:;?") else m.group(0), text)
+    return " ".join(text.split())
+
+
+def input_correction_refusal(old: Criterion, new: str) -> str:
+    """Why ``new`` may not correct the values in ``old``'s example. "" when it may.
+
+    For an example whose input breaks a rule, so it cannot test what its title
+    says (lumina 01a255c8: ``missing-999`` as the id of a missing record, where
+    ids are UUIDs). Only literal values in the Given and When steps change; the
+    wording of every step and every expected result stay as they were.
+    Correcting the expected result instead turned "missing record returns not
+    found" into a test of a malformed id.
+    """
+    if not old.detail:
+        return "it has no steps to correct"
+    if any(line.strip() and not _STEP_RE.match(line.strip())
+           for line in old.detail.split("\n")):
+        return "its steps hold more than Given/When/Then lines"
+    lines = [line.strip() for line in new.split("\n") if line.strip()]
+    if not lines:
+        return "it is empty"
+    if any(not _STEP_RE.match(line) for line in lines):
+        return "every line must be a Given/When/Then step"
+    old_setup, old_then = _then_split(old.detail)
+    new_setup, new_then = _then_split("\n".join(lines))
+    if old_then != new_then:
+        return "it changes the expected result"
+    if len(old_setup) != len(new_setup):
+        return "it adds or removes a Given or When step"
+    if any(_skeleton(a) != _skeleton(b) for a, b in zip(old_setup, new_setup)):
+        return "it changes the wording of a Given or When step, not only its values"
+    if old_setup == new_setup:
+        return "it changes nothing"
+    return ""
+
+
+def example_correction_refusal(old: Criterion, new: str) -> str:
+    """Why ``new`` is neither a correction of ``old``'s expected result
+    (:func:`correction_refusal`) nor of its input values
+    (:func:`input_correction_refusal`). "" when it is one of them."""
+    as_result = correction_refusal(old, new)
+    if not as_result:
+        return ""
+    as_input = input_correction_refusal(old, new)
+    if not as_input:
+        return ""
+    return f"as a result correction, {as_result}; as an input correction, {as_input}"
+
+
 def rewrite(
     spec_text: str, changes: dict[tuple[str, str], str],
     *, refusal: Optional[Callable[[Criterion, str], str]] = None,

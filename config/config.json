@@ -333,6 +333,10 @@
         "repair_tool_choice": "required",
         "test_authoring_tool_choice": "auto",
         "stall_watchdog_seconds": 300.0,
+        "stall_watchdog_seconds_per_role": {
+            "planning": 600.0,
+            "code_reviewer": 420.0
+        },
         "stall_watchdog_repeat_seconds": 300.0,
         "stall_watchdog_hard_seconds": 600.0,
         "connect_timeout_seconds": 10.0,
@@ -516,7 +520,8 @@
         "concurrency": 4,
         "max_findings": 30,
         "max_correction_attempts": 2,
-        "max_product_spec_chars": 24000
+        "max_product_spec_chars": 24000,
+        "cache_warmup_seconds": 10
     },
     "traceability": {
         "enforce": true

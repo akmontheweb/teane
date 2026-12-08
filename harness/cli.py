@@ -1136,6 +1136,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
     "spec_check": frozenset({
         "enabled", "mode", "max_chars_per_call", "concurrency",
         "max_findings", "max_correction_attempts", "max_product_spec_chars",
+        "cache_warmup_seconds",
     }),
     "traceability": frozenset({
         "enforce", "enforce_reqs", "enforce_acs",
@@ -1283,6 +1284,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # aborted — so they are set well below the deadline. 0 disables.
         "repair_tool_choice", "test_authoring_tool_choice",
         "stall_watchdog_seconds", "stall_watchdog_repeat_seconds",
+        "stall_watchdog_seconds_per_role",
         "stall_watchdog_hard_seconds",
     }),
     # Observability knobs. dump_llm_calls captures every LLM dispatch
@@ -1738,6 +1740,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "spec_check.max_findings": (int,),
     "spec_check.max_correction_attempts": (int,),
     "spec_check.max_product_spec_chars": (int,),
+    "spec_check.cache_warmup_seconds": (int, float),
     # End-of-run traceability gate. See installation_doc_node.
     "traceability.enforce": (bool,),
     "traceability.enforce_reqs": (bool,),
@@ -1792,6 +1795,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "llm_dispatch.repair_tool_choice": (str,),
     "llm_dispatch.test_authoring_tool_choice": (str,),
     "llm_dispatch.stall_watchdog_seconds": (int, float),
+    "llm_dispatch.stall_watchdog_seconds_per_role": (dict,),
     "llm_dispatch.stall_watchdog_repeat_seconds": (int, float),
     "llm_dispatch.stall_watchdog_hard_seconds": (int, float),
     "llm_dispatch.retry_network_cooloff_seconds": (int, float),

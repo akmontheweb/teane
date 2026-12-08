@@ -28177,29 +28177,24 @@ async def write_spec_node(state: AgentState) -> dict[str, Any]:
 # Reviewer LLM nodes (DOC_REVIEWER + CODE_REVIEWER)
 # ---------------------------------------------------------------------------
 
-_SPEC_REVIEW_SYSTEM_PROMPT = """You are an independent reviewer of a software requirements/architecture specification. \
+_SPEC_REVIEW_PROMPT_TEMPLATE = """You are an independent reviewer of a software {document}. \
 A different LLM drafted the spec; your job is to critique it adversarially.
 
 Return STRICT JSON with this exact top-level shape and NOTHING else (no prose, no markdown fences):
-{
+{{
   "completeness": ["string description of what is missing"],
-  "dropped_requirements": ["user-visible requirement/displayed field/behavior present in the Original Product Spec (when one is provided) but MISSING or WEAKENED in the spec under review"],
+  "{source_key}": ["{source_item}"],
   "contradictions": ["..."],
   "ambiguity": ["..."],
   "missing_edge_cases": ["..."],
   "security_gaps": ["..."],
   "testability": ["..."],
   "followup_questions": [
-    {"id": "R1", "text": "question for the human author", "critical": true}
+    {{"id": "R1", "text": "question for the human author", "critical": true}}
   ]
-}
+}}
 
-When an "Original Product Spec" section is supplied, treat it as the SOURCE OF TRUTH: \
-the refined spec must be a superset of its user-visible content. Go field by field \
-through the original (every displayed value, computed output, form input, alert, and \
-acceptance criterion) and put anything the refined spec fails to preserve into \
-"dropped_requirements". Refinement may reorganise or clarify, but it must NEVER silently \
-drop a requirement the user would notice was missing.
+{source_rule}
 
 Each array may be empty if no issues are found in that category. \
 Follow-up questions should be precise and answerable by the human in one or two sentences. \
@@ -28209,8 +28204,8 @@ Mark a question critical=true only if its answer would change the architecture o
 
 Your ENTIRE response must fit in a single reply. Budget for it up front:
 
-- At most 10 items per array, except "dropped_requirements" which may carry \
-up to 15 (a silently dropped requirement is the most expensive defect here).
+- At most 10 items per array, except "{source_key}" which may carry \
+up to 15 ({source_why}).
 - At most 6 entries in "followup_questions".
 - At most 240 characters per item. Name the specific spec statement and what \
 is wrong with it; do not restate the spec, quote long passages, or explain \
@@ -28224,6 +28219,65 @@ truncated JSON does not parse, so an over-long review delivers nothing at all.
 If a category genuinely overflows its cap, make the LAST item in that array \
 say so ("N further items omitted; the above are the most severe") rather \
 than continuing past the limit."""
+
+#: The requirements review: the product specification is the source of truth
+#: and anything user-visible it states must survive into the requirements.
+_SPEC_REVIEW_SYSTEM_PROMPT = _SPEC_REVIEW_PROMPT_TEMPLATE.format(
+    document="requirements specification",
+    source_key="dropped_requirements",
+    source_item=(
+        "user-visible requirement/displayed field/behavior present in the "
+        "Original Product Spec (when one is provided) but MISSING or WEAKENED "
+        "in the spec under review"),
+    source_rule=(
+        'When an "Original Product Spec" section is supplied, treat it as the '
+        "SOURCE OF TRUTH: the refined spec must be a superset of its "
+        "user-visible content. Go field by field through the original (every "
+        "displayed value, computed output, form input, alert, and acceptance "
+        "criterion) and put anything the refined spec fails to preserve into "
+        '"dropped_requirements". Refinement may reorganise or clarify, but it '
+        "must NEVER silently drop a requirement the user would notice was "
+        "missing."),
+    source_why="a silently dropped requirement is the most expensive defect here",
+)
+
+#: The architecture review. The requirements specification is the source of
+#: behaviour, and the architecture is the design that implements it: it is
+#: not asked to repeat it. Asked for "dropped requirements" like the
+#: requirements review, the reviewer listed screen wording the architecture
+#: did not restate, 15 items (the cap) every run, and the rewrite copied them
+#: in: lumina 01a255c8 grew SPEC_ARCHITECTURE.md from 23,094 to 38,956
+#: characters with a second copy of each behaviour, free to drift from the
+#: first.
+_ARCHITECTURE_REVIEW_SYSTEM_PROMPT = _SPEC_REVIEW_PROMPT_TEMPLATE.format(
+    document="architecture specification",
+    source_key="structural_gaps",
+    source_item=(
+        "STORY-id: behaviour the Requirements Specification fixes that no "
+        "component, endpoint, data field, job or screen of this architecture "
+        "would implement, and what is missing"),
+    source_rule=(
+        "The Requirements Specification, when supplied, is the SOURCE OF "
+        "TRUTH for behaviour. The architecture is the design that implements "
+        "it and refers to it by story id; it is NOT meant to repeat it. Put "
+        'into "structural_gaps" only behaviour the architecture gives no '
+        "place to: no component, endpoint, data field, job or screen that "
+        "would carry it. Screen text, labels, messages, option lists, sort "
+        "orders and acceptance criteria that the architecture does not "
+        "restate are not gaps: never list them, here or under "
+        "\"completeness\". An architecture statement "
+        "that disagrees with the requirements goes under \"contradictions\"."),
+    source_why="a behaviour with nowhere to live cannot be built",
+)
+
+_ARCHITECTURE_REVISE_RULE = (
+    "Close each structural gap in the critique by adding the component, "
+    "endpoint, field, job or screen that implements it, and name the story it "
+    "serves by id (\"implements STORY-006\"). Do NOT copy requirement text, "
+    "screen wording, messages or acceptance criteria into the architecture: "
+    "SPEC_REQUIREMENTS.md holds them, and a second copy drifts from the "
+    "first.\n\n"
+)
 
 
 _SPEC_REVISE_INSTRUCTION_TEMPLATE = """The original specification draft is below, followed by an independent reviewer's critique JSON. \
@@ -28411,7 +28465,11 @@ async def review_and_revise_spec(
         "Produce the JSON critique now."
     )
     critique_messages: list[MessageDict] = [
-        MessageDict(role="system", content=_SPEC_REVIEW_SYSTEM_PROMPT),
+        MessageDict(
+            role="system",
+            content=(_ARCHITECTURE_REVIEW_SYSTEM_PROMPT if gate == "ARCHITECTURE"
+                     else _SPEC_REVIEW_SYSTEM_PROMPT),
+        ),
         MessageDict(role="user", content=critique_user_prompt),
     ]
 
@@ -28551,7 +28609,7 @@ async def review_and_revise_spec(
     # that the refinement narrowed the operator's spec. The revise pass below
     # is instructed to restore them from the source-of-truth product spec.
     _dropped = critique.get("dropped_requirements") or []
-    if isinstance(_dropped, list) and _dropped:
+    if gate == "REQUIREMENTS" and isinstance(_dropped, list) and _dropped:
         logger.warning(
             "[spec_review] Drop-detection: %d user-visible requirement(s) in the "
             "original product spec were missing/weakened in the refined %s spec; "
@@ -28559,6 +28617,15 @@ async def review_and_revise_spec(
             len(_dropped), gate, "; ".join(str(d)[:120] for d in _dropped[:5]),
         )
         result["dropped_requirements"] = [str(d) for d in _dropped]
+    _gaps = critique.get("structural_gaps") or []
+    if gate == "ARCHITECTURE" and isinstance(_gaps, list) and _gaps:
+        logger.warning(
+            "[spec_review] %d behaviour(s) in SPEC_REQUIREMENTS.md have no "
+            "component in the architecture to implement them; the revise pass "
+            "will add one for each: %s",
+            len(_gaps), "; ".join(str(g)[:120] for g in _gaps[:5]),
+        )
+        result["structural_gaps"] = [str(g) for g in _gaps]
 
     review_path = os.path.join(os.path.dirname(spec_path), review_filename)
     try:
@@ -28588,6 +28655,8 @@ async def review_and_revise_spec(
             "'dropped_requirements' in the critique.\n\n"
             f"{revise_prompt}"
         )
+    if gate == "ARCHITECTURE":
+        revise_prompt = f"{_ARCHITECTURE_REVISE_RULE}{revise_prompt}"
     if stack_block:
         revise_prompt = (
             f"{stack_block}"

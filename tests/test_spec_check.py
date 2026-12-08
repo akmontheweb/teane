@@ -112,13 +112,18 @@ class FakeGateway:
         self.corrected_ok = corrected_ok
         self.fail = fail
         self.prompts: list[str] = []
+        self.systems: list[str] = []
+        self.stable: list[object] = []
         self.roles: list[tuple[str, str]] = []
 
     def select_model(self, role):
         return "model"
 
-    async def dispatch(self, *, messages, role, budget_remaining_usd, cache_family):
-        prompt = messages[0]["content"]
+    async def dispatch(self, *, messages, role, budget_remaining_usd, cache_family, **kw):
+        assert messages[0]["role"] == "system" and len(messages) == 2
+        self.stable.append(kw.get("stable_messages"))
+        self.systems.append(messages[0]["content"])
+        prompt = messages[-1]["content"]
         self.prompts.append(prompt)
         self.roles.append((cache_family, role.value))
         if self.fail:
@@ -126,7 +131,7 @@ class FakeGateway:
         return SimpleNamespace(content=json.dumps(self._answer(prompt))), budget_remaining_usd - 0.01
 
     def _answer(self, prompt):
-        if prompt.startswith("You are checking"):
+        if prompt.startswith("Find acceptance criteria"):
             results = []
             for ident, title in re.findall(r"^(C\d+): (.+)$", prompt, re.M):
                 row = self.examples.get(title, {"verdict": "ok", "working": "-"})
@@ -134,10 +139,12 @@ class FakeGateway:
             return {"results": results}
         if prompt.startswith("Find contradictions"):
             return {"conflicts": self.conflicts}
-        if prompt.startswith("Decide whether the expected result"):
+        if prompt.startswith("Decide whether one example is right"):
             if "is not returned" in prompt.split("# Example")[1]:
-                return {"follows_rules": self.corrected_ok, "required_result": "not returned"}
-            return {"follows_rules": self.wrong_holds, "required_result": "not returned"}
+                return {"follows_rules": self.corrected_ok, "tests_title": True,
+                        "required_result": "not returned"}
+            return {"follows_rules": self.wrong_holds, "tests_title": True,
+                    "required_result": "not returned"}
         if prompt.startswith("Correct the expected result"):
             return {"corrected_steps": FIXED}
         if prompt.startswith("Can an automated build"):
@@ -291,11 +298,102 @@ async def test_a_refused_decision_is_revised_knowing_why(spec_path):
 
 
 @pytest.mark.asyncio
-async def test_a_pair_the_reader_found_consistent_is_not_a_finding(spec_path):
-    agreeing = {**CONFLICT, "contradiction": False}
-    result = await _run(spec_path, FakeGateway(conflicts=[agreeing]))
+async def test_the_rules_reading_asks_only_for_contradictions_and_states_a_limit(spec_path):
+    # lumina 01a255c8: a row format with "contradiction": false had the model
+    # list agreeing pairs until its output ran out (208 rows, 203 false).
+    gateway = FakeGateway()
+    await _run(spec_path, gateway, max_findings=7)
 
-    assert not [f for f in result.findings if f.kind == spec_check.CONFLICT]
+    prompt = next(p for p in gateway.prompts if p.startswith("Find contradictions"))
+    assert '"contradiction"' not in prompt
+    assert "at most 7 rows" in prompt
+    assert '{"conflicts": []}' in prompt
+
+
+@pytest.mark.asyncio
+async def test_rules_rows_over_the_limit_are_not_kept(spec_path):
+    other = {**CONFLICT, "quote_b": "Single user."}
+    result = await _run(spec_path, FakeGateway(conflicts=[CONFLICT, other]), max_findings=1)
+
+    assert len([f for f in result.findings if f.kind == spec_check.CONFLICT]) <= 1
+
+
+class CutOffGateway(FakeGateway):
+    """The rules reading stops mid-row, as at the output limit."""
+
+    async def dispatch(self, *, messages, role, budget_remaining_usd, cache_family, **kw):
+        if messages[-1]["content"].startswith("Find contradictions"):
+            self.prompts.append(messages[-1]["content"])
+            whole = json.dumps({"conflicts": [CONFLICT]})
+            return SimpleNamespace(content=whole[:-2] + ', {"quote_a": "The tim'), 0.0 + budget_remaining_usd - 0.01
+        return await super().dispatch(messages=messages, role=role,
+                                      budget_remaining_usd=budget_remaining_usd,
+                                      cache_family=cache_family, **kw)
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_rules_reply_keeps_its_complete_rows_and_is_incomplete(spec_path):
+    result = await _run(spec_path, CutOffGateway())
+
+    conflicts = [f for f in result.findings if f.kind == spec_check.CONFLICT]
+    assert len(conflicts) == 1 and conflicts[0].outcome == spec_check.DECIDED
+    assert any("cut off after 1 complete row" in item for item in result.not_checked)
+    assert _report(spec_path).startswith("<!-- spec-check incomplete -->")
+
+
+def test_salvage_keeps_only_complete_rows():
+    text = '{"conflicts": [{"a": 1}, {"a": "x,]"}, {"a": "unterminated'
+    assert spec_check._salvage_rows(text, "conflicts") == [{"a": 1}, {"a": "x,]"}]
+    assert spec_check._salvage_rows('{"other": [{"a": 1}]', "conflicts") == []
+
+
+@pytest.mark.asyncio
+async def test_every_call_starts_with_the_same_system_message(spec_path):
+    # lumina 01a255c8: the rules sat inside each user message after
+    # call-specific text, and all six calls read 0 cached tokens.
+    gateway = FakeGateway()
+    await _run(spec_path, gateway)
+
+    assert len(gateway.systems) > 3 and len(set(gateway.systems)) == 1
+    assert "The age filter uses the age" in gateway.systems[0]
+    assert not any("# Shared rules" in p for p in gateway.prompts)
+    # Only the system message is the shared prefix, so the drift check
+    # compares only that.
+    assert set(gateway.stable) == {1}
+
+
+class TimedGateway(FakeGateway):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.events: list[tuple[str, str]] = []
+
+    async def dispatch(self, *, messages, role, budget_remaining_usd, cache_family, **kw):
+        import asyncio
+        self.events.append(("start", cache_family))
+        await asyncio.sleep(0.01)
+        out = await super().dispatch(messages=messages, role=role,
+                                     budget_remaining_usd=budget_remaining_usd,
+                                     cache_family=cache_family, **kw)
+        self.events.append(("end", cache_family))
+        return out
+
+
+@pytest.mark.asyncio
+async def test_the_first_reading_finishes_before_the_rest_start(spec_path):
+    gateway = TimedGateway()
+    await _run(spec_path, gateway, cache_warmup_seconds=5)
+
+    assert gateway.events[:3] == [("start", "spec_check:examples"),
+                                  ("end", "spec_check:examples"),
+                                  ("start", "spec_check:rules")]
+
+
+@pytest.mark.asyncio
+async def test_without_a_warm_up_the_readings_start_together(spec_path):
+    gateway = TimedGateway()
+    await _run(spec_path, gateway, cache_warmup_seconds=0)
+
+    assert [e for e, _ in gateway.events[:2]] == ["start", "start"]
 
 
 @pytest.mark.asyncio
@@ -448,3 +546,131 @@ def test_the_shipped_configuration_is_accepted():
     with open(os.path.join(os.path.dirname(__file__), "..", "config", "config.json")) as fh:
         settings = spec_check.CheckSettings.from_config(json.load(fh))
     assert settings == spec_check.CheckSettings()
+
+
+# ---------------------------------------------------------------------------
+# A wrong example whose fault is in its input (lumina 01a255c8)
+# ---------------------------------------------------------------------------
+
+INPUT_SPEC = """# Spec
+
+## Epic: EPIC-001 — App
+
+## Product decisions
+
+| R1 | Contact ids are UUIDs; a request with an id that is not a UUID returns 422. |
+
+## Feature: FEAT-001 — Directory
+
+### Story: STORY-001 — Read
+
+**Acceptance Criteria:**
+
+```gherkin
+Scenario: Missing contact returns not found
+  Given no contact with id "missing-999" exists
+  When the client requests GET /api/contacts/missing-999
+  Then the response status is 404
+```
+"""
+
+UUID = "6f1c2a9e-0000-4000-8000-000000000000"
+INPUT_FIXED = (f'Given no contact with id "{UUID}" exists\n'
+               f"When the client requests GET /api/contacts/{UUID}\n"
+               "Then the response status is 404")
+RESULT_FIXED = ('Given no contact with id "missing-999" exists\n'
+                "When the client requests GET /api/contacts/missing-999\n"
+                "Then the response status is 422")
+
+
+class InputGateway(FakeGateway):
+    def __init__(self, first_fault="input", second_fault="input", first_steps=INPUT_FIXED):
+        super().__init__(examples={"Missing contact returns not found": {
+            "verdict": "wrong_expectation", "working": "not a UUID", "fault": first_fault,
+            "quote_rule": "a request with an id that is not a UUID returns 422",
+            "quote_example": "missing-999", "corrected_steps": first_steps}})
+        self.second_fault = second_fault
+
+    def _answer(self, prompt):
+        if prompt.startswith("Decide whether one example is right"):
+            example = prompt.split("# Example")[1]
+            if "missing-999" not in example:
+                return {"follows_rules": True, "tests_title": True}
+            if "422" in example:
+                return {"follows_rules": True, "tests_title": False,
+                        "working": "tests a malformed id"}
+            row = {"follows_rules": False, "tests_title": False, "required_result": "422"}
+            return {**row, "fault": self.second_fault} if self.second_fault else row
+        if prompt.startswith("A value in this example's input"):
+            return {"corrected_steps": INPUT_FIXED}
+        if prompt.startswith("Correct the expected result"):
+            return {"corrected_steps": RESULT_FIXED}
+        return super()._answer(prompt)
+
+
+@pytest.fixture
+def input_spec(tmp_path):
+    docs = tmp_path / "app" / "docs"
+    docs.mkdir(parents=True)
+    path = docs / "SPEC_REQUIREMENTS.md"
+    path.write_text(INPUT_SPEC, encoding="utf-8")
+    return str(path)
+
+
+@pytest.mark.asyncio
+async def test_an_input_fault_changes_only_the_value_and_keeps_the_result(input_spec):
+    result = await _run(input_spec, InputGateway())
+
+    [finding] = result.findings
+    assert finding.outcome == spec_check.CORRECTED and finding.fault == spec_check.FAULT_INPUT
+    assert _steps(input_spec, "Missing contact returns not found") == INPUT_FIXED
+    assert "Fault: in the input" in _report(input_spec)
+
+
+@pytest.mark.asyncio
+async def test_the_second_reading_decides_the_fault_and_a_result_correction_is_not_used(input_spec):
+    gateway = InputGateway(first_fault="result", first_steps=RESULT_FIXED)
+    result = await _run(input_spec, gateway)
+
+    assert result.findings[0].outcome == spec_check.CORRECTED
+    assert _steps(input_spec, "Missing contact returns not found") == INPUT_FIXED
+    assert any(p.startswith("A value in this example's input") for p in gateway.prompts)
+
+
+@pytest.mark.asyncio
+async def test_a_result_correction_that_no_longer_tests_the_title_turns_to_the_input(input_spec):
+    gateway = InputGateway(first_fault="result", second_fault="", first_steps=RESULT_FIXED)
+    result = await _run(input_spec, gateway)
+
+    assert result.findings[0].outcome == spec_check.CORRECTED
+    assert result.findings[0].fault == spec_check.FAULT_INPUT
+    assert _steps(input_spec, "Missing contact returns not found") == INPUT_FIXED
+
+
+@pytest.mark.asyncio
+async def test_an_input_correction_that_rewords_a_step_is_refused(input_spec):
+    reworded = INPUT_FIXED.replace("Given no contact", "Given there is no contact")
+    gateway = InputGateway(first_steps=reworded)
+    orig = gateway._answer
+
+    def answer(prompt):
+        if prompt.startswith("A value in this example's input"):
+            return {"corrected_steps": reworded}
+        return orig(prompt)
+    gateway._answer = answer
+    result = await _run(input_spec, gateway)
+
+    assert result.findings[0].outcome == spec_check.OPEN
+    assert "wording" in result.findings[0].note
+    assert "missing-999" in _steps(input_spec, "Missing contact returns not found")
+
+
+def test_example_correction_refusal_accepts_either_half_but_not_both():
+    old = spec_criteria.Criterion(
+        title="Missing contact returns not found",
+        detail=INPUT_SPEC.split("```gherkin\n")[1].split("```")[0]
+        .split("\n", 1)[1].replace("  ", "").strip())
+    assert spec_criteria.example_correction_refusal(old, INPUT_FIXED) == ""
+    assert spec_criteria.example_correction_refusal(old, RESULT_FIXED) == ""
+    both = INPUT_FIXED.replace("404", "422")
+    assert "as an input correction" in spec_criteria.example_correction_refusal(old, both)

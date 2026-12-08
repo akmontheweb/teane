@@ -3192,6 +3192,12 @@ class GatewayConfig:
     total_request_timeout_per_role: dict[str, float] = field(default_factory=dict)
     # Stall diagnostics (see DEFAULT_STALL_WATCHDOG_SECONDS). 0 disables.
     stall_watchdog_seconds: float = DEFAULT_STALL_WATCHDOG_SECONDS
+    # Per-role override of stall_watchdog_seconds; 0 turns the watch off for
+    # that role. A reasoning call on the planning role routinely runs past
+    # the global 300s (median 191s, p99 506s across the debug dumps), and an
+    # ERROR with a thread dump on a healthy call teaches operators to ignore
+    # the watchdog (lumina 01a255c8, a spec-check call).
+    stall_watchdog_seconds_per_role: dict[str, float] = field(default_factory=dict)
     stall_watchdog_repeat_seconds: float = DEFAULT_STALL_WATCHDOG_REPEAT_SECONDS
     stall_watchdog_hard_seconds: float = DEFAULT_STALL_WATCHDOG_HARD_SECONDS
     # Network-stall recovery + timeout failover.
@@ -3923,7 +3929,7 @@ class Gateway:
         model_override: Optional[str], force_local: bool,
         messages: list[dict[str, Any]], budget_remaining_usd: float,
         accumulated_cost: float, tools: Any, cache_family: Any,
-        llm_kwargs: dict[str, Any],
+        llm_kwargs: dict[str, Any], stable_messages: int = 2,
     ) -> LLMResponse:
         """Fail over to the ``<role>_fallback`` model for THIS call only.
 
@@ -3951,6 +3957,7 @@ class Gateway:
                 model_override=_fb_model,
                 tools=tools,
                 cache_family=cache_family,
+                stable_messages=stable_messages,
                 _thinking_override=_fb_thinking,
                 **llm_kwargs,
             )
@@ -4031,6 +4038,16 @@ class Gateway:
         return float(
             per_role.get(role_key, self.config.total_request_timeout_seconds)
         )
+
+    def _stall_watchdog_seconds_for(self, role: NodeRole) -> float:
+        """How long a dispatch by ``role`` may run before the stall watchdog
+        dumps stacks: ``llm_dispatch.stall_watchdog_seconds_per_role.<role>``
+        when set, else ``llm_dispatch.stall_watchdog_seconds``. 0 is off."""
+        per_role = getattr(self.config, "stall_watchdog_seconds_per_role", None) or {}
+        role_key = role.value if hasattr(role, "value") else str(role)
+        if role_key in per_role:
+            return float(per_role[role_key])
+        return float(getattr(self.config, "stall_watchdog_seconds", 0.0) or 0.0)
 
     def _max_tokens_for(self, role: NodeRole) -> Optional[int]:
         """Resolve the per-call max_tokens ceiling for ``role``.
@@ -4297,9 +4314,7 @@ class Gateway:
         role_str = role.value if hasattr(role, "value") else str(role)
         with watch(
             f"dispatch-{role_str}",
-            soft_seconds=float(
-                getattr(self.config, "stall_watchdog_seconds", 0.0) or 0.0
-            ),
+            soft_seconds=self._stall_watchdog_seconds_for(role),
             repeat_seconds=float(
                 getattr(self.config, "stall_watchdog_repeat_seconds", 0.0) or 0.0
             ),
@@ -4324,6 +4339,7 @@ class Gateway:
         tools: Optional[list[dict[str, Any]]] = None,
         tool_choice: Optional[str] = None,
         cache_family: Optional[str] = None,
+        stable_messages: int = 2,
         _thinking_override: Optional[bool] = None,
         **llm_kwargs: Any,
     ) -> tuple[LLMResponse, float]:
@@ -4351,6 +4367,13 @@ class Gateway:
                 ``(session_id, role.value)``, so between-family drift stops
                 producing false-positive warnings and remaining drift within
                 a family is load-bearing signal (a real cache leak).
+            stable_messages: How many leading messages are meant to be the
+                same on every call of ``cache_family``; the drift check
+                compares only those. The default 2 is a system message plus
+                a fixed preamble. A family whose system message holds all of
+                its shared text and whose one user message is the call's own
+                question (the specification check) passes 1, or every call
+                would be reported as drift.
             **llm_kwargs: Additional parameters passed to the provider's chat_completion.
 
         Returns:
@@ -4627,7 +4650,7 @@ class Gateway:
             if role in (NodeRole.JUDGMENT, NodeRole.CODE_REVIEWER):
                 raise _SkipDriftDetection
             _prefix_hash = hash_stable_prefix(
-                messages, n_stable=2, tools=effective_tools,
+                messages, n_stable=stable_messages, tools=effective_tools,
             )
             # cache_family lets callsites that share a role but NOT a
             # system prompt (planning is the loudest offender — 5+ entry
@@ -4664,7 +4687,7 @@ class Gateway:
                     _prev_snapshot = self._prefix_snapshots.get(_drift_key)
                     if _prev_snapshot is not None:
                         new_snapshot = _serialize_prefix_for_diff(
-                            messages, n_stable=2,
+                            messages, n_stable=stable_messages,
                         )
                         _diff_payload = _summarize_prefix_diff(
                             old=_prev_snapshot, new=new_snapshot,
@@ -4690,7 +4713,7 @@ class Gateway:
             # sides.
             try:
                 self._prefix_snapshots[_drift_key] = (
-                    _serialize_prefix_for_diff(messages, n_stable=2)
+                    _serialize_prefix_for_diff(messages, n_stable=stable_messages)
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -5073,6 +5096,7 @@ class Gateway:
                         force_local=force_local, messages=messages,
                         budget_remaining_usd=budget_remaining_usd, accumulated_cost=0.0,
                         tools=tools, cache_family=cache_family, llm_kwargs=llm_kwargs,
+                stable_messages=stable_messages,
                     )
                 return await self._infra_recover(
                     kind=_infra.KIND_NETWORK,
@@ -5134,6 +5158,7 @@ class Gateway:
                 force_local=force_local, messages=messages,
                 budget_remaining_usd=budget_remaining_usd, accumulated_cost=0.0,
                 tools=tools, cache_family=cache_family, llm_kwargs=llm_kwargs,
+                stable_messages=stable_messages,
             )
 
         # Empty-content guard (P1.5). retry_with_backoff handles transport
@@ -5360,6 +5385,7 @@ class Gateway:
                     model_override=_fb_model,
                     tools=tools,
                     cache_family=cache_family,
+                    stable_messages=stable_messages,
                     _thinking_override=_fb_thinking,
                     **llm_kwargs,
                 )
@@ -6416,6 +6442,14 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             default=DEFAULT_STALL_WATCHDOG_SECONDS,
             floor=0.0, ceiling=86400.0,
         ),
+        stall_watchdog_seconds_per_role={
+            str(k): min(float(v), 86400.0)
+            for k, v in (
+                llm_dispatch.get("stall_watchdog_seconds_per_role") or {}
+            ).items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+            and float(v) >= 0
+        },
         stall_watchdog_repeat_seconds=_clamp_positive_float(
             llm_dispatch.get(
                 "stall_watchdog_repeat_seconds",

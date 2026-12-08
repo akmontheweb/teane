@@ -8,11 +8,11 @@
 | Command | `teane build -w ~/Projects/lumina --reuse-specs false --agile true -y` |
 | Log | `~/.harness/runs/lumina-20261208.log` (stdout: `lumina-20261208.stdout`) |
 | Budget | $12.00 session cap |
-| Status | **stopped** 19:21 IST by request, in batch 113 (STORY-013 coding), $0.90 spent; issues 7 and 8 fixed afterwards (uncommitted) |
+| Status | **stopped** 19:21 IST by request, in batch 113 (STORY-013 coding), $0.90 spent; issues 7 and 8 fixed in `c4baffd`, issues 1–6 fixed afterwards; none yet proven by a build |
 
 First build with fresh specifications since the specification check (ADR-0017), the "Checked by hand" criteria, the requirements reviewer reading `.md` product specs (FR-101) and continuation of a cut-off spec rewrite.
 
-"Confirmed" means checked in code or in the generated files; "likely" means inferred from logs. Issues 7 and 8 are fixed in the working tree (not committed, not yet proven by a build); the rest are open.
+"Confirmed" means checked in code or in the generated files; "likely" means inferred from logs. All eight issues are fixed (7 and 8 in `c4baffd`, 1–6 in the commit after it); none is yet proven by a build.
 
 ## What worked
 
@@ -51,6 +51,7 @@ First build with fresh specifications since the specification check (ADR-0017), 
 - **Impact:** small. About 60,000 input tokens billed at the uncached price for the whole check, a few cents.
 - **Potential solution:** put the instructions, rules and product spec in a system message and the batch in the user message; optionally send the first batch alone so the rest can hit the cache.
 - **Correction:** a response at 18:56:26 did get `cache_hit=4992` of 8,736, so the prefix cache does work for later calls. The first calls miss, most likely because four start together.
+- **Fixed (2026-12-08):** every spec-check call starts with the same system message (shared rules + product specification); the user message carries only the call's own text. The first reading runs alone for up to `spec_check.cache_warmup_seconds` (default 10) so the cache is filled before the rest start. The calls pass `stable_messages=1` to `Gateway.dispatch`, so the drift check compares only the shared system message and stops reporting every call as drift.
 
 ### 3. The contradictions pass looped and its whole reply was lost — spec check, real, confirmed
 
@@ -63,6 +64,7 @@ First build with fresh specifications since the specification check (ADR-0017), 
   2. State a row limit (e.g. `max_findings`) and say to stop there.
   3. On a cut-off reply, keep the rows that are complete instead of discarding all of them.
   4. Stop the call early when its output starts repeating (the harness already measures repetition for continuation).
+- **Fixed (2026-12-08):** the rules reading asks only for contradictions (no `contradiction` field), states a limit of `spec_check.max_findings` rows and that an empty list is expected; a reply that does not parse keeps its complete rows (`spec_check._salvage_rows`) and the report is stamped incomplete. No streaming, so the call cannot be stopped mid-output; the stated limit is what bounds it.
 
 ### 4. Two "not found" corrections changed what their scenarios test — spec check, real, confirmed
 
@@ -77,6 +79,7 @@ First build with fresh specifications since the specification check (ADR-0017), 
   1. When the finding is that an example's input does not fit a format rule, settle it as an assumption about the example's value (as ASM-016/017 did), not as a corrected result.
   2. Add to the correction guard: refuse a correction whose expected result no longer matches the scenario title, or that gives a different result from another scenario with the same Given.
   3. Allow a correction to change a Given's literal value (an id or a date) when that value is the fault, keeping everything else identical.
+- **Fixed (2026-12-08):** a finding names its fault (`result` or `input`), decided by the second reading. An input fault changes only Given/When values, keeping step wording and every Then line (`spec_criteria.input_correction_refusal`); a correction is accepted only when a blind reading finds it follows the rules *and* tests its title, and a result correction that fails the title check is redone as an input correction. The report shows the fault.
 
 ### 7. Stories got another story's files — build plan, serious, confirmed
 
@@ -111,7 +114,7 @@ First build with fresh specifications since the specification check (ADR-0017), 
   1. Keep the planner's key through to the reconciler. Either store the planner's `story_key` when it is a spec key, or have `create_stories` return planner key → stored key and give the reconciler the planner's stories rather than re-reading the database.
   2. In `_match_llm_to_spec`, accept an exact key match only when the titles also agree, and otherwise fall back to the title match.
   3. Log each story whose files came from a story with a different title.
-- **Fixed (working tree, 2026-12-08):** 1 + 2 + 3.
+- **Fixed (`c4baffd`, 2026-12-08):** 1 + 2 + 3.
   - `story_state.create_stories` keeps the planner's spec-style key when it is unused (`_assign_story_keys`). Otherwise the story gets the next free `STORY-NNN`, and `depends_on` follows the stored key. The old allocator also handed out STORY-005 after a STORY-NFR-004 row; that is fixed too.
   - `spec_reconciler._match_llm_to_spec` accepts a key match only when the stored title is closest to that spec story, and warns otherwise.
   - The reconcile log now reports how many stories matched by key, by title and not at all.
@@ -136,7 +139,7 @@ First build with fresh specifications since the specification check (ADR-0017), 
   1. Give the architecture call the same stack rule from `core_languages` that the story planner gets.
   2. Have the architecture review check the document against that rule.
   3. Fail the architecture step if its manifest `stack` contradicts the configured web language.
-- **Fixed (working tree, 2026-12-08):** 1 + 2 + 3.
+- **Fixed (`c4baffd`, 2026-12-08):** 1 + 2 + 3.
   - The architecture call's system message carries the same stack rule as the planning and coding prompts.
   - `harness/stack_policy.py` checks the document: layout `stack` hints, plain-JS source files, forbidden languages. Its forbidden lists are also what the prompt renders, so the two cannot drift.
   - An off-stack architecture is sent back for a rewrite, up to `node_throttle.architecture_stack_fix_attempts` times (default 1). If it is still off the stack, nothing is written.
@@ -162,6 +165,7 @@ First build with fresh specifications since the specification check (ADR-0017), 
   1. For the architecture review, take `dropped_requirements` out of the prompt. Ask instead for behaviour the architecture *contradicts* or leaves with no component to implement it (a gap in structure, not missing restated text).
   2. Tell the rewrite to point at the requirement by story id rather than copying its wording.
   3. Fix the log line to name the document actually compared against.
+- **Fixed (2026-12-08):** solutions 1–3. The architecture review has its own system prompt asking for `structural_gaps` (behaviour with no component to implement it; restated wording explicitly excluded, also from `completeness`); the rewrite is told to name stories by id and copy no requirement text; the log names SPEC_REQUIREMENTS.md, and an architecture critique's stray `dropped_requirements` is not reported as drops.
 
 ### 6. Story-quality fixes don't fix what the review found — spec quality, pre-existing, confirmed
 
@@ -185,6 +189,7 @@ First build with fresh specifications since the specification check (ADR-0017), 
   1. Send each finding with the criterion it names (match on criterion title), and only those criteria. Leave unflagged criteria alone.
   2. Let the rewrite change an expected result when the finding is a conflict with another story's criterion, and include that criterion as context. Or route such findings to the spec check's assumption path.
   3. Log per finding whether it was addressed, instead of a count of rewritten criteria.
+- **Fixed (2026-12-08):** solutions 1–3. The reviewer names each finding's criteria; the rewrite gets each finding with only those criteria, the cited stories' criteria read-only and the shared rules, and says which finding each row fixes. A finding citing another story may correct a result or an input value (`example_correction_refusal`); others may only add precision. Per-finding outcome logged and in `docs/DECOMPOSITION_REVIEW.md`; only a written fix marks a finding remediated.
 
 ### 2. Stall watchdog fires on a normal spec-check call — noise, known, confirmed
 
@@ -192,3 +197,4 @@ First build with fresh specifications since the specification check (ADR-0017), 
 - **Root cause:** `llm_dispatch.stall_watchdog_seconds` is 300. The spec check's reasoning calls (15,000–18,000 output tokens) routinely run 3.5–5 minutes, so the watchdog logs an ERROR on healthy calls. Already noted as under-tuned before this run.
 - **Impact:** a false ERROR line and a dump file; no effect on the run.
 - **Potential solution:** raise `stall_watchdog_seconds` (e.g. 600), or give it a per-role value like `total_request_timeout_per_role` so reasoning roles get more room.
+- **Fixed (2026-12-08):** `llm_dispatch.stall_watchdog_seconds_per_role`, shipped as planning 600 (p99 506s in the dumps) and code_reviewer 420 (p99 308s); 0 turns a role's watch off.

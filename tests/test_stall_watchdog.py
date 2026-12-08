@@ -649,3 +649,55 @@ class TestTheRealDispatchPathDumps:
         except (asyncio.CancelledError, Exception):  # noqa: B014
             pass
         assert w.inflight_snapshot() == []
+
+
+class TestThePerRoleBudget:
+    """A reasoning call on the planning role routinely runs past the global
+    300s, so the watchdog logged an ERROR with a dump on a healthy call
+    (lumina 01a255c8, a spec-check call)."""
+
+    def _gateway(self, overrides: dict):
+        from harness.gateway import create_gateway_from_config
+
+        return create_gateway_from_config({"llm_dispatch": overrides})
+
+    def test_a_role_value_overrides_the_global_one(self):
+        from harness.gateway import NodeRole
+
+        gw = self._gateway({"stall_watchdog_seconds": 300,
+                            "stall_watchdog_seconds_per_role": {"planning": 600}})
+        assert gw._stall_watchdog_seconds_for(NodeRole.PLANNING) == 600.0
+        assert gw._stall_watchdog_seconds_for(NodeRole.REPAIR) == 300.0
+
+    def test_zero_turns_it_off_for_that_role_only(self):
+        from harness.gateway import NodeRole
+
+        gw = self._gateway({"stall_watchdog_seconds_per_role": {"planning": 0}})
+        assert gw._stall_watchdog_seconds_for(NodeRole.PLANNING) == 0.0
+        assert gw._stall_watchdog_seconds_for(NodeRole.REPAIR) == 300.0
+
+    def test_bad_values_are_dropped_and_huge_ones_clamped(self):
+        cfg = self._gateway({"stall_watchdog_seconds_per_role": {
+            "planning": "slow", "repair": -1, "patching": True,
+            "judgment": 10 ** 9}}).config
+        assert cfg.stall_watchdog_seconds_per_role == {"judgment": 86400.0}
+
+    def test_dispatch_uses_the_role_value(self):
+        import inspect
+
+        from harness.gateway import Gateway
+
+        src = inspect.getsource(Gateway.dispatch)
+        assert "soft_seconds=self._stall_watchdog_seconds_for(role)" in src
+
+    def test_the_key_is_registered_and_shipped(self):
+        import json
+
+        from harness.cli import _KNOWN_NESTED_KEYS, _TYPE_SCHEMA
+
+        assert "stall_watchdog_seconds_per_role" in _KNOWN_NESTED_KEYS["llm_dispatch"]
+        assert _TYPE_SCHEMA["llm_dispatch.stall_watchdog_seconds_per_role"] == (dict,)
+        shipped = json.loads((pathlib.Path(__file__).parent.parent
+                              / "config" / "config.json").read_text())
+        per_role = shipped["llm_dispatch"]["stall_watchdog_seconds_per_role"]
+        assert per_role["planning"] > 506  # the planning p99 in the dumps

@@ -293,3 +293,55 @@ def test_arch_doc_skill_forbids_re_deciding_requirements_policy():
     assert "Requirements are authoritative on BEHAVIOUR" in skill
     assert "NEVER re-decide" in skill
     assert "February-29" in skill or "Feb-29" in skill
+
+
+# ---------------------------------------------------------------------------
+# The architecture review asks for structural gaps, not restated wording
+# (lumina 01a255c8: 15 "dropped" screen details every run, copied into the
+# architecture by the rewrite)
+# ---------------------------------------------------------------------------
+
+
+def _system_prompts(gw, role):
+    return [str(m[0].get("content", "")) for r, m in gw.calls if r == role]
+
+
+def test_the_architecture_review_asks_for_structural_gaps(tmp_path):
+    (tmp_path / "SPEC_REQUIREMENTS.md").write_text("### Story: STORY-006 — Filter by age")
+    spec = tmp_path / "SPEC_ARCHITECTURE.md"
+    spec.write_text("# Architecture")
+    critique = json.dumps({
+        "structural_gaps": ["STORY-006: no query parameter or service computes age"],
+        "followup_questions": []})
+    gw = _StubGateway(critique, "# Revised architecture")
+    res = _run(gw, str(spec), "ARCHITECTURE")
+
+    [system] = _system_prompts(gw, NodeRole.DOC_REVIEWER)
+    assert '"structural_gaps"' in system and "dropped_requirements" not in system
+    assert "never list them" in system
+    assert res["structural_gaps"] == ["STORY-006: no query parameter or service computes age"]
+    assert "dropped_requirements" not in res
+    [revise] = [m[1]["content"] for r, m in gw.calls if r == NodeRole.PLANNING]
+    assert "implements STORY-006" in revise and "Do NOT copy requirement text" in revise
+
+
+def test_the_requirements_review_keeps_drop_detection(tmp_path):
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text("# Refined")
+    gw = _StubGateway(json.dumps({"followup_questions": []}), "# Revised")
+    _run(gw, str(spec), "REQUIREMENTS", product_spec="show the date")
+
+    [system] = _system_prompts(gw, NodeRole.DOC_REVIEWER)
+    assert '"dropped_requirements"' in system and "structural_gaps" not in system
+    [revise] = [m[1]["content"] for r, m in gw.calls if r == NodeRole.PLANNING]
+    assert "implements STORY-" not in revise
+
+
+def test_an_architecture_critique_s_dropped_list_is_not_reported_as_drops(tmp_path, caplog):
+    spec = tmp_path / "SPEC_ARCHITECTURE.md"
+    spec.write_text("# Architecture")
+    gw = _StubGateway(json.dumps({"dropped_requirements": ["badge text"]}), "# Revised")
+    res = _run(gw, str(spec), "ARCHITECTURE")
+
+    assert "dropped_requirements" not in res
+    assert "original product spec" not in caplog.text

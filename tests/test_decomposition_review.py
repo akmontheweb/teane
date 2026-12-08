@@ -644,3 +644,157 @@ class TestSeverityRubric:
         # must admit high AND medium for ac_quality, and the filter's default
         # must accept exactly those.
         assert set(dr._REMEDIABLE_SEVERITIES_DEFAULT) == {"high", "medium"}
+
+
+# ---------------------------------------------------------------------------
+# Each finding is fixed with the criteria it names (lumina 01a255c8)
+# ---------------------------------------------------------------------------
+
+TWO_STORIES = """# Requirements
+
+## Product decisions
+
+| R1 | A request for a contact that does not exist returns 404. |
+
+### Story: STORY-001 — Delete a contact
+
+**Acceptance Criteria:**
+
+```gherkin
+Scenario: Delete a missing contact
+  Given no contact with id "6f1c2a9e-0000-4000-8000-000000000000" exists
+  When the client sends DELETE /api/contacts/6f1c2a9e-0000-4000-8000-000000000000
+  Then the response status is 400
+
+Scenario: Delete confirmation
+  Given a contact Alice Wonder
+  When the user deletes her
+  Then the prompt says Are you sure you want to delete Alice Wonder?
+```
+
+---
+
+### Story: STORY-002 — Read a contact
+
+**Acceptance Criteria:**
+
+```gherkin
+Scenario: Read a missing contact
+  Given no contact with id "6f1c2a9e-0000-4000-8000-000000000000" exists
+  When the client sends GET /api/contacts/6f1c2a9e-0000-4000-8000-000000000000
+  Then the response status is 404
+```
+
+---
+"""
+
+FIXED_404 = ('Given no contact with id "6f1c2a9e-0000-4000-8000-000000000000" exists\n'
+             "When the client sends DELETE /api/contacts/6f1c2a9e-0000-4000-8000-000000000000\n"
+             "Then the response status is 404")
+QUOTED = ("Given a contact Alice Wonder\nWhen the user deletes her\n"
+          'Then the prompt says "Are you sure you want to delete Alice Wonder?"')
+
+
+class _RecordingGateway(_FakeGateway):
+    def __init__(self, content):
+        super().__init__(content)
+        self.messages = None
+
+    async def dispatch(self, *, messages, role, budget_remaining_usd, **kw):
+        self.messages = messages
+        return await super().dispatch(messages=messages, role=role,
+                                      budget_remaining_usd=budget_remaining_usd, **kw)
+
+
+def _conflict_finding(**kw):
+    return dr._finding(
+        "STORY-001", "ac_quality", "high",
+        "'Delete a missing contact' expects 400 while STORY-002 expects 404 "
+        "for a missing record.", "rewrite_ac", source="llm", **kw)
+
+
+@pytest.mark.asyncio
+class TestRemediationIsScopedToTheFinding:
+
+    async def test_only_the_named_criterion_and_the_cited_story_are_sent(self, tmp_path):
+        ws, app, conn, _ = _seeded(tmp_path, TWO_STORIES)
+        gateway = _RecordingGateway("[]")
+        await _remediate(gateway, ws, app, conn,
+                         [_conflict_finding(criteria=["Delete a missing contact"])])
+
+        payload = gateway.messages[1]["content"]
+        findings = json.loads(payload.split("# Findings\n", 1)[1])
+        assert [c["title"] for c in findings[0]["criteria"]] == ["Delete a missing contact"]
+        assert findings[0]["other_stories"][0]["story"].startswith("STORY-002")
+        assert "Read a missing contact" in payload
+        assert "returns 404" in payload.split("# Findings")[0]  # the shared rules
+        conn.close()
+
+    async def test_without_named_criteria_the_title_in_the_problem_decides(self, tmp_path):
+        ws, app, conn, _ = _seeded(tmp_path, TWO_STORIES)
+        gateway = _RecordingGateway("[]")
+        await _remediate(gateway, ws, app, conn, [_conflict_finding()])
+
+        findings = json.loads(gateway.messages[1]["content"].split("# Findings\n", 1)[1])
+        assert [c["title"] for c in findings[0]["criteria"]] == ["Delete a missing contact"]
+        conn.close()
+
+    async def test_a_conflict_with_another_story_may_correct_the_result(self, tmp_path):
+        ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+        finding = _conflict_finding(criteria=["Delete a missing contact"])
+        reply = json.dumps([{"finding": "F1", "ac_key": "STORY-001.AC-1", "text": FIXED_404}])
+
+        n, _ = await _remediate(_FakeGateway(reply), ws, app, conn, [finding])
+
+        assert n == 1 and finding["remediated"]
+        assert finding["remediation"] == "rewrote STORY-001.AC-1"
+        assert "DELETE /api/contacts/6f1c2a9e-0000-4000-8000-000000000000\n  Then the response status is 404" in _read(path)
+        assert _acs(conn, app)[0]["detail"] == FIXED_404
+        conn.close()
+
+    async def test_without_a_cited_story_a_result_may_not_change(self, tmp_path):
+        ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+        finding = dr._finding("STORY-001", "ac_quality", "high",
+                              "'Delete a missing contact' should return not found.",
+                              "rewrite_ac", source="llm")
+        reply = json.dumps([{"finding": "F1", "ac_key": "STORY-001.AC-1", "text": FIXED_404}])
+
+        n, _ = await _remediate(_FakeGateway(reply), ws, app, conn, [finding])
+
+        assert n == 0 and not finding.get("remediated")
+        assert finding["remediation"].startswith("not addressed: rewrite refused")
+        assert _read(path) == TWO_STORIES
+        conn.close()
+
+    async def test_a_rewrite_of_a_criterion_the_finding_does_not_name_is_ignored(self, tmp_path):
+        ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+        finding = _conflict_finding(criteria=["Delete a missing contact"])
+        reply = json.dumps([{"finding": "F1", "ac_key": "STORY-001.AC-2", "text": QUOTED}])
+
+        n, _ = await _remediate(_FakeGateway(reply), ws, app, conn, [finding])
+
+        assert n == 0 and not finding.get("remediated")
+        assert finding["remediation"] == "not addressed: the model proposed no change for it"
+        assert _read(path) == TWO_STORIES
+        conn.close()
+
+
+def test_the_reviewer_is_asked_to_name_the_criteria():
+    assert '"criteria": ["<title of each criterion' in dr._QUALITY_RUBRIC
+
+
+@pytest.mark.asyncio
+async def test_the_reviewer_s_named_criteria_are_kept():
+    payload = json.dumps([{
+        "story_key": "STORY-1", "dimension": "ac_quality", "severity": "high",
+        "problem": "x", "suggested_action": "rewrite_ac", "criteria": ["A title"]}])
+    findings, _ = await dr.review_decomposition_quality(
+        _FakeGateway(payload), [_story("STORY-1")], 1.0)
+    assert findings[0]["criteria"] == ["A title"]
+
+
+def test_the_review_doc_shows_each_finding_s_outcome():
+    f = dr._finding("STORY-001", "ac_quality", "high", "p", "rewrite_ac", source="llm")
+    f["remediation"] = "not addressed: the model proposed no change for it"
+    doc = dr.render_review_doc([f], 1)
+    assert "| Remediation |" in doc and "proposed no change" in doc

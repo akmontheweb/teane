@@ -304,3 +304,9 @@ database from it. Titles are not changed, except for one-line criteria. Guards
 refuse a rewrite that drops a value, an expectation or a negation. See FR-099 and
 SPEC_ARCHITECTURE §5.118.
 
+
+## Amendment (2026-12-08): each finding is fixed with the criteria it names
+
+On lumina 01a255c8 the review raised 11 rewritable findings (a 400 where another story expects 404 for the same missing record, a group label the grouping rule does not define, a criterion that contradicts itself). Remediation rewrote 9 criteria and fixed none of them: every rewrite put quote marks around text that was already there. The call received every criterion of each flagged story, but not the findings, so it never learned what was wrong; and the 400/404 case needed an expected result changed, which it was forbidden to do. The log still said "Remediated 9".
+
+Now the reviewer names the criteria each finding is about (`criteria`). Each finding goes to the rewrite with only those criteria (else the titles its problem quotes, else all of the story's), the criteria of any other story it cites, read-only, and the shared rules. The rewrite says which finding each row fixes, and a row for a criterion the finding does not name is ignored. A finding that cites another story may correct an expected result, or a value in the input, the way the specification check does (`spec_criteria.example_correction_refusal`); any other finding may only add precision, as before. Each finding is logged as addressed or not, with the reason, and shown in `docs/DECOMPOSITION_REVIEW.md`; only a finding whose rewrite was written is marked `remediated`, so the enforce gate still sees the rest.

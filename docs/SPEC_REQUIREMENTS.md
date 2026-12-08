@@ -864,12 +864,15 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given screen tests in `tests/screen/`, the project's ordinary pytest run gives the same result as without them.
 
 ### FR-099: A Criterion Is the Same in the Specification and the Story Database
-- **Description:** The story database MUST hold each acceptance criterion's title and its Given/When/Then steps as `SPEC_REQUIREMENTS.md` states them. Anything judging a criterion MUST read both. A change to a criterion MUST be made in the specification and reach the database from there. An automatic rewrite MUST keep the title of a criterion that has steps, MUST NOT drop a stated value, expected result or negation, and MUST be refused if the specification would not read back with the same stories and criteria. Differences between the two MUST be reported. (`harness/spec_criteria.py`)
+- **Description:** The story database MUST hold each acceptance criterion's title and its Given/When/Then steps as `SPEC_REQUIREMENTS.md` states them. Anything judging a criterion MUST read both. A change to a criterion MUST be made in the specification and reach the database from there. An automatic rewrite MUST keep the title of a criterion that has steps, MUST NOT drop a stated value, expected result or negation, and MUST be refused if the specification would not read back with the same stories and criteria. A quality-review rewrite MUST be made for a named finding and only on the criteria that finding names; the one exception to keeping expected results is a finding that the criterion disagrees with another story's, which may correct the expected result or an input value as the specification check does (FR-100). Differences between the two MUST be reported. (`harness/spec_criteria.py`)
 - **Priority:** Must Have
 - **Acceptance Criteria:**
   - Given a reconciled specification, each criterion row holds the steps under its title.
   - Given a rewrite by the quality review, the specification and the row change together and the next reconcile keeps it.
   - Given a rewrite that drops `"invalid_sort"` or a Then-clause, both stay unchanged and the refusal is logged.
+  - Given a quality finding, the rewrite is asked for with only the criteria the finding names, and a rewrite of another criterion is ignored.
+  - Given a finding that a criterion disagrees with another story's, that story's criteria are shown read-only and the rewrite may correct the expected result or an input value; without such a citation it may not.
+  - Given a finding the rewrite did not fix, it is logged as not addressed and is not marked remediated.
   - Given a database written before steps were stored, they are filled from the specification.
   - Given a constraint NFR embedded into functional stories (ADR-0004), each copy carries a scenario of the NFR's own block, title and steps, not the planner's wording.
 - Given a policy criterion copied into several stories, each copy owes an API check and only one copy owes a screen check.
@@ -877,7 +880,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - Given criteria the database holds and the specification does not state, or the reverse, they are reported.
 
 ### FR-100: The Specification Is Checked Before Anything Is Built From It (ADR-0017)
-- **Description:** After the requirements are written or reused, and before architecture, every acceptance criterion MUST be worked through against the shared rules, and the statements of the specification checked against each other. Nothing may be changed on a finding that does not quote the specification or that a second, independent reading does not confirm. A wrong expected result MUST be corrected without changing the example or expecting less. A contradiction between statements MUST be settled by a recorded assumption that removes no requirement, except with a reused architecture, where it is only reported. A criterion no build can verify, or a contradiction that cannot be settled, MUST be listed in the specification for checking by hand; the build MUST still implement it, MUST NOT write tests or spend repair on it, and MUST list it at the end of the run. An unsettled contradiction MUST make the run partial. The product specification MUST NOT be edited. A failure of the check MUST NOT stop the build. (`harness/spec_check.py`)
+- **Description:** After the requirements are written or reused, and before architecture, every acceptance criterion MUST be worked through against the shared rules, and the statements of the specification checked against each other. Nothing may be changed on a finding that does not quote the specification or that a second, independent reading does not confirm. A wrong expected result MUST be corrected without changing the example or expecting less. When the fault is in the example's input instead (a value that breaks a rule, so the example cannot test what its title says), only that value MUST change and the expected result MUST be kept; a correction MUST be accepted only when an independent reading finds it follows the rules and tests its title. Every call MUST start with the same system message holding the shared rules and the product specification, and the first call MUST be given time to fill the provider's cache before the rest start (`spec_check.cache_warmup_seconds`). The reading of rule against rule MUST ask only for contradictions, state a row limit (`spec_check.max_findings`), and keep the complete rows of a reply cut off at the output limit while recording the check as incomplete. A contradiction between statements MUST be settled by a recorded assumption that removes no requirement, except with a reused architecture, where it is only reported. A criterion no build can verify, or a contradiction that cannot be settled, MUST be listed in the specification for checking by hand; the build MUST still implement it, MUST NOT write tests or spend repair on it, and MUST list it at the end of the run. An unsettled contradiction MUST make the run partial. The product specification MUST NOT be edited. A failure of the check MUST NOT stop the build. (`harness/spec_check.py`)
 - **Priority:** Must Have
 - **Acceptance Criteria:**
   - Given an example whose expected result a rule contradicts, the Then-clauses are corrected and the Given and When are unchanged.
@@ -887,9 +890,13 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a criterion that needs a particular date, it is not listed for hand checking.
   - Given `--reuse-specs` and two contradicting rules, both are reported and neither is changed.
   - Given an unchanged specification already checked, no model call is made.
+  - Given a "missing record returns not found" example whose id breaks the id format, the id is corrected and the expected 404 is kept.
+  - Given a correction of the expected result that no longer tests what the title says, the input is corrected instead.
+  - Given a contradictions reply cut off mid-row, its complete rows are acted on and the report is stamped incomplete.
+  - Given any spec-check call, its first message is the same system message as every other call's.
 
 ### FR-101: The Requirements Reviewer Reads the Whole Product Specification Folder
-- **Description:** When the doc reviewer critiques a generated requirements specification, it and the revise pass MUST be given the operator's product specification: every `.txt`, `.md` and `.pdf` file in `product_spec_dir`, read as the build reads it (`harness/spec_files.py`). The same reader MUST serve the drafting of specifications from existing code. The text given to the reviewer is cut at `node_throttle.spec_review_product_spec_chars` (default 16000), and a cut MUST be logged.
+- **Description:** When the doc reviewer critiques a generated requirements specification, it and the revise pass MUST be given the operator's product specification: every `.txt`, `.md` and `.pdf` file in `product_spec_dir`, read as the build reads it (`harness/spec_files.py`). The same reader MUST serve the drafting of specifications from existing code. The text given to the reviewer is cut at `node_throttle.spec_review_product_spec_chars` (default 16000), and a cut MUST be logged. The architecture review MUST NOT ask for requirements the architecture does not restate: it MUST ask only for behaviour of the requirements specification that no component, endpoint, data field, job or screen would implement (`structural_gaps`), and its rewrite MUST refer to that behaviour by story id rather than copy it.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given a product specification that is a `.md` file, the requirements review prompt contains it.
@@ -897,6 +904,8 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a specification longer than the limit, the prompt says it was cut and a warning names the config key.
   - Given a revised specification cut off at the model's output limit and `llm_dispatch.continue_on_length.planning` true, it is continued from its last complete line and the joined document is written.
   - Given a revised specification still incomplete (continuation off, exhausted or adding nothing), the unrevised specification is kept and a warning says the findings were not applied.
+  - Given the architecture review, its prompt asks for `structural_gaps`, not `dropped_requirements`, and says screen wording the architecture does not restate is not a gap.
+  - Given an architecture rewrite, it is told to name the story it serves by id and not to copy requirement text.
 
 ---
 

@@ -318,8 +318,12 @@ def _match_llm_to_spec(
 
     Match precedence:
 
-    1. Exact ``story_key`` match. The LLM sometimes emits spec-authored
-       IDs verbatim (post-prompt-relaxation path). Trust when it does.
+    1. Exact ``story_key`` match, when the stored story's title is closer
+       to this spec story's title than to any other spec story's. The key
+       alone is not trusted: a story stored under another story's key
+       (lumina 01a255c8, where stories were numbered in the planner's
+       order) would hand each spec story its neighbour's files, criteria
+       and requirement links.
     2. Best fuzzy title similarity above ``_MATCH_THRESHOLD``.
     3. No match (spec story keeps empty ``scope_files``).
     """
@@ -329,10 +333,27 @@ def _match_llm_to_spec(
 
     for spec in spec_stories:
         hit = llm_by_key.get(spec["story_key"])
-        if hit is not None:
-            by_key[spec["story_key"]] = hit
-            if hit in llm_unused:
-                llm_unused.remove(hit)
+        if hit is None:
+            continue
+        own = _title_similarity(spec["title"], hit["title"])
+        closer = max(
+            (s for s in spec_stories if s is not spec),
+            key=lambda s: _title_similarity(s["title"], hit["title"]),
+            default=None,
+        )
+        if closer is not None and _title_similarity(
+                closer["title"], hit["title"]) > own:
+            logger.warning(
+                "[spec_reconciler] stored %s %r is closer by title to spec %s "
+                "%r than to spec %s %r — not matched by key; matching by "
+                "title instead.",
+                hit["story_key"], hit["title"], closer["story_key"],
+                closer["title"], spec["story_key"], spec["title"],
+            )
+            continue
+        by_key[spec["story_key"]] = hit
+        if hit in llm_unused:
+            llm_unused.remove(hit)
 
     for spec in spec_stories:
         if spec["story_key"] in by_key:
@@ -802,15 +823,24 @@ def reconcile_workspace_from_spec(
         "synth_platform_absorbed": len(orphan_stories),
         "llm_before": llm_summary,
         "fuzzy_matched": len(matches),
+        "key_matched": sum(
+            1 for spec_key, hit in matches.items()
+            if story_state._canon(hit["story_key"]) == story_state._canon(spec_key)
+        ),
+        "unmatched_spec_stories": sum(
+            1 for s in parsed["stories"] if s["story_key"] not in matches
+        ),
     }
     logger.info(
         "[spec_reconciler] wrote %d features, %d stories, %d "
         "story_satisfies_req edges from spec; LLM had %d stories "
-        "(%d matched by key/title); orphaned %d",
+        "(%d matched by key, %d by title, %d spec stories unmatched); "
+        "orphaned %d",
         summary["features_written"], summary["stories_written"],
         summary["story_satisfies_req_written"],
-        summary["llm_before"]["story_count"], summary["fuzzy_matched"],
-        summary["orphan_stories"],
+        summary["llm_before"]["story_count"], summary["key_matched"],
+        summary["fuzzy_matched"] - summary["key_matched"],
+        summary["unmatched_spec_stories"], summary["orphan_stories"],
     )
     return summary
 

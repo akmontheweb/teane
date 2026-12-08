@@ -1,0 +1,108 @@
+"""A story keeps its planner key, so it stays attached to its own spec entry.
+
+lumina 01a255c8: the planner listed STORY-013 fourth. create_stories numbered
+stories in arrival order, so the planner's STORY-013 was stored as STORY-004,
+its STORY-004 as STORY-005, and so on; the spec reconciler, matching on key,
+then gave each spec story the files of the story before it (Quick Insights
+got the import service and wrote it).
+"""
+from __future__ import annotations
+
+import pytest
+
+from harness import story_state
+from harness.spec_reconciler import _match_llm_to_spec
+
+
+@pytest.fixture
+def conn(isolated_state_db):
+    c = story_state.open_story_db()
+    story_state.ensure_feature(c, "ws", "F", name="F")
+    yield c
+    c.close()
+
+
+def _story(key: str, title: str, **extra) -> dict:
+    return {"story_key": key, "title": title, "feature": "F", **extra}
+
+
+class TestPlannerKeysAreKept:
+    def test_an_out_of_order_plan_keeps_every_key(self, conn):
+        keys = story_state.create_stories(conn, "ws", [
+            _story("STORY-001", "Today"),
+            _story("STORY-013", "Quick Insights", scope_files=["Dashboard.tsx"]),
+            _story("STORY-004", "Create record", scope_files=["birthdays.py"]),
+        ])
+        assert keys == ["STORY-001", "STORY-013", "STORY-004"]
+        row = story_state.get_story(conn, "ws", "STORY-013")
+        assert row["title"] == "Quick Insights"
+        assert row["scope_files"] == ["Dashboard.tsx"]
+
+    def test_raw_and_nfr_keys_are_stored_canonical(self, conn):
+        keys = story_state.create_stories(conn, "ws", [
+            _story("STORY-7", "A"), _story("STORY-NFR-2", "B"),
+        ])
+        assert keys == ["STORY-007", "STORY-NFR-002"]
+
+    def test_placeholders_get_the_next_free_key_and_depends_on_follows(self, conn):
+        story_state.create_stories(conn, "ws", [_story("STORY-002", "Existing")])
+        keys = story_state.create_stories(conn, "ws", [
+            _story("STORY-NEW-1", "New A"),
+            _story("STORY-NEW-2", "New B", depends_on=["STORY-NEW-1", "STORY-2"]),
+        ])
+        assert keys == ["STORY-003", "STORY-004"]
+        row = story_state.get_story(conn, "ws", "STORY-004")
+        assert row["depends_on"] == ["STORY-003", "STORY-002"]
+
+    def test_a_key_already_in_use_is_not_taken_over(self, conn):
+        story_state.create_stories(conn, "ws", [_story("STORY-001", "Built")])
+        keys = story_state.create_stories(conn, "ws", [
+            _story("STORY-001", "Clash"),
+            _story("STORY-005", "Other", depends_on=["STORY-001"]),
+        ])
+        assert keys == ["STORY-006", "STORY-005"]
+        # The planner was shown the built STORY-001; a dependency on it means
+        # that story, not the clashing new one.
+        assert story_state.get_story(conn, "ws", "STORY-005")["depends_on"] == [
+            "STORY-001"]
+
+    def test_a_duplicate_key_in_one_call_keeps_the_first(self, conn):
+        keys = story_state.create_stories(conn, "ws", [
+            _story("STORY-001", "First"), _story("STORY-001", "Second"),
+        ])
+        assert keys == ["STORY-001", "STORY-002"]
+
+    def test_allocation_skips_past_nfr_keys(self, conn):
+        # The old allocator read the last row's number: after STORY-NFR-004
+        # it handed out STORY-005 even when STORY-005 existed.
+        story_state.create_stories(conn, "ws", [
+            _story("STORY-005", "Five"), _story("STORY-NFR-004", "Nfr"),
+        ])
+        assert story_state.create_stories(conn, "ws", [{"title": "X", "feature": "F"}]) \
+            == ["STORY-006"]
+
+
+class TestReconcilerKeyMatchNeedsTheTitle:
+    _SPEC = [
+        {"story_key": "STORY-004", "title": "Create birthday record"},
+        {"story_key": "STORY-013", "title": "View Quick Insights zone"},
+    ]
+
+    def test_a_story_under_another_storys_key_is_matched_by_title(self, caplog):
+        stored = [
+            {"story_key": "STORY-004", "title": "View Quick Insights zone"},
+            {"story_key": "STORY-013", "title": "Create birthday record"},
+        ]
+        matches = _match_llm_to_spec(self._SPEC, stored)
+        assert matches["STORY-004"]["title"] == "Create birthday record"
+        assert matches["STORY-013"]["title"] == "View Quick Insights zone"
+        assert "not matched by key" in caplog.text
+
+    def test_a_paraphrased_title_under_its_own_key_still_matches(self):
+        stored = [
+            {"story_key": "STORY-004", "title": "Add a new birthday entry"},
+            {"story_key": "STORY-013", "title": "Dashboard insights panel"},
+        ]
+        matches = _match_llm_to_spec(self._SPEC, stored)
+        assert matches["STORY-004"]["story_key"] == "STORY-004"
+        assert matches["STORY-013"]["story_key"] == "STORY-013"

@@ -1842,6 +1842,9 @@ def _validate_augment_payload(
         story_keys_in_order.append(key)
         deps_in_order.append(deps_str)
         cleaned.append({
+            # The planner's key; create_stories keeps it when it is a spec key
+            # (which ties the story to its spec entry) and maps depends_on.
+            "story_key": key,
             "title": title.strip(),
             "feature": feature or None,
             "description": s.get("description") or None,
@@ -1943,12 +1946,12 @@ def _validate_stories_payload(
             raise ValueError(f"story #{i} has invalid story_key: {key!r}")
         if key in seen_keys:
             # The synthesis LLM occasionally restarts numbering mid-payload and
-            # emits the same story_key twice (the recurring STORY-001 dup). The
-            # payload key is ADVISORY — create_stories reassigns canonical DB
-            # keys via _next_story_key — so re-key the duplicate to a unique
-            # synthetic key and keep the story, instead of raising and burning a
-            # whole headless auto-resume. depends_on references to the original
-            # key resolve to the FIRST occurrence (which keeps the key).
+            # emits the same story_key twice (the recurring STORY-001 dup).
+            # Re-key the duplicate to a unique synthetic key and keep the story,
+            # instead of raising and burning a whole headless auto-resume. The
+            # synthetic key is not a spec key, so create_stories stores the
+            # duplicate under the next free key; depends_on references to the
+            # original key resolve to the FIRST occurrence (which keeps it).
             _orig = key
             _n = 2
             while f"{_orig}-dup{_n}" in seen_keys:
@@ -1956,7 +1959,7 @@ def _validate_stories_payload(
             key = f"{_orig}-dup{_n}"
             logger.warning(
                 "[decomposition] LLM emitted duplicate story_key %r; re-keyed "
-                "the duplicate to %r (DB keys are auto-assigned downstream; "
+                "the duplicate to %r (it is stored under the next free key; "
                 "depends_on to %r resolves to the first occurrence).",
                 _orig, key, _orig,
             )
@@ -1981,6 +1984,9 @@ def _validate_stories_payload(
         story_keys_in_order.append(key)
         deps_in_order.append(deps_str)
         cleaned.append({
+            # The planner's key; create_stories keeps it when it is a spec key
+            # (which ties the story to its spec entry) and maps depends_on.
+            "story_key": key,
             "title": title.strip(),
             "feature": feature or None,
             "description": s.get("description") or None,

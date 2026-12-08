@@ -2837,6 +2837,9 @@ DEFAULT_LOW_BUDGET_SKIP_USD = 0.10        # skip optional review / node work bel
 # Product-spec characters the requirements reviewer reads
 # (``node_throttle.spec_review_product_spec_chars``).
 DEFAULT_SPEC_REVIEW_PRODUCT_SPEC_CHARS = 16000
+# Rewrites asked for when the architecture departs from the locked technology
+# stack (``node_throttle.architecture_stack_fix_attempts``).
+DEFAULT_ARCHITECTURE_STACK_FIX_ATTEMPTS = 1
 DEFAULT_MIN_CALL_BUDGET_USD = 0.01        # minimum remaining to attempt a call
 # Charging for attempts the provider billed but whose response never reached
 # us (token_budget.retry_charge). On by default for read timeouts: those
@@ -3363,6 +3366,10 @@ class GatewayConfig:
     # head holds the vision and functional requirements. Clamped
     # [1000, 400000].
     spec_review_product_spec_chars: int = DEFAULT_SPEC_REVIEW_PRODUCT_SPEC_CHARS
+    # How many times the architecture step asks for a rewrite when its
+    # document departs from the locked technology stack (core_languages).
+    # 0 = fail at once. Clamped [0, 5].
+    architecture_stack_fix_attempts: int = DEFAULT_ARCHITECTURE_STACK_FIX_ATTEMPTS
     # Sixth touchpoint (added alongside the saturation check): on each
     # discovery follow-up round, picks the 3-5 sectors most worth
     # re-auditing this round and splices them into the prompt's
@@ -6198,6 +6205,15 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             name="node_throttle.spec_review_product_spec_chars",
             default=DEFAULT_SPEC_REVIEW_PRODUCT_SPEC_CHARS,
             floor=1000, ceiling=400000,
+        ),
+        architecture_stack_fix_attempts=_clamp_positive_int(
+            node_throttle.get(
+                "architecture_stack_fix_attempts",
+                DEFAULT_ARCHITECTURE_STACK_FIX_ATTEMPTS,
+            ),
+            name="node_throttle.architecture_stack_fix_attempts",
+            default=DEFAULT_ARCHITECTURE_STACK_FIX_ATTEMPTS,
+            floor=0, ceiling=5,
         ),
         total_hard_cap_multiplier=_clamp_hard_cap_multiplier(
             node_throttle.get("total_hard_cap_multiplier", 4)

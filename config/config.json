@@ -82,6 +82,7 @@
         "max_related_evidence_files": 6,
         "preflight_section_char_cap": 48000,
         "spec_review_product_spec_chars": 16000,
+        "architecture_stack_fix_attempts": 1,
         "total_hard_cap_multiplier": 4,
         "max_end_of_session_regression_cycles": 3,
         "end_of_session_repair_diagnostic_cap": 30,

@@ -181,7 +181,7 @@ def parse_inventory(spec_md: str) -> InventoryParseResult:
 #     "workspace_layout": {
 #       "roots": [
 #         {"path": "client", "purpose": "React frontend", "stack": "react"},
-#         {"path": "server", "purpose": "Express backend", "stack": "express"}
+#         {"path": "server", "purpose": "FastAPI backend", "stack": "fastapi"}
 #       ],
 #       "test_placement": "co-located",        # or "centralized" / "mixed"
 #       "root_files": ["package.json", "tsconfig.json", "vite.config.ts"]
@@ -205,8 +205,8 @@ _VALID_TEST_PLACEMENTS: frozenset[str] = frozenset({
 class LayoutRoot:
     """One source root in the workspace_layout block."""
     path: str          # workspace-relative directory name, no trailing slash
-    purpose: str = ""  # short human description: "React frontend", "Express API"
-    stack: str = ""    # tech stack hint: "react", "express", "fastapi", ...
+    purpose: str = ""  # short human description: "React frontend", "FastAPI API"
+    stack: str = ""    # tech stack hint: "react", "fastapi", "spring-boot", ...
 
     @classmethod
     def from_dict(cls, raw: Any) -> Optional["LayoutRoot"]:
@@ -507,16 +507,17 @@ create. Schema:
 ```json
 {
   "files": [
-    {"path": "index.html", "purpose": "entry HTML", "kind": "html"},
-    {"path": "style.css",  "purpose": "global styling", "kind": "css"},
-    {"path": "src/main.js", "purpose": "app bootstrap", "kind": "js"}
+    {"path": "client/index.html", "purpose": "entry HTML", "kind": "html"},
+    {"path": "client/src/index.css", "purpose": "Tailwind entry", "kind": "css"},
+    {"path": "client/src/main.tsx", "purpose": "app bootstrap", "kind": "tsx"}
   ]
 }
 ```
 
 This block is parsed by the harness and cross-checked against the \
 planning manifest. Use workspace-relative paths. Include every artifact \
-the operator will see — HTML, CSS, JS, configuration, README, Makefile. \
+the operator will see — HTML, CSS, TypeScript, configuration, README, \
+Makefile. Every path follows the Locked Core Technology Stack. \
 Do NOT list `node_modules/`, generated build output, or test fixtures.
 
 **Required: workspace layout block.** Immediately after the file \
@@ -530,7 +531,7 @@ block — any CREATE_FILE targeting a top-level directory not listed in \
   "workspace_layout": {
     "roots": [
       {"path": "client", "purpose": "React frontend SPA", "stack": "react"},
-      {"path": "server", "purpose": "Express REST API",   "stack": "express"}
+      {"path": "server", "purpose": "FastAPI REST API",   "stack": "fastapi"}
     ],
     "test_placement": "co-located",
     "root_files": ["package.json", "tsconfig.json", "vite.config.ts", ".eslintrc.json"]
@@ -545,9 +546,10 @@ create source code under. Use a **single-segment** directory name (e.g. \
 implicitly covered by the `client` root.
   * `purpose` is a short human description (≤8 words). `stack` is a tech \
 hint the system prompt uses to guide new-file placement in later turns \
-(`react`, `fastapi`, `flask`, `spring-boot`, etc.).
+and that the harness checks against the locked stack (`react`, `fastapi`, \
+`spring-boot`).
   * `test_placement` is one of `"co-located"` (tests next to source, e.g. \
-`Foo.test.jsx` beside `Foo.jsx`), `"centralized"` (tests in a top-level \
+`Foo.test.tsx` beside `Foo.tsx`), `"centralized"` (tests in a top-level \
 `tests/` / `test/` / `__tests__/` directory), or `"mixed"`. The harness \
 uses this to write the test-placement guidance into the system prompt.
   * `root_files` enumerates workspace-root files that must live OUTSIDE \

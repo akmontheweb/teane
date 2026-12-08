@@ -136,8 +136,8 @@ _INVALID_BASENAME = frozenset({"", ".", ".."})
 # (``STORY-1``, ``STORY-2``) or canonical (``STORY-001``, ``STORY-002``)
 # form depending on which node populated the row:
 #
-#   - ``decomposition_node`` called ``_next_story_key`` which returned
-#     raw form.
+#   - ``decomposition_node`` called the story-key allocator, which
+#     returned raw form.
 #   - ``spec_reconciler_node`` re-inserted stories from
 #     ``docs/SPEC_REQUIREMENTS.md`` using the spec's own headings,
 #     which the parser already canonicalises.
@@ -149,9 +149,9 @@ _INVALID_BASENAME = frozenset({"", ".", ".."})
 # 0/26 coverage even after batches sealed successfully.
 #
 # ``_canon`` is applied at EVERY public boundary that takes a story_key
-# or ac_key parameter, and the ``_next_story_key`` allocator now
-# returns canonical form. The net effect: any caller can pass either
-# ``STORY-1`` or ``STORY-001`` and hit the same row.
+# or ac_key parameter, and the story-key allocator
+# (``_assign_story_keys``) returns canonical form. The net effect: any
+# caller can pass either ``STORY-1`` or ``STORY-001`` and hit the same row.
 
 
 def _canon(story_key: str) -> str:
@@ -1669,34 +1669,55 @@ def acs_without_verifying_test(
 # Story CRUD
 # ---------------------------------------------------------------------------
 
-def _next_story_key(conn: sqlite3.Connection, workspace: str) -> str:
-    """Allocate the next ``STORY-NNN`` key within ``workspace``.
+# A story key the planner may keep: the spec's own heading form.
+_KEEPABLE_STORY_KEY_RE = re.compile(r"^STORY-(?:NFR-)?\d+$")
 
-    Returns the zero-padded canonical form (``STORY-001``,
-    ``STORY-002``, ...) — matches :func:`_canon` /
-    :func:`harness.req_ids.canonicalize_req_key`. Every table in
-    ``state.db`` — stories, requirements, acceptance_criteria — now
-    stores keys in this single canonical form.
 
-    Keys are unique WITHIN a workspace; two workspaces can each hold
-    a ``STORY-001`` simultaneously — that's why every join carries
-    the workspace filter.
+def _assign_story_keys(
+    conn: sqlite3.Connection, workspace: str, requested: list[str],
+) -> list[str]:
+    """The key each new story is stored under, in input order.
+
+    A requested key (the planner's ``story_key``) is kept when, in canonical
+    form, it is a spec-style key (``STORY-NNN`` / ``STORY-NFR-NNN``) that no
+    story in ``workspace`` holds and no earlier item in this call claimed.
+    Every other item gets the next free ``STORY-NNN`` above the highest one in
+    use. Keys are canonical (``STORY-001``) and unique within ``workspace``.
+
+    Keeping the planner's key is what keeps a story attached to its own spec
+    entry: numbering stories in arrival order gave every story after an
+    out-of-order one its neighbour's key, and the spec reconciler, which
+    matches on key, gave each the neighbour's files (lumina 01a255c8).
     """
-    row = conn.execute(
-        "SELECT story_key FROM stories WHERE workspace = ? "
-        "ORDER BY id DESC LIMIT 1",
-        (workspace,),
-    ).fetchone()
-    if row is None:
-        return _canon("STORY-1")
-    last = row[0]
-    try:
-        n = int(last.rsplit("-", 1)[1])
-    except (IndexError, ValueError):
-        n = conn.execute(
-            "SELECT COUNT(*) FROM stories WHERE workspace = ?", (workspace,),
-        ).fetchone()[0]
-    return _canon(f"STORY-{n + 1}")
+    taken = {
+        str(r[0]) for r in conn.execute(
+            "SELECT story_key FROM stories WHERE workspace = ?", (workspace,),
+        ).fetchall()
+    }
+    assigned: list[Optional[str]] = []
+    for raw in requested:
+        key = _canon(str(raw or "").strip())
+        if key and _KEEPABLE_STORY_KEY_RE.match(key) and key not in taken:
+            taken.add(key)
+            assigned.append(key)
+        else:
+            assigned.append(None)
+    highest = max(
+        (int(k.rsplit("-", 1)[1]) for k in taken
+         if re.fullmatch(r"STORY-\d+", k)),
+        default=0,
+    )
+    result: list[str] = []
+    for key in assigned:
+        if key is None:
+            highest += 1
+            key = _canon(f"STORY-{highest}")
+            while key in taken:
+                highest += 1
+                key = _canon(f"STORY-{highest}")
+            taken.add(key)
+        result.append(key)
+    return result
 
 
 def create_stories(
@@ -1713,9 +1734,16 @@ def create_stories(
     feature_key ref to a row in the ``features`` table; the feature must
     already exist via ``create_features`` or ``ensure_feature``),
     ``description``, ``acceptance_criteria`` (list[str]), ``depends_on``
-    (list[story_key]), ``scope_files`` (list[str]), ``external_ref``.
-    Story keys are assigned sequentially within ``workspace`` — caller
-    does not specify them.
+    (list[story_key]), ``scope_files`` (list[str]), ``external_ref``,
+    ``story_key`` (the planner's key for the story).
+
+    A story is stored under its own ``story_key`` when that is a spec-style
+    key not yet used in ``workspace``, and under the next free ``STORY-NNN``
+    otherwise (:func:`_assign_story_keys`). ``depends_on`` entries naming
+    another item of this call by its ``story_key`` are rewritten to the key
+    that item is stored under, so a placeholder (``STORY-NEW-1``) never
+    leaves a dangling reference. An entry naming a key an existing story
+    already held keeps naming that story.
 
     ``build_kind`` is ``greenfield`` (default — initial build) or ``cr``
     (a change-request increment on top of an existing build).
@@ -1727,10 +1755,29 @@ def create_stories(
         cr_ids_json = None
     else:
         cr_ids_json = _serialise_cr_ids(cr_ids)
+    items = list(items)
+    existing = {
+        str(r[0]) for r in conn.execute(
+            "SELECT story_key FROM stories WHERE workspace = ?", (workspace,),
+        ).fetchall()
+    }
+    keys = _assign_story_keys(
+        conn, workspace, [str(i.get("story_key") or "") for i in items],
+    )
+    # The planner's key -> the stored key, for this call's depends_on. The
+    # first item holding a requested key owns it. A requested key that an
+    # existing story already holds keeps naming that story: the planner was
+    # shown the existing keys, so a dependency on one means the built story.
+    stored_by_requested: dict[str, str] = {}
+    for item, key in zip(items, keys):
+        requested = str(item.get("story_key") or "").strip()
+        if requested and _canon(requested) not in existing:
+            stored_by_requested.setdefault(requested, key)
+            stored_by_requested.setdefault(_canon(requested), key)
     created: list[str] = []
     now = _utcnow_iso()
     feature_id_cache: dict[str, int] = {}
-    for item in items:
+    for item, key in zip(items, keys):
         if not item.get("title"):
             raise ValueError("story requires 'title'")
         feature_key = (item.get("feature") or "").strip()
@@ -1750,7 +1797,12 @@ def create_stories(
                 )
             feature_id_cache[feature_key] = int(row["id"])
         feature_id = feature_id_cache[feature_key]
-        key = _next_story_key(conn, workspace)
+        depends_on = [
+            stored_by_requested.get(
+                str(d), stored_by_requested.get(_canon(str(d)), _canon(str(d))),
+            )
+            for d in (item.get("depends_on") or [])
+        ]
         cur = conn.execute(
             """
             INSERT INTO stories(
@@ -1765,7 +1817,7 @@ def create_stories(
                 feature_id,
                 item["title"],
                 item.get("description"),
-                json.dumps(list(item.get("depends_on") or [])),
+                json.dumps(depends_on),
                 json.dumps(list(item.get("scope_files") or [])),
                 item.get("external_ref"),
                 build_kind,

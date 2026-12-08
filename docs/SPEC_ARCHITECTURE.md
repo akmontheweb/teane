@@ -531,7 +531,7 @@ harness/
 │   ├── story_spans()             # Where each story's text starts and ends
 │   ├── parse_spec_requirements() # Parse SPEC_REQUIREMENTS.md into FEAT/STORY/STORY-NFR rows (criteria with their steps)
 │   ├── reconcile_workspace_from_spec()  # Rewrite features/stories rows with spec-authored IDs, preserving LLM scope_files
-│   └── _match_llm_to_spec()      # story_key then title-similarity match
+│   └── _match_llm_to_spec()      # story_key (only when the title is closest to that spec story) then title-similarity match
 │   └── spec_reconciler_node()    # SPEC_REQUIREMENTS.md is authoritative; LLM output = scope_files enrichment only
 ├── spec_criteria.py      # One criterion, the same in the spec and the story database (FR-099, §5.118)
 │   ├── parse_criteria() / statement()      # The only reader of the criterion markup; title + Given/When/Then
@@ -877,6 +877,7 @@ harness/
 │   ├── unconstrained_fields()      # Pydantic request-model str fields the spec bounds but the model leaves undeclared
 │   └── constraint_diagnostics()    # compiler_errors-shaped SPEC_CONSTRAINT_NOT_DECLARED diagnostics
 ├── spec_files.py         # Shared product-spec / change-request file ingestion helpers
+├── stack_policy.py       # The locked stack as data: FORBIDDEN_FRONTEND / FORBIDDEN_BACKEND (rendered into the prompt rule) and architecture_stack_violations() (FR-028)
 │   ├── SPEC_FILE_EXTS            # .txt, .md, .pdf
 │   ├── is_spec_file() / list_spec_files()  # Extension filter; sorted basenames at the top of a folder
 │   ├── read_spec_file()          # UTF-8 (errors=replace) for text; pypdf for PDF
@@ -930,6 +931,7 @@ harness/
 │   ├── open_story_db() / state_db_path() / app_name_for_workspace()  # Global DB (~/.harness/state.db, TEANE_STATE_DB override); rows scoped by workspace basename
 │   ├── Features / requirements    # create_features, list_features, ensure_feature, create_requirements, list_requirements, ensure_requirement
 │   ├── Stories                    # create_stories, list_stories, get_story, get_planned_stories, mark_in_progress / mark_done / mark_blocked / mark_reopened
+│   ├── _assign_story_keys()       # Keep the planner's spec-style key when unused; else next free STORY-NNN; create_stories maps depends_on to stored keys
 │   ├── Acceptance criteria        # create_acceptance_criteria, list_acceptance_criteria, get_ac_by_key, add_ac_checks, screen_criteria_unverified
 │   ├── Link tables                # link_story_to_requirements (story_satisfies_req), link_test_to_ac (test_verifies_ac with provenance), link_file (file_links)
 │   ├── Batches                    # start_batch, complete_batch, story_keys_for_batch, files_for_batch, set_batch_committed_sha
@@ -1518,6 +1520,8 @@ Package data shipped in the wheel (`[tool.setuptools.package-data]`): `model_pri
 
 **Trade-off**: Operators with workspaces outside the locked set must port them or use a different tool — there is no opt-out flag.
 
+**Architecture on the stack (2026-12-08)**: the lock is also enforced on the generated design. The architecture call (`cli.synthesize_architecture`) gets the same `_render_core_languages_directive` rule as every planning and coding prompt, and its document is checked by `stack_policy.architecture_stack_violations` (layout `stack` hints, file inventory extensions); a departure is sent back for a rewrite up to `node_throttle.architecture_stack_fix_attempts` times, and a document still off the stack is not written. The architecture review (`graph.review_and_revise_spec`, ARCHITECTURE gate) is told the rule, gets the parsed departures as contradictions, and does not write an off-stack rewrite; a reused architecture off the stack is regenerated. Lumina 01a255c8 showed why: the architecture call alone was not told the stack, designed a vanilla-JS frontend, and that document was appended to every coding prompt of a React build. The forbidden lists live once in `stack_policy.py`, so the rule the model reads and the rule the check applies cannot drift.
+
 ### 5.20 Structured Failure-Event Catalogue
 
 **Decision**: Failure sites emit structured events via `harness.observability.log_failure(name, **fields)` — an ERROR-level mirror of the existing `emit_event` helper. Each event carries a snake_case `event` field, so failures are grep-able from the per-session JSONL log by event name instead of by string fragment. The catalogue: `sandbox_start_failed`, `token_budget_exhausted`, `hitl_gate_blocked`, `llm_empty_response`, `llm_circuit_open`.
@@ -1892,6 +1896,8 @@ A crash during acceptance or the unit tier therefore resumes at `code_review_nod
 **Rationale**: LLMs rename and invent requirement IDs under paraphrase pressure; every downstream traceability join (TRACEABILITY.md, batch sealing, the end-of-session audit) breaks silently when IDs drift. Structural reconciliation makes drift impossible rather than detectable.
 
 **Trade-off**: A genuinely new requirement surfaced mid-decomposition is forced through a spec update instead of being minted ad-hoc — deliberate friction.
+
+**Keys carried through (2026-12-08)**: what the reconciler carries over from a decomposition story (its `scope_files`, its folded `[NFR:...]` criteria, its `requirement_keys`) is found by matching the stored story to a spec story, first on key. `create_stories` used to number stories in arrival order, so a planner that listed STORY-013 fourth (lumina 01a255c8) had every later story stored under its predecessor's key, and the key match handed each spec story its neighbour's files: Quick Insights wrote the import service. Two layers now prevent it. `create_stories` keeps the planner's key when it is a spec-style key not yet used in the workspace (`_assign_story_keys`; others get the next free `STORY-NNN`, and `depends_on` follows the stored key). `_match_llm_to_spec` accepts a key match only when the stored title is closest to that spec story, otherwise falling back to the title match with a warning. Either layer alone restores the 01a255c8 plan exactly.
 
 ### 5.62 Unattended-Run Hardening (FR-078)
 

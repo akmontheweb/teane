@@ -33,6 +33,12 @@ from typing_extensions import TypedDict
 from harness import _platform, screen_criteria
 from harness.sandbox import BUILDER_IMAGE
 from harness.spec_files import list_spec_files, read_product_spec, read_spec_file
+from harness.stack_policy import (
+    FORBIDDEN_BACKEND,
+    FORBIDDEN_FRONTEND,
+    architecture_stack_violations,
+    forbidden_labels,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1571,6 +1577,14 @@ def _format_root_files_guidance(root_files: list[str]) -> str:
     )
 
 
+def _configured_backend_language(config: Optional[dict[str, Any]]) -> str:
+    """``core_languages.backend_language`` as resolved for this run
+    (``"Python"`` or ``"Java"``)."""
+    from harness.cli import resolve_core_languages
+
+    return str(resolve_core_languages(config or {})["backend_language"])
+
+
 def _render_core_languages_directive(config: Optional[dict[str, Any]] = None) -> str:
     """Render the locked core-technology stack directive injected at the
     top of every system prompt.
@@ -1647,15 +1661,11 @@ def _render_core_languages_directive(config: Optional[dict[str, Any]] = None) ->
         "no global CSS overrides beyond the Tailwind entry file).\n"
         "- **Build Tool:** Vite.\n"
         f"{extras_block}"
-        "- **Forbidden:** Next.js, Vue, Svelte, Angular, Nuxt, SvelteKit, "
-        "Remix, plain JavaScript, jQuery, Bootstrap, Bulma, Material UI "
-        "as a styling layer.\n"
+        f"- **Forbidden:** {forbidden_labels(FORBIDDEN_FRONTEND)}.\n"
         "\n"
         "### 2. Backend Stack (select ONE based on requirements)\n"
         f"{backend_block}\n"
-        "- **Forbidden:** Node.js / Express / Fastify / NestJS, Ruby / "
-        "Rails, Go, PHP / Laravel, .NET / C#, Rust, Elixir, Scala, "
-        "Kotlin (server), Deno, Bun.\n"
+        f"- **Forbidden:** {forbidden_labels(FORBIDDEN_BACKEND)}.\n"
         "\n"
         "### Agentic Behaviour & Rules\n"
         "1. **Bounding Box.** If the user (or the spec) asks for a "
@@ -28285,10 +28295,17 @@ async def review_and_revise_spec(
     user_goal: str,
     llm_dispatch_config: Optional[dict[str, Any]] = None,
     original_product_spec: str = "",
+    harness_config: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Run the independent doc-reviewer critique + revise pass on a spec
     file. Writes ``SPEC_{REQUIREMENTS,ARCHITECTURE}_REVIEW.md`` alongside
     the spec and overwrites ``spec_path`` with the revised version.
+
+    For the ARCHITECTURE gate, ``harness_config`` supplies the locked
+    technology stack (``core_languages``): the reviewer and the rewrite are
+    told it, every departure :func:`architecture_stack_violations` finds in
+    the spec is added to the critique's ``contradictions``, and a rewrite
+    that still departs from it is not written.
 
     Used by:
       - ``spec_review_node`` (graph path, after discovery).
@@ -28297,7 +28314,9 @@ async def review_and_revise_spec(
         ``doc_reviewer_primary`` is configured, independent of
         ``--spec-discovery``.
 
-    Returns a dict with: ``review_path``, ``critique`` (parsed dict),
+    Returns a dict with: ``stack_violations`` (the locked-stack departures
+    left in the spec on disk; ARCHITECTURE gate only), ``review_path``,
+    ``critique`` (parsed dict),
     ``new_budget_usd``, ``token_usage_list`` (list of provider Usage
     objects for the caller to aggregate), ``ok`` (bool) and ``revised``
     (bool, the spec was rewritten; false when the rewrite was empty or cut
@@ -28309,6 +28328,7 @@ async def review_and_revise_spec(
     result: dict[str, Any] = {
         "ok": False,
         "revised": False,
+        "stack_violations": [],
         "review_path": None,
         "critique": None,
         "new_budget_usd": budget_remaining_usd,
@@ -28367,8 +28387,24 @@ async def review_and_revise_spec(
                 "architecture value)\n"
                 f"{_req_text[:60000]}\n\n"
             )
+    # Locked stack (ARCHITECTURE gate): an architecture for another stack is
+    # appended to every later prompt and contradicts the story plan, which
+    # follows the stack (lumina 01a255c8: vanilla-JS architecture, React build).
+    stack_block = ""
+    stack_backend = ""
+    stack_violations: list[str] = []
+    if gate == "ARCHITECTURE" and isinstance(harness_config, dict):
+        stack_backend = _configured_backend_language(harness_config)
+        stack_block = (
+            f"{_render_core_languages_directive(harness_config)}\n"
+            "The architecture MUST use exactly this stack. List every statement, "
+            "file or `workspace_layout` stack that uses anything else under "
+            "\"contradictions\".\n\n"
+        )
+        stack_violations = architecture_stack_violations(original_spec, stack_backend)
     critique_user_prompt = (
         f"## User Goal\n{user_goal}\n\n"
+        f"{stack_block}"
         f"{product_spec_block}"
         f"{requirements_block}"
         f"## Specification Under Review ({gate})\n{original_spec}\n\n"
@@ -28495,6 +28531,20 @@ async def review_and_revise_spec(
                 "passing through.",
             )
             return result
+    if stack_violations:
+        # Found by parsing the spec, not by the reviewer, so they are certain:
+        # put them in the critique the rewrite works from.
+        _contradictions = critique.get("contradictions")
+        if not isinstance(_contradictions, list):
+            _contradictions = []
+        critique["contradictions"] = (
+            [f"Locked stack: {v}" for v in stack_violations] + _contradictions
+        )
+        logger.warning(
+            "[spec_review] The %s spec departs from the locked technology "
+            "stack; the rewrite must fix: %s",
+            gate, "; ".join(v[:160] for v in stack_violations),
+        )
     result["critique"] = critique
 
     # Surface dropped-requirement findings prominently — this is the signal
@@ -28536,6 +28586,13 @@ async def review_and_revise_spec(
             "The revised spec MUST preserve every user-visible requirement from "
             "the Original Product Spec above; restore any listed under "
             "'dropped_requirements' in the critique.\n\n"
+            f"{revise_prompt}"
+        )
+    if stack_block:
+        revise_prompt = (
+            f"{stack_block}"
+            "The revised architecture MUST use only this stack and fix every "
+            "'Locked stack' contradiction in the critique.\n\n"
             f"{revise_prompt}"
         )
     revise_messages: list[MessageDict] = [
@@ -28596,6 +28653,17 @@ async def review_and_revise_spec(
                 "are NOT applied.", gate, review_path,
             )
             revised_text = ""
+        if revised_text and stack_block:
+            _revised_violations = architecture_stack_violations(
+                revised_text, stack_backend,
+            )
+            if _revised_violations:
+                logger.warning(
+                    "[spec_review] The revised %s spec departs from the locked "
+                    "technology stack — keeping the unrevised spec: %s",
+                    gate, "; ".join(v[:160] for v in _revised_violations),
+                )
+                revised_text = ""
         if revised_text:
             try:
                 with open(spec_path, "w", encoding="utf-8") as f:
@@ -28605,6 +28673,8 @@ async def review_and_revise_spec(
             except OSError as exc:
                 logger.warning("[spec_review] Failed to overwrite %s: %s", spec_path, exc)
 
+    # What is on disk now: the rewrite (checked above) or the original.
+    result["stack_violations"] = [] if result["revised"] else stack_violations
     result["ok"] = True
     return result
 
@@ -28681,6 +28751,7 @@ async def spec_review_node(state: AgentState) -> dict[str, Any]:
             str(state.get("workspace_path") or ""),
             (state.get("harness_config") or {}).get("product_spec_dir", ""),
         ),
+        harness_config=state.get("harness_config") or {},
     )
     if not review_result["ok"]:
         # Helper logged the reason; pass through.

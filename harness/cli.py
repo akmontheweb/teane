@@ -971,6 +971,9 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # Characters of the product specification the requirements reviewer
         # reads when looking for dropped requirements.
         "spec_review_product_spec_chars",
+        # Rewrites the architecture step asks for when its document departs
+        # from the locked technology stack (core_languages).
+        "architecture_stack_fix_attempts",
         # 2026-07-04 — router hard-ceiling multiplier for total repair
         # rounds per compile phase. Combined with
         # ``max_patch_repair_iterations`` to compute the absolute cap.
@@ -1577,6 +1580,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "node_throttle.max_related_evidence_files": (int,),
     "node_throttle.preflight_section_char_cap": (int,),
     "node_throttle.spec_review_product_spec_chars": (int,),
+    "node_throttle.architecture_stack_fix_attempts": (int,),
     "node_throttle.total_hard_cap_multiplier": (int,),
     "node_throttle.max_doc_review_cycles": (int,),
     "node_throttle.max_code_review_cycles": (int,),
@@ -6036,6 +6040,9 @@ will follow.
 - One paragraph naming the architectural style (monolith / modular monolith /
   layered / hex / event-driven / microservices) and the rationale tied to
   the requirements.
+- Name the frontend and backend stack. Both MUST be the Locked Core
+  Technology Stack in the system message; every module path, file
+  extension, test command and `workspace_layout` stack below follows it.
 
 ### 2. Component / Module Inventory
 For each module the implementation will contain:
@@ -6100,12 +6107,24 @@ the Markdown body directly, starting with the first heading. Fences are
 reserved for code blocks INSIDE the document."""
 
 
+_ARCHITECTURE_STACK_FIX_PROMPT = """Your SPEC_ARCHITECTURE.md departs from \
+the Locked Core Technology Stack in the system message:
+
+{violations}
+
+Rewrite the COMPLETE SPEC_ARCHITECTURE.md on the locked stack: the same \
+design and the same sections, with every module, file path, file extension, \
+dependency, build and test command and `workspace_layout` stack changed to \
+the locked stack. Emit the whole document, starting with its first heading."""
+
+
 async def synthesize_architecture(
     requirements_path: str,
     output_dir: str,
     gateway: Any,
     *,
     budget_remaining_usd: Optional[float] = None,
+    config: Optional[dict[str, Any]] = None,
 ) -> str:
     """
     Read the approved SPEC_REQUIREMENTS.md and synthesize SPEC_ARCHITECTURE.md.
@@ -6122,13 +6141,22 @@ async def synthesize_architecture(
         requirements_path: Absolute path to SPEC_REQUIREMENTS.md.
         output_dir: Directory to write SPEC_ARCHITECTURE.md.
         gateway: Initialized LLM Gateway instance.
+        config: The run's configuration; its ``core_languages`` is the
+            locked stack the architecture must use.
+
+    The architecture is checked against the locked stack
+    (:func:`harness.stack_policy.architecture_stack_violations`). Each
+    departure is sent back for a rewrite, up to
+    ``node_throttle.architecture_stack_fix_attempts`` times.
 
     Returns:
         Absolute path to the generated SPEC_ARCHITECTURE.md file.
 
     Raises:
         FileNotFoundError: If requirements_path does not exist.
-        RuntimeError: If LLM synthesis fails or produces empty content.
+        RuntimeError: If LLM synthesis fails, produces empty content, or
+            still departs from the locked stack after the rewrites. Nothing
+            is written then.
     """
     if not os.path.isfile(requirements_path):
         raise FileNotFoundError(f"Requirements spec not found: {requirements_path}")
@@ -6149,34 +6177,84 @@ async def synthesize_architecture(
         len(requirements),
     )
 
-    from harness.gateway import NodeRole
+    from harness.gateway import DEFAULT_ARCHITECTURE_STACK_FIX_ATTEMPTS, NodeRole
     from harness.architecture_inventory import ARCHITECTURE_INVENTORY_INSTRUCTION
+    from harness.graph import (
+        _configured_backend_language,
+        _render_core_languages_directive,
+        get_gateway_config,
+    )
+    from harness.stack_policy import architecture_stack_violations
+    from harness.trust import validate_synthesized_spec
+
     prompt = _ARCHITECTURE_SYNTHESIS_PROMPT.format(
         requirements=requirements,
         inventory_instruction=ARCHITECTURE_INVENTORY_INSTRUCTION,
     )
+    # The stack rule every planning and coding prompt carries. Without it the
+    # architecture picks its own frontend (lumina 01a255c8: vanilla JS), and
+    # the story plan, which follows the rule, builds something else.
     messages = [
-        {"role": "system", "content": "You are a technical architecture expert. Output clean, structured Markdown."},
+        {"role": "system", "content": (
+            "You are a technical architecture expert. Output clean, structured "
+            "Markdown.\n\n" + _render_core_languages_directive(config)
+        )},
         {"role": "user", "content": prompt},
     ]
 
-    try:
-        content_raw, cost_total = await _dispatch_with_continuation(
-            gateway=gateway,
-            messages=messages,
-            role=NodeRole.PLANNING,
-            budget_remaining_usd=_resolve_synth_budget(
-                budget_remaining_usd, gateway, "synthesis_envelope_usd"),
-            log_label="architecture",
-            cache_family="planning:architecture_synthesis",
-        )
-    except Exception as exc:
-        raise RuntimeError(f"LLM architecture synthesis failed: {exc}") from exc
+    async def _write_document(msgs: list[dict[str, str]], label: str) -> tuple[str, float]:
+        try:
+            raw, cost = await _dispatch_with_continuation(
+                gateway=gateway,
+                messages=msgs,
+                role=NodeRole.PLANNING,
+                budget_remaining_usd=_resolve_synth_budget(
+                    budget_remaining_usd, gateway, "synthesis_envelope_usd"),
+                log_label=label,
+                cache_family=f"planning:{label.replace(':', '_')}_synthesis",
+            )
+        except Exception as exc:
+            raise RuntimeError(f"LLM architecture synthesis failed: {exc}") from exc
+        text, trust_errors = validate_synthesized_spec(raw.strip())
+        if trust_errors:
+            raise RuntimeError(
+                f"Synthesised architecture spec failed trust validation: {trust_errors}"
+            )
+        return text, cost
 
-    from harness.trust import validate_synthesized_spec
-    content, trust_errors = validate_synthesized_spec(content_raw.strip())
-    if trust_errors:
-        raise RuntimeError(f"Synthesised architecture spec failed trust validation: {trust_errors}")
+    content, cost_total = await _write_document(messages, "architecture")
+
+    backend = _configured_backend_language(config)
+    gw_cfg = get_gateway_config() or getattr(gateway, "config", None)
+    fix_attempts = int(getattr(
+        gw_cfg, "architecture_stack_fix_attempts",
+        DEFAULT_ARCHITECTURE_STACK_FIX_ATTEMPTS,
+    ))
+    violations = architecture_stack_violations(content, backend)
+    attempt = 0
+    while violations and attempt < fix_attempts:
+        attempt += 1
+        logger.warning(
+            "[architecture] The architecture departs from the locked technology "
+            "stack — asking for a rewrite (%d/%d): %s",
+            attempt, fix_attempts, "; ".join(v[:160] for v in violations),
+        )
+        fix_messages = messages + [
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": _ARCHITECTURE_STACK_FIX_PROMPT.format(
+                violations="\n".join(f"- {v}" for v in violations),
+            )},
+        ]
+        content, cost = await _write_document(fix_messages, "architecture:stack_fix")
+        cost_total += cost
+        violations = architecture_stack_violations(content, backend)
+    if violations:
+        raise RuntimeError(
+            f"the architecture still departs from the locked technology stack "
+            f"after {attempt} rewrite(s) (node_throttle."
+            f"architecture_stack_fix_attempts={fix_attempts}): "
+            + "; ".join(violations)
+        )
 
     os.makedirs(output_dir, exist_ok=True)
     spec_path = os.path.join(output_dir, "SPEC_ARCHITECTURE.md")
@@ -6193,6 +6271,158 @@ async def synthesize_architecture(
         spec_path, len(content), cost_total,
     )
     return spec_path
+
+
+async def _synthesize_reviewed_architecture(
+    *,
+    requirements_path: str,
+    output_dir: str,
+    gateway: Any,
+    budget_usd: float,
+    config: dict[str, Any],
+    low_budget_skip_usd: float,
+    user_goal: str,
+) -> tuple[str, float]:
+    """Write SPEC_ARCHITECTURE.md and run the doc-reviewer cycles on it.
+
+    Returns ``(path, budget_usd)``. Raises as :func:`synthesize_architecture`
+    does. The review is told the locked technology stack and does not write a
+    rewrite that departs from it.
+    """
+    from harness.graph import get_gateway_config, review_and_revise_spec
+
+    arch_path = await synthesize_architecture(
+        requirements_path=requirements_path,
+        output_dir=output_dir,
+        gateway=gateway,
+        budget_remaining_usd=budget_usd,
+        config=config,
+    )
+    # Same adversarial doc-reviewer pass we run on requirements — the
+    # architecture spec drives every downstream patch, so skipping the
+    # critique was the difference between a layout the patching LLM follows
+    # and one it works around.
+    gw_cfg = get_gateway_config()
+    doc_reviewer_primary = (
+        getattr(gw_cfg, "doc_reviewer_primary", "") or ""
+        if gw_cfg is not None else ""
+    )
+    max_review_cycles = (
+        int(getattr(gw_cfg, "max_doc_review_cycles", 1) or 0)
+        if gw_cfg is not None else 1
+    )
+    if not doc_reviewer_primary:
+        logger.info(
+            "[architecture] doc_reviewer_primary not configured — skipping "
+            "architecture spec review."
+        )
+        return arch_path, budget_usd
+    if max_review_cycles <= 0:
+        logger.info(
+            "[architecture] max_doc_review_cycles=0 — skipping architecture "
+            "spec review."
+        )
+        return arch_path, budget_usd
+    logger.info(
+        "[architecture] doc_reviewer_primary=%s configured — running "
+        "architecture spec review (up to %d cycle(s)).",
+        doc_reviewer_primary, max_review_cycles,
+    )
+    for cycle in range(1, max_review_cycles + 1):
+        if budget_usd < low_budget_skip_usd:
+            logger.info(
+                "[architecture] Budget too low ($%.4f) — skipping remaining "
+                "review cycles.", budget_usd,
+            )
+            break
+        logger.info(
+            "[architecture] Spec review cycle %d/%d.", cycle, max_review_cycles,
+        )
+        review = await review_and_revise_spec(
+            arch_path,
+            "ARCHITECTURE",
+            gateway=gateway,
+            budget_remaining_usd=budget_usd,
+            user_goal=user_goal,
+            llm_dispatch_config=config.get("llm_dispatch", {}),
+            harness_config=config,
+        )
+        if not (review["ok"] and review.get("review_path")):
+            logger.info(
+                "[architecture] Cycle %d/%d: reviewer did not complete cleanly "
+                "— aborting remaining cycles.", cycle, max_review_cycles,
+            )
+            break
+        logger.info(
+            "[architecture] Cycle %d/%d: review written to %s; spec %s.",
+            cycle, max_review_cycles, review["review_path"],
+            "revised in place" if review.get("revised") else "left unrevised",
+        )
+        budget_usd = review["new_budget_usd"]
+    return arch_path, budget_usd
+
+
+async def _reusable_architecture(
+    arch_content: str,
+    *,
+    requirements_path: str,
+    output_dir: str,
+    gateway: Any,
+    budget_usd: float,
+    config: dict[str, Any],
+    low_budget_skip_usd: float,
+    user_goal: str,
+) -> str:
+    """The architecture text a ``--reuse-specs`` run may build from.
+
+    An architecture kept from an earlier run is reused only when it is on the
+    locked technology stack. One that departs from it (written before the
+    architecture step was told the stack) is written again from the reused
+    requirements; if that fails the run builds without an architecture rather
+    than from one for another stack.
+    """
+    from harness.graph import _configured_backend_language
+    from harness.stack_policy import architecture_stack_violations
+
+    if not arch_content:
+        return arch_content
+    violations = architecture_stack_violations(
+        arch_content, _configured_backend_language(config),
+    )
+    if not violations:
+        return arch_content
+    logger.warning(
+        "[architecture] The reused SPEC_ARCHITECTURE.md departs from the locked "
+        "technology stack — writing it again: %s",
+        "; ".join(v[:160] for v in violations),
+    )
+    try:
+        arch_path, _ = await _synthesize_reviewed_architecture(
+            requirements_path=requirements_path,
+            output_dir=output_dir,
+            gateway=gateway,
+            budget_usd=budget_usd,
+            config=config,
+            low_budget_skip_usd=low_budget_skip_usd,
+            user_goal=user_goal,
+        )
+    except Exception as exc:  # noqa: BLE001 — same fallback as a fresh run
+        # Later steps read docs/SPEC_ARCHITECTURE.md from disk (the patcher's
+        # directory allowlist among them), so the off-stack document must not
+        # stay under that name.
+        stale = os.path.join(output_dir, "SPEC_ARCHITECTURE.md")
+        aside = os.path.join(output_dir, "SPEC_ARCHITECTURE.off_stack.md")
+        try:
+            os.replace(stale, aside)
+        except OSError:
+            aside = ""
+        logger.warning(
+            "[architecture] Architecture synthesis failed: %s. Continuing "
+            "without SPEC_ARCHITECTURE.md%s.", exc,
+            f" (the off-stack one is kept as {aside})" if aside else "",
+        )
+        return ""
+    return _read_spec_file(arch_path) or ""
 
 
 # ---------------------------------------------------------------------------
@@ -8689,6 +8919,18 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 _read_spec_file(spec_arch_path)
                 if os.path.exists(spec_arch_path) else ""
             )
+            arch_content = await _reusable_architecture(
+                arch_content,
+                requirements_path=spec_req_path,
+                output_dir=os.path.dirname(spec_arch_path),
+                gateway=gateway,
+                budget_usd=budget_usd,
+                config=config,
+                low_budget_skip_usd=low_budget_skip_usd,
+                user_goal=_derive_user_goal(
+                    getattr(args, "prompt", None), preloaded_consolidated_spec,
+                ),
+            )
             if arch_content:
                 spec_override = (
                     f"{spec_override}\n\n"
@@ -8867,68 +9109,18 @@ async def cmd_run(args: argparse.Namespace) -> int:
             architecture_cfg = config.get("architecture", {}) or {}
             if architecture_cfg.get("enabled", True):
                 try:
-                    arch_path = await synthesize_architecture(
+                    arch_path, budget_usd = await _synthesize_reviewed_architecture(
                         requirements_path=spec_path,
                         output_dir=output_dir,
                         gateway=gateway,
-                        budget_remaining_usd=budget_usd,
+                        budget_usd=budget_usd,
+                        config=config,
+                        low_budget_skip_usd=low_budget_skip_usd,
+                        user_goal=_derive_user_goal(
+                            getattr(args, "prompt", None),
+                            preloaded_consolidated_spec,
+                        ),
                     )
-                    # Same adversarial doc-reviewer pass we run on
-                    # requirements — the architecture spec drives every
-                    # downstream patch, so skipping the critique was the
-                    # difference between a layout the patching LLM follows
-                    # and one it works around.
-                    if doc_reviewer_primary and max_review_cycles > 0:
-                        logger.info(
-                            "[architecture] doc_reviewer_primary=%s configured — "
-                            "running architecture spec review (up to %d cycle(s)).",
-                            doc_reviewer_primary, max_review_cycles,
-                        )
-                        for cycle in range(1, max_review_cycles + 1):
-                            if budget_usd < low_budget_skip_usd:
-                                logger.info(
-                                    "[architecture] Budget too low ($%.4f) — "
-                                    "skipping remaining review cycles.", budget_usd,
-                                )
-                                break
-                            logger.info(
-                                "[architecture] Spec review cycle %d/%d.",
-                                cycle, max_review_cycles,
-                            )
-                            arch_review_result = await review_and_revise_spec(
-                                arch_path,
-                                "ARCHITECTURE",
-                                gateway=gateway,
-                                budget_remaining_usd=budget_usd,
-                                user_goal=_derive_user_goal(
-                                    getattr(args, "prompt", None),
-                                    preloaded_consolidated_spec,
-                                ),
-                                llm_dispatch_config=config.get("llm_dispatch", {}),
-                            )
-                            if arch_review_result["ok"] and arch_review_result.get("review_path"):
-                                logger.info(
-                                    "[architecture] Cycle %d/%d: review written to %s; "
-                                    "spec %s.",
-                                    cycle, max_review_cycles, arch_review_result["review_path"],
-                                    "revised in place" if arch_review_result.get("revised") else "left unrevised",
-                                )
-                                budget_usd = arch_review_result["new_budget_usd"]
-                            else:
-                                logger.info(
-                                    "[architecture] Cycle %d/%d: reviewer did not "
-                                    "complete cleanly — aborting remaining cycles.",
-                                    cycle, max_review_cycles,
-                                )
-                                break
-                    elif not doc_reviewer_primary:
-                        logger.info(
-                            "[architecture] doc_reviewer_primary not configured — skipping architecture spec review."
-                        )
-                    else:
-                        logger.info(
-                            "[architecture] max_doc_review_cycles=0 — skipping architecture spec review."
-                        )
                     arch_content = _read_spec_file(arch_path)
                     if arch_content:
                         spec_override = (

@@ -134,3 +134,61 @@ Three reviews read `c4baffd`, `2b0c7a1` and the uncommitted fixes above, and ran
 - `story_satisfies_req` includes the planner's FR links, not only identity, feature and epic links.
 - SPEC_CHECK.md lists over-limit findings under "Not checked" if there are more than 30.
 - DECOMPOSITION_REVIEW.md has no blank Remediation cells.
+
+## Review of cf14b7b (2026-12-09)
+
+A review of the commit above, focused on how the specification is strengthened before a build, found these faults. All are fixed in the working tree; none is yet proven by a build.
+
+| # | Finding | Severity | Fix |
+|---|---|---|---|
+| 1 | The reconciler decided each stored story on its own, so one stored story could be matched to two spec stories; the last story's span ran into the traceability matrix | high | One assignment for the whole decomposition (`_max_weight_assignment`, same-key bonus); a story ends at the next shallower heading outside fences |
+| 2 | A failed confirming or correcting call was recorded as the second reading disagreeing, so a finding was dropped as "not confirmed" | high | New outcome `failed`; the check stays incomplete |
+| 3 | Corrections could rename a field, a route segment or a flag, carry a status through, reuse a value the setup holds for something else, or describe a second scenario; one-line criteria had no correction path; a title shared by two criteria was rewritten blindly | high | Refused (`_role`, `_changed_values`, `scenarios`); `one_line_correction_refusal`; shared titles refused and every change read back |
+| 4 | Remediation wrote rewrites no second reading had seen, marked a finding fixed when only one of its criteria was written, and treated any mention of another story as licence to change an expected result | high | `confirm_example` before writing; "partly addressed"; `conflicts_with` gates the exception |
+| 5 | More stories than `max_stories_per_review` were silently not reviewed, and a failed review prompt read as a clean review | high | Chunked review; failures named in the review doc |
+| 6 | The requirements rewrite was not told to correct examples rather than rules, was handed the questions for the human author, and was written even when it lost stories, criteria, assumptions or hand-check rows | high | `_REQUIREMENTS_REVISE_RULE`; `_critique_for_rewrite`; `_rewrite_losses` refuses; `node_throttle.spec_revise_min_size_ratio` |
+| 7 | The architecture review read only the first 60,000 characters of the requirements (without assumptions or open contradictions past the cut), and its rewrite was not given the requirements at all | high | `node_throttle.spec_review_requirements_chars` with assumptions and hand table always kept; the rewrite gets the requirements |
+| 8 | A refinement or manual edit at the requirements gate went to the architecture unchecked; the `--spec-discovery` flow never ran the check and its interview overwrote the reviewed document; requirements and architecture shared one review-cycle count | high | Check after the gate and before the discovery human gate; answers added to the reviewed document; `review_spec:<gate>` |
+| 9 | Open hand-check rows outlived the criterion or statements they were about; quotes could come from the check's own notes | medium | Fingerprint `[as checked: …]`; rows dropped on change; `_source` excludes the hand table, traceability and "This settles" tails |
+| 10 | An unchanged specification whose check cannot finish was paid for on every run; the first `--reuse-specs` run re-read an unchanged specification | medium | `spec_check.max_incomplete_runs`; stamp records `decide`, which covers a check without decisions |
+| 11 | Budget leaks: a failed review's spend, a failed architecture synthesis, a refinement, and the primer (cancelled) were never charged | medium | All charged (`ArchitectureFailed.budget_usd`, refine returns its cost, primer awaited) |
+| 12 | `teane test` ran the check and could rewrite the architecture of the application it verifies | medium | Skipped for flow `test` |
+| 13 | A skipped or failed check emitted no event and the run said nothing at the end | low | Event always emitted; `SPEC CHECK` warning at the end of a build |
+| 14 | The JSON repair of a broken critique asked for keys the review does not use, losing its dropped requirements and gaps | low | Asks for the review's own keys |
+| 15 | Spec writes (synthesis, refinement, NFR tags, review rewrite, discovery) were not atomic; `messages[0]` kept the pre-remediation text | low | `write_atomic` everywhere; `messages[0]` refreshed after remediation |
+| 16 | `cli.py` kept its own copy of `slim_spec_for_prompt`, which dropped Success metrics; ADR-0007 still named `quality_auto_remediate` | low | Moved to `spec_slice`; metrics kept; ADR fixed |
+
+**What to look for in the next build:**
+- No "lost content" warning from `[spec_review]`, or, if one, the unrevised spec kept and the lost items named.
+- SPEC_CHECK.md: any "Not finished: a call failed" section is empty; the stamp says `decide=true`.
+- The `--reuse-specs` run after it logs "the specification has not changed since it was checked".
+- DECOMPOSITION_REVIEW.md: no "partly addressed" without a named criterion; rewrites written only after confirmation.
+- No `SPEC CHECK` warning at the end of the build.
+
+### Second review (2026-12-09), of the fixes above
+
+Three independent reviews of the fixes found 19 more faults, all fixed (working tree, not build-proven):
+
+| # | Finding | Severity | Fix |
+|---|---|---|---|
+| R1 | A one-line criterion written as one "Given …, when …, then …" sentence could never be corrected | medium-high | Allowed when the old line has that form too |
+| R2 | An open row for one of two criteria sharing a title was dropped on the next run | medium | Fingerprints kept per title as a set |
+| R3 | A JSON key rename (`"name":` → `"nick":`) passed as a value change | medium | Quotes skipped when finding a field |
+| R4 | `/contacts/export` → `/contacts/import` passed; `/users/bobby/…` → `/users/alice/…` was refused | medium | A path word is a record only with a digit or when the example names it |
+| R5 | "the response status is 400" was not read as a status | low-medium | Status words among the three tokens before |
+| R6 | The refusal of a value already in the example or the Then line contradicted the correction prompt | low-medium | Removed; prompt reworded; the confirming reading judges |
+| R7 | A spec with no criteria warned "not checked" on every build | low | `unfinished` quiet then |
+| R8 | The hand table lost its place once emptied, and a person's own table was read as rows | low | `_hand_table` finds the module's own table |
+| R9 | Confirming readings side by side each got the starting budget and could spend past the floor | medium | `spec_check.Confirmer` shares one budget |
+| R10 | A failure after remediation wrote the spec left it rewritten while reporting nothing written | low-medium | Spec, stamp and database put back |
+| R11 | Mixed fence styles shifted fence pairing and cut a story short | low | CommonMark-style fence matching |
+| R12 | A CRLF spec was never refreshed in the prompt; a bad byte raised out of the node | low | Universal newlines, `errors="replace"` |
+| R13 | A criterion taken over by another finding read "not rewritten" | low | Counted, and named |
+| R14 | `_rewrite_losses` refused restyled rewrites (curly quotes, `&`, bold headings, `STORY-1`) | medium | `_fold`; canonical ids; tolerant section heading |
+| R15 | Interview answers went to the gate raw when no review cycle was left; the transcript's own headings blocked its first rewrite | medium | `_work_in_answers`; transcripts compared by ids and criteria only |
+| R16 | The gate re-ran an unfinished check on an unchanged spec; corrections after approval were not shown | medium | `_reviewed_and_checked` |
+| R17 | Spend lost on a stack-fix dispatch failure, an empty refinement, and a failed discovery review | low-medium | Charged |
+| R18 | `NFR-SEC-001` ids and bodies dropped behind a traceability entry went unnoticed; the architecture was refused for dropping copied requirements | low | Qualified ids; ids read outside the matrix; architecture ids not compared |
+| R19 | The reset registry still reset only the old shared counter | low | `SPEC_REVIEW_COUNTERS` |
+
+Left as known limits: sections below level 2 are guarded only by the size ratio; an open row whose story is deleted entirely still stays (as before).

@@ -66,6 +66,9 @@ OPEN = "open"
 REPORTED = "reported"
 OVER_LIMIT = "over_limit"
 DROPPED = "dropped"
+#: A call the finding needed failed: nothing is concluded, and the check is
+#: incomplete so the next run asks again.
+FAILED = "failed"
 
 #: The ``not_checked`` entry for the reading of rule against rule.
 RULES_ITEM = "the rules against each other"
@@ -145,6 +148,7 @@ class CheckSettings:
     max_correction_attempts: int = 2
     max_product_spec_chars: int = 24000
     cache_warmup_seconds: float = 30.0
+    max_incomplete_runs: int = 2
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "CheckSettings":
@@ -167,6 +171,8 @@ class CheckSettings:
                 0, int(raw.get("max_product_spec_chars", base.max_product_spec_chars))),
             cache_warmup_seconds=max(
                 0.0, float(raw.get("cache_warmup_seconds", base.cache_warmup_seconds))),
+            max_incomplete_runs=max(
+                0, int(raw.get("max_incomplete_runs", base.max_incomplete_runs))),
         )
 
 
@@ -176,6 +182,8 @@ class Finding:
     fault: str = ""       # WRONG only: FAULT_RESULT or FAULT_INPUT
     story_key: str = ""
     title: str = ""
+    ident: str = ""       # the criterion examined, when there is one
+    checked: str = ""     # its fingerprint as examined (see _fingerprint)
     quote_a: str = ""
     quote_b: str = ""
     example: str = ""
@@ -197,6 +205,8 @@ class CheckResult:
     skipped: str = ""
     changed: bool = False
     budget_remaining_usd: float = 0.0
+    #: Whether every reading and every call it needed was made.
+    complete: bool = False
 
     def count(self, outcome: str) -> int:
         return sum(f.outcome == outcome for f in self.findings)
@@ -227,11 +237,9 @@ class _Story:
 # Reading the specification
 # ---------------------------------------------------------------------------
 
-_OMIT_RE = re.compile(
-    r"^## (?:Traceability matrix|Checked by hand)[ \t]*\r?$.*?(?=^## |\Z)",
-    re.M | re.S | re.I)
-_ASSUMPTIONS_RE = re.compile(
-    r"^## Assumptions[^\n]*$.*?(?=^## |^---[ \t]*\r?$|\Z)", re.M | re.S | re.I)
+_OMIT_RE = spec_criteria.section_re("Traceability matrix|Checked by hand")
+_ASSUMPTIONS_RE = spec_criteria.section_re(
+    "Assumptions", exact=False, also_ends_at=r"^---[ \t]*\r?$")
 _ASM_RE = re.compile(r"\bASM-(\d+)")
 
 
@@ -263,6 +271,15 @@ def _read_stories(text: str) -> list[_Story]:
         body = _ASSUMPTIONS_RE.sub("", body)
         criteria = spec_criteria.parse_criteria(body)
         context = _without_criteria(body, criteria)
+        titles = [" ".join(c.title.split()).casefold() for c in criteria]
+        shared = sorted({c.title for c, t in zip(criteria, titles) if titles.count(t) > 1})
+        if shared:
+            # Each is still examined, but a correction cannot be written to
+            # one of them by its title, and the database cannot tell them
+            # apart.
+            logger.warning(
+                "[spec-check] %s has more than one criterion titled %s; give "
+                "each its own title.", key, "; ".join(repr(t) for t in shared))
         entries = []
         for criterion in criteria:
             number += 1
@@ -323,6 +340,34 @@ _MIN_EXAMPLE_QUOTE_CHARS = 3
 def _quoted(source_flat: str, quote: str, minimum: int = _MIN_QUOTE_CHARS) -> bool:
     flat = _flat(quote).strip(' ."\'')
     return len(flat) >= minimum and flat in source_flat
+
+
+def _quoted_from_example(entry: _Entry, quote: str) -> bool:
+    """Whether ``quote`` is from the criterion being judged. A quotation
+    shorter than :data:`_MIN_QUOTE_CHARS` must be a whole value the criterion
+    states (``bc2`` of ``id=bc2``), not a word that is in any sentence
+    (review of cf14b7b: "the" passed)."""
+    flat = _flat(quote).strip(' ."\'')
+    if not _quoted(_flat(entry.statement), quote, _MIN_EXAMPLE_QUOTE_CHARS):
+        return False
+    if len(flat) >= _MIN_QUOTE_CHARS:
+        return True
+    whole = re.compile(rf"(?<![\w]){re.escape(flat)}(?![\w])")
+    return any(whole.search(_flat(value))
+               for value in spec_criteria.literals(entry.statement))
+
+
+#: The tail :func:`_add_decisions` writes after a decision, quoting the two
+#: statements it settles.
+_SETTLES_RE = re.compile(r"This settles \".*?\" against \".*?\" \(specification check\)\.")
+
+
+def _source(spec: str) -> str:
+    """The specification as a finding may quote it: without this check's own
+    output (its ``Checked by hand`` table, and the quotations in the
+    assumptions it recorded), which a finding could otherwise quote as if it
+    were a requirement (review of cf14b7b)."""
+    return _SETTLES_RE.sub("", _OMIT_RE.sub("", spec))
 
 
 # ---------------------------------------------------------------------------
@@ -588,7 +633,9 @@ async def _find_examples(
             continue
         finding = Finding(
             kind=verdict, story_key=entry.story_key, title=entry.criterion.title,
-            working=_text(row, "working"), old_steps=entry.criterion.detail)
+            ident=ident, checked=_fingerprint(entry.statement),
+            working=_text(row, "working"),
+            old_steps=entry.criterion.detail or entry.criterion.title)
         if verdict == WRONG:
             fault = _text(row, "fault")
             finding.fault = fault if fault in FAULTS else FAULT_RESULT
@@ -596,8 +643,7 @@ async def _find_examples(
             finding.quote_b = _text(row, "quote_example")
             finding.new_steps = _text(row, "corrected_steps")
             if not (_quoted(source_flat, finding.quote_a)
-                    and _quoted(_flat(entry.statement), finding.quote_b,
-                                _MIN_EXAMPLE_QUOTE_CHARS)):
+                    and _quoted_from_example(entry, finding.quote_b)):
                 finding.outcome, finding.note = DROPPED, "its quotations are not in the specification"
         elif verdict == CONFLICT:
             finding.quote_a = _text(row, "quote_a")
@@ -683,7 +729,9 @@ def _unique(findings: list[Finding]) -> list[Finding]:
         if finding.kind == CONFLICT:
             key: Any = (CONFLICT, frozenset((_flat(finding.quote_a), _flat(finding.quote_b))))
         else:
-            key = (finding.kind, finding.story_key, finding.title)
+            # By criterion, not title: two criteria of a story may share a
+            # title, and one's finding must not hide the other's.
+            key = (finding.kind, finding.ident or (finding.story_key, finding.title))
         if key not in kept:
             kept[key] = len(out)
             out.append(finding)
@@ -734,49 +782,88 @@ def _fault_of(reading: dict[str, Any] | None, fallback: str) -> str:
 
 
 def _correct_prompt(entry: _Entry, fault: str, required: str, problem: str) -> str:
-    if fault == FAULT_INPUT:
+    if not entry.criterion.detail:
+        task = (
+            "This one-line acceptance criterion is wrong: no implementation "
+            "that obeys the rules can meet it as written. Correct it so that "
+            "it states what the rules require and still tests what it is "
+            "about. Keep it one line, keep every exact value it states that "
+            "is not wrong, and keep it as specific as before.")
+        shape = '{"corrected_steps": "<the corrected criterion, one line>"}'
+    elif fault == FAULT_INPUT:
         task = (
             "A value in this example's input breaks a rule, so the example "
             "cannot test what its title says. Change only the values in its "
             "Given and When lines so that they follow the rules and the "
             "example tests its title, and keep the wording of every line. "
-            "Keep every Then line as it is, except that where a Then line "
-            "repeats a value you changed (an id in a request path, a name "
-            "on a card), change it there to the same new value.")
+            "Choose values for which every Then line stays true exactly as "
+            "written: where a Then line states something worked out from a "
+            "value (an age from a birth year, a count, a date), choose the "
+            "value that gives what the Then line states. Change nothing "
+            "else in a Then line, except that where it repeats a value you "
+            "changed (an id in a request path, a name on a card), it changes "
+            "there to the same new value. Do not reuse a value the example "
+            "gives to something else unless the title needs them to be the "
+            "same (the owner of a record making the request). Never change a "
+            "field name, the request method, a part of a request path that "
+            "names the route, or a setting such as true or false.")
+        shape = ('{"corrected_steps": "<all the Given/When/Then lines, one per '
+                 'line>"}')
     else:
         task = (
             "Correct the expected result of this example. Keep every Given "
             "and When line exactly as it is. Keep the checks as specific as "
             "before.")
+        shape = ('{"corrected_steps": "<all the Given/When/Then lines, one per '
+                 'line>"}')
     return (
         f"{task}\n\n{_FAULT}\n\n"
         f"# Story {entry.story_key}\n{entry.context}\n\n"
         f"# Example\n{entry.criterion.title}\n{entry.criterion.detail}\n\n"
         f"# What the rules require\n{required}\n\n"
         + (f"# Why the last correction was not accepted\n{problem}\n\n" if problem else "")
-        + 'Return ONLY a JSON object: {"corrected_steps": "<all the '
-        'Given/When/Then lines, one per line>"}'
+        + f"Return ONLY a JSON object: {shape}"
     )
 
 
 def _correction_refusal(fault: str, old: spec_criteria.Criterion, steps: str) -> str:
+    if not old.detail:
+        return spec_criteria.one_line_correction_refusal(old, steps)
     if fault == FAULT_INPUT:
         return spec_criteria.input_correction_refusal(old, steps)
     return spec_criteria.correction_refusal(old, steps)
+
+
+def _failed(finding: Finding, step: str) -> None:
+    finding.outcome = FAILED
+    finding.note = f"the {step} call failed; it is checked again next run"
+
+
+def _example_of(entry: _Entry, steps: str) -> _Entry:
+    """``entry`` as it reads with ``steps``: a one-line criterion is its own
+    title, so a correction of it replaces the title shown."""
+    if entry.criterion.detail:
+        return entry
+    return dataclasses.replace(
+        entry, criterion=dataclasses.replace(entry.criterion, title=steps))
 
 
 async def _confirm_wrong(
     model: _Model, entry: _Entry, finding: Finding, attempts: int,
 ) -> None:
     second = await model.ask(_outcome_prompt(entry, entry.criterion.detail), "confirm")
-    reading = second or {}
-    if reading.get("follows_rules") is not False and reading.get("tests_title") is not False:
+    if second is None:
+        # A failed call is not a reading that found it right (review of
+        # cf14b7b: it was taken as one and an open row was removed).
+        _failed(finding, "second reading")
+        return
+    if second.get("follows_rules") is not False and second.get("tests_title") is not False:
         finding.outcome, finding.note = DROPPED, "a second reading did not find it wrong"
         return
     # The second reading looked at this example alone; where it names the
     # fault, it decides which half of the example is corrected.
-    fault = _fault_of(reading, finding.fault or FAULT_RESULT)
-    required = _text(reading, "required_result")
+    fault = _fault_of(second, finding.fault or FAULT_RESULT)
+    required = _text(second, "required_result")
     # The first reading's correction is only of use when it fixed the same half.
     steps = finding.new_steps if fault == (finding.fault or FAULT_RESULT) else ""
     problem = ""
@@ -784,16 +871,26 @@ async def _confirm_wrong(
         if attempt or not steps:
             revised = await model.ask(
                 _correct_prompt(entry, fault, required, problem), "correct")
-            steps = _text(revised or {}, "corrected_steps")
+            if revised is None:
+                _failed(finding, "correction")
+                return
+            steps = _text(revised, "corrected_steps")
         problem = _correction_refusal(fault, entry.criterion, steps)
         if problem:
+            finding.new_steps = steps
             continue
-        check = await model.ask(_outcome_prompt(entry, steps), "confirm")
-        check = check or {}
-        if check.get("follows_rules") is True and check.get("tests_title") is True:
-            finding.new_steps, finding.outcome, finding.fault = steps, CORRECTED, fault
+        shown = _example_of(entry, steps)
+        check = await model.ask(
+            _outcome_prompt(shown, steps if entry.criterion.detail else ""), "confirm")
+        if check is None:
+            _failed(finding, "confirming")
             return
-        if (fault == FAULT_RESULT and check.get("follows_rules") is True
+        finding.new_steps = steps
+        if check.get("follows_rules") is True and check.get("tests_title") is True:
+            finding.outcome, finding.fault = CORRECTED, fault
+            return
+        if (fault == FAULT_RESULT and entry.criterion.detail
+                and check.get("follows_rules") is True
                 and check.get("tests_title") is False):
             # The result now follows from the input, but the input still does
             # not test the title: the input was at fault all along.
@@ -824,7 +921,10 @@ async def _confirm_conflict(
         f"other. {_SETTLED}\n\n{base}"
         'Return ONLY a JSON object: {"working": "...", "both_can_hold": true '
         "or false}", "confirm")
-    if (second or {}).get("both_can_hold") is not False:
+    if second is None:
+        _failed(finding, "second reading")
+        return
+    if second.get("both_can_hold") is not False:
         finding.outcome, finding.note = DROPPED, "a second reading found both can hold"
         return
     if not decide:
@@ -841,7 +941,10 @@ async def _confirm_conflict(
                    if problem else "")
                 + 'Return ONLY a JSON object: {"decision": "<one or two '
                 'sentences>"}', "decide")
-            decision = _text(revised or {}, "decision")
+            if revised is None:
+                _failed(finding, "decision")
+                return
+            decision = _text(revised, "decision")
         if not decision:
             continue
         verdict = await model.ask(
@@ -852,10 +955,13 @@ async def _confirm_conflict(
             "and removes or weakens no requirement.\n"
             'Return ONLY a JSON object: {"working": "...", "acceptable": true '
             'or false, "why": "<if false, what is wrong with it>"}', "confirm")
-        if (verdict or {}).get("acceptable") is True:
+        if verdict is None:
+            _failed(finding, "confirming")
+            return
+        if verdict.get("acceptable") is True:
             finding.decision, finding.outcome = decision, DECIDED
             return
-        problem = f"{decision} — {_text(verdict or {}, 'why')}"
+        problem = f"{decision} — {_text(verdict, 'why')}"
     finding.outcome = OPEN
     finding.note = f"no decision was accepted that keeps every requirement ({problem})"
 
@@ -871,7 +977,10 @@ async def _confirm_unverifiable(model: _Model, entry: _Entry, finding: Finding) 
         f"# Criterion\n{entry.statement}\n\n"
         'Return ONLY a JSON object: {"working": "...", "checkable_in_build": '
         "true or false}", "confirm")
-    if (second or {}).get("checkable_in_build") is not False:
+    if second is None:
+        _failed(finding, "second reading")
+        return
+    if second.get("checkable_in_build") is not False:
         finding.outcome, finding.note = DROPPED, "a second reading found part of it can be checked"
         return
     finding.outcome = MARKED
@@ -908,51 +1017,82 @@ def _resolved(finding: Finding) -> bool:
     """Whether this check settled the finding: corrected, decided, or found
     not to hold by a reading of it alone. A finding the first reading did not
     raise again, or dropped for its quotations, is not settled: the readings
-    vary from run to run."""
+    vary from run to run. Nor is one whose call failed."""
     return finding.outcome in (CORRECTED, DECIDED) or (
         finding.outcome == DROPPED and finding.note.startswith("a second reading"))
+
+
+def _title_key(title: str) -> str:
+    return " ".join((title or "").split())
 
 
 def _row_keys(finding: Finding) -> list[tuple[str, str]]:
     """The keys a hand-check row for this finding is written under."""
     if finding.title:
-        return [(finding.story_key, " ".join(finding.title.split()))]
-    a, b = " ".join(finding.quote_a.split()), " ".join(finding.quote_b.split())
+        return [(finding.story_key, _title_key(finding.title))]
+    a, b = _title_key(finding.quote_a), _title_key(finding.quote_b)
     return [("", f"{a} / {b}"), ("", f"{b} / {a}")]
 
 
+def _fingerprint(text: str) -> str:
+    """A short hash of a criterion as written, so an open row can tell when
+    a person has since changed the criterion."""
+    return hashlib.sha256(" ".join((text or "").split()).casefold().encode("utf-8")).hexdigest()[:8]
+
+
+def _statements_still_there(title: str, source_flat: str) -> bool:
+    """Whether a between-rules row's two quotations (``a / b``) are both
+    still in the specification."""
+    parts = title.split(" / ")
+    return any(_quoted(source_flat, " / ".join(parts[:i]))
+               and _quoted(source_flat, " / ".join(parts[i:]))
+               for i in range(1, len(parts)))
+
+
 def _hand_rows(
-    spec: str, findings: list[Finding], criteria: dict[str, set[str]],
+    spec: str, findings: list[Finding], criteria: dict[str, dict[str, set[str]]],
+    source_flat: str,
 ) -> list[spec_criteria.HandCheck]:
     """The table after this check.
 
-    Rows already there stay (a person may have added them). An open
-    contradiction goes only when this check settled it, or when its story is
-    still in the specification and no longer has that criterion. Looking at
-    a story again and not finding the fault is not enough (lumina 01a25661
-    review: a row disappeared on a run whose first reading happened not to
-    raise it again).
+    ``criteria`` maps each story key to its criteria's titles and the
+    fingerprints of the criteria under each title (two may share one). Rows already there stay (a person may have added them). An
+    open contradiction goes only when this check settled it, when its story
+    no longer has that criterion, when the criterion has changed since the
+    row was written (a person fixed it; the check has just read it again), or,
+    between two rules, when either statement has gone. Looking at a story
+    again and not finding the fault is not enough (lumina 01a25661 review: a
+    row disappeared on a run whose first reading happened not to raise it
+    again).
     """
     settled = {key for f in findings if _resolved(f) for key in _row_keys(f)}
     rows: dict[tuple[str, str], spec_criteria.HandCheck] = {}
     for row in spec_criteria.parse_hand_checks(spec):
-        key = (row.story_key, " ".join(row.title.split()))
+        key = (row.story_key, _title_key(row.title))
         if row.kind == spec_criteria.OPEN_CONTRADICTION:
             if key in settled:
                 continue
             titles = criteria.get(row.story_key)
-            if row.story_key and titles is not None and key[1] not in titles:
+            if row.story_key and titles is not None:
+                if key[1] not in titles:
+                    continue
+                written = spec_criteria.hand_fingerprint(row.why)
+                if written and written not in titles[key[1]]:
+                    continue
+            if not row.story_key and not _statements_still_there(key[1], source_flat):
                 continue
-        rows[(row.story_key, row.title)] = row
+        rows[key] = row
     for finding in findings:
         if finding.outcome == MARKED:
             row = spec_criteria.HandCheck(
-                finding.story_key, finding.title, finding.category, finding.why)
+                finding.story_key, _title_key(finding.title), finding.category, finding.why)
         elif finding.outcome == OPEN:
             title = finding.title or f"{finding.quote_a} / {finding.quote_b}"
+            why = " ".join((finding.example or finding.working).split())
+            if finding.checked:
+                why = spec_criteria.with_hand_fingerprint(why, finding.checked)
             row = spec_criteria.HandCheck(
-                finding.story_key, " ".join(title.split()), spec_criteria.OPEN_CONTRADICTION,
-                finding.example or finding.working)
+                finding.story_key, _title_key(title), spec_criteria.OPEN_CONTRADICTION, why)
         else:
             continue
         rows[(row.story_key, row.title)] = row
@@ -960,15 +1100,111 @@ def _hand_rows(
 
 
 def _write_atomic(path: str, content: str) -> None:
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8", newline="") as fh:
-        fh.write(content)
-    os.replace(tmp, path)
+    from harness.metrics import write_atomic
+
+    write_atomic(path, content)
 
 
-def _stamp(spec: str, mode: str, decide: bool) -> str:
-    digest = hashlib.sha256(spec.encode("utf-8")).hexdigest()
-    return f"<!-- spec-check sha256={digest} mode={mode} decide={str(decide).lower()} -->"
+def _sha(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+@dataclasses.dataclass(frozen=True)
+class _Stamp:
+    """The first line of the report: what was checked, and whether the check
+    finished. A finished check of the same specification and product
+    specification is not repeated."""
+
+    spec: str
+    product: str
+    mode: str
+    decide: bool
+    complete: bool = True
+    runs: int = 1          # unfinished checks of this text in a row
+
+    _RE = re.compile(
+        r"^<!-- spec-check (?P<incomplete>incomplete )?sha256=(?P<spec>[0-9a-f]{64}) "
+        r"product=(?P<product>[0-9a-f]{64}) mode=(?P<mode>\w+) "
+        r"decide=(?P<decide>true|false)(?: runs=(?P<runs>\d+))? -->$")
+
+    def line(self) -> str:
+        head = "spec-check" if self.complete else "spec-check incomplete"
+        runs = "" if self.complete else f" runs={self.runs}"
+        return (f"<!-- {head} sha256={self.spec} product={self.product} "
+                f"mode={self.mode} decide={str(self.decide).lower()}{runs} -->")
+
+    @classmethod
+    def parse(cls, line: str) -> Optional["_Stamp"]:
+        match = cls._RE.match((line or "").strip())
+        if not match:
+            return None
+        return cls(match["spec"], match["product"], match["mode"],
+                   match["decide"] == "true", not match["incomplete"],
+                   int(match["runs"] or 1))
+
+    def covers(self, other: "_Stamp") -> bool:
+        """Whether a check stamped ``self`` read the same input as one that
+        would be stamped ``other``. A check that recorded decisions also
+        did all a check without them does (review of cf14b7b: the first
+        ``--reuse-specs`` run after a fresh build checked an unchanged
+        specification again)."""
+        return (self.spec == other.spec and self.product == other.product
+                and self.mode == other.mode
+                and (self.decide == other.decide or self.decide))
+
+
+def _read_stamp(report_path: str) -> Optional[_Stamp]:
+    try:
+        with open(report_path, "r", encoding="utf-8") as fh:
+            return _Stamp.parse(fh.readline())
+    except OSError:
+        return None
+
+
+def unfinished(workspace_path: str, config: dict[str, Any]) -> str:
+    """Why the requirements specification in ``workspace_path`` is not fully
+    checked as it now stands, or ``""`` when it is (or the check is off, or
+    there is no specification). Read from the report's stamp, so it holds for
+    a resumed run too (review of cf14b7b: a skipped or failed check said so
+    only in the middle of the log)."""
+    if not CheckSettings.from_config(config).enabled:
+        return ""
+    spec_path = os.path.join(workspace_path, "docs", "SPEC_REQUIREMENTS.md")
+    try:
+        with open(spec_path, "r", encoding="utf-8", newline="") as fh:
+            spec = fh.read()
+    except OSError:
+        return ""
+    if not any(s.entries for s in _read_stories(spec)):
+        return ""  # nothing to check: no report is written for it
+    stamp = _read_stamp(os.path.join(workspace_path, REPORT_RELPATH))
+    if stamp is None:
+        return "the specification was not checked"
+    if stamp.spec != _sha(spec):
+        return "the specification changed after it was last checked"
+    if not stamp.complete:
+        return (f"the check did not finish ({stamp.runs} run(s) in a row); "
+                "what it did not read was not checked")
+    return ""
+
+
+def restamp(spec_path: str, before: str, after: str) -> bool:
+    """After an edit made outside the check whose every change the check's own
+    reading confirmed (remediation, ADR-0007), carry a finished check of
+    ``before`` over to ``after``, so the next run does not pay to read the
+    whole specification again. Returns whether it did."""
+    report_path = os.path.join(os.path.dirname(spec_path), os.path.basename(REPORT_RELPATH))
+    stamp = _read_stamp(report_path)
+    if stamp is None or not stamp.complete or stamp.spec != _sha(before):
+        return False
+    try:
+        with open(report_path, "r", encoding="utf-8") as fh:
+            lines = fh.read().split("\n")
+        lines[0] = dataclasses.replace(stamp, spec=_sha(after)).line()
+        _write_atomic(report_path, "\n".join(lines))
+    except OSError:
+        return False
+    return True
 
 
 _HEADINGS = (
@@ -976,6 +1212,7 @@ _HEADINGS = (
     (DECIDED, "Contradictions settled by an assumption"),
     (MARKED, "Left to be checked by hand"),
     (OPEN, "Open contradictions"),
+    (FAILED, "Not finished: a call failed (checked again next run)"),
     (REPORTED, "Found and left unchanged"),
     (OVER_LIMIT, "Over spec_check.max_findings, not confirmed"),
     (DROPPED, "Not confirmed (no action)"),
@@ -1007,8 +1244,15 @@ def _report(result: CheckResult, stamp: str, mode: str) -> str:
                 if value:
                     lines.append(f"- {label}: {' '.join(value.split())}")
             if f.kind == WRONG and f.new_steps:
+                # Only an accepted correction is one; anything else is what
+                # was last proposed (review of cf14b7b: an open finding showed
+                # the first reading's steps under "Correction:").
+                label = ("Correction:" if f.outcome == CORRECTED
+                         else "Would be corrected to:" if f.outcome == REPORTED
+                         and "would be corrected" in f.note
+                         else "Last proposed correction (not accepted):")
                 lines += ["", "Was:", "", "```gherkin", f.old_steps, "```", "",
-                          "Correction:", "", "```gherkin", f.new_steps, "```"]
+                          label, "", "```gherkin", f.new_steps, "```"]
             lines.append("")
     if result.not_checked:
         lines += [f"## Not checked ({len(result.not_checked)})", ""]
@@ -1033,6 +1277,9 @@ async def _find_all(
     minutes (lumina 01a25661). A one-line question with the same system
     message finishes in seconds; the readings start when it has, or after
     ``cache_warmup_seconds`` at most.
+
+    A primer still running then is awaited, not cancelled: a cancelled call
+    is still billed, and its cost would never come off the budget.
     """
     jobs = [_find_examples(model, b, source_flat, result) for b in batches]
     jobs.append(_find_rule_conflicts(model, stories, source_flat, result,
@@ -1045,10 +1292,7 @@ async def _find_all(
             await asyncio.wait({primer}, timeout=settings.cache_warmup_seconds)
         found = await asyncio.gather(*jobs)
     finally:
-        # A primer still running once the readings are done has nothing left
-        # to warm; it holds a concurrency slot and budget, so stop it.
-        if primer is not None and not primer.done():
-            primer.cancel()
+        if primer is not None:
             await asyncio.gather(primer, return_exceptions=True)
     return list(found)
 
@@ -1068,6 +1312,8 @@ async def check_spec(
     ``decide_conflicts=False`` is for a specification whose architecture is
     being reused: wrong expected results are still corrected, since the design
     does not change, but no decision between rules is recorded. Never raises.
+    ``budget_remaining_usd`` of the result is what is left after every call
+    made, also when the check failed part way.
     """
     result = CheckResult(budget_remaining_usd=budget_usd)
     if len(product_spec) > settings.max_product_spec_chars:
@@ -1078,15 +1324,37 @@ async def check_spec(
         product_spec = product_spec[:settings.max_product_spec_chars]
     if not settings.enabled:
         result.skipped = "spec_check.enabled is false"
-        return result
-    try:
-        await _check(spec_path, gateway, budget_usd, settings, product_spec,
-                     decide_conflicts, budget_floor_usd, result)
-    except Exception as exc:  # noqa: BLE001 — the check must not stop a build
-        logger.warning("[spec-check] failed; the specification is unchanged: %s",
-                       exc, exc_info=True)
-        result.skipped = f"failed: {exc}"
+    else:
+        try:
+            await _check(spec_path, gateway, budget_usd, settings, product_spec,
+                         decide_conflicts, budget_floor_usd, result)
+        except Exception as exc:  # noqa: BLE001 — the check must not stop a build
+            logger.warning("[spec-check] failed; the specification is unchanged: %s",
+                           exc, exc_info=True)
+            result.skipped = f"failed: {exc}"
+    if result.skipped:
+        # A check that did not run is as visible as one that did (review of
+        # cf14b7b: a skipped or failed check left no event).
+        _emit(result, settings.mode, budget_usd)
     return result
+
+
+def _emit(result: CheckResult, mode: str, budget_usd: float) -> None:
+    try:
+        from harness.observability import emit_event
+
+        emit_event(
+            "spec_check", mode=mode, criteria=result.criteria,
+            corrected=result.count(CORRECTED), decided=result.count(DECIDED),
+            by_hand=result.count(MARKED), open=result.count(OPEN),
+            failed=result.count(FAILED),
+            reported=result.count(REPORTED), over_limit=result.count(OVER_LIMIT),
+            dropped=result.count(DROPPED),
+            not_checked=len(result.not_checked), skipped=result.skipped,
+            complete=result.complete,
+            cost_usd=round(budget_usd - result.budget_remaining_usd, 6))
+    except Exception:  # noqa: BLE001 — telemetry must not block
+        pass
 
 
 async def _check(
@@ -1096,18 +1364,27 @@ async def _check(
     with open(spec_path, "r", encoding="utf-8", newline="") as fh:
         spec = fh.read()
     report_path = os.path.join(os.path.dirname(spec_path), os.path.basename(REPORT_RELPATH))
-    try:
-        with open(report_path, "r", encoding="utf-8") as fh:
-            previous = fh.readline().strip()
-    except OSError:
-        previous = ""
-    if previous == _stamp(spec, settings.mode, decide):
+    previous = _read_stamp(report_path)
+    now = _Stamp(_sha(spec), _sha(product_spec), settings.mode, decide)
+    same = previous is not None and previous.covers(now)
+    if same and previous.complete:
         result.skipped = "the specification has not changed since it was checked"
+        result.complete = True
         logger.info("[spec-check] %s.", result.skipped)
         return
+    if same and settings.max_incomplete_runs and previous.runs >= settings.max_incomplete_runs:
+        # Every run of an unchanged specification ends the same way (over
+        # the finding limit, a reading that never finishes): asking again
+        # only pays for it again.
+        result.skipped = (
+            f"the specification was checked {previous.runs} time(s) without "
+            "finishing and has not changed since (spec_check.max_incomplete_runs); "
+            f"see {report_path}")
+        logger.warning("[spec-check] %s.", result.skipped)
+        return
     stories = _read_stories(spec)
-    entries = {(e.story_key, e.criterion.title): e for s in stories for e in s.entries}
-    result.criteria = sum(len(s.entries) for s in stories)
+    entries = {e.ident: e for s in stories for e in s.entries}
+    result.criteria = len(entries)
     if not result.criteria:
         result.skipped = "no acceptance criteria found"
         logger.info("[spec-check] %s.", result.skipped)
@@ -1123,7 +1400,41 @@ async def _check(
     # after the first call.
     model = _Model(gateway, budget_usd, floor, settings.concurrency,
                    system=_system_prompt(rules, product_spec))
-    source_flat = _flat(spec) + " " + _flat(product_spec)
+    try:
+        updated = await _examine(spec, spec_path, model, stories, entries, settings,
+                                 product_spec, decide, result)
+    finally:
+        result.budget_remaining_usd = model.budget
+
+    # An incomplete check is not remembered as done, so the next run
+    # completes it.
+    result.complete = not result.not_checked and not model.failed
+    if result.complete:
+        stamp = dataclasses.replace(now, spec=_sha(updated))
+    else:
+        stamp = dataclasses.replace(
+            now, spec=_sha(updated), complete=False,
+            runs=(previous.runs + 1 if same and not previous.complete else 1))
+    _write_atomic(report_path, _report(result, stamp.line(), settings.mode))
+    logger.info(
+        "[spec-check] %d criteria: %d corrected, %d settled by an assumption, "
+        "%d to check by hand, %d open, %d not finished, %d reported, %d over the "
+        "limit, %d not confirmed%s. See %s.",
+        result.criteria, result.count(CORRECTED), result.count(DECIDED),
+        result.count(MARKED), result.count(OPEN), result.count(FAILED),
+        result.count(REPORTED), result.count(OVER_LIMIT), result.count(DROPPED),
+        f", {len(result.not_checked)} not checked" if result.not_checked else "",
+        report_path)
+    _emit(result, settings.mode, budget_usd)
+
+
+async def _examine(
+    spec: str, spec_path: str, model: _Model, stories: list[_Story],
+    entries: dict[str, _Entry], settings: CheckSettings, product_spec: str,
+    decide: bool, result: CheckResult,
+) -> str:
+    """Find, confirm and resolve. Returns the specification as written."""
+    source_flat = _flat(_source(spec)) + " " + _flat(product_spec)
     batches = _batches(stories, settings.max_chars_per_call)
     logger.info("[spec-check] examining %d criteria in %d call(s).",
                 result.criteria, len(batches) + 1)
@@ -1149,7 +1460,7 @@ async def _check(
     jobs = []
     conflicts: list[tuple[Finding, str]] = []
     for finding in pending[:settings.max_findings]:
-        entry = entries.get((finding.story_key, finding.title))
+        entry = entries.get(finding.ident)
         if finding.kind == WRONG and entry:
             jobs.append(_confirm_wrong(model, entry, finding,
                                        settings.max_correction_attempts))
@@ -1166,58 +1477,92 @@ async def _check(
             model, context, finding, decide, settings.max_correction_attempts, settled)
         if finding.outcome == DECIDED:
             settled.append(finding.decision)
-    result.budget_remaining_usd = model.budget
 
-    updated = spec
-    if settings.mode == MODE_RESOLVE:
-        changes = {(f.story_key, f.title): f.new_steps
-                   for f in result.findings if f.outcome == CORRECTED}
-        if changes:
-            updated, _applied, refused = spec_criteria.rewrite(
-                updated, changes, refusal=spec_criteria.example_correction_refusal)
-            for finding in result.findings:
-                why = refused.get((finding.story_key, finding.title))
-                if finding.outcome == CORRECTED and why:
-                    finding.outcome, finding.note = OPEN, f"the correction could not be written: {why}"
-        updated = _add_decisions(updated, [f for f in result.findings if f.outcome == DECIDED])
-        criteria = {s.key: {" ".join(e.criterion.title.split()) for e in s.entries}
-                    for s in stories}
-        rows = _hand_rows(updated, result.findings, criteria)
-        if rows != spec_criteria.parse_hand_checks(updated):
-            updated = spec_criteria.write_hand_checks(updated, rows)
-        if updated != spec:
-            _write_atomic(spec_path, updated)
-            result.changed = True
-    else:
+    if settings.mode != MODE_RESOLVE:
         for finding in result.findings:
             if finding.outcome in (CORRECTED, DECIDED, MARKED, OPEN):
-                finding.note = f"report only; would be {finding.outcome}"
+                would = ("would be corrected" if finding.outcome == CORRECTED
+                         else f"would be {finding.outcome}")
+                finding.note = f"report only; {would}" + (
+                    f" ({finding.note})" if finding.note else "")
                 finding.outcome = REPORTED
+        return spec
 
-    # An incomplete check is not remembered, so the next run completes it.
-    complete = not result.not_checked and not model.failed
-    stamp = (_stamp(updated, settings.mode, decide) if complete
-             else "<!-- spec-check incomplete -->")
-    _write_atomic(report_path, _report(result, stamp, settings.mode))
-    logger.info(
-        "[spec-check] %d criteria: %d corrected, %d settled by an assumption, "
-        "%d to check by hand, %d open, %d reported, %d over the limit, "
-        "%d not confirmed%s. See %s.",
-        result.criteria, result.count(CORRECTED), result.count(DECIDED),
-        result.count(MARKED), result.count(OPEN), result.count(REPORTED),
-        result.count(OVER_LIMIT), result.count(DROPPED),
-        f", {len(result.not_checked)} not checked" if result.not_checked else "",
-        report_path)
-    try:
-        from harness.observability import emit_event
+    updated = spec
+    changes = {(f.story_key, f.title): f.new_steps
+               for f in result.findings if f.outcome == CORRECTED}
+    if changes:
+        # Each correction is written and read back on its own, so one that
+        # cannot be written leaves the others in.
+        updated, _applied, refused = spec_criteria.rewrite(
+            updated, changes, refusal=spec_criteria.example_correction_refusal)
+        for finding in result.findings:
+            why = refused.get((finding.story_key, finding.title))
+            if finding.outcome == CORRECTED and why:
+                # Still a wrong example in the specification, which a person
+                # must now correct: the same text would fail the same way on
+                # every run, so it is recorded, not retried.
+                finding.outcome, finding.note = OPEN, f"the correction could not be written: {why}"
+    updated = _add_decisions(updated, [f for f in result.findings if f.outcome == DECIDED])
+    criteria: dict[str, dict[str, set[str]]] = {}
+    for s in stories:
+        for e in s.entries:
+            criteria.setdefault(s.key, {}).setdefault(
+                _title_key(e.criterion.title), set()).add(_fingerprint(e.statement))
+    rows = _hand_rows(updated, result.findings, criteria, source_flat)
+    if rows != spec_criteria.parse_hand_checks(updated):
+        updated = spec_criteria.write_hand_checks(updated, rows)
+    if updated != spec:
+        _write_atomic(spec_path, updated)
+        result.changed = True
+    return updated
 
-        emit_event(
-            "spec_check", mode=settings.mode, criteria=result.criteria,
-            corrected=result.count(CORRECTED), decided=result.count(DECIDED),
-            by_hand=result.count(MARKED), open=result.count(OPEN),
-            reported=result.count(REPORTED), over_limit=result.count(OVER_LIMIT),
-            dropped=result.count(DROPPED),
-            not_checked=len(result.not_checked),
-            cost_usd=round(budget_usd - model.budget, 6))
-    except Exception:  # noqa: BLE001 — telemetry must not block
-        pass
+
+class Confirmer:
+    """The check's confirming reading, for edits made outside the check
+    (ADR-0007 remediation): does a criterion with new steps follow the rules
+    and still test its title?
+
+    Every reading is paid from one budget and stops at ``budget_floor_usd``,
+    as the check's own readings do. Readings run side by side up to
+    ``concurrency``; each was once given the budget from before any of them
+    ran, so together they could spend past the floor and the budget (review
+    of cf14b7b)."""
+
+    def __init__(
+        self, gateway: Any, spec: str, budget_usd: float, *,
+        product_spec: str = "", budget_floor_usd: float = 0.0, concurrency: int = 1,
+    ) -> None:
+        self._stories = _read_stories(spec)
+        self._model = _Model(gateway, budget_usd, budget_floor_usd, max(1, concurrency),
+                             system=_system_prompt(shared_rules(spec), product_spec))
+
+    @property
+    def budget(self) -> float:
+        return self._model.budget
+
+    async def confirm(
+        self, story_key: str, title: str, steps: str,
+    ) -> tuple[Optional[bool], str]:
+        """``(whether the reading finds it right, its working)``. ``None``
+        when the criterion is not in the specification under that title
+        alone, the budget is at its floor, or the call failed. Never raises."""
+        from harness import story_state
+
+        try:
+            key = story_state._canon(story_key)
+            same = [e for s in self._stories if s.key == key for e in s.entries
+                    if _title_key(e.criterion.title).casefold() == _title_key(title).casefold()]
+            if len(same) != 1:
+                return None, ""
+            entry = same[0]
+            shown = _example_of(entry, steps)
+            reading = await self._model.ask(
+                _outcome_prompt(shown, steps if entry.criterion.detail else ""), "confirm")
+            if reading is None:
+                return None, ""
+            right = reading.get("follows_rules") is True and reading.get("tests_title") is True
+            return right, _text(reading, "working") or _text(reading, "required_result")
+        except Exception as exc:  # noqa: BLE001 — never stop a build
+            logger.warning("[spec-check] confirming reading failed: %s", exc)
+            return None, ""

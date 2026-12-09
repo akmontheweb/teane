@@ -332,7 +332,7 @@ async def test_a_cut_off_rules_reply_keeps_its_complete_rows_and_is_incomplete(s
     conflicts = [f for f in result.findings if f.kind == spec_check.CONFLICT]
     assert len(conflicts) == 1 and conflicts[0].outcome == spec_check.DECIDED
     assert any("cut off after 1 complete row" in item for item in result.not_checked)
-    assert _report(spec_path).startswith("<!-- spec-check incomplete -->")
+    assert _report(spec_path).startswith("<!-- spec-check incomplete ")
 
 
 def test_salvage_keeps_only_complete_rows():
@@ -421,7 +421,7 @@ async def test_conflicts_are_what_the_cap_cuts(spec_path):
     assert outcomes[spec_check.UNVERIFIABLE] == spec_check.MARKED
     assert outcomes[spec_check.WRONG] == spec_check.CORRECTED
     # Unconfirmed findings are unread work: the next run checks again.
-    assert _report(spec_path).startswith("<!-- spec-check incomplete -->")
+    assert _report(spec_path).startswith("<!-- spec-check incomplete ")
     assert any("over spec_check.max_findings (2)" in i for i in result.not_checked)
 
 
@@ -554,29 +554,27 @@ async def test_a_failed_confirmation_still_makes_the_check_incomplete(spec_path)
 
     await _run(spec_path, ConfirmFails())
 
-    assert _report(spec_path).startswith("<!-- spec-check incomplete -->")
+    assert _report(spec_path).startswith("<!-- spec-check incomplete ")
 
 
 @pytest.mark.asyncio
-async def test_a_slow_primer_is_stopped_once_the_readings_are_done(spec_path):
+async def test_a_slow_primer_is_awaited_and_its_cost_counted(spec_path):
+    # Review of cf14b7b: a cancelled primer is still billed, and its cost
+    # never came off the budget.
     import asyncio
 
     class SlowPrimer(FakeGateway):
-        cancelled = False
-
         async def dispatch(self, *, messages, **kw):
             if messages[-1]["content"].startswith("Reply with the JSON object"):
-                try:
-                    await asyncio.sleep(60)
-                except asyncio.CancelledError:
-                    self.cancelled = True
-                    raise
+                await asyncio.sleep(0.3)
+                return SimpleNamespace(content="{}"), kw["budget_remaining_usd"] - 0.5
             return await super().dispatch(messages=messages, **kw)
 
     gateway = SlowPrimer()
-    await asyncio.wait_for(_run(spec_path, gateway, cache_warmup_seconds=0.05), 10)
+    result = await asyncio.wait_for(_run(spec_path, gateway, cache_warmup_seconds=0.05), 10)
 
-    assert gateway.cancelled
+    calls = len([p for p in gateway.prompts if not p.startswith("Reply with")])
+    assert result.budget_remaining_usd == pytest.approx(5.0 - 0.5 - 0.01 * calls)
     assert "spec-check incomplete" not in _report(spec_path).split("\n")[0]
 
 
@@ -1060,3 +1058,446 @@ async def test_rows_the_reading_itself_found_consistent_are_not_confirmed(spec_p
     assert len(confirms) == 1
     rules = next(p for p in gateway.prompts if p.startswith("Find contradictions"))
     assert '"both_can_hold"' in rules and '"requires_a"' in rules
+
+
+# ---------------------------------------------------------------------------
+# Review of cf14b7b
+# ---------------------------------------------------------------------------
+
+
+class _Fails(FakeGateway):
+    """Fails every call whose prompt starts with one of ``prefixes``."""
+
+    def __init__(self, *prefixes, **kw):
+        super().__init__(**kw)
+        self.prefixes = prefixes
+
+    async def dispatch(self, *, messages, **kw):
+        if messages[-1]["content"].startswith(self.prefixes):
+            raise RuntimeError("timeout")
+        return await super().dispatch(messages=messages, **kw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["Decide whether one example", "Correct the expected"])
+async def test_a_failed_call_does_not_settle_an_open_row(spec_path, prefix):
+    # A failed second reading was taken as one that found the example right,
+    # and the open row was removed.
+    _with_rows(spec_path, [OPEN_AGE])
+    gateway = _Fails(prefix, examples={"Age bucket": {**WRONG_ROW, "corrected_steps": ""}})
+    result = await _run(spec_path, gateway)
+
+    age = next(f for f in result.findings if f.title == "Age bucket")
+    assert age.outcome == spec_check.FAILED and "checked again next run" in age.note
+    assert OPEN_AGE in spec_criteria.parse_hand_checks(_read(spec_path))
+    assert not result.complete
+    assert "Not finished: a call failed" in _report(spec_path)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_rules_confirmation_keeps_the_open_rules_row(spec_path):
+    _with_rows(spec_path, [OPEN_RULES])
+    await _run(spec_path, _Fails("Can one implementation", conflicts=[CONFLICT]))
+
+    assert OPEN_RULES in spec_criteria.parse_hand_checks(_read(spec_path))
+
+
+@pytest.mark.asyncio
+async def test_an_open_row_goes_once_a_person_changes_the_criterion(spec_path):
+    # An open row now records the criterion as it was checked; a person who
+    # fixes the steps (keeping the title) is no longer stuck with the row.
+    result = await _run(spec_path, FakeGateway(corrected_ok=False))
+    row = next(r for r in spec_criteria.parse_hand_checks(_read(spec_path))
+               if r.title == "Age bucket")
+    assert spec_criteria.hand_fingerprint(row.why)
+    assert result.count(spec_check.OPEN) == 1
+
+    fixed = _read(spec_path).replace(
+        "Then the contact born 2010 is returned", "Then the contact born 2010 is not returned")
+    with open(spec_path, "w", encoding="utf-8") as fh:
+        fh.write(fixed)
+    await _run(spec_path, FakeGateway(examples=OK_EXAMPLES))
+
+    assert not [r for r in spec_criteria.parse_hand_checks(_read(spec_path))
+                if r.title == "Age bucket"]
+
+
+@pytest.mark.asyncio
+async def test_an_open_row_stays_while_the_criterion_is_unchanged(spec_path):
+    await _run(spec_path, FakeGateway(corrected_ok=False))
+    # Anything else in the specification changes, so it is checked again.
+    with open(spec_path, "a", encoding="utf-8") as fh:
+        fh.write("\nA note.\n")
+    await _run(spec_path, FakeGateway(examples=OK_EXAMPLES))
+
+    assert [r for r in spec_criteria.parse_hand_checks(_read(spec_path))
+            if r.title == "Age bucket"]
+
+
+@pytest.mark.asyncio
+async def test_a_rules_row_goes_when_a_statement_is_gone(spec_path):
+    _with_rows(spec_path, [OPEN_RULES])
+    text = _read(spec_path).replace(
+        "A request with no header and no saved timezone returns 400.",
+        "A request with no header uses the saved timezone.")
+    with open(spec_path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    await _run(spec_path, FakeGateway(examples=OK_EXAMPLES))
+
+    assert OPEN_RULES not in spec_criteria.parse_hand_checks(_read(spec_path))
+
+
+@pytest.mark.asyncio
+async def test_a_quotation_only_in_the_checks_own_output_is_not_evidence(spec_path):
+    _with_rows(spec_path, [spec_criteria.HandCheck(
+        "STORY-001", "Empty list", "external-service", "the rule nobody wrote down")])
+    gateway = FakeGateway(examples={"Age bucket": {
+        **WRONG_ROW, "quote_rule": "the rule nobody wrote down"}})
+    result = await _run(spec_path, gateway)
+
+    age = next(f for f in result.findings if f.title == "Age bucket")
+    assert age.outcome == spec_check.DROPPED
+
+
+@pytest.mark.asyncio
+async def test_a_common_word_is_not_a_quotation_of_the_example(spec_path):
+    gateway = FakeGateway(examples={"Age bucket": {**WRONG_ROW, "quote_example": "the"}})
+    result = await _run(spec_path, gateway)
+
+    age = next(f for f in result.findings if f.title == "Age bucket")
+    assert age.outcome == spec_check.DROPPED
+
+
+DUPLICATE_SPEC = SPEC.replace(
+    "> Scenario: Empty list\n>   Given no contacts",
+    "> Scenario: Age bucket\n>   Given no contacts")
+
+
+@pytest.mark.asyncio
+async def test_criteria_sharing_a_title_are_each_examined_and_not_lost(spec_path, caplog):
+    with open(spec_path, "w", encoding="utf-8") as fh:
+        fh.write(DUPLICATE_SPEC)
+    result = await _run(spec_path, FakeGateway())
+
+    assert "more than one criterion titled 'Age bucket'" in caplog.text
+    age = [f for f in result.findings if f.title == "Age bucket"]
+    # Its correction cannot be written by title: it stays open, and says so.
+    assert any(f.outcome == spec_check.OPEN and "more than one criterion" in f.note
+               for f in age)
+    assert "is returned" in _read(spec_path)
+
+
+@pytest.mark.asyncio
+async def test_a_check_with_decisions_covers_one_without(spec_path):
+    await _run(spec_path, FakeGateway(), decide=True)
+    again = FakeGateway()
+    result = await _run(spec_path, again, decide=False)
+
+    assert not again.prompts and "not changed" in result.skipped
+    assert "decide=true" in _report(spec_path).split("\n")[0]
+
+
+@pytest.mark.asyncio
+async def test_a_check_without_decisions_does_not_cover_one_with(spec_path):
+    await _run(spec_path, FakeGateway(), decide=False)
+    again = FakeGateway()
+    await _run(spec_path, again, decide=True)
+
+    assert again.prompts
+
+
+@pytest.mark.asyncio
+async def test_a_changed_product_specification_is_checked_again(spec_path):
+    await spec_check.check_spec(spec_path, FakeGateway(), 5.0,
+                                settings=spec_check.CheckSettings(), product_spec="v1")
+    again = FakeGateway()
+    await spec_check.check_spec(spec_path, again, 5.0,
+                                settings=spec_check.CheckSettings(), product_spec="v2")
+    assert again.prompts
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_specification_that_never_finishes_is_not_paid_for_forever(spec_path):
+    for _ in range(2):
+        gateway = _Fails("Can an automated build")
+        result = await _run(spec_path, gateway, max_incomplete_runs=2)
+        assert gateway.prompts and not result.complete
+    assert "runs=2" in _report(spec_path).split("\n")[0]
+    third = FakeGateway()
+    result = await _run(spec_path, third, max_incomplete_runs=2)
+    assert not third.prompts and "without finishing" in result.skipped
+    # 0 keeps asking.
+    fourth = FakeGateway()
+    await _run(spec_path, fourth, max_incomplete_runs=0)
+    assert fourth.prompts
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_check_is_reported_as_an_event(spec_path, monkeypatch):
+    events = []
+    monkeypatch.setattr("harness.observability.emit_event",
+                        lambda name, **kw: events.append((name, kw)))
+    await _run(spec_path, FakeGateway(), enabled=False)
+
+    assert events and events[0][0] == "spec_check"
+    assert events[0][1]["skipped"] == "spec_check.enabled is false"
+
+
+@pytest.mark.asyncio
+async def test_spending_is_counted_when_the_check_fails_part_way(spec_path, monkeypatch):
+    async def spend_then_fail(model, *a, **kw):
+        await model.ask("Reply with the JSON object {} and nothing else.", "x")
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(spec_check, "_confirm_wrong", spend_then_fail)
+    result = await _run(spec_path, FakeGateway())
+    assert result.skipped.startswith("failed")
+    assert result.budget_remaining_usd < 5.0
+
+
+@pytest.mark.asyncio
+async def test_report_mode_keeps_why_a_finding_was_left(spec_path):
+    result = await _run(spec_path, FakeGateway(corrected_ok=False), mode="report")
+
+    age = next(f for f in result.findings if f.title == "Age bucket")
+    assert age.outcome == spec_check.REPORTED
+    assert age.note.startswith("report only; would be open (no correction was accepted")
+
+
+@pytest.mark.asyncio
+async def test_an_open_finding_shows_its_last_attempt_not_a_correction(spec_path):
+    await _run(spec_path, FakeGateway(corrected_ok=False))
+
+    report = _report(spec_path)
+    assert "Last proposed correction (not accepted):" in report
+    assert "\nCorrection:" not in report
+
+
+NUMBERED = SPEC.replace("## Assumptions and dependencies", "## 9. Assumptions and Dependencies") \
+    .replace("## Traceability matrix", "## 8. Traceability Matrix")
+
+
+@pytest.mark.asyncio
+async def test_numbered_sections_are_recognised(spec_path):
+    with open(spec_path, "w", encoding="utf-8") as fh:
+        fh.write(NUMBERED)
+    gateway = FakeGateway(conflicts=[CONFLICT])
+    await _run(spec_path, gateway)
+
+    text = _read(spec_path)
+    assert text.count("Assumptions") == 1
+    section = text.split("## 9. Assumptions and Dependencies")[1].split("---")[0]
+    assert "ASM-002" in section
+    # The traceability matrix is no story's text.
+    assert not any("Story ID" in p for p in gateway.prompts
+                   if p.startswith(("Find acceptance", "Decide whether")))
+    # The by-hand table goes before the numbered matrix.
+    assert text.index("## Checked by hand") < text.index("## 8. Traceability Matrix")
+
+
+ONE_LINE_SPEC = SPEC.replace(
+    "> Scenario: Empty list\n>   Given no contacts\n>   When the page loads\n"
+    ">   Then the screen says \"Nobody\"\n", "")
+
+
+class OneLine(FakeGateway):
+    def _answer(self, prompt):
+        if prompt.startswith("Find acceptance criteria"):
+            ids = re.findall(r"^(C\d+): (.+)$", prompt, re.M)
+            return {"results": [
+                {"id": i, "verdict": "wrong_expectation", "working": "turns 17",
+                 "quote_rule": WRONG_ROW["quote_rule"], "quote_example": "18-30",
+                 "corrected_steps": ""}
+                if t.startswith("A contact born 2010") else {"id": i, "verdict": "ok"}
+                for i, t in ids]}
+        if prompt.startswith("This one-line acceptance criterion is wrong"):
+            return {"corrected_steps": "A contact born 2010 is not in the 18-30 filter"}
+        if prompt.startswith("Decide whether one example is right"):
+            right = "is not in the 18-30" in prompt
+            return {"follows_rules": right, "tests_title": True, "required_result": "-"}
+        return super()._answer(prompt)
+
+
+@pytest.mark.asyncio
+async def test_a_one_line_criterion_can_be_corrected(tmp_path):
+    docs = tmp_path / "app" / "docs"
+    docs.mkdir(parents=True)
+    path = docs / "SPEC_REQUIREMENTS.md"
+    path.write_text("""# Spec
+
+## Product decisions
+
+The age filter uses the age the contact turns on their next birthday.
+
+## Feature: FEAT-001 — Directory
+
+### Story: STORY-001 — Filter
+
+**Acceptance Criteria:**
+
+- A contact born 2010 is in the 18-30 filter
+- The filter has a reset button
+""", encoding="utf-8")
+    result = await _run(str(path), OneLine())
+
+    finding = next(f for f in result.findings if f.kind == spec_check.WRONG)
+    assert finding.outcome == spec_check.CORRECTED, finding.note
+    assert "- A contact born 2010 is not in the 18-30 filter" in path.read_text()
+
+
+def test_restamp_carries_a_finished_check_over_a_confirmed_edit(spec_path):
+    import asyncio
+    asyncio.run(_run(spec_path, FakeGateway(examples=OK_EXAMPLES)))
+    before = _read(spec_path)
+    after = before.replace("the screen says", "the page says")
+    with open(spec_path, "w", encoding="utf-8") as fh:
+        fh.write(after)
+
+    assert spec_check.restamp(spec_path, before, after)
+    again = FakeGateway()
+    asyncio.run(_run(spec_path, again))
+    assert not again.prompts
+    # Not from a text the last check did not read.
+    assert not spec_check.restamp(spec_path, before, after + "x")
+
+
+@pytest.mark.asyncio
+async def test_the_confirmer_reads_the_criterion_with_new_steps(spec_path):
+    reader = spec_check.Confirmer(FakeGateway(), _read(spec_path), 1.0)
+    right, working = await reader.confirm("STORY-001", "Age bucket", FIXED)
+    assert right is True and reader.budget < 1.0
+    wrong, _ = await reader.confirm(
+        "STORY-001", "Age bucket", FIXED.replace("is not returned", "is returned"))
+    assert wrong is False
+    missing, _ = await reader.confirm("STORY-001", "No such criterion", FIXED)
+    assert missing is None
+
+
+@pytest.mark.asyncio
+async def test_the_confirmer_stops_at_the_floor_for_readings_side_by_side(spec_path):
+    # Review of cf14b7b: each reading was given the budget from before any
+    # ran, so together they spent past the floor and the budget.
+    import asyncio
+
+    reader = spec_check.Confirmer(FakeGateway(), _read(spec_path), 0.35,
+                                  budget_floor_usd=0.32, concurrency=1)
+    answers = await asyncio.gather(*(reader.confirm("STORY-001", "Age bucket", FIXED)
+                                     for _ in range(6)))
+    assert [a[0] for a in answers].count(True) == 3
+    assert reader.budget == pytest.approx(0.32)
+
+
+# Review of cf14b7b: the end of a run says when the specification it was
+# built from was not fully checked.
+
+
+ONE_STORY = """# Spec
+
+### Story: STORY-001 — Thing
+
+**Acceptance Criteria:**
+
+- **Scenario: One**
+- Given one
+- When it runs
+- Then 1
+"""
+
+
+def test_unfinished_reads_the_stamp(tmp_path):
+    from harness import spec_check
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    spec = docs / "SPEC_REQUIREMENTS.md"
+    spec.write_text(ONE_STORY)
+    assert spec_check.unfinished(str(tmp_path), {}) == "the specification was not checked"
+    assert spec_check.unfinished(str(tmp_path), {"spec_check": {"enabled": False}}) == ""
+    sha = spec_check._sha(ONE_STORY)
+    stamp = spec_check._Stamp(sha, spec_check._sha(""), "resolve", True)
+    (docs / "SPEC_CHECK.md").write_text(stamp.line() + "\n")
+    assert spec_check.unfinished(str(tmp_path), {}) == ""
+    (docs / "SPEC_CHECK.md").write_text(
+        spec_check._Stamp(sha, sha, "resolve", True, complete=False, runs=2).line())
+    assert "did not finish (2 run(s)" in spec_check.unfinished(str(tmp_path), {})
+    spec.write_text(ONE_STORY + "x")
+    assert "changed after" in spec_check.unfinished(str(tmp_path), {})
+
+
+def test_unfinished_is_quiet_for_a_spec_with_no_criteria(tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "SPEC_REQUIREMENTS.md").write_text("# Spec\n\nNo stories yet.\n")
+    assert spec_check.unfinished(str(tmp_path), {}) == ""
+
+
+def test_an_open_row_for_a_shared_title_stays(tmp_path):
+    spec = """# Spec
+
+### Story: STORY-001 — Thing
+
+**Acceptance Criteria:**
+
+- **Scenario: Same**
+- Given one
+- When it runs
+- Then 1
+
+- **Scenario: Same**
+- Given two
+- When it runs
+- Then 2
+"""
+    stories = spec_check._read_stories(spec)
+    fps = {}
+    for s_ in stories:
+        for e in s_.entries:
+            fps.setdefault(s_.key, {}).setdefault(
+                spec_check._title_key(e.criterion.title), set()).add(
+                    spec_check._fingerprint(e.statement))
+    first = stories[0].entries[0]
+    why = spec_criteria.with_hand_fingerprint("400 vs 404", spec_check._fingerprint(first.statement))
+    spec = spec_criteria.write_hand_checks(spec, [spec_criteria.HandCheck(
+        "STORY-001", "Same", spec_criteria.OPEN_CONTRADICTION, why)])
+    rows = spec_check._hand_rows(spec, [], fps, "")
+    assert [r.title for r in rows] == ["Same"]
+
+
+# Review of the cf14b7b fixes: the requirements gate checks only what it
+# changed, and shows a corrected text again.
+
+
+def _gate(monkeypatch, tmp_path, edits, corrects):
+    import asyncio
+
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text("v0")
+    rounds, checks = [], []
+
+    async def _loop(path, gateway, *, budget_remaining_usd=None):
+        rounds.append(spec.read_text())
+        if edits:
+            spec.write_text(edits.pop(0))
+        return spec.read_text(), budget_remaining_usd - 0.1
+
+    async def _check(path, gateway, config, budget, **kw):
+        checks.append(spec.read_text())
+        if corrects:
+            spec.write_text(corrects.pop(0))
+        return budget - 0.2
+
+    monkeypatch.setattr(cli, "interactive_review_loop", _loop)
+    monkeypatch.setattr(cli, "_check_requirements_spec", _check)
+    out = asyncio.run(cli._reviewed_and_checked(
+        str(spec), None, {}, 1.0, product_spec="", budget_floor_usd=0.0))
+    return out, rounds, checks
+
+
+def test_an_unchanged_spec_is_not_checked_again_at_the_gate(monkeypatch, tmp_path):
+    (text, budget), rounds, checks = _gate(monkeypatch, tmp_path, [], [])
+    assert text == "v0" and checks == [] and budget == pytest.approx(0.9)
+
+
+def test_an_edit_is_checked_and_a_correction_shown_again(monkeypatch, tmp_path):
+    (text, budget), rounds, checks = _gate(monkeypatch, tmp_path, ["v1"], ["v1-fixed"])
+    assert checks == ["v1"] and rounds == ["v0", "v1-fixed"]
+    assert text == "v1-fixed" and budget == pytest.approx(0.6)

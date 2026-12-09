@@ -82,6 +82,8 @@
         "max_related_evidence_files": 6,
         "preflight_section_char_cap": 48000,
         "spec_review_product_spec_chars": 16000,
+        "spec_review_requirements_chars": 120000,
+        "spec_revise_min_size_ratio": 0.8,
         "architecture_stack_fix_attempts": 1,
         "total_hard_cap_multiplier": 4,
         "max_end_of_session_regression_cycles": 3,
@@ -524,7 +526,8 @@
         "max_findings": 30,
         "max_correction_attempts": 2,
         "max_product_spec_chars": 24000,
-        "cache_warmup_seconds": 30
+        "cache_warmup_seconds": 30,
+        "max_incomplete_runs": 2
     },
     "traceability": {
         "enforce": true

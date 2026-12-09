@@ -573,7 +573,8 @@ def create_initial_state(
         ),
         loop_counter={
             "patching": 0, "repair": 0, "compiler": 0, "total_repairs": 0,
-            "review_spec": 0, "review_code": 0,
+            "review_spec:REQUIREMENTS": 0, "review_spec:ARCHITECTURE": 0,
+            "review_code": 0,
         },
         allow_network=allow_network,
         build_command=build_command,
@@ -28048,6 +28049,66 @@ async def architecture_discovery_node(state: AgentState) -> dict[str, Any]:
         }
 
 
+def _discovery_sections(messages: list[dict[str, Any]]) -> list[str]:
+    """The discovery transcript as Markdown lines: the questions asked and
+    the answers given, without the discovery prompts themselves."""
+    sections: list[str] = []
+    for msg in messages:
+        role = msg.get("role", "")
+        content = msg.get("content", "")
+
+        if role == "user" and ("discovery" in content[:50].lower() or "You are a" in content[:100]):
+            continue  # Skip the discovery prompts themselves
+
+        if role == "assistant" and content.strip().startswith("{"):
+            try:
+                data = json.loads(content)
+                if "modules" in data:
+                    sections.append("\n## Discovery Questions\n")
+                    for mod in data.get("modules", []):
+                        sections.append(f"### {mod.get('name', 'Module')}\n")
+                        for q in mod.get("questions", []):
+                            marker = " **[CRITICAL]**" if q.get("critical") else ""
+                            sections.append(f"- {q.get('id', '?')}:{marker} {q.get('text', '')}")
+                    sections.append("")
+            except json.JSONDecodeError:
+                pass
+        elif role in ("user", "assistant"):
+            sections.append(f"### {role.upper()}\n{content[:3000]}\n")
+    return sections
+
+
+def _write_spec_file(
+    spec_path: str, content: str, gate: str, path_key: str,
+    loop_counter: dict[str, Any],
+) -> dict[str, Any]:
+    """Write a discovery specification whole or not at all."""
+    from harness.metrics import write_atomic
+
+    try:
+        write_atomic(spec_path, content)
+        logger.info("[write_spec] %s written (%d chars).", spec_path, len(content))
+    except OSError as exc:
+        # Don't silently claim success — the gatekeeper that follows will try
+        # to read this path. Propagate the failure so routing can react.
+        logger.error("[write_spec] Failed to write %s: %s", spec_path, exc)
+        return {
+            path_key: "",
+            "current_gate": gate,
+            "node_state": {
+                "current_node": "write_spec",
+                "spec_written": False,
+                "spec_write_error": str(exc),
+            },
+        }
+    return {
+        path_key: spec_path,
+        "current_gate": gate,
+        "loop_counter": loop_counter,
+        "node_state": {"current_node": "write_spec", "spec_written": True},
+    }
+
+
 async def write_spec_node(state: AgentState) -> dict[str, Any]:
     """
     Serializes the full discovery transcript into SPEC_REQUIREMENTS.md or
@@ -28077,40 +28138,43 @@ async def write_spec_node(state: AgentState) -> dict[str, Any]:
         }
 
     messages = state.get("messages", [])
+    loop_counter = dict(state.get("loop_counter") or {})
+    written_key = f"spec_written_messages:{gate}"
+
+    spec_path = os.path.join(
+        output_dir,
+        "SPEC_REQUIREMENTS.md" if gate == "REQUIREMENTS" else "SPEC_ARCHITECTURE.md")
+
+    # After the review has revised this document, the interview that follows
+    # answers its questions. Writing the transcript again threw the revision
+    # away (review of cf14b7b); the answers are added to it instead, and the
+    # next review cycle works them in.
+    if loop_counter.get(f"review_spec:{gate}", 0) and os.path.isfile(spec_path):
+        answers = "\n".join(_discovery_sections(messages[loop_counter.get(written_key, 0):]))
+        try:
+            with open(spec_path, "r", encoding="utf-8") as f:
+                reviewed = f.read()
+        except OSError as exc:
+            logger.error("[write_spec] Cannot read the reviewed %s: %s", spec_path, exc)
+            reviewed = ""
+        if reviewed:
+            final_content = reviewed.rstrip("\n") + "\n"
+            if answers.strip():
+                # The section is the document's last until a rewrite works it
+                # in, so a second round of answers joins it.
+                if not re.search(rf"^##[ \t]+{re.escape(_ANSWERS_HEADING)}", reviewed, re.M):
+                    final_content += f"\n## {_ANSWERS_HEADING}\n"
+                final_content += f"\n{answers}\n"
+            return _write_spec_file(
+                spec_path, final_content, gate, path_key,
+                {**loop_counter, written_key: len(messages)})
 
     # Build the specification from the full conversation
     sections: list[str] = []
     sections.append(f"# {gate.capitalize()} Specification\n")
     sections.append("*Auto-generated from exhaustive discovery process.*\n")
-
-    for msg in messages:
-        role = msg.get("role", "")
-        content = msg.get("content", "")
-
-        if role == "user" and ("discovery" in content[:50].lower() or "You are a" in content[:100]):
-            continue  # Skip the discovery prompts themselves
-
-        if role == "assistant" and content.strip().startswith("{"):
-            try:
-                data = json.loads(content)
-                if "modules" in data:
-                    sections.append("\n## Discovery Questions\n")
-                    for mod in data.get("modules", []):
-                        sections.append(f"### {mod.get('name', 'Module')}\n")
-                        for q in mod.get("questions", []):
-                            marker = " **[CRITICAL]**" if q.get("critical") else ""
-                            sections.append(f"- {q.get('id', '?')}:{marker} {q.get('text', '')}")
-                    sections.append("")
-            except json.JSONDecodeError:
-                pass
-        elif role in ("user", "assistant"):
-            sections.append(f"### {role.upper()}\n{content[:3000]}\n")
-
+    sections.extend(_discovery_sections(messages))
     spec_content = "\n".join(sections)
-
-    spec_path = os.path.join(
-        output_dir,
-        "SPEC_REQUIREMENTS.md" if gate == "REQUIREMENTS" else "SPEC_ARCHITECTURE.md")
 
     # Change-request mode: prepend a revision header listing the active
     # CR IDs and preserve the prior content below. This stops the
@@ -28148,29 +28212,9 @@ async def write_spec_node(state: AgentState) -> dict[str, Any]:
                 cr_ids, spec_path, len(prior_content),
             )
 
-    try:
-        with open(spec_path, "w", encoding="utf-8") as f:
-            f.write(final_content)
-        logger.info("[write_spec] %s written (%d chars).", spec_path, len(final_content))
-    except OSError as exc:
-        # Don't silently claim success — the gatekeeper that follows will try
-        # to read this path. Propagate the failure so routing can react.
-        logger.error("[write_spec] Failed to write %s: %s", spec_path, exc)
-        return {
-            path_key: "",
-            "current_gate": gate,
-            "node_state": {
-                "current_node": "write_spec",
-                "spec_written": False,
-                "spec_write_error": str(exc),
-            },
-        }
-
-    return {
-        path_key: spec_path,
-        "current_gate": gate,
-        "node_state": {"current_node": "write_spec", "spec_written": True},
-    }
+    return _write_spec_file(
+        spec_path, final_content, gate, path_key,
+        {**loop_counter, written_key: len(messages)})
 
 
 # ---------------------------------------------------------------------------
@@ -28311,8 +28355,311 @@ _ARCHITECTURE_REVISE_RULE = (
 )
 
 
+#: The requirements rewrite. The architecture rewrite was told never to change
+#: a rule to fit an example; the requirements rewrite, which can do the most
+#: harm that way, was not. Nor was it told to leave alone what only a person
+#: can decide: it was handed the reviewer's questions for the human author,
+#: and answered them itself (review of cf14b7b).
+_REQUIREMENTS_REVISE_RULE = (
+    "Where an example (an acceptance criterion's Given/When/Then) disagrees "
+    "with a rule the specification states (its data model, validation rules, "
+    "product decisions, assumptions) or with the Original Product Spec, "
+    "correct the example so it follows the rule. Never change a rule to fit "
+    "an example.\n\n"
+    "Settle an ambiguity, a missing edge case or a testability item only "
+    "where the Original Product Spec or the specification's own rules decide "
+    "it. Otherwise leave that text as it is: do not invent a decision, a "
+    "threshold, a limit or a value.\n\n"
+    "Keep every epic, feature, story, requirement id, assumption (ASM-...), "
+    "acceptance criterion title and section heading, and keep the "
+    "'Checked by hand' table as it is. A rewrite that loses any of them is "
+    "discarded.\n\n"
+)
+
+#: What each review's rewrite is given of the critique. The questions for the
+#: human author are never the rewrite's to answer. The architecture rewrite
+#: closes structural gaps and contradictions only: given every list, it
+#: restated requirements and settled questions nobody had answered.
+_REWRITE_CRITIQUE_KEYS = {
+    "ARCHITECTURE": ("structural_gaps", "contradictions"),
+}
+
+
+def _critique_for_rewrite(critique: dict[str, Any], gate: str) -> dict[str, Any]:
+    keys = _REWRITE_CRITIQUE_KEYS.get(gate)
+    out = {k: v for k, v in critique.items()
+           if k != "followup_questions" and (keys is None or k in keys)}
+    if gate == "ARCHITECTURE" and isinstance(out.get("contradictions"), list):
+        # The requirements disagreeing with themselves is not the
+        # architecture's to settle (ADR-0017 checks the requirements).
+        out["contradictions"] = [
+            c for c in out["contradictions"]
+            if not str(c).lstrip().upper().startswith("REQUIREMENTS-INTERNAL")]
+    return out
+
+
+def _review_setting(name: str, default: Any) -> Any:
+    try:
+        cfg = get_gateway_config() or getattr(get_gateway(), "config", None)
+        value = getattr(cfg, name, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return default
+        return type(default)(value)
+    except Exception:  # noqa: BLE001 — prompt sizing must never raise
+        return default
+
+
+def _requirements_for_review(text: str) -> str:
+    """SPEC_REQUIREMENTS.md as the architecture review and its rewrite read
+    it: whole up to ``node_throttle.spec_review_requirements_chars``. Past
+    that the story text is cut, with a marker and a warning, and the
+    assumptions and the ``Checked by hand`` table are always kept (review of
+    cf14b7b: a silent cut at 60,000 characters dropped lumina's assumptions
+    and its open contradictions)."""
+    from harness import spec_criteria
+    from harness.gateway import DEFAULT_SPEC_REVIEW_REQUIREMENTS_CHARS
+
+    cap = _review_setting("spec_review_requirements_chars",
+                          DEFAULT_SPEC_REVIEW_REQUIREMENTS_CHARS)
+    if len(text) <= cap:
+        return text
+    kept: list[str] = []
+    rest = text
+    for pattern in (spec_criteria.section_re("Assumptions", exact=False),
+                    spec_criteria.section_re("Checked by hand")):
+        for match in list(pattern.finditer(rest)):
+            kept.append(match.group(0).strip())
+        rest = pattern.sub("", rest)
+    tail = "\n\n".join(kept)
+    room = max(0, cap - len(tail))
+    head = rest[:room]
+    if "\n" in head:
+        head = head[:head.rfind("\n")]
+    left_out = len(rest) - len(head)
+    logger.warning(
+        "[spec_review] SPEC_REQUIREMENTS.md is %d characters; the architecture "
+        "review reads %d of them, %d characters of story text are left out. "
+        "Raise node_throttle.spec_review_requirements_chars to have it read "
+        "them.", len(text), len(head) + len(tail), left_out)
+    return (f"{head}\n\n[... {left_out} characters of the requirements are not "
+            "shown here (node_throttle.spec_review_requirements_chars) ...]\n\n"
+            f"{tail}")
+
+
+#: Identifiers a rewrite of a whole specification must keep: ``STORY-001``,
+#: ``STORY-NFR-004``, ``NFR-SEC-001``, ``ASM-012``.
+_SPEC_ID_RE = re.compile(r"\b(STORY|FEAT|EPIC|FR|NFR|ASM|REQ)((?:-[A-Z]+)*)-(\d+)\b")
+_H2_RE = re.compile(r"^##[ \t]+(?:\d+(?:\.\d+)*\.?[ \t]+)?(.+?)[ \t#]*$", re.M)
+
+#: The heading :func:`write_spec_node` puts the interview's answers under
+#: once the review has revised the document. A rewrite works them in and
+#: drops it.
+_ANSWERS_HEADING = "Answers from the discovery interview"
+#: The line a discovery transcript opens with. Its headings are the
+#: interview's, not the specification's: a rewrite that turns it into a
+#: specification drops them.
+_TRANSCRIPT_MARK = "*Auto-generated from exhaustive discovery process.*"
+
+
+def _fold(text: str) -> str:
+    """Text as a rewrite may restyle it without changing it: emphasis, curly
+    quotes, ``&`` for "and", punctuation and case. Review of the cf14b7b
+    fixes: straightening ``’`` refused a whole rewrite as dropping every
+    criterion whose title had one."""
+    import unicodedata
+
+    text = unicodedata.normalize("NFKC", text)
+    text = text.translate(str.maketrans("\u2018\u2019\u201c\u201d\u2013\u2014", "''\"\"--"))
+    text = re.sub(r"[*_`]", "", text).replace("&", " and ")
+    return " ".join(re.sub(r"[^\w]+", " ", text.casefold()).split())
+
+
+def _spec_ids(text: str) -> dict[str, str]:
+    """The identifiers of ``text`` outside its traceability matrix (which
+    keeps an id whose body a rewrite dropped), keyed so that numbers compare
+    as numbers (``STORY-1`` is ``STORY-001``), each with its spelling."""
+    from harness import spec_criteria
+
+    text = spec_criteria.section_re(r"Traceability(?: matrix)?", exact=False).sub("", text)
+    return {f"{m[1]}{m[2]}-{int(m[3])}": m[0] for m in _SPEC_ID_RE.finditer(text)}
+
+
+def _rewrite_losses(original: str, revised: str, gate: str) -> list[str]:
+    """What a review's rewrite of the whole document lost, or ``[]``.
+
+    The rewrite regenerates the document, and nothing checked what it kept:
+    only a rewrite cut off at the output limit was refused (review of
+    cf14b7b). Compared: the size (``node_throttle.spec_revise_min_size_ratio``),
+    the level-2 sections, and for the requirements the ids, the criterion
+    titles and the ``Checked by hand`` rows, each after :func:`_fold`. The
+    architecture's ids are not compared: they name the stories it serves,
+    and dropping a copied requirement is what its rewrite is asked to do.
+    Deeper sections are compared only through the size. A discovery
+    transcript is compared only by its ids and criteria, and the interview
+    answers' section may go."""
+    from harness import spec_criteria, story_state
+    from harness.gateway import DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO
+    from harness.spec_reconciler import story_spans
+
+    losses: list[str] = []
+    # A discovery transcript is not yet a specification: its size and its
+    # headings are the interview's.
+    transcript = _TRANSCRIPT_MARK in original
+    ratio = _review_setting("spec_revise_min_size_ratio", DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO)
+    if not transcript and len(revised) < ratio * len(original):
+        losses.append(
+            f"it is {len(revised)} characters against {len(original)} "
+            f"(node_throttle.spec_revise_min_size_ratio {ratio})")
+
+    def headings(text: str) -> set[str]:
+        return {_fold(h) for h in _H2_RE.findall(text)}
+
+    if not transcript:
+        lost_sections = sorted(headings(original) - headings(revised) - {_fold(_ANSWERS_HEADING)})
+        if lost_sections:
+            losses.append("it drops the section(s) " + "; ".join(lost_sections[:5]))
+    if gate != "REQUIREMENTS":
+        return losses
+    before_ids, after_ids = _spec_ids(original), _spec_ids(revised)
+    gone = sorted(before_ids[k] for k in set(before_ids) - set(after_ids))
+    if gone:
+        losses.append("it drops " + ", ".join(gone[:8]) + (" …" if len(gone) > 8 else ""))
+
+    def titles(text: str) -> set[tuple[str, str]]:
+        return {(story_state._canon(key), _fold(c.title))
+                for key, _t, a, b in story_spans(text)
+                for c in spec_criteria.parse_criteria(text[a:b])}
+
+    lost = sorted(titles(original) - titles(revised))
+    if lost:
+        losses.append("it drops the criteria " + "; ".join(
+            f"{k}: {t}" for k, t in lost[:5]) + (" …" if len(lost) > 5 else ""))
+
+    def rows(text: str) -> set[tuple[str, str]]:
+        return {(story_state._canon(r.story_key) if r.story_key else "", _fold(r.title))
+                for r in spec_criteria.parse_hand_checks(text)}
+
+    dropped = rows(original) - rows(revised)
+    if dropped:
+        losses.append(f"it drops {len(dropped)} row(s) of the 'Checked by hand' table")
+    return losses
+
+
+async def _dispatch_rewrite(
+    gateway: Any, messages: list[MessageDict], gate: str, budget: float,
+    llm_dispatch_config: Optional[dict[str, Any]], *, label: str,
+    findings_path: Optional[str] = None,
+) -> tuple[Optional[str], float, Any]:
+    """``(the rewritten document, budget left, usage)`` from a planning call
+    that rewrites a whole specification. A rewrite cut off at the output
+    limit is continued by whole lines (``continue_on_length.planning``); one
+    still cut off is ``""``, since writing it would replace the document with
+    its first part. ``None`` when the call failed."""
+    from harness.gateway import NodeRole
+
+    try:
+        response, budget = await gateway.dispatch(
+            messages=messages,
+            role=NodeRole.PLANNING,
+            cache_family=f"planning:spec_repair_dispatch:{gate}",
+            budget_remaining_usd=budget,
+        )
+
+        async def _again(msgs, budget_remaining):
+            return await gateway.dispatch(
+                messages=list(msgs),
+                role=NodeRole.PLANNING,
+                cache_family=f"planning:{label}_dispatch:{gate}",
+                budget_remaining_usd=budget_remaining,
+            )
+
+        response, budget, chunks = await _continue_on_length(
+            initial_response=response,
+            initial_budget=budget,
+            messages=messages,
+            dispatch=_again,
+            continue_prompt=(
+                "You hit the output token cap mid-revise. Continue "
+                "the revised spec markdown from where you stopped. "
+                "Do not restart from the top."
+            ),
+            # A planning-role call, so the planning flag — not the
+            # doc_reviewer one, which stays off for the JSON critique.
+            enabled=_resolve_continue_on_length(
+                cast("AgentState", {"llm_dispatch_config": llm_dispatch_config or {}}),
+                "planning",
+            ),
+            role_label=f"spec_review:{label}",
+            max_cycles=_resolve_max_continuation_cycles(llm_dispatch_config or {}),
+            document=True,
+        )
+        if len(chunks) > 1:
+            response.content = _join_document_chunks(chunks)
+    except Exception as exc:
+        logger.warning("[spec_review] Revise dispatch failed: %s — leaving original spec.", exc)
+        return None, budget, None
+    text = (response.content or "").strip()
+    if getattr(response, "finish_reason", "stop") == "length":
+        logger.warning(
+            "[spec_review] The revised %s spec was cut off at the model's "
+            "output limit — keeping the unrevised spec.%s", gate,
+            f" The findings in {findings_path} are NOT applied." if findings_path else "",
+        )
+        text = ""
+    return text, budget, response.usage
+
+
+_WORK_IN_ANSWERS_PROMPT = """The {gate} specification below ends with a section "## {heading}": a person's answers to questions about the document. Work each answer into the specification where it belongs (a rule, a product decision, an acceptance criterion, an assumption, a component), then remove that section. An answer is the person's decision: record it as they gave it. Change nothing the answers do not touch, and keep every epic, feature, story, requirement id, assumption, acceptance criterion title, section heading and the 'Checked by hand' table. Never change a rule to fit an example. Output ONLY the revised Markdown — no preamble, no postscript, no code fences.
+
+## Specification ({gate})
+{spec}
+"""
+
+
+async def _work_in_answers(
+    spec_path: str, gate: str, *, gateway: Any, budget: float,
+    llm_dispatch_config: Optional[dict[str, Any]],
+) -> tuple[bool, float, Any]:
+    """Work the interview's answers (:data:`_ANSWERS_HEADING`) into a
+    reviewed specification. ``(rewritten, budget left, usage)``.
+
+    With ``max_doc_review_cycles`` 1 the review that asked the questions is
+    the last, and the answers went to the gate and the build as a raw
+    transcript under the reviewed document (review of the cf14b7b fixes)."""
+    try:
+        with open(spec_path, "r", encoding="utf-8") as fh:
+            original = fh.read()
+    except OSError:
+        return False, budget, None
+    if not re.search(rf"^##[ \t]+{re.escape(_ANSWERS_HEADING)}", original, re.M):
+        return False, budget, None
+    messages = [
+        MessageDict(role="system", content="You are a senior specification author. Output clean Markdown only."),
+        MessageDict(role="user", content=_WORK_IN_ANSWERS_PROMPT.format(
+            gate=gate, heading=_ANSWERS_HEADING, spec=original)),
+    ]
+    text, budget, usage = await _dispatch_rewrite(
+        gateway, messages, gate, budget, llm_dispatch_config, label="answers")
+    if not text:
+        return False, budget, usage
+    losses = _rewrite_losses(original, text, gate)
+    if losses:
+        logger.warning(
+            "[spec_review] Working the interview's answers into %s lost content — "
+            "keeping the answers as a section of their own: %s",
+            spec_path, "; ".join(losses))
+        return False, budget, usage
+    from harness.metrics import write_atomic
+
+    write_atomic(spec_path, text)
+    logger.info("[spec_review] The interview's answers are worked into %s (%d → %d chars).",
+                spec_path, len(original), len(text))
+    return True, budget, usage
+
+
 _SPEC_REVISE_INSTRUCTION_TEMPLATE = """The original specification draft is below, followed by an independent reviewer's critique JSON. \
 Produce a fully revised specification document that addresses every actionable item in the critique. \
+If the specification ends with a section "## Answers from the discovery interview", work each answer into the specification where it belongs and remove that section. \
 Output ONLY the revised Markdown — no preamble, no postscript, no code fences.
 
 ## Original Spec ({gate})
@@ -28465,12 +28812,13 @@ async def review_and_revise_spec(
         if _req_text.strip():
             requirements_block = (
                 "## Requirements Specification (BEHAVIOURAL SOURCE OF TRUTH — "
-                "the architecture under review must NOT contradict any business "
-                "rule, edge-case policy, threshold, or ordering fixed here; list "
-                "every architecture statement that does under \"contradictions\", "
-                "quoting both the requirements value and the conflicting "
-                "architecture value)\n"
-                f"{_req_text[:60000]}\n\n"
+                "the architecture must NOT contradict a rule stated here: its "
+                "data model, validation rules, endpoints, defaults and product "
+                "decisions. An acceptance criterion's example that disagrees "
+                "with one of those rules is the requirements' own problem, not "
+                "the architecture's: mark it REQUIREMENTS-INTERNAL, never "
+                "follow the example)\n"
+                f"{_requirements_for_review(_req_text)}\n\n"
             )
     # Locked stack (ARCHITECTURE gate): an architecture for another stack is
     # appended to every later prompt and contradicts the story plan, which
@@ -28597,12 +28945,17 @@ async def review_and_revise_spec(
                 cache_family=f"doc_reviewer:spec_repair_dispatch:{gate}",
                 budget_remaining_usd=bud,
             )
+        # The keys the review prompt asks for: a repair asked for other
+        # names lost the dropped requirements and structural gaps (review of
+        # cf14b7b).
+        _source_key = "structural_gaps" if gate == "ARCHITECTURE" else "dropped_requirements"
         _schema_hint = (
-            "A JSON object with keys: 'issues' (array of strings), "
-            "'gaps' (array of strings), 'clarity_items' (array of "
-            "strings), 'followup_questions' (array of objects with "
-            "fields id, text, critical). Any of the arrays may be "
-            "empty; unknown keys are permitted."
+            "A JSON object with keys: 'completeness', "
+            f"'{_source_key}', 'contradictions', 'ambiguity', "
+            "'missing_edge_cases', 'security_gaps', 'testability' (each an "
+            "array of strings), and 'followup_questions' (array of objects "
+            "with fields id, text, critical). Any of the arrays may be "
+            "empty; keep every item the text holds."
         )
         repaired, new_budget = await _repair_malformed_json(
             raw_text=critique_response.content or "",
@@ -28673,7 +29026,8 @@ async def review_and_revise_spec(
     revise_prompt = _SPEC_REVISE_INSTRUCTION_TEMPLATE.format(
         gate=gate,
         original_spec=original_spec,
-        critique_json=json.dumps(critique, indent=2, sort_keys=True),
+        critique_json=json.dumps(_critique_for_rewrite(critique, gate),
+                                 indent=2, sort_keys=True),
     )
     # For the REQUIREMENTS gate, hand the reviser the operator's original
     # product spec so it can RESTORE any dropped requirement with the correct
@@ -28687,7 +29041,11 @@ async def review_and_revise_spec(
             f"{revise_prompt}"
         )
     if gate == "ARCHITECTURE":
-        revise_prompt = f"{_ARCHITECTURE_REVISE_RULE}{revise_prompt}"
+        # The rewrite closes gaps against the requirements and follows their
+        # rules; it was given neither (review of cf14b7b).
+        revise_prompt = f"{_ARCHITECTURE_REVISE_RULE}{requirements_block}{revise_prompt}"
+    else:
+        revise_prompt = f"{_REQUIREMENTS_REVISE_RULE}{revise_prompt}"
     if stack_block:
         revise_prompt = (
             f"{stack_block}"
@@ -28699,60 +29057,13 @@ async def review_and_revise_spec(
         MessageDict(role="system", content="You are a senior specification author. Output clean Markdown only."),
         MessageDict(role="user", content=revise_prompt),
     ]
-    try:
-        revised_response, new_budget = await gateway.dispatch(
-            messages=revise_messages,
-            role=NodeRole.PLANNING,
-            cache_family=f"planning:spec_repair_dispatch:{gate}",
-            budget_remaining_usd=new_budget,
-        )
-
-        async def _revise_dispatch(msgs, budget_remaining):
-            return await gateway.dispatch(
-                messages=list(msgs),
-                role=NodeRole.PLANNING,
-                cache_family=f"planning:revise_dispatch:{gate}",
-                budget_remaining_usd=budget_remaining,
-            )
-
-        revised_response, new_budget, _revise_chunks = await _continue_on_length(
-            initial_response=revised_response,
-            initial_budget=new_budget,
-            messages=revise_messages,
-            dispatch=_revise_dispatch,
-            continue_prompt=(
-                "You hit the output token cap mid-revise. Continue "
-                "the revised spec markdown from where you stopped. "
-                "Do not restart from the top."
-            ),
-            # A planning-role call, so the planning flag — not the
-            # doc_reviewer one, which stays off for the JSON critique.
-            enabled=_resolve_continue_on_length(
-                cast("AgentState", {"llm_dispatch_config": llm_dispatch_config or {}}),
-                "planning",
-            ),
-            role_label="spec_review:revise",
-            max_cycles=_resolve_max_continuation_cycles(llm_dispatch_config or {}),
-            document=True,
-        )
-        if len(_revise_chunks) > 1:
-            revised_response.content = _join_document_chunks(_revise_chunks)
-        result["new_budget_usd"] = new_budget
-        result["token_usage_list"].append(revised_response.usage)
-    except Exception as exc:
-        logger.warning("[spec_review] Revise dispatch failed: %s — leaving original spec.", exc)
-        revised_response = None
-
-    if revised_response is not None:
-        revised_text = revised_response.content.strip()
-        if getattr(revised_response, "finish_reason", "stop") == "length":
-            # Writing it would replace the specification with its first part.
-            logger.warning(
-                "[spec_review] The revised %s spec was cut off at the model's "
-                "output limit — keeping the unrevised spec. The findings in %s "
-                "are NOT applied.", gate, review_path,
-            )
-            revised_text = ""
+    revised_text, new_budget, _usage = await _dispatch_rewrite(
+        gateway, revise_messages, gate, new_budget, llm_dispatch_config,
+        label="revise", findings_path=review_path)
+    result["new_budget_usd"] = new_budget
+    if _usage is not None:
+        result["token_usage_list"].append(_usage)
+    if revised_text is not None:
         if revised_text and stack_block:
             _revised_violations = architecture_stack_violations(
                 revised_text, stack_backend,
@@ -28765,9 +29076,19 @@ async def review_and_revise_spec(
                 )
                 revised_text = ""
         if revised_text:
+            _losses = _rewrite_losses(original_spec, revised_text, gate)
+            if _losses:
+                logger.warning(
+                    "[spec_review] The revised %s spec lost content — keeping "
+                    "the unrevised spec; the findings in %s are NOT applied: %s",
+                    gate, review_path, "; ".join(_losses),
+                )
+                result["rewrite_refused"] = _losses
+                revised_text = ""
+        if revised_text:
             try:
-                with open(spec_path, "w", encoding="utf-8") as f:
-                    f.write(revised_text)
+                from harness.metrics import write_atomic
+                write_atomic(spec_path, revised_text)
                 result["revised"] = True
                 # The rewrite regenerates the whole document; its growth is
                 # what every later prompt that carries the document pays for.
@@ -28785,6 +29106,37 @@ async def review_and_revise_spec(
 
 
 async def spec_review_node(state: AgentState) -> dict[str, Any]:
+    """Review the discovery specification (:func:`_review_discovery_spec`)
+    and, once the requirements go to the human gate, check them (ADR-0017).
+
+    The discovery flow never ran the check: a specification written by an
+    interview went to the gatekeeper and the build with every wrong example
+    in it (review of cf14b7b)."""
+    delta = await _review_discovery_spec(state)
+    if state.get("current_gate", "REQUIREMENTS") != "REQUIREMENTS":
+        return delta
+    if delta.get("reviewer_followups") and not state.get("skip_discovery", False):
+        return delta  # the interview comes first; checked when it is done
+    spec_path = str(state.get("spec_requirements_path", "") or "")
+    gateway = get_gateway()
+    if gateway is None or not spec_path or not os.path.isfile(spec_path):
+        return delta
+    from harness import spec_check
+
+    config = state.get("harness_config") or {}
+    budget = float(delta.get("budget_remaining_usd", state.get("budget_remaining_usd", 0.0)))
+    result = await spec_check.check_spec(
+        spec_path, gateway, budget,
+        settings=spec_check.CheckSettings.from_config(config),
+        product_spec=read_product_spec(
+            str(state.get("workspace_path") or ""), config.get("product_spec_dir", "")),
+        decide_conflicts=True,
+        budget_floor_usd=_budget_knob("low_budget_skip_usd"),
+    )
+    return {**delta, "budget_remaining_usd": result.budget_remaining_usd}
+
+
+async def _review_discovery_spec(state: AgentState) -> dict[str, Any]:
     """
     Independent LLM critiques the freshly written spec, then the primary
     planning model revises it. Only fires for REQUIREMENTS and ARCHITECTURE
@@ -28796,7 +29148,10 @@ async def spec_review_node(state: AgentState) -> dict[str, Any]:
     """
     gate = state.get("current_gate", "REQUIREMENTS")
     loop_counter = dict(state.get("loop_counter") or {})
-    counter = loop_counter.get("review_spec", 0)
+    # Counted per document: one shared count spent the requirements' cycles
+    # and left the architecture unreviewed (review of cf14b7b).
+    counter_key = f"review_spec:{gate}"
+    counter = loop_counter.get(counter_key, 0)
 
     gateway = get_gateway()
     gateway_config = get_gateway_config()
@@ -28827,6 +29182,20 @@ async def spec_review_node(state: AgentState) -> dict[str, Any]:
         return {"node_state": {"current_node": "spec_review", "skipped": True}}
     if counter >= max_cycles:
         logger.info("[spec_review] cycle cap reached (%d/%d) — passing through.", counter, max_cycles)
+        if spec_path and budget >= _budget_knob("low_budget_skip_usd"):
+            # The answers to the last review's questions are worked in even
+            # though no further review runs.
+            _done, budget, usage = await _work_in_answers(
+                spec_path, gate, gateway=gateway, budget=budget,
+                llm_dispatch_config=state.get("llm_dispatch_config", {}))
+            tracker = state.get("token_tracker", {})
+            if usage is not None:
+                tracker = gateway.aggregate_tokens(tracker, usage)
+            return {
+                "budget_remaining_usd": budget,
+                "token_tracker": tracker,
+                "node_state": {"current_node": "spec_review", "skipped": True},
+            }
         return {"node_state": {"current_node": "spec_review", "skipped": True}}
     if budget < _budget_knob("low_budget_skip_usd"):
         logger.info("[spec_review] budget too low ($%.4f) — skipping.", budget)
@@ -28859,8 +29228,10 @@ async def spec_review_node(state: AgentState) -> dict[str, Any]:
         harness_config=state.get("harness_config") or {},
     )
     if not review_result["ok"]:
-        # Helper logged the reason; pass through.
-        return {"node_state": {"current_node": "spec_review", "skipped": True}}
+        # Helper logged the reason; pass through, charging what it spent
+        # (review of the cf14b7b fixes: it was not).
+        return {"budget_remaining_usd": review_result.get("new_budget_usd", budget),
+                "node_state": {"current_node": "spec_review", "skipped": True}}
 
     new_budget = review_result["new_budget_usd"]
     review_path = review_result["review_path"]
@@ -28881,7 +29252,7 @@ async def spec_review_node(state: AgentState) -> dict[str, Any]:
     for usage in review_result["token_usage_list"]:
         token_tracker = gateway.aggregate_tokens(token_tracker, usage)
 
-    loop_counter["review_spec"] = counter + 1
+    loop_counter[counter_key] = counter + 1
 
     # Shape follow-up questions for the discovery interview loop. The loop
     # reads state["discovery_questions"], so populate that. We also reset the

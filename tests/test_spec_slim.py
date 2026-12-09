@@ -1,7 +1,7 @@
 """Tests for the planner-only-section stripper.
 
 The RSD injected into the system prompt used to carry planner-only
-fields (business drivers, success metrics, priority, wave) that the
+fields (business drivers, priority, wave) that the
 code-emission LLM does not use. Finsearch session 156032347 shipped
 a 243 KB system prompt; that overhead compounds across every LLM
 call in the session. :func:`_slim_spec_for_prompt` cuts it once at
@@ -32,7 +32,10 @@ class TestPlannerOnlyStripped:
         assert "Vision statement" in out
         assert "Scope" in out
 
-    def test_success_metrics_block_removed(self) -> None:
+    def test_success_metrics_are_kept(self) -> None:
+        # Review of cf14b7b: lumina's success metrics are rules the code must
+        # meet ("sensitive fields are excluded from export unless explicitly
+        # requested"); slimming took them from the code generator.
         spec = (
             "**Success metrics:**\n"
             "- Search < 3s for 95% of queries.\n"
@@ -40,9 +43,9 @@ class TestPlannerOnlyStripped:
             "**Priority:** Must Have\n"
         )
         out = _slim_spec_for_prompt(spec)
-        assert "Success metrics" not in out
-        assert "Search < 3s" not in out
-        assert "Autocomplete" not in out
+        assert "Success metrics" in out
+        assert "Search < 3s" in out
+        assert "Autocomplete" in out
         assert "Priority" not in out
 
     def test_estimated_size_removed(self) -> None:
@@ -136,8 +139,7 @@ class TestEdgeCases:
         out = _slim_spec_for_prompt(spec)
         assert len(out) < len(spec)
         for stripped in (
-            "Business driver", "Success metrics", "Priority",
-            "Estimated size",
+            "Business driver", "Priority", "Estimated size",
         ):
             assert stripped not in out
         for kept in (

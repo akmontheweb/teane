@@ -23,6 +23,7 @@ findings + advisory/enforce; the Phase-2 bounded auto-remediation is separate.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -78,7 +79,8 @@ def _gather_stories(conn: Any, workspace: str) -> list[dict[str, Any]]:
 def _finding(story_key: str, dimension: str, severity: str, problem: str,
              suggested_action: str, *, source: str,
              remediable: bool = True,
-             criteria: Sequence[str] = ()) -> dict[str, Any]:
+             criteria: Sequence[str] = (),
+             conflicts_with: Sequence[str] = ()) -> dict[str, Any]:
     """``remediable=False`` marks a finding the Phase-2 pass must not act
     on even though its ``suggested_action`` says otherwise.
 
@@ -90,6 +92,12 @@ def _finding(story_key: str, dimension: str, severity: str, problem: str,
 
     ``criteria`` are the titles of the criteria the problem is in, as the
     reviewer names them; remediation rewrites only those.
+
+    ``conflicts_with`` are the other stories whose criteria the reviewer says
+    these disagree with. Only such a finding may have a rewrite correct an
+    expected result or an input value; a story merely mentioned in the
+    problem is not enough (review of cf14b7b: "unlike the style in
+    STORY-002" let a 400 become a 200).
     """
     return {
         "story_key": story_key,
@@ -100,6 +108,7 @@ def _finding(story_key: str, dimension: str, severity: str, problem: str,
         "source": source,
         "remediable": remediable,
         "criteria": [str(c) for c in criteria if str(c).strip()],
+        "conflicts_with": [str(c) for c in conflicts_with if str(c).strip()],
     }
 
 
@@ -171,10 +180,12 @@ def deterministic_findings(stories: list[dict[str, Any]]) -> list[dict[str, Any]
                 "story has no acceptance criteria — nothing to test or verify",
                 "rewrite_ac", source="deterministic", remediable=False))
         elif any(not str(a).strip() for a in acs):
+            # Nothing to keep and nothing to go on: a rewrite could only
+            # invent the criterion.
             findings.append(_finding(
                 s["story_key"], "ac_quality", "medium",
                 "story has an empty/blank acceptance criterion",
-                "rewrite_ac", source="deterministic"))
+                "rewrite_ac", source="deterministic", remediable=False))
 
     # Duplicate stories: same normalized title AND overlapping scope_files.
     by_title: dict[str, list[dict[str, Any]]] = {}
@@ -245,13 +256,15 @@ Return ONLY a JSON array (no prose, no code fence). One element per problem foun
 "right_sizing"|"overlap"|"ac_quality"|"dependency"|"balance", \
 "severity": "high"|"medium"|"low", "problem": "<one sentence>", \
 "suggested_action": "split"|"merge"|"rewrite_ac"|"split_ac"|"add_dependency"|"resize", \
-"criteria": ["<title of each criterion the problem is in, copied exactly>"]}
-For an ac_quality finding, "criteria" names the criteria of that story the \
-problem is in, and only those: they are what will be rewritten. "rewrite_ac" \
-is for a criterion whose wording can be made testable or exact in place; a \
-non-atomic criterion is "split_ac". When a \
-criterion disagrees with a criterion of another story, say so in "problem" \
-and name that story's key.
+"criteria": ["<title of each criterion the problem is in, copied exactly>"], \
+"conflicts_with": ["<key of each other story whose criterion this one contradicts>"]}
+For an ac_quality or overlap finding, "criteria" names the criteria of that \
+story the problem is in, and only those: they are what will be rewritten. \
+"rewrite_ac" is for a criterion whose wording can be made testable or exact \
+in place; a non-atomic criterion is "split_ac". "conflicts_with" is only for \
+a criterion that contradicts a criterion of another story (the two cannot \
+both pass); a story you mention for comparison does not belong there. \
+Otherwise leave it empty.
 
 SEVERITY — judge IMPACT, never the dimension. Any dimension can be any \
 severity; an ac_quality finding is high when the criterion cannot be \
@@ -267,8 +280,8 @@ silently excludes the one class the harness can fix automatically.
 - low:    cosmetic. Phrasing, ordering, naming.
 
 Be specific and strict, but do not invent problems — a clean, well-formed story \
-produces no finding. Do not report "low" unless asked for it; a finding must be \
-worth an engineer's attention.
+produces no finding. Every finding must be worth an engineer's attention; \
+rate a cosmetic one "low".
 """
 
 # Matches either the embedded-AC tag ``[NFR:NFR-002]`` or a bare policy
@@ -302,58 +315,110 @@ def _build_quality_prompt(stories: list[dict[str, Any]], *, max_stories: int) ->
     return "\n".join(lines)
 
 
+def _canon_key(key: Any) -> str:
+    from harness import story_state
+
+    return story_state._canon(str(key or "").strip().upper())
+
+
+def _shared_policy_only(item: dict[str, Any], story: dict[str, Any]) -> bool:
+    """Whether an overlap finding is about the ``[NFR:...]`` criteria ADR-0004
+    copies into every story a policy constrains.
+
+    When the reviewer names the criteria, they decide: an overlap of untagged
+    criteria is real even when the problem also mentions a policy (review of
+    cf14b7b: any ``NFR-002`` in the text dropped it). Otherwise the problem
+    must cite a policy."""
+    named = [str(c) for c in item.get("criteria") or [] if str(c).strip()]
+    if named:
+        titles = {_normalize_title(_NFR_TAG_RE.sub("", t)): t
+                  for t in story.get("acceptance_criteria") or []}
+        found = [titles.get(_normalize_title(_NFR_TAG_RE.sub("", n))) for n in named]
+        if all(t is not None for t in found):
+            return all(_NFR_TAG_RE.match(t.strip()) for t in found)
+        return all(_NFR_TAG_RE.match(n.strip()) for n in named)
+    return bool(_NFR_TAG_RE.search(str(item.get("problem") or "")))
+
+
 async def review_decomposition_quality(
     gateway: Any, stories: list[dict[str, Any]], budget: float, *, max_stories: int = 60,
+    failures: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
     """Ask DECOMPOSITION_REVIEWER to score decomposition craft. Returns
-    ``(findings, budget)``. Fail-open: empty on no reviewer / dispatch error /
-    non-JSON — never blocks on its own failure.
+    ``(findings, budget)``. Fail-open: a review that cannot run, or whose
+    reply is unusable, returns no findings for those stories and never blocks.
+    Each such failure is added to ``failures``, so it is not reported as a
+    clean decomposition (review of cf14b7b).
+
+    Stories are reviewed ``max_stories`` at a time; with more stories than
+    that, overlap between stories of different calls is not judged.
     """
     from harness.gateway import NodeRole
     from harness.decomposition import strip_json_fence
 
+    failures = failures if failures is not None else []
     if not stories:
         return [], budget
     if not gateway.select_model(NodeRole.DECOMPOSITION_REVIEWER):
         logger.info("[decomposition_review] no decomposition_reviewer model "
                     "configured; skipping quality review.")
+        failures.append("no decomposition_reviewer model is configured")
         return [], budget
 
-    try:
-        response, budget = await gateway.dispatch(
-            messages=[{"role": "user",
-                       "content": _build_quality_prompt(stories, max_stories=max_stories)}],
-            role=NodeRole.DECOMPOSITION_REVIEWER,
-            budget_remaining_usd=budget,
-            cache_family="decomposition_reviewer:quality",
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[decomposition_review] dispatch failed: %s; skipping.", exc)
-        return [], budget
+    size = max(1, max_stories)
+    chunks = [stories[i:i + size] for i in range(0, len(stories), size)]
+    if len(chunks) > 1:
+        logger.warning(
+            "[decomposition_review] %d stories reviewed in %d calls of at most %d "
+            "(decomposition.max_stories_per_review); overlap between stories of "
+            "different calls is not judged.", len(stories), len(chunks), size)
+    findings: list[dict[str, Any]] = []
+    for number, chunk in enumerate(chunks, 1):
+        label = f" (call {number} of {len(chunks)})" if len(chunks) > 1 else ""
+        try:
+            response, budget = await gateway.dispatch(
+                messages=[{"role": "user",
+                           "content": _build_quality_prompt(chunk, max_stories=size)}],
+                role=NodeRole.DECOMPOSITION_REVIEWER,
+                budget_remaining_usd=budget,
+                cache_family="decomposition_reviewer:quality",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[decomposition_review] dispatch failed%s: %s; skipping.",
+                           label, exc)
+            failures.append(f"the review call failed{label}: {exc}")
+            continue
+        raw = strip_json_fence(getattr(response, "content", "") or "")
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            logger.warning("[decomposition_review] reviewer returned non-JSON%s; skipping.",
+                           label)
+            failures.append(f"the reviewer's reply was not JSON{label}")
+            continue
+        if isinstance(data, dict):
+            for v in data.values():
+                if isinstance(v, list):
+                    data = v
+                    break
+        if not isinstance(data, list):
+            failures.append(f"the reviewer's reply held no list of findings{label}")
+            continue
+        findings.extend(_parse_findings(data, chunk))
+    return findings, budget
 
-    raw = strip_json_fence(getattr(response, "content", "") or "")
-    try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
-        logger.warning("[decomposition_review] reviewer returned non-JSON; skipping.")
-        return [], budget
-    if isinstance(data, dict):
-        for v in data.values():
-            if isinstance(v, list):
-                data = v
-                break
-    if not isinstance(data, list):
-        return [], budget
 
-    valid_keys = {s["story_key"] for s in stories}
+def _parse_findings(data: list[Any], stories: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_key = {_canon_key(s["story_key"]): s for s in stories}
     findings: list[dict[str, Any]] = []
     for item in data:
         if not isinstance(item, dict):
             continue
-        sk = str(item.get("story_key") or "").strip()
+        # Keys as the reviewer writes them: ``story-001``, ``STORY-1``.
+        sk = _canon_key(item.get("story_key"))
         dim = str(item.get("dimension") or "").strip().lower()
         sev = str(item.get("severity") or "").strip().lower()
-        if sk not in valid_keys or dim not in _VALID_DIMENSIONS:
+        if sk not in by_key or dim not in _VALID_DIMENSIONS:
             continue
         if sev not in ("high", "medium", "low"):
             sev = "medium"
@@ -370,9 +435,7 @@ async def review_decomposition_quality(
         # lumina-fresh-20260911-1107 produced four of these
         # (overlap/high -> merge, STORY-001..005, all citing the shared
         # NFR-002 security criteria).
-        if dim == "overlap" and _NFR_TAG_RE.search(
-            str(item.get("problem") or "")
-        ):
+        if dim == "overlap" and _shared_policy_only(item, by_key[sk]):
             logger.info(
                 "[decomposition_review] Dropping overlap finding on %s — "
                 "cites shared [NFR:...] criteria, which ADR-0004 fans out "
@@ -380,11 +443,18 @@ async def review_decomposition_quality(
             )
             continue
         named = item.get("criteria")
+        others = item.get("conflicts_with")
+        conflicts = []
+        for other in others if isinstance(others, list) else []:
+            key = _canon_key(other)
+            if key and key != sk and key not in conflicts:
+                conflicts.append(key)
         findings.append(_finding(
-            sk, dim, sev, str(item.get("problem") or "").strip(), action,
-            source="llm",
-            criteria=[str(c) for c in named] if isinstance(named, list) else ()))
-    return findings, budget
+            by_key[sk]["story_key"], dim, sev, str(item.get("problem") or "").strip(),
+            action, source="llm",
+            criteria=[str(c) for c in named] if isinstance(named, list) else (),
+            conflicts_with=conflicts))
+    return findings
 
 
 # ---------------------------------------------------------------------------
@@ -460,12 +530,17 @@ Rules:
 one-line criterion stays one line. No markdown, no commentary.
 - Keep every value the original states (quoted strings, numbers, dates, paths, \
 field names) and every expected result. You may add precision, never remove it.
-- One exception: when the problem is that this criterion disagrees with a \
-criterion of another story shown to you, you may make it agree. Correct \
+- One criterion stays one scenario: one setup, one action, its checks. Never \
+add a second Given/When/Then block; that needs a criterion of its own, which \
+you cannot add.
+- One exception: when a finding says this criterion CONTRADICTS a criterion \
+of another story (it has "contradicts"), you may make it agree. Correct \
 either its expected result (the Then lines), keeping every Given and When \
 line, or, when a value in its input breaks a rule, only that value, keeping \
 the wording of every line and the expected result. The shared rules decide \
-which result is right; where they say nothing, agree with the other story.
+which result is right; where they say nothing, agree with the other story. \
+Stories a finding only mentions are shown for reference: they allow no such \
+correction.
 - Never invent a threshold, timeout, or numeric limit that the criterion does \
 not already imply. "Fast" becomes an observable outcome, not "under 200ms" \
 unless 200ms was already stated.
@@ -531,8 +606,8 @@ def _ac_is_remediable(text: str) -> bool:
 def _named_criteria(
     finding: dict[str, Any], editable: list[dict[str, Any]],
     every: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], str]:
-    """``(the criteria finding is about, why none)``.
+) -> tuple[list[dict[str, Any]], str, bool]:
+    """``(the criteria finding is about, why none, whether it names them)``.
 
     Those the reviewer named, else those whose title its problem quotes, else
     (nothing to go on) every one remediation may rewrite. A finding that names
@@ -552,9 +627,9 @@ def _named_criteria(
 
     picked = [c for c in editable if about(c)]
     if picked:
-        return picked, ""
+        return picked, "", True
     if any(about(c) for c in every):
-        return [], "the criteria it names are not ones remediation may rewrite"
+        return [], "the criteria it names are not ones remediation may rewrite", True
     if named:
         # The reviewer named criteria the story does not have (a paraphrased
         # title); its problem may still quote one.
@@ -562,9 +637,9 @@ def _named_criteria(
                   if len(_normalize_title(c["text"])) >= 8
                   and f" {_normalize_title(c['text'])} " in problem]
         if picked:
-            return picked, ""
-        return [], "the criteria it names are not among the story's criteria"
-    return list(editable), ""
+            return picked, "", True
+        return [], "the criteria it names are not among the story's criteria", True
+    return list(editable), "", False
 
 
 def _brief(text: Any, limit: int = 80) -> str:
@@ -573,20 +648,21 @@ def _brief(text: Any, limit: int = 80) -> str:
 
 
 def _cited_stories(finding: dict[str, Any], known: set[str]) -> list[str]:
-    """Other stories the finding's problem names, in the order it names them."""
-    from harness import story_state
-
-    own = story_state._canon(str(finding.get("story_key") or ""))
+    """Other stories the finding concerns, in order: those it says the
+    criterion contradicts, then those its problem names."""
+    own = _canon_key(finding.get("story_key"))
     out: list[str] = []
-    for raw in _STORY_KEY_RE.findall(str(finding.get("problem") or "")):
-        key = story_state._canon(raw.upper())
+    named = [*(finding.get("conflicts_with") or []),
+             *_STORY_KEY_RE.findall(str(finding.get("problem") or ""))]
+    for raw in named:
+        key = _canon_key(raw)
         if key != own and key in known and key not in out:
             out.append(key)
     return out
 
 
 def _cross_story_refusal(old: spec_criteria.Criterion, new: str) -> str:
-    """For a finding that a criterion disagrees with another story's: a
+    """For a finding that a criterion contradicts another story's: a
     rewording that keeps every value, or a correction of the expected result
     or of the input's values."""
     as_rewording = spec_criteria.rewrite_refusal(old, new)
@@ -608,6 +684,8 @@ def _remediation_payload(work: list[dict[str, Any]], rules: str) -> str:
             "criteria": [{"ac_key": i["ac_key"], "title": i["text"],
                           "text": i["detail"] or i["text"]} for i in w["items"]],
         }
+        if w["corrects"]:
+            row["contradicts"] = list(w["corrects"])
         if w["related"]:
             row["other_stories"] = [
                 {"story": f"{key} — {title}",
@@ -621,6 +699,74 @@ def _remediation_payload(work: list[dict[str, Any]], rules: str) -> str:
     )
 
 
+def _leave(targets: list[dict[str, Any]], why: str) -> None:
+    """Record why remediation stopped for every target it had not reached."""
+    for finding in targets:
+        finding.setdefault("remediation", f"not addressed: {why}")
+
+
+async def _confirm_rewrites(
+    gateway: Any, spec_text: str, changes: dict[tuple[str, str], str],
+    budget: float, *, product_spec: str, floor: float, concurrency: int,
+) -> tuple[dict[tuple[str, str], str], float]:
+    """``({change: why it is not confirmed}, budget)``. Each rewrite is read
+    by the specification check's confirming reading (ADR-0017), which is not
+    told what the finding was: a rewrite it does not find right is not
+    written (review of cf14b7b: remediation's rewrites, corrections of
+    expected results among them, were never checked)."""
+    from harness import spec_check
+
+    if not changes:
+        return {}, budget
+    reader = spec_check.Confirmer(
+        gateway, spec_text, budget, product_spec=product_spec,
+        budget_floor_usd=floor, concurrency=concurrency)
+
+    async def one(change: tuple[str, str], text: str) -> tuple[tuple[str, str], str]:
+        right, working = await reader.confirm(change[0], change[1], text)
+        if right is None:
+            return change, ("it could not be confirmed (the confirming reading "
+                            "failed or the budget is at its floor)")
+        if not right:
+            return change, ("a second reading found it does not follow the rules"
+                            + (f": {working}" if working else ""))
+        return change, ""
+
+    results = await asyncio.gather(*(one(c, t) for c, t in changes.items()))
+    return {change: why for change, why in results if why}, reader.budget
+
+
+def _record_rewrites(
+    conn: Any, workspace: str, workspace_path: str, spec_path: str,
+    applied: dict[tuple[str, str], str],
+    proposed: dict[tuple[str, str], tuple[str, dict[str, Any], dict[str, Any]]],
+) -> None:
+    """Bring the story database in step with the rewritten specification."""
+    from harness import story_state
+
+    renamed = False
+    for change, title in applied.items():
+        new_text, _owner, item = proposed[change]
+        if title != item["text"]:
+            # A one-line criterion is its own title. Same ac_key, same
+            # ordinal → UPSERT preserves the row id, so every
+            # test_verifies_ac edge pointing at it survives.
+            story_state.create_acceptance_criteria(
+                conn, workspace, item["story_id"],
+                [{"ac_key": item["ac_key"], "text": title,
+                  "ordinal": item["ordinal"]}],
+            )
+            renamed = True
+        logger.info(
+            "[decomposition_review] AC %s rewritten in the specification:\n"
+            "    was: %s\n    now: %s", item["ac_key"],
+            item["detail"] or item["text"], new_text,
+        )
+    spec_criteria.sync_from_spec(conn, workspace, spec_path)
+    if renamed:
+        story_state.regenerate_markdown_views(conn, workspace_path)
+
+
 async def remediate_acceptance_criteria(
     gateway: Any,
     conn: Any,
@@ -631,95 +777,116 @@ async def remediate_acceptance_criteria(
     severities: Sequence[str] = _REMEDIABLE_SEVERITIES_DEFAULT,
     *,
     workspace_path: str,
+    product_spec: str = "",
+    budget_floor_usd: float = 0.0,
+    concurrency: int = 4,
 ) -> tuple[int, float]:
     """Fix flagged acceptance criteria. Returns (criteria rewritten, budget).
 
     Each finding goes to the model with the criteria it names, the criteria
     of any other story it cites (read-only) and the shared rules; the model
-    says which finding each rewrite fixes. A rewrite is made in the
-    specification and reaches the database from there, so the two cannot
-    differ and the next run starts from the rewritten text.
+    says which finding each rewrite fixes. A rewrite must pass the refusal
+    rules and then the specification check's confirming reading before it is
+    written. It is made in the specification and reaches the database from
+    there, so the two cannot differ and the next run starts from the
+    rewritten text.
 
-    A finding is marked ``remediated`` only when a rewrite made for it was
-    written and none was refused; every finding's outcome is logged and kept
-    in ``finding["remediation"]``.
+    A finding is marked ``remediated`` only when every criterion it names was
+    rewritten for it and no rewrite of it was refused; every finding's
+    outcome is logged and kept in ``finding["remediation"]``.
 
-    Fail-open: returns ``(0, budget)`` unchanged on any problem.
+    Fail-open: on any problem the specification is left as it was, and the
+    budget returned still has every call made taken off it.
     """
-    from harness import spec_check, story_state
-
     targets = _remediable_findings(findings, severities)
     if not targets:
         return 0, budget
+    spent = {"budget": budget}
+    try:
+        return await _remediate(
+            gateway, conn, workspace, targets, spent, workspace_path=workspace_path,
+            product_spec=product_spec, floor=budget_floor_usd, concurrency=concurrency)
+    except Exception as exc:  # noqa: BLE001 — never break the build
+        logger.warning("[decomposition_review] remediation raised (%s); criteria "
+                       "not yet written are left unchanged.", exc)
+        _leave(targets, f"remediation failed ({exc})")
+        return 0, spent["budget"]
+
+
+async def _remediate(
+    gateway: Any, conn: Any, workspace: str, targets: list[dict[str, Any]],
+    spent: dict[str, float], *, workspace_path: str, product_spec: str,
+    floor: float, concurrency: int,
+) -> tuple[int, float]:
+    from harness import spec_check, story_state
+
     spec_path = os.path.join(workspace_path, spec_criteria.SPEC_RELPATH)
     if not os.path.isfile(spec_path):
         logger.warning(
             "[decomposition_review] remediation skipped — no %s to write the "
             "rewrite to.", spec_criteria.SPEC_RELPATH,
         )
-        return 0, budget
+        _leave(targets, f"there is no {spec_criteria.SPEC_RELPATH} to write to")
+        return 0, spent["budget"]
     # The steps being rewritten must be the specification's current ones.
     spec_criteria.sync_from_spec(conn, workspace, spec_path)
 
     # Build the work list from the DB, not from the finding text — the
     # finding says WHICH story is weak and what is wrong, the DB says what
     # its criteria actually are and which row each one is.
-    try:
-        db_stories = story_state.list_stories(conn, workspace)
-        story_by_key = {s.get("story_key"): s for s in db_stories if s.get("story_key")}
-        criteria_of: dict[str, list[dict[str, Any]]] = {}
-        for key, story in story_by_key.items():
-            criteria_of[key] = [
-                {"ac_key": ac.get("ac_key"), "text": str(ac.get("text") or ""),
-                 "detail": str(ac.get("detail") or ""), "story_id": int(story["id"]),
-                 "ordinal": ac.get("ordinal"), "story_key": key}
-                for ac in story_state.list_acceptance_criteria(conn, workspace, int(story["id"]))
-                if str(ac.get("text") or "")
-            ]
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "[decomposition_review] remediation skipped — story read "
-            "failed: %s", exc,
-        )
-        return 0, budget
+    db_stories = story_state.list_stories(conn, workspace)
+    story_by_key = {s.get("story_key"): s for s in db_stories if s.get("story_key")}
+    criteria_of: dict[str, list[dict[str, Any]]] = {}
+    for key, story in story_by_key.items():
+        criteria_of[key] = [
+            {"ac_key": ac.get("ac_key"), "text": str(ac.get("text") or ""),
+             "detail": str(ac.get("detail") or ""), "story_id": int(story["id"]),
+             "ordinal": ac.get("ordinal"), "story_key": key}
+            for ac in story_state.list_acceptance_criteria(conn, workspace, int(story["id"]))
+            if str(ac.get("text") or "")
+        ]
 
     work: list[dict[str, Any]] = []
     for finding in targets:
-        key = story_state._canon(str(finding.get("story_key") or ""))
+        key = _canon_key(finding.get("story_key"))
         every = criteria_of.get(key, [])
         own = [c for c in every if _ac_is_remediable(c["text"])]
         if not own:
             finding["remediation"] = "not addressed: no criterion it may rewrite"
             continue
-        items, why_none = _named_criteria(finding, own, every)
+        items, why_none, explicit = _named_criteria(finding, own, every)
         if not items:
             finding["remediation"] = f"not addressed: {why_none}"
             continue
+        known = set(story_by_key)
+        corrects = [k for k in (_canon_key(c) for c in finding.get("conflicts_with") or [])
+                    if k in known and k != key]
         related = [
             (other, story_by_key[other].get("title") or "", criteria_of.get(other, []))
-            for other in _cited_stories(finding, set(story_by_key))
+            for other in _cited_stories(finding, known)
         ]
         work.append({
             "id": f"F{len(work) + 1}", "finding": finding, "story_key": key,
             "story_title": story_by_key[key].get("title") or "",
-            "items": items, "related": related,
+            "items": items, "explicit": explicit, "related": related,
+            "corrects": corrects,
         })
     if not work:
-        return 0, budget
+        return 0, spent["budget"]
 
     with open(spec_path, "r", encoding="utf-8", newline="") as fh:
         spec_text = fh.read()
     from harness.decomposition import strip_json_fence
     from harness.gateway import NodeRole
     try:
-        response, budget = await gateway.dispatch(
+        response, spent["budget"] = await gateway.dispatch(
             messages=[
                 {"role": "system", "content": _REMEDIATION_PROMPT},
                 {"role": "user", "content": _remediation_payload(
                     work, spec_check.shared_rules(spec_text))},
             ],
             role=NodeRole.DECOMPOSITION_REVIEWER,
-            budget_remaining_usd=budget,
+            budget_remaining_usd=spent["budget"],
             cache_family="decomposition_reviewer:ac_remediation",
         )
     except Exception as exc:  # noqa: BLE001
@@ -727,7 +894,8 @@ async def remediate_acceptance_criteria(
             "[decomposition_review] remediation dispatch failed: %s; "
             "criteria left unchanged.", exc,
         )
-        return 0, budget
+        _leave(targets, f"the remediation call failed ({exc})")
+        return 0, spent["budget"]
 
     raw = strip_json_fence(str(getattr(response, "content", "") or ""))
     try:
@@ -737,9 +905,11 @@ async def remediate_acceptance_criteria(
             "[decomposition_review] remediation response was not JSON; "
             "criteria left unchanged.",
         )
-        return 0, budget
+        _leave(targets, "the remediation reply was not JSON")
+        return 0, spent["budget"]
     if not isinstance(data, list):
-        return 0, budget
+        _leave(targets, "the remediation reply held no list of rewrites")
+        return 0, spent["budget"]
 
     by_id = {w["id"]: w for w in work}
     # change -> (new text, the work entry it was made for, the criterion)
@@ -774,71 +944,110 @@ async def remediate_acceptance_criteria(
             proposed.setdefault(change, (new_text, owner, item))
             continue
         # Two findings rewrote the same criterion; one rewrite is used. A
-        # finding that cites another story is judged by the wider rule (a
-        # rewording or a correction), so its rewrite is preferred: kept
-        # under the first finding, a correction it needed would be refused
-        # by the narrower rule (review of 2026-12-08).
-        if owner["related"] and not kept[1]["related"]:
+        # finding that a criterion contradicts another story's is judged by
+        # the wider rule (a rewording or a correction), so its rewrite is
+        # preferred: kept under the first finding, a correction it needed
+        # would be refused by the narrower rule (review of 2026-12-08).
+        if owner["corrects"] and not kept[1]["corrects"]:
             superseded[id(kept[1])].append((item["ac_key"], owner))
             proposed[change] = (new_text, owner, item)
         else:
             superseded[id(owner)].append((item["ac_key"], kept[1]))
 
-    # A finding that cites another story may correct an expected result; any
-    # other finding may only add precision. Applied in two passes so each
-    # change is judged by its own finding's rule.
-    plain = {c: t for c, (t, w, _) in proposed.items() if not w["related"]}
-    cross = {c: t for c, (t, w, _) in proposed.items() if w["related"]}
-    new_spec, applied, refused = spec_criteria.rewrite(spec_text, plain)
-    if cross:
-        new_spec, applied_x, refused_x = spec_criteria.rewrite(
-            new_spec, cross, refusal=_cross_story_refusal)
-        applied.update(applied_x)
-        refused.update(refused_x)
+    def apply(changes: dict[tuple[str, str], tuple[str, dict[str, Any], dict[str, Any]]]):
+        # A finding that a criterion contradicts another story's may correct
+        # an expected result; any other finding may only add precision.
+        # Applied in two passes so each change is judged by its own
+        # finding's rule.
+        plain = {c: t for c, (t, w, _) in changes.items() if not w["corrects"]}
+        cross = {c: t for c, (t, w, _) in changes.items() if w["corrects"]}
+        text, applied, refused = spec_criteria.rewrite(spec_text, plain)
+        if cross:
+            text, applied_x, refused_x = spec_criteria.rewrite(
+                text, cross, refusal=_cross_story_refusal)
+            applied.update(applied_x)
+            refused.update(refused_x)
+        return text, applied, refused
+
+    # The rules first, without writing anything; then the confirming
+    # reading of what passed them; then the confirmed ones are written.
+    _, passing, refused = apply(proposed)
+    unconfirmed, spent["budget"] = await _confirm_rewrites(
+        gateway, spec_text, {c: proposed[c][0] for c in passing}, spent["budget"],
+        product_spec=product_spec, floor=floor, concurrency=concurrency)
+    refused.update(unconfirmed)
+    new_spec, applied, refused_now = apply(
+        {c: v for c, v in proposed.items() if c in passing and c not in unconfirmed})
+    refused.update(refused_now)
     for change, why in refused.items():
         logger.warning(
             "[decomposition_review] AC %s left unchanged — %s.",
             proposed[change][2]["ac_key"], why,
         )
     if applied:
-        tmp = spec_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="") as fh:
-            fh.write(new_spec)
-        os.replace(tmp, spec_path)
-        renamed = False
-        for change, title in applied.items():
-            new_text, _owner, item = proposed[change]
-            if title != item["text"]:
-                # A one-line criterion is its own title. Same ac_key, same
-                # ordinal → UPSERT preserves the row id, so every
-                # test_verifies_ac edge pointing at it survives.
-                story_state.create_acceptance_criteria(
-                    conn, workspace, item["story_id"],
-                    [{"ac_key": item["ac_key"], "text": title,
-                      "ordinal": item["ordinal"]}],
-                )
-                renamed = True
-            logger.info(
-                "[decomposition_review] AC %s rewritten in the specification:\n"
-                "    was: %s\n    now: %s", item["ac_key"],
-                item["detail"] or item["text"], new_text,
-            )
-        spec_criteria.sync_from_spec(conn, workspace, spec_path)
-        if renamed:
-            story_state.regenerate_markdown_views(conn, workspace_path)
+        # An open contradiction about a criterion the confirming reading now
+        # finds right is settled (ADR-0017).
+        settled = {(story_state._canon(k), " ".join(t.split())) for k, t in applied}
+        rows = spec_criteria.parse_hand_checks(new_spec)
+        kept_rows = [r for r in rows if not (
+            r.kind == spec_criteria.OPEN_CONTRADICTION
+            and (story_state._canon(r.story_key), " ".join(r.title.split())) in settled)]
+        if kept_rows != rows:
+            new_spec = spec_criteria.write_hand_checks(new_spec, kept_rows)
+        from harness.metrics import write_atomic
+
+        write_atomic(spec_path, new_spec)
+        try:
+            # Every change was confirmed by the check's own reading, so a
+            # finished check of the specification still stands.
+            spec_check.restamp(spec_path, spec_text, new_spec)
+            _record_rewrites(conn, workspace, workspace_path, spec_path, applied, proposed)
+        except Exception:
+            # The specification, its check and the database stay in step: a
+            # failure after the write once left the rewritten specification
+            # on disk while every finding read "remediation failed" and the
+            # prompt kept the old criteria (review of cf14b7b).
+            write_atomic(spec_path, spec_text)
+            spec_check.restamp(spec_path, new_spec, spec_text)
+            try:
+                spec_criteria.sync_from_spec(conn, workspace, spec_path)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[decomposition_review] the story database could not be put "
+                    "back in step with the restored specification: %s", exc)
+            raise
 
     addressed = 0
     for w in work:
         mine = [c for c, (_, owner, _) in proposed.items() if owner is w]
         written = [proposed[c][2]["ac_key"] for c in mine if c in applied]
         refusals = [f"{proposed[c][2]['ac_key']}: {refused[c]}" for c in mine if c in refused]
+        # A finding about named criteria is fixed when all of them are
+        # (review of cf14b7b: one of two was counted as the finding fixed).
+        # A criterion rewritten for another finding that took it over is not
+        # missing (review of cf14b7b: it read "not rewritten").
+        taken = {ac_key: other for ac_key, other in superseded[id(w)]
+                 if any(proposed[c][2]["ac_key"] == ac_key for c in applied)}
+        missing = ([i["ac_key"] for i in w["items"]
+                    if i["ac_key"] not in written and i["ac_key"] not in taken]
+                   if w["explicit"] else [])
+        also = "".join(
+            f"; {ac_key} rewritten for the finding \"{_brief(other['finding'].get('problem'))}\""
+            for ac_key, other in taken.items())
         finding = w["finding"]
-        if written and not refusals:
+        if written and not refusals and not missing:
             finding["remediated"] = True
-            finding["remediation"] = "rewrote " + ", ".join(written)
+            finding["remediation"] = "rewrote " + ", ".join(written) + also
             addressed += 1
         elif refusals:
-            finding["remediation"] = "not addressed: rewrite refused (" + "; ".join(refusals) + ")"
+            finding["remediation"] = (
+                ("partly addressed: rewrote " + ", ".join(written) + "; "
+                 if written else "not addressed: ")
+                + "rewrite refused (" + "; ".join(refusals) + ")")
+        elif written:
+            finding["remediation"] = (
+                f"partly addressed: rewrote {', '.join(written)}; "
+                f"{', '.join(missing)} not rewritten{also}")
         elif mine:
             finding["remediation"] = "not addressed: the rewrite could not be written"
         elif superseded[id(w)]:
@@ -860,7 +1069,7 @@ async def remediate_acceptance_criteria(
         "ids and ordinals preserved — traceability edges are intact.",
         addressed, len(targets), len(applied), spec_criteria.SPEC_RELPATH,
     )
-    return len(applied), budget
+    return len(applied), spent["budget"]
 
 
 # ---------------------------------------------------------------------------
@@ -899,6 +1108,8 @@ def render_review_doc(
     findings: list[dict[str, Any]],
     story_count: int,
     remediated: int = 0,
+    *,
+    failures: Sequence[str] = (),
 ) -> str:
     """Render the review doc.
 
@@ -907,7 +1118,9 @@ def render_review_doc(
     ``remediated`` is stated alongside it so the doc does not read as though
     criteria the harness already rewrote are still outstanding: on lumina
     01a15406 the doc listed 10 ac_quality findings whose criteria had in fact
-    been rewritten in place before any test was generated.
+    been rewritten in place before any test was generated. ``failures`` are
+    the parts of the review that did not run: without them a review that
+    failed read as "well-formed" (review of cf14b7b).
     """
     lines = [
         "# Decomposition Quality Review (ADR-0007)",
@@ -916,6 +1129,10 @@ def render_review_doc(
         f"{len(findings)} finding(s).",
         "",
     ]
+    if failures:
+        lines += ["**The review did not finish**, so stories may have problems "
+                  "not listed here:", ""]
+        lines += [f"- {why}" for why in failures] + [""]
     if remediated:
         lines += [
             f"**{remediated} acceptance criterion/criteria were rewritten in "
@@ -927,12 +1144,11 @@ def render_review_doc(
             "",
         ]
     if not findings:
-        lines.append("No quality findings — decomposition is well-formed.")
+        lines.append("No quality findings." if failures
+                     else "No quality findings — decomposition is well-formed.")
         return "\n".join(lines) + "\n"
-    outcomes = any(f.get("remediation") for f in findings)
-    lines.append("| Story | Dimension | Severity | Source | Problem | Action |"
-                 + (" Remediation |" if outcomes else ""))
-    lines.append("|---|---|---|---|---|---|" + ("---|" if outcomes else ""))
+    lines.append("| Story | Dimension | Severity | Source | Problem | Action | Remediation |")
+    lines.append("|---|---|---|---|---|---|---|")
     for f in sorted(findings, key=lambda x: (x["severity"] != "high", x["story_key"])):
         prob = f["problem"].replace("|", "\\|")
         # A structural recommendation is never applied automatically; say so
@@ -942,9 +1158,53 @@ def render_review_doc(
             else "advisory: not applied automatically")).replace("|", "\\|")
         lines.append(
             f"| {f['story_key']} | {f['dimension']} | {f['severity']} | "
-            f"{f['source']} | {prob} | {f['suggested_action']} |"
-            + (f" {outcome} |" if outcomes else ""))
+            f"{f['source']} | {prob} | {f['suggested_action']} | {outcome} |")
     return "\n".join(lines) + "\n"
+
+
+def _low_budget_skip_usd(config: dict[str, Any]) -> float:
+    """``token_budget.gates.low_budget_skip_usd``, as the CLI reads it."""
+    from harness.gateway import DEFAULT_LOW_BUDGET_SKIP_USD
+
+    gates = ((config.get("token_budget") or {}).get("gates") or {})
+    try:
+        return float(gates.get("low_budget_skip_usd", DEFAULT_LOW_BUDGET_SKIP_USD))
+    except (TypeError, ValueError):
+        return DEFAULT_LOW_BUDGET_SKIP_USD
+
+
+def _read_text(path: str) -> str:
+    """The specification as the CLI reads it into the prompt: universal
+    newlines, undecodable bytes replaced. Read with ``newline=""`` a CRLF
+    specification never matched the prompt's copy, and a stray byte raised
+    out of the node even with remediation off (review of cf14b7b)."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def _with_rewritten_spec(
+    messages: list[dict[str, Any]], before: str, after: str,
+) -> list[dict[str, Any]] | None:
+    """``messages`` with the specification in the system prompt replaced by
+    the rewritten one, or None when there is nothing to replace."""
+    from harness.spec_slice import slim_spec_for_prompt
+
+    if not messages or not before or not after or before == after:
+        return None
+    first = dict(messages[0])
+    content = str(first.get("content") or "")
+    old, new = slim_spec_for_prompt(before), slim_spec_for_prompt(after)
+    if old not in content:
+        logger.warning(
+            "[decomposition_review] the system prompt does not hold the "
+            "specification as it was; the rewritten criteria reach the code "
+            "generator through the story database only.")
+        return None
+    first["content"] = content.replace(old, new, 1)
+    return [first, *messages[1:]]
 
 
 async def decomposition_quality_review_node(state: dict[str, Any]) -> dict[str, Any]:
@@ -1010,17 +1270,23 @@ async def decomposition_quality_review_node(state: dict[str, Any]) -> dict[str, 
 
     findings = deterministic_findings(stories)
     gateway = get_gateway()
+    failures: list[str] = []
     if gateway is not None:
         llm_findings, budget = await review_decomposition_quality(
-            gateway, stories, budget, max_stories=max_stories)
+            gateway, stories, budget, max_stories=max_stories, failures=failures)
         findings.extend(llm_findings)
+    else:
+        failures.append("no model gateway is configured")
     out["budget_remaining_usd"] = budget
     node_state["decomposition_quality_findings"] = findings
+    node_state["decomposition_quality_failures"] = failures
 
     # Phase 2 — bounded AC remediation. Runs BEFORE the enforce gate so a
     # finding the harness just fixed cannot also fail the build; ``high``
     # is recomputed from ``remaining`` below for exactly that reason.
     remediated = 0
+    spec_path = os.path.join(workspace_path, spec_criteria.SPEC_RELPATH)
+    spec_before = _read_text(spec_path)
     if remediate and gateway is not None:
         try:
             conn = story_state.open_story_db(workspace_path=workspace_path)
@@ -1029,24 +1295,39 @@ async def decomposition_quality_review_node(state: dict[str, Any]) -> dict[str, 
                 "[decomposition_review] remediation skipped — DB "
                 "unavailable: %s", exc,
             )
+            _leave(_remediable_findings(findings, remediable_severities),
+                   f"the story database was unavailable ({exc})")
         else:
             try:
+                from harness import spec_check
+                from harness.spec_files import read_product_spec
+
+                harness_config = state.get("harness_config") or {}
+                check = spec_check.CheckSettings.from_config(harness_config)
                 remediated, budget = await remediate_acceptance_criteria(
                     gateway, conn, app, stories, findings, budget,
                     remediable_severities, workspace_path=workspace_path,
+                    product_spec=read_product_spec(
+                        workspace_path, harness_config.get("product_spec_dir", ""),
+                    )[:check.max_product_spec_chars],
+                    budget_floor_usd=_low_budget_skip_usd(harness_config),
+                    concurrency=check.concurrency,
                 )
                 out["budget_remaining_usd"] = budget
-            except Exception as exc:  # noqa: BLE001 — never break the build
-                logger.warning(
-                    "[decomposition_review] remediation raised (%s); "
-                    "criteria left unchanged.", exc,
-                )
             finally:
                 try:
                     conn.close()
                 except Exception:  # noqa: BLE001
                     pass
     node_state["decomposition_acs_remediated"] = remediated
+    if remediated:
+        # The coding prompt carries the specification as it was when the run
+        # started; a rewritten criterion must reach it too (review of
+        # cf14b7b: messages[0] kept the old criterion).
+        messages = _with_rewritten_spec(
+            state.get("messages") or [], spec_before, _read_text(spec_path))
+        if messages is not None:
+            out["messages"] = messages
     # Log the outcome EITHER WAY. The count previously went only onto
     # node_state, so a remediation pass that rewrote nothing was
     # indistinguishable in the logs from one that rewrote ten criteria — and
@@ -1079,7 +1360,8 @@ async def decomposition_quality_review_node(state: dict[str, Any]) -> dict[str, 
         doc_path = os.path.join(workspace_path, "docs", "DECOMPOSITION_REVIEW.md")
         os.makedirs(os.path.dirname(doc_path), exist_ok=True)
         with open(doc_path, "w", encoding="utf-8") as fh:
-            fh.write(render_review_doc(findings, len(stories), remediated))
+            fh.write(render_review_doc(findings, len(stories), remediated,
+                                       failures=failures))
     except OSError as exc:
         logger.debug("[decomposition_review] could not write review doc: %s", exc)
 
@@ -1089,14 +1371,18 @@ async def decomposition_quality_review_node(state: dict[str, Any]) -> dict[str, 
             "decomposition_quality_findings",
             reviewed=len(stories), findings=len(findings),
             high=sum(1 for f in findings if f["severity"] == "high"),
-            enforce=enforce,
+            enforce=enforce, review_failures=len(failures),
         )
     except Exception:  # noqa: BLE001
         pass
 
+    if failures:
+        logger.warning("[decomposition_review] the quality review did not "
+                       "finish: %s.", "; ".join(failures))
     if not findings:
-        logger.info("[decomposition_review] %d stories reviewed — no quality "
-                    "findings.", len(stories))
+        if not failures:
+            logger.info("[decomposition_review] %d stories reviewed — no quality "
+                        "findings.", len(stories))
         return out
 
     # A finding whose criterion the harness just rewrote is no longer a

@@ -379,3 +379,249 @@ def test_same_title_as_a_policy_does_not_borrow_its_steps(tmp_path):
     assert "saved timezone is unchanged" in rows["STORY-001.AC-2"]["detail"]
     assert '"invalid_timezone"' in rows["STORY-001.AC-3"]["detail"]
     conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Review of cf14b7b
+# ---------------------------------------------------------------------------
+
+TWO_STORIES = SPEC + """
+### Story: STORY-003 — Import
+
+**Acceptance Criteria:**
+
+- **Scenario: Oversized file is rejected**
+- Given an import file exceeds 5 MB
+- When the endpoint validates the file
+- Then the system returns HTTP 400 with error code `INVALID_FILE`
+"""
+
+
+def test_one_change_that_cannot_be_written_leaves_the_others_in(monkeypatch):
+    # One failed read-back cancelled every change of the call.
+    real = spec_criteria._read_back
+    calls = {"n": 0}
+
+    def flaky(text):
+        calls["n"] += 1
+        out = real(text)
+        if "When it loads" in text and "Then it says" in text:
+            return out + [("BROKEN", [])]
+        return out
+
+    monkeypatch.setattr(spec_criteria, "_read_back", flaky)
+    text, applied, refused = spec_criteria.rewrite(TWO_STORIES, {
+        ("STORY-001", "Empty"): 'Given no contacts\nWhen it loads\nThen it says "Nobody"',
+        ("STORY-003", "Oversized file is rejected"):
+            "Given an import file exceeds 5 MB\nWhen the endpoint validates the upload\n"
+            "Then the system returns HTTP 400 with error code `INVALID_FILE`",
+    })
+    assert list(applied) == [("STORY-003", "Oversized file is rejected")]
+    assert "read back" in refused[("STORY-001", "Empty")]
+    assert "validates the upload" in text and "When it loads" not in text
+
+
+def test_a_rewrite_may_not_add_a_second_scenario():
+    # lumina 01a25661, STORY-010: two Given/When/Then blocks under one title
+    # were written and the finding marked fixed.
+    old = spec_criteria.Criterion(
+        "Oversized or non-UTF-8 file is rejected",
+        "Given an import file exceeds 5 MB\nWhen the endpoint validates the file\n"
+        "Then the system returns HTTP 400 with error code `INVALID_FILE`")
+    two = old.detail + ("\nGiven an import file is not UTF-8 encoded\nWhen the endpoint "
+                        "validates the file\nThen the system returns HTTP 400 with error "
+                        "code `INVALID_FILE`")
+    assert "more than one scenario" in spec_criteria.rewrite_refusal(old, two)
+    assert spec_criteria.correction_refusal(old, two)
+    # A criterion that already had two keeps being allowed two.
+    assert spec_criteria.scenarios(two.split("\n")) == 2
+    assert "more than one scenario" not in spec_criteria.rewrite_refusal(
+        spec_criteria.Criterion("t", two), two.replace("is not UTF-8", "is not UTF-8 text"))
+
+
+def test_quote_marks_alone_are_not_a_rewrite():
+    old = spec_criteria.Criterion("T", "Given no contacts\nThen the screen says Nobody")
+    assert "only quote marks" in spec_criteria.rewrite_refusal(
+        old, 'Given no contacts\nThen the screen says "Nobody"')
+
+
+@pytest.mark.parametrize("detail, new, why", [
+    # A value the example or its expected result already holds may be the
+    # right one; the confirming reading judges whether the title is still
+    # tested (review of cf14b7b: refusing it contradicted the prompt).
+    ("Given a limit of 500\nWhen 700 are sent\nThen error 'over 600' is shown",
+     "Given a limit of 600\nWhen 700 are sent\nThen error 'over 600' is shown", ""),
+    ("Given a record `date=2026-02-30`\nWhen it is saved\nThen the stored date is 2026-02-28",
+     "Given a record `date=2026-02-28`\nWhen it is saved\nThen the stored date is 2026-02-28",
+     ""),
+    ("Given a record owned by u_alice\nWhen user u_bob sends `DELETE /records/r1`\nThen HTTP 204",
+     "Given a record owned by u_alice\nWhen user u_alice sends `DELETE /records/r1`\nThen HTTP 204",
+     ""),
+    # A field name in JSON is wording too.
+    ('Given a body `{"name": "Bob"}`\nWhen it is posted\nThen HTTP 201',
+     'Given a body `{"nick": "Bob"}`\nWhen it is posted\nThen HTTP 201', "field name"),
+    # A word ending a path is the route unless the example names it as a
+    # record or the value carries a digit.
+    ("Given x\nWhen the user sends `GET /contacts/export`\nThen HTTP 200",
+     "Given x\nWhen the user sends `GET /contacts/import`\nThen HTTP 200", "names the route"),
+    ("Given user `bobby`\nWhen the user sends `GET /users/bobby/contacts`\nThen HTTP 200",
+     "Given user `alice`\nWhen the user sends `GET /users/alice/contacts`\nThen HTTP 200", ""),
+    # A status after "status is" is a status.
+    ("Given x\nWhen the user sends `GET /items/400`\nThen the response status is 400",
+     "Given x\nWhen the user sends `GET /items/401`\nThen the response status is 401",
+     "expected result"),
+    # A field name is wording.
+    ("Given a contact `id=bc2`\nWhen deleted\nThen HTTP 204",
+     "Given a contact `name=bc2`\nWhen deleted\nThen HTTP 204", "field name"),
+    # A part of the path that names the route is the request.
+    ("Given x\nWhen the user sends `GET /api/v1/birthdays/bc2`\nThen HTTP 200",
+     "Given x\nWhen the user sends `GET /api/v1/contacts/bc2`\nThen HTTP 200", "names the route"),
+    ("Given x\nWhen the user sends `GET /api/v1/birthdays`\nThen HTTP 200",
+     "Given x\nWhen the user sends `GET /api/v2/birthdays`\nThen HTTP 200", "names the route"),
+    # A setting flips behaviour.
+    ("Given x\nWhen the user sends `DELETE /x/bc2?permanent=true`\nThen HTTP 204",
+     "Given x\nWhen the user sends `DELETE /x/bc2?permanent=false`\nThen HTTP 204", "setting"),
+    # The record named last in a path is a value.
+    ("Given a contact `id=aaa1`\nWhen the user sends `GET /api/v1/birthdays/bad`\nThen HTTP 404",
+     "Given a contact `id=aaa1`\nWhen the user sends `GET /api/v1/birthdays/zzz9`\nThen HTTP 404",
+     ""),
+    # An HTTP status is never carried through from the input.
+    ("Given 400 contacts\nWhen the list loads\nThen HTTP 400 is returned",
+     "Given 300 contacts\nWhen the list loads\nThen HTTP 400 is returned", ""),
+    ("Given 400 contacts\nWhen the list loads\nThen HTTP 400 is returned",
+     "Given 300 contacts\nWhen the list loads\nThen HTTP 300 is returned", "beyond the input"),
+])
+def test_input_corrections_change_values_not_the_request(detail, new, why):
+    refusal = spec_criteria.input_correction_refusal(
+        spec_criteria.Criterion(title="t", detail=detail), new)
+    if why:
+        assert why in refusal
+    else:
+        assert refusal == ""
+
+
+def test_a_one_line_criterion_has_its_own_correction_rule():
+    old = spec_criteria.Criterion("Returns HTTP 400 for a 2010 birth year")
+    refuse = spec_criteria.one_line_correction_refusal
+    assert refuse(old, "Returns HTTP 200 for a 2010 birth year") == ""
+    assert "one line" in refuse(old, "Given x\nThen y")
+    assert "fewer exact values" in refuse(old, "Returns an error")
+    assert "changes nothing" in refuse(old, "Returns  HTTP 400 for a 2010 birth year")
+    assert spec_criteria.correction_refusal(old, "Returns HTTP 200 for a 2010 birth year") == ""
+
+
+def test_a_title_two_criteria_share_is_not_rewritten():
+    spec = SPEC.replace('>   Then the screen says "Nobody"\n',
+                        '>   Then the screen says "Nobody"\n> Scenario: Empty\n>   Given none\n'
+                        '>   Then it is blank\n')
+    _, applied, refused = spec_criteria.rewrite(
+        spec, _change('Given no contacts\nWhen it loads\nThen the screen says "Nobody"'))
+    assert not applied and "more than one criterion" in refused[("STORY-001", "Empty")]
+
+
+HAND = """# Spec
+
+### Story: STORY-001 — A
+
+- one
+
+## 9. Checked by hand
+
+Ask Sam before release.
+
+The build does not test these. Check them yourself before release.
+
+| Story | Criterion | Kind | Why |
+| --- | --- | --- | --- |
+| STORY-001 | one | external-service | needs Stripe |
+|  | Both rules hold | open-contradiction | person's row |
+
+Signed off by QA.
+
+# Appendix
+
+Keep me.
+"""
+
+
+def test_the_by_hand_table_keeps_what_a_person_wrote():
+    rows = spec_criteria.parse_hand_checks(HAND)
+    # A row with an empty Story cell is a row.
+    assert spec_criteria.HandCheck("", "Both rules hold", "open-contradiction",
+                                   "person's row") in rows
+    written = spec_criteria.write_hand_checks(
+        HAND, rows + [spec_criteria.HandCheck("STORY-001", "two", "other-platform", "iOS")])
+    assert "## 9. Checked by hand" in written
+    assert "Ask Sam before release." in written and "Signed off by QA." in written
+    assert "# Appendix\n\nKeep me." in written
+    assert written.count("Check them yourself") == 1
+    assert len(spec_criteria.parse_hand_checks(written)) == 3
+    # With no rows, the person's words stay and the table goes.
+    empty = spec_criteria.write_hand_checks(HAND, [])
+    assert "Ask Sam" in empty and "| STORY-001" not in empty and "# Appendix" in empty
+
+
+def test_numbered_traceability_matrix_is_where_the_table_goes():
+    spec = "# Spec\n\n### Story: STORY-001 — A\n\n- one\n\n## 8. Traceability Matrix\n\n| a |\n"
+    written = spec_criteria.write_hand_checks(
+        spec, [spec_criteria.HandCheck("STORY-001", "one", "other-platform", "iOS")])
+    assert written.index("## Checked by hand") < written.index("## 8. Traceability Matrix")
+
+
+def test_the_fingerprint_is_not_part_of_the_databases_mark():
+    why = spec_criteria.with_hand_fingerprint("turns 17", "0123abcd")
+    assert spec_criteria.hand_fingerprint(why) == "0123abcd"
+    assert spec_criteria.with_hand_fingerprint(why, "ffffffff").endswith("[as checked: ffffffff]")
+    assert why.count("[as checked") == 1
+
+
+@pytest.mark.parametrize("heading", [
+    "## Assumptions and Dependencies", "## 9. Assumptions and Dependencies",
+    "## 9 Assumptions", "## 4.2. Assumptions"])
+def test_section_re_reads_numbered_headings(heading):
+    text = f"# T\n\n{heading}\n\n- ASM-001: x\n\n## Next\n"
+    match = spec_criteria.section_re("Assumptions", exact=False).search(text)
+    assert match and "ASM-001" in match.group(0) and "Next" not in match.group(0)
+
+
+def test_a_one_line_sentence_criterion_can_be_corrected():
+    old = spec_criteria.Criterion(
+        "Given a contact born 1990-03-14, when today is 2026-03-14, then the age shown is 35", "")
+    new = "Given a contact born 1990-03-14, when today is 2026-03-14, then the age shown is 36"
+    assert spec_criteria.one_line_correction_refusal(old, new) == ""
+    plain = spec_criteria.Criterion("The age shown is 35", "")
+    assert "stay one line" in spec_criteria.one_line_correction_refusal(
+        plain, "Given a contact, then the age shown is 36")
+
+
+HAND_SECTION = """# Spec
+
+## Checked by hand
+
+The build does not test these. Check them yourself before release.
+
+| Story | Criterion | Kind | Why |
+| --- | --- | --- | --- |
+| STORY-001 | A | usability | needs people |
+
+### Sub-notes
+
+| Device | OS |
+| --- | --- |
+| phone | iOS |
+"""
+
+
+def test_a_persons_own_table_in_the_section_is_not_rows():
+    rows = spec_criteria.parse_hand_checks(HAND_SECTION)
+    assert [(r.story_key, r.title) for r in rows] == [("STORY-001", "A")]
+
+
+def test_the_table_comes_back_where_it_was_and_keeps_a_persons_notes():
+    empty = spec_criteria.write_hand_checks(HAND_SECTION, [])
+    assert "| STORY-001 |" not in empty and "### Sub-notes" in empty and "| phone | iOS |" in empty
+    again = spec_criteria.write_hand_checks(
+        empty, [spec_criteria.HandCheck("STORY-002", "B", "usability", "x")])
+    assert again.index("| STORY-002 |") < again.index("### Sub-notes")
+    assert spec_criteria.parse_hand_checks(again) == [
+        spec_criteria.HandCheck("STORY-002", "B", "usability", "x")]

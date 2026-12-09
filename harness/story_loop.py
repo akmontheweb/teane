@@ -921,8 +921,10 @@ def story_complete_node(state: dict[str, Any]) -> dict[str, Any]:
         conn.close()
 
     # Reset per-story counters so the next story starts with a clean repair budget.
+    from harness.loop_counter_keys import SPEC_REVIEW_COUNTERS
+
     for key in ("patching", "repair", "compiler", "total_repairs",
-                "review_spec", "review_code"):
+                *SPEC_REVIEW_COUNTERS, "review_code"):
         loop_counter[key] = 0
 
     logger.info(

@@ -139,7 +139,8 @@ error). The reviewer SHOULD run in a thinking mode
 ### Config (new `decomposition` section; all config-driven per no-hardcoded-caps)
 
 `decomposition.quality_review` (bool, default **off**), `quality_enforce` (bool,
-default off), `quality_auto_remediate` (bool, default off — Phase 2),
+default off), `quality_remediate` (bool, default off — Phase 2; first named
+`quality_auto_remediate` in this plan),
 `max_remediation_cycles` (int), `max_stories_per_review` (int cap on prompt
 size). Registered across `cli.py` (`_KNOWN_TOP_LEVEL_KEYS` if new section,
 `_KNOWN_NESTED_KEYS`, `_TYPE_SCHEMA`) + `config_help.md`, and threaded into
@@ -283,7 +284,7 @@ dependency-blocked deferrals) at their shared source.
 5. [ ] **Phase 2 — bounded auto-remediation** — feed findings back for one targeted
        split/merge/rewrite pass, re-reconcile, cap via
        `decomposition.max_remediation_cycles`; deterministic-fixable findings
-       applied without the LLM where safe. Gated `quality_auto_remediate` (default
+       applied without the LLM where safe. Gated `quality_remediate` (default
        off).
 6. [ ] **Measure & decide** — run advisory on a real build (e.g. lumina), measure
        false-positive rate and the downstream-churn delta, then decide the
@@ -322,3 +323,15 @@ A review of the two amendments above found three ways a finding could be reporte
 - A finding whose named criteria matched none the rewrite may change fell back to every criterion of the story. Naming only an `[NFR:]` copy, or a paraphrased title, sent the others; the model rewrote one nobody flagged and the finding was marked `remediated`, which takes a high finding out of the enforce gate. The fallback to all criteria now applies only to a finding that names and quotes none; otherwise nothing is sent and the finding says "the criteria it names are not ones remediation may rewrite" or "are not among the story's criteria".
 - Two findings naming the same criterion: the second's rewrite was dropped and reported as "the model proposed no change". One rewrite is still used, now the cross-story one when only one finding cites another story (its rule accepts a correction as well as a rewording, so it was the one refused before), and the other finding names the finding whose rewrite was used.
 - A `rewrite_ac` finding the pass never took up (low severity, the zero-criteria finding, remediation off) had a blank Remediation cell. It now says why.
+
+
+## Amendment (2026-12-09): review of cf14b7b
+
+A review of the 2026-12-08 changes found that remediation still wrote rewrites no second reading had looked at, and that the review could pass a decomposition it had not read.
+
+- **Rewrites are confirmed before they are written.** Each rewrite is read by the specification check's confirming call (`spec_check.Confirmer`: does it follow the rules and still test its title?); one it does not confirm is not written. The readings share one budget and stop at the floor. A failure after the specification is written puts the specification, its check stamp and the database back. A rewrite that describes more than one scenario is refused (`spec_criteria.scenarios`): each scenario needs its own criterion, which is `split_ac`.
+- **A finding is remediated only when every criterion it names is written.** A finding that named two criteria and had one rewritten was marked `remediated`; it is now "partly addressed", naming what was left.
+- **The correction exception is for contradictions only.** The reviewer now says which other story a finding contradicts (`conflicts_with`); only such a finding may correct an expected result or an input. A finding that merely mentions another story may only add precision. A shared policy statement alone (`_shared_policy_only`) is not a contradiction.
+- **Large decompositions are reviewed whole.** More stories than `max_stories_per_review` were cut off; they are now reviewed in several prompts, and a prompt that fails is named in the review document ("The review did not finish") instead of reading as a clean review.
+- **The specification and its check stay in step.** Rows of the `Checked by hand` table for the criteria rewritten are removed, a finished specification check is carried over to the rewritten text (`spec_check.restamp`), and the run's `messages[0]` is refreshed from the rewritten specification, so later prompts do not build from the old examples.
+- **Low findings are reported.** The rubric no longer tells the reviewer to leave them out; they are advisory and never remediated unless `remediable_severities` includes `"low"`.

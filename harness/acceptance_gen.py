@@ -35,6 +35,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from harness import spec_criteria
+
 logger = logging.getLogger(__name__)
 
 
@@ -1844,7 +1846,6 @@ def criterion_as_specified(
     weighing two criteria a proved contradiction sets against each other, or the
     test-edit reviewer — rather than write a whole story.
     """
-    from harness import spec_criteria
     from harness import story_state as sst
     try:
         conn = sst.open_story_db(workspace_path=workspace_path)
@@ -1909,10 +1910,8 @@ def _trim_at_section(head: str, max_chars: int) -> str:
     return head[:cut] if cut > 0 else head[:max_chars]
 
 
-_TRACE_MATRIX_RE = re.compile(
-    r"^## Traceability matrix[ \t]*$.*?(?=^## |\Z)", re.M | re.S | re.I)
-_ASSUMPTIONS_RE = re.compile(
-    r"^## Assumptions[^\n]*$.*?(?=^## |\Z)", re.M | re.S | re.I)
+_TRACE_MATRIX_RE = spec_criteria.section_re("Traceability matrix")
+_ASSUMPTIONS_RE = spec_criteria.section_re("Assumptions", exact=False)
 
 #: Budget for the architecture excerpt. Sibling of
 #: ``_CROSS_CUTTING_MAX_CHARS`` and sized the same way: large enough to carry

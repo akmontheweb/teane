@@ -975,6 +975,10 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # Characters of the product specification the requirements reviewer
         # reads when looking for dropped requirements.
         "spec_review_product_spec_chars",
+        # Characters of SPEC_REQUIREMENTS.md the architecture review reads.
+        "spec_review_requirements_chars",
+        # Smallest size a review's full rewrite of a specification may have.
+        "spec_revise_min_size_ratio",
         # Rewrites the architecture step asks for when its document departs
         # from the locked technology stack (core_languages).
         "architecture_stack_fix_attempts",
@@ -1141,7 +1145,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
     "spec_check": frozenset({
         "enabled", "mode", "max_chars_per_call", "concurrency",
         "max_findings", "max_correction_attempts", "max_product_spec_chars",
-        "cache_warmup_seconds",
+        "cache_warmup_seconds", "max_incomplete_runs",
     }),
     "traceability": frozenset({
         "enforce", "enforce_reqs", "enforce_acs",
@@ -1587,6 +1591,8 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "node_throttle.max_related_evidence_files": (int,),
     "node_throttle.preflight_section_char_cap": (int,),
     "node_throttle.spec_review_product_spec_chars": (int,),
+    "node_throttle.spec_review_requirements_chars": (int,),
+    "node_throttle.spec_revise_min_size_ratio": (int, float),
     "node_throttle.architecture_stack_fix_attempts": (int,),
     "node_throttle.total_hard_cap_multiplier": (int,),
     "node_throttle.max_doc_review_cycles": (int,),
@@ -1747,6 +1753,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "spec_check.max_correction_attempts": (int,),
     "spec_check.max_product_spec_chars": (int,),
     "spec_check.cache_warmup_seconds": (int, float),
+    "spec_check.max_incomplete_runs": (int,),
     # End-of-run traceability gate. See installation_doc_node.
     "traceability.enforce": (bool,),
     "traceability.enforce_reqs": (bool,),
@@ -5909,16 +5916,11 @@ async def synthesize_requirements(
     if trust_errors:
         raise RuntimeError(f"Synthesised spec failed trust validation: {trust_errors}")
 
-    # Write the file
-    os.makedirs(output_dir, exist_ok=True)
+    # Written whole or not at all: a reader never sees half a specification.
+    from harness.metrics import write_atomic
+
     spec_path = os.path.join(output_dir, "SPEC_REQUIREMENTS.md")
-    try:
-        import aiofiles
-        async with aiofiles.open(spec_path, "w", encoding="utf-8") as f:
-            await f.write(content)
-    except ImportError:
-        with open(spec_path, "w", encoding="utf-8") as f:
-            f.write(content)
+    write_atomic(spec_path, content)
 
     logger.info("[requirements] SPEC_REQUIREMENTS.md written to %s (%d chars, cost=$%.6f).",
                  spec_path, len(content), cost_total)
@@ -5947,60 +5949,9 @@ def _read_spec_file(spec_path: str) -> str:
 # continuation lines up to the next `**Field:**` marker, section
 # separator, or heading. Adding new labels here should be validated
 # against a sample RSD before shipping.
-_PLANNER_ONLY_SPEC_FIELDS = (
-    "Business driver",
-    "Success metrics",
-    "Estimated size",
-    "Priority",
-    "Wave",
-    "Iteration",
-)
-
-
-def _slim_spec_for_prompt(spec_text: str) -> str:
-    """Remove planner-only sections from an agile RSD so the system prompt
-    injection carries only the fields the code-emission LLM (patching /
-    repair) actually needs.
-
-    Kept: assumptions, epic / feature / story titles, vision, scope,
-    out-of-scope, dependencies, acceptance criteria — everything that
-    grounds *what* to build.
-
-    Dropped: business drivers, success metrics, size, priority, wave —
-    everything that grounds *whether or when* to build. Those are
-    planner-only signals; carrying them into every LLM call inflates the
-    system prompt (and its cache footprint) without changing what code
-    the LLM writes.
-
-    Finsearch session 156032347 shipped a 243 KB system prompt; this
-    filter typically trims ~30% of that. Cache economics are preserved
-    because the transform runs once at load time — the resulting text is
-    still an immutable prefix across the session.
-
-    No-op on empty input and on files that don't contain any of the
-    stripped labels (waterfall SRS, plain markdown, ...); the ratio of
-    removed bytes is logged upstream so a wildly-off filter is visible.
-    """
-    if not spec_text:
-        return spec_text
-    import re
-    # One regex per field: match `**<Field>:** <anything until the next
-    # bold-field marker OR a horizontal rule OR EOF>`. Non-greedy so a
-    # long spec with many labels doesn't collapse into one match.
-    fields_alt = "|".join(re.escape(f) for f in _PLANNER_ONLY_SPEC_FIELDS)
-    pattern = re.compile(
-        # Line-starting **Field:** capture the rest of that line PLUS any
-        # continuation lines until we hit the next **Bold:** field, a
-        # horizontal rule (`---`), a Markdown heading (`# ` at line start),
-        # or the end of the string.
-        rf"^\*\*(?:{fields_alt}):\*\*[^\n]*(?:\n(?!\*\*[A-Za-z][^:]*:\*\*|---|#).*)*\n?",
-        flags=re.MULTILINE,
-    )
-    slimmed = pattern.sub("", spec_text)
-    # Collapse runs of blank lines the strip leaves behind so the
-    # rendered spec stays visually tidy for anyone dumping the prompt.
-    slimmed = re.sub(r"\n{3,}", "\n\n", slimmed)
-    return slimmed
+# Moved to harness.spec_slice, where the decomposition review also uses it
+# to refresh the system prompt after it rewrites criteria.
+from harness.spec_slice import slim_spec_for_prompt as _slim_spec_for_prompt  # noqa: E402
 
 
 async def _dispatch_with_continuation(
@@ -6156,6 +6107,25 @@ dependency, build and test command and `workspace_layout` stack changed to \
 the locked stack. Emit the whole document, starting with its first heading."""
 
 
+class ArchitectureFailed(RuntimeError):
+    """The architecture could not be written or reviewed. ``budget_usd`` is
+    what is left after every call it made: callers continue without an
+    architecture, and what was spent still comes off the run's budget."""
+
+    def __init__(self, message: str, *, budget_usd: float) -> None:
+        super().__init__(message)
+        self.budget_usd = budget_usd
+
+
+class _SynthesisFailed(RuntimeError):
+    """A synthesis that failed after paying for calls; ``cost_usd`` is what
+    they cost."""
+
+    def __init__(self, message: str, *, cost_usd: float) -> None:
+        super().__init__(message)
+        self.cost_usd = cost_usd
+
+
 async def synthesize_architecture(
     requirements_path: str,
     output_dir: str,
@@ -6263,11 +6233,15 @@ async def synthesize_architecture(
                 cache_family=f"planning:{label.replace(':', '_')}_synthesis",
             )
         except Exception as exc:
-            raise RuntimeError(f"LLM architecture synthesis failed: {exc}") from exc
+            # What the calls before this one cost still counts.
+            raise _SynthesisFailed(
+                f"LLM architecture synthesis failed: {exc}", cost_usd=cost_total,
+            ) from exc
         text, trust_errors = validate_synthesized_spec(raw.strip())
         if trust_errors:
-            raise RuntimeError(
-                f"Synthesised architecture spec failed trust validation: {trust_errors}"
+            raise _SynthesisFailed(
+                f"Synthesised architecture spec failed trust validation: {trust_errors}",
+                cost_usd=cost_total + cost,
             )
         return text, cost
 
@@ -6298,22 +6272,18 @@ async def synthesize_architecture(
         cost_total += cost
         violations = architecture_stack_violations(content, backend)
     if violations:
-        raise RuntimeError(
+        raise _SynthesisFailed(
             f"the architecture still departs from the locked technology stack "
             f"after {attempt} rewrite(s) (node_throttle."
             f"architecture_stack_fix_attempts={fix_attempts}): "
-            + "; ".join(violations)
+            + "; ".join(violations),
+            cost_usd=cost_total,
         )
 
-    os.makedirs(output_dir, exist_ok=True)
+    from harness.metrics import write_atomic
+
     spec_path = os.path.join(output_dir, "SPEC_ARCHITECTURE.md")
-    try:
-        import aiofiles
-        async with aiofiles.open(spec_path, "w", encoding="utf-8") as f:
-            await f.write(content)
-    except ImportError:
-        with open(spec_path, "w", encoding="utf-8") as f:
-            f.write(content)
+    write_atomic(spec_path, content)
 
     logger.info(
         "[architecture] SPEC_ARCHITECTURE.md written to %s (%d chars, cost=$%.6f).",
@@ -6340,13 +6310,20 @@ async def _synthesize_reviewed_architecture(
     """
     from harness.graph import get_gateway_config, review_and_revise_spec
 
-    arch_path, synth_cost = await synthesize_architecture(
-        requirements_path=requirements_path,
-        output_dir=output_dir,
-        gateway=gateway,
-        budget_remaining_usd=budget_usd,
-        config=config,
-    )
+    try:
+        arch_path, synth_cost = await synthesize_architecture(
+            requirements_path=requirements_path,
+            output_dir=output_dir,
+            gateway=gateway,
+            budget_remaining_usd=budget_usd,
+            config=config,
+        )
+    except Exception as exc:
+        # What the failed synthesis spent was once never charged (review of
+        # cf14b7b).
+        raise ArchitectureFailed(
+            str(exc), budget_usd=budget_usd - float(getattr(exc, "cost_usd", 0.0)),
+        ) from exc
     budget_usd -= synth_cost
     # Same adversarial doc-reviewer pass we run on requirements — the
     # architecture spec drives every downstream patch, so skipping the
@@ -6397,6 +6374,7 @@ async def _synthesize_reviewed_architecture(
             llm_dispatch_config=config.get("llm_dispatch", {}),
             harness_config=config,
         )
+        budget_usd = review.get("new_budget_usd", budget_usd)
         if not (review["ok"] and review.get("review_path")):
             logger.info(
                 "[architecture] Cycle %d/%d: reviewer did not complete cleanly "
@@ -6408,14 +6386,14 @@ async def _synthesize_reviewed_architecture(
             cycle, max_review_cycles, review["review_path"],
             "revised in place" if review.get("revised") else "left unrevised",
         )
-        budget_usd = review["new_budget_usd"]
         if review.get("stack_violations"):
             # The review writes no off-stack rewrite and the synthesis
             # writes no off-stack document, so this is a defect: never build
             # from an architecture for another stack.
-            raise RuntimeError(
+            raise ArchitectureFailed(
                 "the reviewed architecture departs from the locked technology "
-                "stack: " + "; ".join(review["stack_violations"]))
+                "stack: " + "; ".join(review["stack_violations"]),
+                budget_usd=budget_usd)
     return arch_path, budget_usd
 
 
@@ -6504,6 +6482,7 @@ async def _reusable_architecture(
             user_goal=user_goal,
         )
     except Exception as exc:  # noqa: BLE001 — same fallback as a fresh run
+        budget_usd = getattr(exc, "budget_usd", budget_usd)
         # A failure after the new document was written (in its review) leaves
         # an on-stack document: keep it. Only an off-stack one is moved aside.
         written = _read_spec_file(current) if os.path.isfile(current) else ""
@@ -6800,12 +6779,12 @@ async def _refine_requirements(
     gateway: Any,
     *,
     budget_remaining_usd: Optional[float] = None,
-) -> str:
+) -> tuple[str, float]:
     """
     Refine an existing SPEC_REQUIREMENTS.md with additional user notes.
     Overwrites the file with the updated version.
 
-    Returns the updated spec content.
+    Returns ``(the updated spec content, cost in USD)``.
     """
     current_spec = _read_spec_file(spec_path)
     if not current_spec:
@@ -6831,7 +6810,7 @@ updated SPEC_REQUIREMENTS.md document."""
         {"role": "user", "content": refine_prompt},
     ]
 
-    content_raw, _cost_total = await _dispatch_with_continuation(
+    content_raw, cost_total = await _dispatch_with_continuation(
         gateway=gateway,
         messages=messages,
         role=NodeRole.PLANNING,
@@ -6843,18 +6822,15 @@ updated SPEC_REQUIREMENTS.md document."""
 
     content = content_raw.strip()
     if not content:
-        raise RuntimeError("LLM returned empty content for specification refinement.")
+        raise _SynthesisFailed(
+            "LLM returned empty content for specification refinement.", cost_usd=cost_total)
 
-    try:
-        import aiofiles
-        async with aiofiles.open(spec_path, "w", encoding="utf-8") as f:
-            await f.write(content)
-    except ImportError:
-        with open(spec_path, "w", encoding="utf-8") as f:
-            f.write(content)
+    from harness.metrics import write_atomic
 
-    logger.info("[requirements] SPEC_REQUIREMENTS.md refined (%d chars).", len(content))
-    return content
+    write_atomic(spec_path, content)
+    logger.info("[requirements] SPEC_REQUIREMENTS.md refined (%d chars, cost=$%.6f).",
+                len(content), cost_total)
+    return content, cost_total
 
 
 # Longest product-goal context handed to the NFR classifier and the spec
@@ -7018,9 +6994,10 @@ async def _classify_and_tag_nfrs_in_spec(
     )
     tagged = _decomp._inject_nfr_class_markers(spec, labels)
     if tagged != spec:
+        from harness.metrics import write_atomic
+
         try:
-            with open(spec_path, "w", encoding="utf-8") as f:
-                f.write(tagged)
+            write_atomic(spec_path, tagged)
         except OSError:
             return budget_usd
     n_constraint = sum(1 for v in labels.values() if v == "constraint")
@@ -7059,9 +7036,43 @@ async def _check_requirements_spec(
     return result.budget_remaining_usd
 
 
+async def _reviewed_and_checked(
+    spec_path: str, gateway: Any, config: dict[str, Any], budget_usd: float, *,
+    product_spec: str, budget_floor_usd: float,
+) -> tuple[str, float]:
+    """The requirements gate, with every text a person approves checked.
+
+    A refinement or a person's edit at the gate is checked like the
+    synthesised text was (review of cf14b7b: it went to the architecture
+    unchecked). The check runs only when the gate changed the text: run on
+    an unchanged one it read an unfinished check's specification again in
+    the same run. When the check then corrects what the person approved, the
+    gate shows them the corrected text (headless, it approves at once)."""
+    while True:
+        shown = _read_spec_file(spec_path) or ""
+        approved, budget = await interactive_review_loop(
+            spec_path, gateway, budget_remaining_usd=budget_usd,
+        )
+        budget_usd = budget_usd if budget is None else budget
+        if (_read_spec_file(spec_path) or "") == shown:
+            return approved, budget_usd
+        before_check = _read_spec_file(spec_path) or ""
+        budget_usd = await _check_requirements_spec(
+            spec_path, gateway, config, budget_usd,
+            product_spec=product_spec, decide_conflicts=True,
+            budget_floor_usd=budget_floor_usd,
+        )
+        after_check = _read_spec_file(spec_path) or ""
+        if after_check == before_check:
+            return after_check or approved, budget_usd
+        logger.info(
+            "[requirements] The check corrected the approved specification; "
+            "showing it again. See docs/SPEC_CHECK.md.")
+
+
 async def interactive_review_loop(
     spec_path: str, gateway: Any, *, budget_remaining_usd: Optional[float] = None,
-) -> str:
+) -> tuple[str, Optional[float]]:
     """
     Interactive terminal review loop for SPEC_REQUIREMENTS.md.
 
@@ -7081,8 +7092,10 @@ async def interactive_review_loop(
         gateway: Initialized LLM Gateway instance for refinement.
 
     Returns:
-        The final approved specification content (to be used as messages[0]).
+        ``(the approved specification content, the budget left)``: each
+        refinement is paid from ``budget_remaining_usd``.
     """
+    budget = budget_remaining_usd
     while True:
         spec_content = _read_spec_file(spec_path)
         spec_size = len(spec_content) if spec_content else 0
@@ -7099,7 +7112,7 @@ async def interactive_review_loop(
                 "Locking spec at %d chars.",
                 spec_size,
             )
-            return spec_content
+            return spec_content, budget
 
         print()
         print("=" * 72)
@@ -7131,7 +7144,7 @@ async def interactive_review_loop(
         if choice == "a":
             # Approve: return the current content as the locked spec
             logger.info("[requirements] Specification approved (%d chars).", spec_size)
-            return spec_content
+            return spec_content, budget
 
         elif choice == "b":
             # Refine: get feedback, send to LLM, overwrite, loop
@@ -7147,12 +7160,17 @@ async def interactive_review_loop(
                 # Async path: the surrounding cmd_run loop owns the event
                 # loop, so we await directly. Earlier code wrapped this in
                 # asyncio.run() and tripped "loop already running".
-                updated = await _refine_requirements(
+                updated, cost = await _refine_requirements(
                     spec_path, notes, gateway,
-                    budget_remaining_usd=budget_remaining_usd,
+                    budget_remaining_usd=budget,
                 )
+                if budget is not None:
+                    budget -= cost
                 print(f"[Refine] Specification updated ({len(updated):,} chars).")
             except Exception as exc:
+                # What a failed refinement paid for still comes off.
+                if budget is not None:
+                    budget -= float(getattr(exc, "cost_usd", 0.0))
                 print(f"[Refine] Error: {exc}")
             # Loop back to menu
 
@@ -7166,7 +7184,7 @@ async def interactive_review_loop(
             spec_content = _read_spec_file(spec_path)
             if spec_content:
                 logger.info("[requirements] Manual edits confirmed (%d chars).", len(spec_content))
-                return spec_content
+                return spec_content, budget
             else:
                 print("[Manual] Warning: Could not read the file. Returning to menu.")
                 continue
@@ -9003,11 +9021,16 @@ async def cmd_run(args: argparse.Namespace) -> int:
             spec_arch_path = os.path.join(
                 workspace_path, "docs", "SPEC_ARCHITECTURE.md",
             )
-            budget_usd = await _check_requirements_spec(
-                spec_req_path, gateway, config, budget_usd,
-                product_spec=preloaded_consolidated_spec or "",
-                decide_conflicts=False, budget_floor_usd=low_budget_skip_usd,
-            )
+            # `teane test` verifies an application already built from these
+            # documents: it neither corrects the specification nor rewrites
+            # the architecture (review of cf14b7b).
+            _verifying = getattr(args, "flow", "build") == "test"
+            if not _verifying:
+                budget_usd = await _check_requirements_spec(
+                    spec_req_path, gateway, config, budget_usd,
+                    product_spec=preloaded_consolidated_spec or "",
+                    decide_conflicts=False, budget_floor_usd=low_budget_skip_usd,
+                )
             _raw_spec = _read_spec_file(spec_req_path) or ""
             spec_override = _slim_spec_for_prompt(_raw_spec)
             logger.info(
@@ -9022,18 +9045,19 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 _read_spec_file(spec_arch_path)
                 if os.path.exists(spec_arch_path) else ""
             )
-            arch_content, budget_usd = await _reusable_architecture(
-                arch_content,
-                requirements_path=spec_req_path,
-                output_dir=os.path.dirname(spec_arch_path),
-                gateway=gateway,
-                budget_usd=budget_usd,
-                config=config,
-                low_budget_skip_usd=low_budget_skip_usd,
-                user_goal=_derive_user_goal(
-                    getattr(args, "prompt", None), preloaded_consolidated_spec,
-                ),
-            )
+            if not _verifying:
+                arch_content, budget_usd = await _reusable_architecture(
+                    arch_content,
+                    requirements_path=spec_req_path,
+                    output_dir=os.path.dirname(spec_arch_path),
+                    gateway=gateway,
+                    budget_usd=budget_usd,
+                    config=config,
+                    low_budget_skip_usd=low_budget_skip_usd,
+                    user_goal=_derive_user_goal(
+                        getattr(args, "prompt", None), preloaded_consolidated_spec,
+                    ),
+                )
             if arch_content:
                 spec_override = (
                     f"{spec_override}\n\n"
@@ -9147,6 +9171,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
                         llm_dispatch_config=config.get("llm_dispatch", {}),
                         original_product_spec=preloaded_consolidated_spec or "",
                     )
+                    # What the review spent comes off the budget whether or
+                    # not it finished (review of cf14b7b).
+                    budget_usd = review_result.get("new_budget_usd", budget_usd)
                     if review_result["ok"] and review_result.get("review_path"):
                         logger.info(
                             "[requirements] Cycle %d/%d: review written to %s; "
@@ -9154,7 +9181,6 @@ async def cmd_run(args: argparse.Namespace) -> int:
                             cycle, max_review_cycles, review_result["review_path"],
                             "revised in place" if review_result.get("revised") else "left unrevised",
                         )
-                        budget_usd = review_result["new_budget_usd"]
                     else:
                         # Reviewer failed (bad JSON, dispatch error, etc.).
                         # Helper already logged the reason; abandon the
@@ -9192,8 +9218,10 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 decide_conflicts=True, budget_floor_usd=low_budget_skip_usd,
             )
             logger.info("[requirements] Specification synthesized. Entering review loop.")
-            _raw_reviewed_spec = await interactive_review_loop(
-                spec_path, gateway, budget_remaining_usd=budget_usd,
+            _raw_reviewed_spec, budget_usd = await _reviewed_and_checked(
+                spec_path, gateway, config, budget_usd,
+                product_spec=preloaded_consolidated_spec or "",
+                budget_floor_usd=low_budget_skip_usd,
             )
             spec_override = _slim_spec_for_prompt(_raw_reviewed_spec)
             logger.info(
@@ -9240,6 +9268,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
                             len(arch_content),
                         )
                 except Exception as exc:
+                    budget_usd = getattr(exc, "budget_usd", budget_usd)
                     logger.warning(
                         "[architecture] Architecture synthesis failed: %s. "
                         "Continuing without SPEC_ARCHITECTURE.md.",
@@ -9493,6 +9522,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     _report_hand_checks(
         final_state, workspace_path, getattr(args, "flow", "build"),
     )
+    _report_spec_check(workspace_path, config, getattr(args, "flow", "build"))
 
     # Archive consumed change-request files (.txt / .md / .pdf) into
     # <change_requests_dir>/applied/<session-id>/ along with a manifest.json.
@@ -9604,6 +9634,21 @@ def _report_hand_checks(
         final_state["node_state"] = {
             **node_state, "spec_contradictions_open": len(unresolved),
         }
+
+
+def _report_spec_check(workspace_path: str, config: dict[str, Any], flow: str) -> None:
+    """Say at the end of a build when the specification it was built from was
+    not fully checked (ADR-0017)."""
+    if flow not in ("build", "patch"):
+        return
+    from harness import spec_check
+
+    why = spec_check.unfinished(workspace_path, config)
+    if why:
+        logger.warning(
+            "[cli] SPEC CHECK: %s. The build may have tested wrong examples. "
+            "See docs/SPEC_CHECK.md.", why,
+        )
 
 
 def _report_screen_criteria(

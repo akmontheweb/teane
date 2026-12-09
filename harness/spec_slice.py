@@ -341,3 +341,61 @@ def apply_to_messages(
         "saved_chars": max(0, len(region) - len(preamble) - len(extract)),
     }
     return msgs, telemetry
+
+
+#: "Success metrics" is not among them: lumina's are rules the code must
+#: meet ("100% of sensitive fields are excluded from export unless explicitly
+#: requested"), and slimming took them from the code generator (review of
+#: cf14b7b).
+_PLANNER_ONLY_SPEC_FIELDS = (
+    "Business driver",
+    "Estimated size",
+    "Priority",
+    "Wave",
+    "Iteration",
+)
+
+
+def slim_spec_for_prompt(spec_text: str) -> str:
+    """Remove planner-only sections from an agile RSD so the system prompt
+    injection carries only the fields the code-emission LLM (patching /
+    repair) actually needs.
+
+    Kept: assumptions, epic / feature / story titles, vision, scope,
+    out-of-scope, dependencies, acceptance criteria — everything that
+    grounds *what* to build.
+
+    Dropped: business drivers, size, priority, wave —
+    everything that grounds *whether or when* to build. Those are
+    planner-only signals; carrying them into every LLM call inflates the
+    system prompt (and its cache footprint) without changing what code
+    the LLM writes.
+
+    Finsearch session 156032347 shipped a 243 KB system prompt; this
+    filter typically trims ~30% of that. Cache economics are preserved
+    because the transform runs once at load time — the resulting text is
+    still an immutable prefix across the session.
+
+    No-op on empty input and on files that don't contain any of the
+    stripped labels (waterfall SRS, plain markdown, ...); the ratio of
+    removed bytes is logged upstream so a wildly-off filter is visible.
+    """
+    if not spec_text:
+        return spec_text
+    # One regex per field: match `**<Field>:** <anything until the next
+    # bold-field marker OR a horizontal rule OR EOF>`. Non-greedy so a
+    # long spec with many labels doesn't collapse into one match.
+    fields_alt = "|".join(re.escape(f) for f in _PLANNER_ONLY_SPEC_FIELDS)
+    pattern = re.compile(
+        # Line-starting **Field:** capture the rest of that line PLUS any
+        # continuation lines until we hit the next **Bold:** field, a
+        # horizontal rule (`---`), a Markdown heading (`# ` at line start),
+        # or the end of the string.
+        rf"^\*\*(?:{fields_alt}):\*\*[^\n]*(?:\n(?!\*\*[A-Za-z][^:]*:\*\*|---|#).*)*\n?",
+        flags=re.MULTILINE,
+    )
+    slimmed = pattern.sub("", spec_text)
+    # Collapse runs of blank lines the strip leaves behind so the
+    # rendered spec stays visually tidy for anyone dumping the prompt.
+    slimmed = re.sub(r"\n{3,}", "\n\n", slimmed)
+    return slimmed

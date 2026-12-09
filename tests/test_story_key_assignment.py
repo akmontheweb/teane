@@ -142,6 +142,54 @@ class TestReconcilerKeyMatchNeedsTheTitle:
         assert matches["STORY-002"]["story_key"] == "STORY-002"
 
 
+    def test_a_key_match_is_kept_when_the_closer_spec_story_keeps_its_own(self, caplog):
+        # Review of cf14b7b: stored STORY-006 is closer to spec STORY-008's
+        # title than to its own, so it was un-matched from STORY-006; spec
+        # STORY-008 then matched its own stored story anyway, and STORY-006
+        # was left with no files and logged as drift.
+        spec = [
+            {"story_key": "STORY-006", "title": "Update an existing birthday record"},
+            {"story_key": "STORY-008", "title": "View a birthday record"},
+        ]
+        stored = [
+            {"story_key": "STORY-006", "title": "Edit a birthday record"},
+            {"story_key": "STORY-008", "title": "Record detail page"},
+        ]
+        from harness.spec_reconciler import _title_similarity as sim
+        assert sim(spec[1]["title"], stored[0]["title"]) > max(
+            sim(spec[0]["title"], stored[0]["title"]), 0.55)
+        matches = _match_llm_to_spec(spec, stored)
+        assert matches["STORY-006"]["story_key"] == "STORY-006"
+        assert matches["STORY-008"]["story_key"] == "STORY-008"
+        assert "not matched by key" not in caplog.text
+        assert "SPEC DRIFT" not in caplog.text
+
+    def test_a_stored_story_under_a_free_key_goes_to_its_title(self):
+        # Only STORY-001 was stored, and it is STORY-002's story.
+        spec = [
+            {"story_key": "STORY-001", "title": "Create birthday record"},
+            {"story_key": "STORY-002", "title": "View Quick Insights zone"},
+        ]
+        stored = [{"story_key": "STORY-001", "title": "View Quick Insights zone"}]
+        matches = _match_llm_to_spec(spec, stored)
+        assert "STORY-001" not in matches
+        assert matches["STORY-002"]["title"] == "View Quick Insights zone"
+
+    def test_raw_keys_match_canonical_ones(self):
+        spec = [{"story_key": "STORY-004", "title": "Create birthday record"}]
+        stored = [{"story_key": "STORY-4", "title": "Add an entry"}]
+        assert _match_llm_to_spec(spec, stored)["STORY-004"]["story_key"] == "STORY-4"
+
+
+def test_max_weight_assignment_finds_the_best_total():
+    from harness.spec_reconciler import _max_weight_assignment
+    # Greedy would take (0, 0)=0.9 and leave row 1 with nothing.
+    assert sorted(_max_weight_assignment([[0.9, 0.8], [0.85, 0.0]])) == [(0, 1), (1, 0)]
+    assert _max_weight_assignment([]) == []
+    assert _max_weight_assignment([[0.0, 0.0]]) == []
+    assert sorted(_max_weight_assignment([[0.5], [0.7], [0.1]])) == [(1, 0)]
+
+
 def test_a_legacy_raw_key_counts_as_taken(conn):
     # Review of 2026-12-08: keys in use were compared raw, so a row stored as
     # STORY-1 did not stop a new STORY-001.
@@ -156,3 +204,12 @@ def test_a_legacy_raw_key_counts_as_taken(conn):
     assert keys == ["STORY-010", "STORY-009"]
     # A dependency on the legacy story's key still names that story.
     assert story_state.get_story(conn, "ws", "STORY-009")["depends_on"] == ["STORY-001"]
+
+
+def test_a_fence_of_the_other_kind_does_not_close_a_block():
+    from harness.spec_reconciler import story_spans
+
+    text = ("### STORY-001 — A\n~~~\n```\n~~~\nafter\n```gherkin\n# c\n```\n"
+            "still A\n## Trace\n")
+    (_key, _title, start, end), = story_spans(text)
+    assert "still A" in text[start:end] and "## Trace" not in text[start:end]

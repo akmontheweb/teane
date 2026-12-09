@@ -425,3 +425,317 @@ def test_an_architecture_still_off_stack_after_review_is_asked_about(tmp_path, m
     assert delta["node_state"]["stack_violations"] == ["root `client` declares stack `vue`"]
     questions = delta["discovery_questions"]["modules"][-1]["questions"]
     assert "`vue`" in questions[0]["text"]
+
+
+# ---------------------------------------------------------------------------
+# Review of cf14b7b: what a review's rewrite may do
+# ---------------------------------------------------------------------------
+
+REQ = """# Spec
+
+## 3. Product decisions
+
+- R1: ids are UUIDs.
+
+### Story: STORY-001 — Delete
+
+**Acceptance Criteria:**
+
+- **Scenario: Missing record**
+- Given no record
+- When it is deleted
+- Then 404
+
+## 9. Assumptions and Dependencies
+
+- **ASM-001:** Single user.
+
+## Checked by hand
+
+| Story | Criterion | Kind | Why |
+| --- | --- | --- | --- |
+| STORY-001 | Missing record | open-contradiction | 400 vs 404 |
+"""
+
+
+def _planning_prompt(gw) -> str:
+    return next(str(m[-1]["content"]) for role, m in gw.calls if role == NodeRole.PLANNING)
+
+
+@pytest.mark.parametrize("revised, lost", [
+    (REQ.replace("- **ASM-001:** Single user.\n", ""), "ASM-001"),
+    (REQ.replace("## 3. Product decisions", "## Decisions"), "product decisions"),
+    (REQ.replace("**Scenario: Missing record**", "**Scenario: Unknown record**"),
+     "STORY-001: missing record"),
+    (REQ.replace("| STORY-001 | Missing record | open-contradiction | 400 vs 404 |\n", ""),
+     "'Checked by hand'"),
+    ("# Spec\n## 3. Product decisions\n", "characters against"),
+])
+def test_a_rewrite_that_loses_content_is_not_written(tmp_path, caplog, revised, lost):
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text(REQ)
+    res = _run(_StubGateway(json.dumps({"followup_questions": []}), revised),
+               str(spec), "REQUIREMENTS")
+    assert not res["revised"] and spec.read_text() == REQ
+    assert any(lost in why for why in res["rewrite_refused"])
+    assert "lost content" in caplog.text
+
+
+def test_a_rewrite_that_keeps_everything_is_written(tmp_path):
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text(REQ)
+    revised = REQ.replace("Then 404", "Then the response is HTTP 404")
+    res = _run(_StubGateway(json.dumps({"followup_questions": []}), revised),
+               str(spec), "REQUIREMENTS")
+    assert res["revised"] and spec.read_text() == revised.strip()
+
+
+def test_the_requirements_rewrite_keeps_rules_and_answers_no_questions(tmp_path):
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text(REQ)
+    critique = {"ambiguity": ["is it soft delete?"],
+                "followup_questions": [{"id": "R1", "text": "Soft or hard delete?"}]}
+    gw = _StubGateway(json.dumps(critique), REQ)
+    _run(gw, str(spec), "REQUIREMENTS")
+    prompt = _planning_prompt(gw)
+    assert "Never change a rule to fit an example" in prompt
+    assert "do not invent a decision" in prompt
+    assert "Soft or hard delete?" not in prompt and "followup_questions" not in prompt
+    assert "is it soft delete?" in prompt
+
+
+def test_the_architecture_rewrite_gets_the_requirements_and_only_its_items(tmp_path):
+    (tmp_path / "SPEC_REQUIREMENTS.md").write_text(REQ)
+    spec = tmp_path / "SPEC_ARCHITECTURE.md"
+    spec.write_text("# Architecture\n\n## Components\n\n- api\n")
+    critique = {"structural_gaps": ["STORY-001: no owner for deletion"],
+                "contradictions": ["the api uses integer ids",
+                                   "REQUIREMENTS-INTERNAL: an example uses 400"],
+                "ambiguity": ["how big is the cache?"],
+                "followup_questions": [{"id": "R1", "text": "Which cloud?"}]}
+    gw = _StubGateway(json.dumps(critique), "# Architecture\n\n## Components\n\n- api\n- delete\n")
+    _run(gw, str(spec), "ARCHITECTURE")
+    prompt = _planning_prompt(gw)
+    assert "no owner for deletion" in prompt and "integer ids" in prompt
+    assert "Requirements Specification" in prompt and "ASM-001" in prompt
+    for absent in ("REQUIREMENTS-INTERNAL: an example", "how big is the cache?", "Which cloud?"):
+        assert absent not in prompt
+
+
+def test_a_long_requirements_document_keeps_its_assumptions_and_hand_checks(
+        tmp_path, monkeypatch, caplog):
+    from harness import graph
+
+    class _Config:
+        spec_review_requirements_chars = 4000
+
+    monkeypatch.setattr(graph, "get_gateway_config", lambda: _Config())
+    long = REQ.replace("## 9. Assumptions", "".join(
+        f"\n### Story: STORY-{n:03d} — Filler\n\nWords {'x' * 200}\n"
+        for n in range(2, 60)) + "\n## 9. Assumptions")
+    (tmp_path / "SPEC_REQUIREMENTS.md").write_text(long)
+    spec = tmp_path / "SPEC_ARCHITECTURE.md"
+    spec.write_text("# Architecture\n")
+    gw = _StubGateway(json.dumps({"followup_questions": []}), "# Architecture\n")
+    _run(gw, str(spec), "ARCHITECTURE")
+    prompt = _doc_user_prompts(gw)[0]
+    assert "ASM-001" in prompt and "400 vs 404" in prompt
+    assert "characters of the requirements are not shown" in prompt
+    assert "spec_review_requirements_chars" in caplog.text
+
+
+def test_the_json_repair_asks_for_the_keys_the_review_uses(tmp_path):
+    seen = {}
+
+    class _Broken(_StubGateway):
+        async def dispatch(self, messages, role, budget_remaining_usd, **kw):
+            if role == NodeRole.DOC_REVIEWER and len(self.calls) == 1:
+                seen["repair"] = "\n".join(str(m.get("content")) for m in messages)
+            return await super().dispatch(messages, role, budget_remaining_usd, **kw)
+
+    spec = tmp_path / "SPEC_ARCHITECTURE.md"
+    spec.write_text("# A\n")
+    _run(_Broken("not json {", "# A\n"), str(spec), "ARCHITECTURE")
+    assert "'structural_gaps'" in seen["repair"] and "'issues'" not in seen["repair"]
+
+
+# Review of cf14b7b: the discovery flow keeps the reviewed specification and
+# checks it.
+
+
+def test_discovery_answers_are_added_to_the_reviewed_spec(tmp_path):
+    from harness.graph import write_spec_node
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "SPEC_REQUIREMENTS.md").write_text(REQ)
+    messages = [{"role": "user", "content": "old answer"},
+                {"role": "user", "content": "Soft delete, please."}]
+    out = asyncio.run(write_spec_node({
+        "current_gate": "REQUIREMENTS", "workspace_path": str(tmp_path),
+        "messages": messages,
+        "loop_counter": {"review_spec:REQUIREMENTS": 1,
+                         "spec_written_messages:REQUIREMENTS": 1},
+    }))
+    written = (docs / "SPEC_REQUIREMENTS.md").read_text()
+    assert written.startswith(REQ.rstrip("\n"))
+    assert "## Answers from the discovery interview" in written
+    assert "Soft delete, please." in written and "old answer" not in written
+    assert out["loop_counter"]["spec_written_messages:REQUIREMENTS"] == 2
+
+
+def _discovery_state(tmp_path, gate="REQUIREMENTS", **extra):
+    return {"current_gate": gate, "workspace_path": str(tmp_path),
+            "spec_requirements_path": str(tmp_path / "SPEC_REQUIREMENTS.md"),
+            "spec_architecture_path": str(tmp_path / "SPEC_ARCHITECTURE.md"),
+            "harness_config": {}, "budget_remaining_usd": 1.0,
+            "loop_counter": {}, "messages": [], **extra}
+
+
+def _stub_review(monkeypatch, critique):
+    from harness import graph
+
+    async def _fake_review(spec_path, gate, **kwargs):
+        return {"ok": True, "new_budget_usd": 0.9, "review_path": "r.md",
+                "critique": critique, "token_usage_list": [], "stack_violations": []}
+
+    class _Config:
+        doc_reviewer_primary = "stub:reviewer"
+        max_doc_review_cycles = 1
+
+    class _Gateway:
+        def aggregate_tokens(self, tracker, usage):
+            return tracker
+
+    monkeypatch.setattr(graph, "review_and_revise_spec", _fake_review)
+    monkeypatch.setattr(graph, "get_gateway_config", lambda: _Config())
+    monkeypatch.setattr(graph, "get_gateway", lambda: _Gateway())
+
+
+def test_each_document_has_its_own_review_cycles(tmp_path, monkeypatch):
+    from harness import graph
+
+    _stub_review(monkeypatch, {})
+    (tmp_path / "SPEC_ARCHITECTURE.md").write_text("# A")
+    delta = asyncio.run(graph.spec_review_node(_discovery_state(
+        tmp_path, "ARCHITECTURE",
+        loop_counter={"review_spec": 1, "review_spec:REQUIREMENTS": 1})))
+    assert not delta["node_state"]["skipped"]
+    assert delta["loop_counter"]["review_spec:ARCHITECTURE"] == 1
+
+
+@pytest.mark.parametrize("followups, checked", [([], True), (["ask"], False)])
+def test_the_requirements_are_checked_before_the_gate(tmp_path, monkeypatch, followups, checked):
+    from harness import graph, spec_check
+
+    (tmp_path / "SPEC_REQUIREMENTS.md").write_text(REQ)
+    critique = {"followup_questions": [{"id": "R1", "text": q} for q in followups]}
+    _stub_review(monkeypatch, critique)
+    seen = []
+
+    async def _check(path, gateway, budget, **kw):
+        seen.append((path, budget, kw["decide_conflicts"]))
+        return spec_check.CheckResult(budget_remaining_usd=budget - 0.3)
+
+    monkeypatch.setattr(spec_check, "check_spec", _check)
+    delta = asyncio.run(graph.spec_review_node(_discovery_state(tmp_path)))
+    if checked:
+        assert seen == [(str(tmp_path / "SPEC_REQUIREMENTS.md"), 0.9, True)]
+        assert delta["budget_remaining_usd"] == pytest.approx(0.6)
+    else:
+        assert seen == [] and delta["budget_remaining_usd"] == 0.9
+
+
+# Review of the cf14b7b fixes.
+
+
+@pytest.mark.parametrize("revised", [
+    REQ.replace("— Delete", "— Delete").replace("Missing record", "Missing   record"),
+    REQ.replace("## 3. Product decisions", "## 3. **Product decisions**"),
+    REQ.replace("## Checked by hand", "## **Checked by hand**"),
+    REQ.replace("STORY-001", "STORY-1"),
+])
+def test_restyling_is_not_a_loss(revised):
+    from harness.graph import _rewrite_losses
+    assert _rewrite_losses(REQ, revised, "REQUIREMENTS") == []
+    amp = REQ.replace("Product decisions", "Product & decisions")
+    assert _rewrite_losses(amp, amp.replace("&", "and"), "REQUIREMENTS") == []
+
+
+def test_curly_quotes_straightened_are_not_a_loss():
+    from harness.graph import _rewrite_losses
+    curly = REQ.replace("Missing record", "Today’s record")
+    assert _rewrite_losses(curly, curly.replace("’", "'"), "REQUIREMENTS") == []
+
+
+def test_ids_with_a_qualifier_and_ids_only_in_the_matrix():
+    from harness.graph import _rewrite_losses
+    spec = REQ + "\n### NFR-SEC-001 — Encrypt\n\nAll data at rest is encrypted.\n"
+    assert "NFR-SEC-001" in " ".join(_rewrite_losses(
+        spec, REQ + "\n" + "x" * 80, "REQUIREMENTS"))
+    matrix = "\n## 8. Traceability Matrix\n\n| FEAT-009 | STORY-001 |\n"
+    assert "FEAT-009" in " ".join(_rewrite_losses(
+        REQ.replace("- R1", "### FEAT-009 Things\n\n- R1") + matrix,
+        REQ + "\n" + "y" * 40 + matrix, "REQUIREMENTS"))
+
+
+def test_the_architecture_may_drop_a_copied_requirement():
+    from harness.graph import _rewrite_losses
+    arch = ("# A\n\n## Components\n\n- api (STORY-001)\n- FR-007: the full rule text copied here\n"
+            + "- a component described at length\n" * 10)
+    assert _rewrite_losses(arch, arch.replace("- FR-007: the full rule text copied here",
+                                              "- rules: see FR list"), "ARCHITECTURE") == []
+
+
+def test_a_transcript_becomes_a_spec_without_its_interview_headings():
+    from harness.graph import _rewrite_losses
+    transcript = ("# Requirements Specification\n\n*Auto-generated from exhaustive "
+                  "discovery process.*\n\n## Discovery Questions\n\n### USER\nan app\n")
+    assert _rewrite_losses(transcript, "# Requirements\n\n## Scope\n\nAn app for birthdays, "
+                           "its people and their days.\n", "REQUIREMENTS") == []
+
+
+def test_answers_are_worked_in_once_no_review_is_left(tmp_path, monkeypatch):
+    from harness import graph
+
+    answered = REQ + "\n## Answers from the discovery interview\n\n### USER\nSoft delete.\n"
+    (tmp_path / "SPEC_REQUIREMENTS.md").write_text(answered)
+    worked = REQ.replace("- R1: ids are UUIDs.", "- R1: ids are UUIDs.\n- R2: deletion is soft.")
+
+    class _Gw(_StubGateway):
+        def aggregate_tokens(self, tracker, usage):
+            return tracker
+
+    gw = _Gw("{}", worked)
+
+    class _Config:
+        doc_reviewer_primary = "stub:reviewer"
+        max_doc_review_cycles = 1
+
+    monkeypatch.setattr(graph, "get_gateway_config", lambda: _Config())
+    monkeypatch.setattr(graph, "get_gateway", lambda: gw)
+    from harness import spec_check
+
+    async def _check(path, gateway, budget, **kw):
+        return spec_check.CheckResult(budget_remaining_usd=budget)
+
+    monkeypatch.setattr(spec_check, "check_spec", _check)
+    delta = asyncio.run(graph.spec_review_node(_discovery_state(
+        tmp_path, loop_counter={"review_spec:REQUIREMENTS": 1})))
+    assert (tmp_path / "SPEC_REQUIREMENTS.md").read_text() == worked.strip()
+    assert delta["budget_remaining_usd"] == pytest.approx(0.99)
+    assert "work each answer" in gw.calls[0][1][-1]["content"].lower()
+
+
+def test_a_review_that_fails_still_charges_its_spend(tmp_path, monkeypatch):
+    from harness import graph
+
+    (tmp_path / "SPEC_ARCHITECTURE.md").write_text("# A")
+
+    async def _fail(spec_path, gate, **kw):
+        return {"ok": False, "new_budget_usd": 0.7}
+
+    _stub_review(monkeypatch, {})
+    monkeypatch.setattr(graph, "review_and_revise_spec", _fail)
+    delta = asyncio.run(graph.spec_review_node(_discovery_state(tmp_path, "ARCHITECTURE")))
+    assert delta["budget_remaining_usd"] == 0.7

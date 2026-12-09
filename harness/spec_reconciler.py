@@ -117,6 +117,35 @@ _STORY_RE = re.compile(
     re.M,
 )
 
+_ANY_HEADING_RE = re.compile(r"^(#{1,6})[ \t]", re.M)
+_FENCE_RE = re.compile(r"^[ \t>]*(?P<fence>`{3,}|~{3,})(?P<rest>[^\n]*)", re.M)
+
+
+def _fences(text: str) -> list[tuple[int, int]]:
+    """``(start, end)`` of each fenced block: a Gherkin ``# comment`` inside
+    one is not a heading. A block is closed only by a fence of the same
+    character at least as long, with nothing after it, as in CommonMark:
+    pairing fence lines blindly let a ```` ``` ```` line inside a ``~~~``
+    block shift every later pair (review of cf14b7b). An unclosed block runs
+    to the end."""
+    blocks: list[tuple[int, int]] = []
+    opened: Optional[tuple[int, str]] = None
+    for m in _FENCE_RE.finditer(text):
+        fence = m["fence"]
+        if opened is None:
+            opened = (m.start(), fence)
+        elif (fence[0] == opened[1][0] and len(fence) >= len(opened[1])
+              and not m["rest"].strip()):
+            blocks.append((opened[0], m.start()))
+            opened = None
+    if opened is not None:
+        blocks.append((opened[0], len(text)))
+    return blocks
+
+
+def _in_fence(fences: list[tuple[int, int]], at: int) -> bool:
+    return any(a < at < b for a, b in fences)
+
 # ``**Parent feature:** FEAT-001``
 # Case-insensitive: a spec that capitalizes "Feature" must still link its
 # stories to the parent feature. When this silently returned None the
@@ -176,6 +205,7 @@ def story_spans(text: str) -> list[tuple[str, str, int, int]]:
     ]
     out: list[tuple[str, str, int, int]] = []
     seen: set[str] = set()
+    fences = _fences(text)
     for i, (start, key, title) in enumerate(starts):
         # Some specs list an enabler story once under its parent feature
         # AND again in a standalone NFR appendix. First occurrence wins:
@@ -197,6 +227,17 @@ def story_spans(text: str) -> list[tuple[str, str, int, int]]:
         next_feat = _FEAT_RE.search(text, start + 1)
         if next_feat is not None:
             candidates.append(next_feat.start())
+        # A heading above the story's own level opens another part of the
+        # document. Without this the last story ran to the end of the file
+        # and took the traceability matrix, the assumptions and the
+        # ``Checked by hand`` table with it (lumina 01a25661 review: a
+        # numbered ``## 8. Traceability Matrix`` went into every prompt
+        # about STORY-NFR-004).
+        level = len(text[start:].split(None, 1)[0])
+        for heading in _ANY_HEADING_RE.finditer(text, start + 1):
+            if len(heading.group(1)) < level and not _in_fence(fences, heading.start()):
+                candidates.append(heading.start())
+                break
         out.append((key, title, start, min(candidates) if candidates else len(text)))
     return out
 
@@ -313,44 +354,65 @@ def _title_similarity(a: str, b: str) -> float:
     return 0.5 * jacc + 0.5 * seq
 
 
-def _belongs_elsewhere(
-    spec: dict[str, Any],
-    hit: dict[str, Any],
-    spec_stories: list[dict[str, Any]],
-    llm_by_key: dict[str, dict[str, Any]],
-) -> bool:
-    """Whether ``hit``, stored under ``spec``'s key, is another spec story's.
+#: What a stored story under a spec story's own key gains over a match by
+#: title alone. The planner keeps the keys it was given (create_stories keeps
+#: planner keys), so a reworded title under its own key is still that story;
+#: a story stored under another story's key (lumina 01a255c8, numbered in the
+#: planner's order) still goes to the story whose title it has, because the
+#: two title matches together outweigh two key matches with unrelated titles.
+_KEY_MATCH_BONUS = 0.5
 
-    Only evidence of a swap counts: another spec story whose title is closer
-    to ``hit``'s, close enough to match it by title, and that has no stored
-    story under its own key agreeing with it as well. A planner that rewords
-    a title keeps its key (create_stories keeps planner keys), so a closer
-    title alone is not enough: lumina 01a25661 review, "Edit a birthday
-    record" stored as STORY-006 lost its key match to spec STORY-008 "View
-    individual record details", then cleared no title threshold, and spec
-    STORY-006 "Update an existing record and refresh dashboard data" was
-    left with no files.
-    """
-    own = _title_similarity(spec["title"], hit["title"])
-    for other in spec_stories:
-        if other is spec:
-            continue
-        theirs = _title_similarity(other["title"], hit["title"])
-        if theirs <= own or theirs < _MATCH_THRESHOLD:
-            continue
-        their_hit = llm_by_key.get(other["story_key"])
-        if their_hit is not None and their_hit is not hit and _title_similarity(
-                other["title"], their_hit["title"]) >= theirs:
-            continue
-        logger.warning(
-            "[spec_reconciler] stored %s %r matches spec %s %r by title "
-            "(%.2f) better than spec %s %r (%.2f), and %s has no closer story "
-            "of its own — not matched by key; matching by title instead.",
-            hit["story_key"], hit["title"], other["story_key"], other["title"],
-            theirs, spec["story_key"], spec["title"], own, other["story_key"],
-        )
-        return True
-    return False
+
+def _max_weight_assignment(weights: list[list[float]]) -> list[tuple[int, int]]:
+    """The ``(row, column)`` pairs of a maximum-weight assignment of the rows
+    of ``weights`` to its columns (Kuhn–Munkres). Every weight is ≥ 0; a pair
+    of weight 0 is no better than none and is left out."""
+    rows = len(weights)
+    cols = len(weights[0]) if rows else 0
+    n = max(rows, cols)
+    if not n:
+        return []
+    top = max((w for row in weights for w in row), default=0.0)
+    # Square cost matrix to minimise; padding rows and columns cost ``top``
+    # (weight 0).
+    cost = [[top - (weights[i][j] if i < rows and j < cols else 0.0)
+             for j in range(n)] for i in range(n)]
+    inf = float("inf")
+    u, v = [0.0] * (n + 1), [0.0] * (n + 1)
+    owner = [0] * (n + 1)          # owner[j]: the row assigned to column j (1-based)
+    way = [0] * (n + 1)
+    for i in range(1, n + 1):
+        owner[0] = i
+        j0 = 0
+        least = [inf] * (n + 1)
+        used = [False] * (n + 1)
+        while True:
+            used[j0] = True
+            i0, delta, j1 = owner[j0], inf, 0
+            for j in range(1, n + 1):
+                if used[j]:
+                    continue
+                cur = cost[i0 - 1][j - 1] - u[i0] - v[j]
+                if cur < least[j]:
+                    least[j], way[j] = cur, j0
+                if least[j] < delta:
+                    delta, j1 = least[j], j
+            for j in range(n + 1):
+                if used[j]:
+                    u[owner[j]] += delta
+                    v[j] -= delta
+                else:
+                    least[j] -= delta
+            j0 = j1
+            if owner[j0] == 0:
+                break
+        while j0:
+            j1 = way[j0]
+            owner[j0] = owner[j1]
+            j0 = j1
+    return [(owner[j] - 1, j - 1) for j in range(1, n + 1)
+            if owner[j] and owner[j] - 1 < rows and j - 1 < cols
+            and weights[owner[j] - 1][j - 1] > 0]
 
 
 def _match_llm_to_spec(
@@ -359,48 +421,55 @@ def _match_llm_to_spec(
 ) -> dict[str, dict[str, Any]]:
     """Return ``spec_story_key → LLM story dict``.
 
-    Match precedence:
+    One assignment of stored stories to spec stories, the one whose matches
+    are best taken together. A pair may match when the stored story is under
+    the spec story's key, or when their titles are at least
+    ``_MATCH_THRESHOLD`` alike; it scores its title similarity, plus
+    ``_KEY_MATCH_BONUS`` under the same key. A spec story with no match keeps
+    empty ``scope_files``.
 
-    1. Exact ``story_key`` match, unless :func:`_belongs_elsewhere` finds
-       the stored story is another spec story's. The key alone is not
-       trusted: a story stored under another story's key (lumina 01a255c8,
-       where stories were numbered in the planner's order) would hand each
-       spec story its neighbour's files, criteria and requirement links.
-    2. Best fuzzy title similarity above ``_MATCH_THRESHOLD``.
-    3. No match (spec story keeps empty ``scope_files``).
+    Deciding story by story went wrong both ways. Trusting the key alone
+    handed each spec story its neighbour's files, criteria and requirement
+    links when the planner numbered stories in its own order (lumina
+    01a255c8). Un-matching a key whenever another spec story's title was
+    closer stripped a reworded story of its match even when that other spec
+    story kept its own (lumina 01a25661 review: spec STORY-006 "Update an
+    existing birthday record" lost stored STORY-006 "Edit a birthday record"
+    to spec STORY-008 "View a birthday record", which then matched its own
+    stored story anyway, and STORY-006 was logged as drift).
     """
-    by_key: dict[str, dict[str, Any]] = {}
-    llm_by_key = {ll["story_key"]: ll for ll in llm_stories}
-    llm_unused = list(llm_stories)
+    def canon(key: Any) -> str:
+        return story_state._canon(str(key or ""))
 
+    weights = []
     for spec in spec_stories:
-        hit = llm_by_key.get(spec["story_key"])
-        if hit is None:
-            continue
-        if _belongs_elsewhere(spec, hit, spec_stories, llm_by_key):
-            continue
-        by_key[spec["story_key"]] = hit
-        if hit in llm_unused:
-            llm_unused.remove(hit)
-
-    for spec in spec_stories:
-        if spec["story_key"] in by_key:
-            continue
-        best_score = 0.0
-        best_ll: Optional[dict[str, Any]] = None
-        for ll in llm_unused:
+        row = []
+        for ll in llm_stories:
             score = _title_similarity(spec["title"], ll["title"])
-            if score > best_score:
-                best_score = score
-                best_ll = ll
-        if best_ll is not None and best_score >= _MATCH_THRESHOLD:
-            by_key[spec["story_key"]] = best_ll
-            llm_unused.remove(best_ll)
+            same_key = canon(spec["story_key"]) == canon(ll["story_key"])
+            row.append(score + _KEY_MATCH_BONUS if same_key
+                       else score if score >= _MATCH_THRESHOLD else 0.0)
+        weights.append(row)
+    by_key: dict[str, dict[str, Any]] = {}
+    for i, j in sorted(_max_weight_assignment(weights)):
+        spec, ll = spec_stories[i], llm_stories[j]
+        by_key[spec["story_key"]] = ll
+        if canon(spec["story_key"]) == canon(ll["story_key"]):
+            continue
+        if any(canon(s["story_key"]) == canon(ll["story_key"]) for s in spec_stories):
+            logger.warning(
+                "[spec_reconciler] stored %s %r is matched to spec %s %r by "
+                "title (%.2f), not to the spec story of its own key — not "
+                "matched by key.", ll["story_key"], ll["title"],
+                spec["story_key"], spec["title"],
+                _title_similarity(spec["title"], ll["title"]))
+        else:
             logger.debug(
                 "[spec_reconciler] fuzzy match %.2f: spec %s (%r) ← LLM %s (%r)",
-                best_score, spec["story_key"], spec["title"],
-                best_ll["story_key"], best_ll["title"],
-            )
+                weights[i][j], spec["story_key"], spec["title"],
+                ll["story_key"], ll["title"])
+    matched = {id(ll) for ll in by_key.values()}
+    llm_unused = [ll for ll in llm_stories if id(ll) not in matched]
 
     if llm_unused:
         # Finsearch session 44c5e194 root cause B1: this was an INFO

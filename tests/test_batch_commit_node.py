@@ -93,7 +93,7 @@ def _state(
         "commit_on_story": False,
         "loop_counter": {
             "patching": 5, "repair": 3, "compiler": 2, "total_repairs": 8,
-            "review_code": 1, "review_spec": 0,
+            "review_code": 1, "review_spec:REQUIREMENTS": 0,
             "consecutive_zero_patch_rounds": 0,
             "missing_dep_consecutive_same": 0,
         },
@@ -390,7 +390,7 @@ class TestStateReset:
         out = batch_commit_node(_state(ws, bid))
         for key in (
             "patching", "repair", "compiler", "total_repairs",
-            "review_spec", "review_code",
+            "review_spec:REQUIREMENTS", "review_spec:ARCHITECTURE", "review_code",
             "consecutive_zero_patch_rounds", "missing_dep_consecutive_same",
         ):
             assert out["loop_counter"][key] == 0, (

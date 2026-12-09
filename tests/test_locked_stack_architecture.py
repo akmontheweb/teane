@@ -381,3 +381,66 @@ def test_only_the_greenfield_architecture_is_told_to_follow_the_locked_stack(
     gw = _ArchGateway(_ON_STACK)
     _synthesize(tmp_path, gw)
     assert GREENFIELD_STACK_INVENTORY_RULE.strip() in gw.calls[0][-1]["content"]
+
+
+# Review of cf14b7b: what a failed architecture spent still comes off the
+# budget.
+
+
+def test_a_failed_synthesis_charges_what_it_spent(tmp_path, _attempts, monkeypatch):
+    from harness import cli
+
+    req = tmp_path / "SPEC_REQUIREMENTS.md"
+    req.write_text("# Requirements\n\nThe dashboard lists birthdays.\n")
+    gw = _CostedGateway(_VANILLA, _VANILLA, cost=0.25)
+    with pytest.raises(cli.ArchitectureFailed) as caught:
+        asyncio.run(cli._synthesize_reviewed_architecture(
+            requirements_path=str(req), output_dir=str(tmp_path), gateway=gw,
+            budget_usd=1.0, config={"core_languages": {"backend_language": "Python"}},
+            low_budget_skip_usd=0.1, user_goal="build",
+        ))
+    assert caught.value.budget_usd == pytest.approx(0.5)
+
+
+def test_a_failed_reused_rewrite_still_charges_what_it_spent(tmp_path, monkeypatch):
+    from harness import cli
+
+    async def _fail(**kw):
+        raise cli.ArchitectureFailed("still off stack", budget_usd=kw["budget_usd"] - 0.4)
+
+    monkeypatch.setattr(cli, "_synthesize_reviewed_architecture", _fail)
+    (tmp_path / "SPEC_ARCHITECTURE.md").write_text(_VANILLA)
+    content, budget = asyncio.run(cli._reusable_architecture(
+        _VANILLA, requirements_path=str(tmp_path / "SPEC_REQUIREMENTS.md"),
+        output_dir=str(tmp_path), gateway=object(), budget_usd=1.0,
+        config={}, low_budget_skip_usd=0.1, user_goal="build",
+    ))
+    assert content == "" and budget == pytest.approx(0.6)
+
+
+def test_a_review_that_does_not_finish_still_charges_what_it_spent(
+        tmp_path, monkeypatch):
+    from harness import cli
+
+    class _Config:
+        doc_reviewer_primary = "reviewer"
+        max_doc_review_cycles = 2
+        architecture_stack_fix_attempts = 1
+
+    monkeypatch.setattr(graph, "get_gateway_config", lambda: _Config())
+    reviews = []
+
+    async def _review(path, gate, **kw):
+        reviews.append(kw["budget_remaining_usd"])
+        return {"ok": False, "new_budget_usd": kw["budget_remaining_usd"] - 0.2}
+
+    monkeypatch.setattr(graph, "review_and_revise_spec", _review)
+    req = tmp_path / "SPEC_REQUIREMENTS.md"
+    req.write_text("# Requirements\n")
+    _path, budget = asyncio.run(cli._synthesize_reviewed_architecture(
+        requirements_path=str(req), output_dir=str(tmp_path),
+        gateway=_CostedGateway(_ON_STACK, cost=0.1), budget_usd=1.0,
+        config={"core_languages": {"backend_language": "Python"}},
+        low_budget_skip_usd=0.05, user_goal="build",
+    ))
+    assert reviews == [pytest.approx(0.9)] and budget == pytest.approx(0.7)

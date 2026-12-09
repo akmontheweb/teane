@@ -44,13 +44,21 @@ rather than special-casing this list.
 from __future__ import annotations
 
 
+#: The discovery review's cycles, counted per document: one shared count
+#: spent the requirements' cycles and left the architecture unreviewed
+#: (review of cf14b7b).
+SPEC_REVIEW_COUNTERS: tuple[str, ...] = (
+    "review_spec:REQUIREMENTS", "review_spec:ARCHITECTURE",
+)
+
+
 PER_BATCH_CAP_COUNTERS: tuple[str, ...] = (
     # Repair-loop iteration counters. Per-batch budgets — a new batch
     # gets a fresh N shots per role.
     "patching",
     "repair",
     "compiler",
-    "review_spec",
+    *SPEC_REVIEW_COUNTERS,
     "review_code",
     # Test-generation caps. ``test_generation`` is the real-attempt
     # budget; ``test_generation_zero_emit`` is the separate zero-emit

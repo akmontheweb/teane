@@ -99,9 +99,16 @@ class _FakeGateway:
     def select_model(self, role):
         return "some:model" if self._has else ""
 
+    #: How the specification check's confirming reading answers a rewrite.
+    confirms = True
+
     async def dispatch(self, *, messages, role, budget_remaining_usd, **kw):
         if self._raise:
             raise self._raise
+        if str(messages[-1].get("content", "")).startswith("Decide whether one example"):
+            return _Resp(json.dumps({"follows_rules": self.confirms,
+                                     "tests_title": True, "working": "w"})), \
+                budget_remaining_usd - 0.01
         return _Resp(self._content), budget_remaining_usd - 0.01
 
 
@@ -708,6 +715,7 @@ class _RecordingGateway(_FakeGateway):
 
 
 def _conflict_finding(**kw):
+    kw.setdefault("conflicts_with", ["STORY-002"])
     return dr._finding(
         "STORY-001", "ac_quality", "high",
         "'Delete a missing contact' expects 400 while STORY-002 expects 404 "
@@ -847,16 +855,16 @@ class TestNamedCriteria:
     def test_named_criteria_are_picked(self):
         f = {"criteria": ["Delete confirmation"], "problem": "x"}
         assert dr._named_criteria(f, self.EDITABLE, self.EDITABLE + [self.TAGGED]) == (
-            [self.EDITABLE[1]], "")
+            [self.EDITABLE[1]], "", True)
 
     def test_a_named_criterion_remediation_may_not_rewrite_is_not_replaced_by_all(self):
         f = {"criteria": [self.TAGGED["text"]], "problem": "x"}
-        picked, why = dr._named_criteria(f, self.EDITABLE, self.EDITABLE + [self.TAGGED])
+        picked, why, _ = dr._named_criteria(f, self.EDITABLE, self.EDITABLE + [self.TAGGED])
         assert picked == [] and "not ones remediation may rewrite" in why
 
     def test_a_criterion_the_story_does_not_have_picks_nothing(self):
         f = {"criteria": ["A title nobody wrote"], "problem": "vague"}
-        picked, why = dr._named_criteria(f, self.EDITABLE, self.EDITABLE)
+        picked, why, _ = dr._named_criteria(f, self.EDITABLE, self.EDITABLE)
         assert picked == [] and "not among the story's criteria" in why
 
     def test_a_paraphrased_name_falls_back_to_the_title_in_the_problem(self):
@@ -866,7 +874,7 @@ class TestNamedCriteria:
 
     def test_with_nothing_named_or_quoted_every_editable_criterion_is_sent(self):
         f = {"problem": "the criteria are vague"}
-        assert dr._named_criteria(f, self.EDITABLE, self.EDITABLE) == (self.EDITABLE, "")
+        assert dr._named_criteria(f, self.EDITABLE, self.EDITABLE) == (self.EDITABLE, "", False)
 
 
 @pytest.mark.asyncio
@@ -929,3 +937,295 @@ class TestUnremediatedFindingsSayWhy:
         assert "remediation did not run" in f["remediation"]
         doc = dr.render_review_doc([f], 1)
         assert "remediation did not run" in doc
+
+
+# ---------------------------------------------------------------------------
+# Review of cf14b7b
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_story_only_mentioned_allows_no_correction(tmp_path):
+    # "unlike the style in STORY-002" let a 400 become a 200.
+    ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+    finding = dr._finding(
+        "STORY-001", "ac_quality", "high",
+        "'Delete a missing contact' is worded unlike STORY-002.", "rewrite_ac",
+        source="llm", criteria=["Delete a missing contact"])
+    reply = json.dumps([{"finding": "F1", "ac_key": "STORY-001.AC-1", "text": FIXED_404}])
+    gateway = _RecordingGateway(reply)
+
+    n, _ = await _remediate(gateway, ws, app, conn, [finding])
+
+    assert n == 0 and finding["remediation"].startswith("not addressed: rewrite refused")
+    assert _read(path) == TWO_STORIES
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_a_rewrite_the_confirming_reading_finds_wrong_is_not_written(tmp_path):
+    ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+    finding = _conflict_finding(criteria=["Delete a missing contact"])
+    gateway = _FakeGateway(json.dumps(
+        [{"finding": "F1", "ac_key": "STORY-001.AC-1", "text": FIXED_404}]))
+    gateway.confirms = False
+
+    n, budget = await _remediate(gateway, ws, app, conn, [finding])
+
+    assert n == 0 and not finding.get("remediated")
+    assert "a second reading found it does not follow the rules" in finding["remediation"]
+    assert _read(path) == TWO_STORIES
+    # The remediation call and the confirming reading were both paid for.
+    assert budget == pytest.approx(0.98)
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_a_second_scenario_is_not_written(tmp_path):
+    # lumina 01a25661, STORY-010.
+    ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+    finding = dr._finding("STORY-001", "ac_quality", "high",
+                          "'Delete a missing contact' is vague", "rewrite_ac",
+                          source="llm", criteria=["Delete a missing contact"])
+    two = FIXED_404.replace("404", "400") + (
+        "\nGiven a contact with id \"6f1c2a9e-0000-4000-8000-000000000001\" exists"
+        "\nWhen the client sends DELETE /api/contacts/6f1c2a9e-0000-4000-8000-000000000001"
+        "\nThen the response status is 204")
+    reply = json.dumps([{"finding": "F1", "ac_key": "STORY-001.AC-1", "text": two}])
+
+    n, _ = await _remediate(_FakeGateway(reply), ws, app, conn, [finding])
+
+    assert n == 0 and "more than one scenario" in finding["remediation"]
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_a_finding_is_fixed_only_when_every_criterion_it_names_is(tmp_path):
+    ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+    finding = dr._finding(
+        "STORY-001", "ac_quality", "high", "both are vague", "rewrite_ac", source="llm",
+        criteria=["Delete a missing contact", "Delete confirmation"])
+    reply = json.dumps([{"finding": "F1", "ac_key": "STORY-001.AC-2", "text": (
+        "Given a contact Alice Wonder\nWhen the user deletes her\n"
+        "Then the prompt says Are you sure you want to delete Alice Wonder?\n"
+        "And the contact is still listed")}])
+
+    n, _ = await _remediate(_FakeGateway(reply), ws, app, conn, [finding])
+
+    assert n == 1 and not finding.get("remediated")
+    assert finding["remediation"] == (
+        "partly addressed: rewrote STORY-001.AC-2; STORY-001.AC-1 not rewritten")
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_quote_marks_alone_do_not_fix_a_finding(tmp_path):
+    ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+    finding = dr._finding("STORY-001", "ac_quality", "high", "vague", "rewrite_ac",
+                          source="llm", criteria=["Delete confirmation"])
+    reply = json.dumps([{"finding": "F1", "ac_key": "STORY-001.AC-2", "text": QUOTED}])
+
+    n, _ = await _remediate(_FakeGateway(reply), ws, app, conn, [finding])
+
+    assert n == 0 and "only quote marks" in finding["remediation"]
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_a_rewrite_settles_its_open_row_and_keeps_the_check_stamp(tmp_path):
+    from harness import spec_check, spec_criteria
+    row = spec_criteria.HandCheck("STORY-001", "Delete a missing contact",
+                                  spec_criteria.OPEN_CONTRADICTION, "400 vs 404")
+    spec = spec_criteria.write_hand_checks(TWO_STORIES, [row])
+    ws, app, conn, path = _seeded(tmp_path, spec)
+    stamp = spec_check._Stamp(spec_check._sha(spec), spec_check._sha(""), "resolve", True)
+    report = os.path.join(ws, "docs", "SPEC_CHECK.md")
+    with open(report, "w", encoding="utf-8") as fh:
+        fh.write(stamp.line() + "\n# Specification check\n")
+    finding = _conflict_finding(criteria=["Delete a missing contact"])
+    reply = json.dumps([{"finding": "F1", "ac_key": "STORY-001.AC-1", "text": FIXED_404}])
+
+    n, _ = await _remediate(_FakeGateway(reply), ws, app, conn, [finding])
+
+    assert n == 1
+    text = _read(path)
+    assert row not in spec_criteria.parse_hand_checks(text)
+    assert spec_check._read_stamp(report).spec == spec_check._sha(text)
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_an_error_after_a_paid_call_still_counts_the_spend(tmp_path, monkeypatch):
+    ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+    finding = _conflict_finding(criteria=["Delete a missing contact"])
+    reply = json.dumps([{"finding": "F1", "ac_key": "STORY-001.AC-1", "text": FIXED_404}])
+
+    def boom(*a, **kw):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(dr, "_confirm_rewrites", boom)
+    n, budget = await _remediate(_FakeGateway(reply), ws, app, conn, [finding])
+
+    assert n == 0 and budget == pytest.approx(0.99)
+    assert "remediation failed (disk full)" in finding["remediation"]
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_remediation_call_says_so(tmp_path):
+    ws, app, conn, _ = _seeded(tmp_path, TWO_STORIES)
+    finding = _conflict_finding(criteria=["Delete a missing contact"])
+    await _remediate(_FakeGateway("", raise_exc=RuntimeError("503")), ws, app, conn, [finding])
+
+    assert finding["remediation"] == "not addressed: the remediation call failed (503)"
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_review_is_not_reported_as_clean():
+    failures: list[str] = []
+    findings, _ = await dr.review_decomposition_quality(
+        _FakeGateway("not json"), [_story("STORY-1")], 1.0, failures=failures)
+
+    assert findings == [] and failures == ["the reviewer's reply was not JSON"]
+    doc = dr.render_review_doc([], 1, failures=failures)
+    assert "did not finish" in doc and "well-formed" not in doc
+
+
+@pytest.mark.asyncio
+async def test_every_story_is_reviewed_past_the_per_call_limit(caplog):
+    calls = []
+
+    class Counting(_FakeGateway):
+        async def dispatch(self, *, messages, **kw):
+            calls.append(messages[-1]["content"])
+            return await super().dispatch(messages=messages, **kw)
+
+    stories = [_story(f"STORY-{n:03d}") for n in range(1, 6)]
+    await dr.review_decomposition_quality(Counting("[]"), stories, 1.0, max_stories=2)
+
+    assert len(calls) == 3
+    assert all(any(f"STORY-{n:03d}:" in c for c in calls) for n in range(1, 6))
+    assert "overlap between stories of different calls is not judged" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_story_keys_are_matched_whatever_their_form():
+    payload = json.dumps([{"story_key": "story-1", "dimension": "ac_quality",
+                           "severity": "high", "problem": "p", "suggested_action": "rewrite_ac",
+                           "conflicts_with": ["STORY-002", "story-1"]}])
+    findings, _ = await dr.review_decomposition_quality(
+        _FakeGateway(payload), [_story("STORY-001"), _story("STORY-002")], 1.0)
+
+    assert findings[0]["story_key"] == "STORY-001"
+    assert findings[0]["conflicts_with"] == ["STORY-002"]
+
+
+@pytest.mark.asyncio
+async def test_an_overlap_of_untagged_criteria_that_mentions_a_policy_is_kept():
+    stories = [_story("STORY-001", acs=("Export a CSV", "[NFR:NFR-002] Fields are masked")),
+               _story("STORY-002", acs=("Export a CSV",))]
+    real = {"story_key": "STORY-001", "dimension": "overlap", "severity": "high",
+            "problem": "Both export a CSV under the NFR-002 masking rule",
+            "suggested_action": "merge", "criteria": ["Export a CSV"]}
+    shared = {**real, "criteria": ["[NFR:NFR-002] Fields are masked"]}
+    findings, _ = await dr.review_decomposition_quality(
+        _FakeGateway(json.dumps([real, shared])), stories, 1.0)
+
+    assert [f["criteria"] for f in findings] == [["Export a CSV"]]
+
+
+def test_a_blank_criterion_is_not_remediable():
+    f = dr.deterministic_findings([_story("STORY-1", acs=("real one", "  "))])
+    blank = next(x for x in f if "blank" in x["problem"])
+    assert blank["remediable"] is False
+
+
+def test_the_rubric_asks_which_story_a_criterion_contradicts_and_allows_low():
+    assert '"conflicts_with"' in dr._QUALITY_RUBRIC
+    assert 'Do not report "low"' not in dr._QUALITY_RUBRIC
+    assert "never add a second given/when/then" in dr._REMEDIATION_PROMPT.lower()
+
+
+def test_a_structural_only_doc_still_says_why_nothing_was_applied():
+    f = dr._finding("STORY-1", "right_sizing", "medium", "too big", "split", source="llm")
+    doc = dr.render_review_doc([f], 1)
+    assert "| Remediation |" in doc and "advisory: not applied automatically" in doc
+
+
+def test_the_system_prompt_gets_the_rewritten_specification():
+    from harness.spec_slice import slim_spec_for_prompt
+    before = TWO_STORIES
+    after = TWO_STORIES.replace("status is 400", "status is 404")
+    messages = [{"role": "system", "content": "contract\n" + slim_spec_for_prompt(before)},
+                {"role": "user", "content": "go"}]
+
+    out = dr._with_rewritten_spec(messages, before, after)
+
+    assert "status is 404" in out[0]["content"] and "status is 400" not in out[0]["content"]
+    assert out[1] is messages[1]
+    assert dr._with_rewritten_spec(messages, before, before) is None
+
+
+# Review of the cf14b7b review fixes.
+
+
+@pytest.mark.asyncio
+async def test_a_criterion_taken_over_by_another_finding_is_not_missing(tmp_path):
+    ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+    vague = dr._finding(
+        "STORY-001", "ac_quality", "medium", "both are vague", "rewrite_ac", source="llm",
+        criteria=["Delete a missing contact", "Delete confirmation"])
+    conflict = _conflict_finding(criteria=["Delete a missing contact"])
+    reply = json.dumps([
+        {"finding": "F1", "ac_key": "STORY-001.AC-1", "text": FIXED_404.replace(
+            "status is 404", "status is 400 for the missing contact")},
+        {"finding": "F1", "ac_key": "STORY-001.AC-2", "text": (
+            "Given a contact Alice Wonder\nWhen the user deletes her\n"
+            "Then the prompt says Are you sure you want to delete Alice Wonder?\n"
+            "And the contact is still listed")},
+        {"finding": "F2", "ac_key": "STORY-001.AC-1", "text": FIXED_404},
+    ])
+
+    await _remediate(_FakeGateway(reply), ws, app, conn, [vague, conflict])
+
+    assert vague.get("remediated"), vague["remediation"]
+    assert "STORY-001.AC-1 rewritten for the finding" in vague["remediation"]
+    assert conflict.get("remediated")
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_the_write_puts_the_spec_back(tmp_path, monkeypatch):
+    from harness import spec_criteria
+    ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+    before = _read(path)
+    real = spec_criteria.sync_from_spec
+    calls = []
+
+    def _sync(*a, **kw):
+        calls.append(1)
+        if len(calls) == 2:  # the first brings the database up to the spec
+            raise RuntimeError("database is locked")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(spec_criteria, "sync_from_spec", _sync)
+    reply = json.dumps([{"finding": "F1", "ac_key": "STORY-001.AC-1", "text": FIXED_404}])
+
+    n, _ = await _remediate(_FakeGateway(reply), ws, app, conn, [_conflict_finding()])
+
+    assert n == 0 and _read(path) == before and len(calls) == 3
+    conn.close()
+
+
+def test_the_prompt_is_refreshed_for_a_crlf_spec(tmp_path):
+    from harness.spec_slice import slim_spec_for_prompt
+    path = tmp_path / "SPEC_REQUIREMENTS.md"
+    path.write_bytes(TWO_STORIES.replace("\n", "\r\n").encode())
+    before = dr._read_text(str(path))
+    after = before.replace("status is 400", "status is 404")
+    messages = [{"role": "system", "content": "contract\n" + slim_spec_for_prompt(before)}]
+    out = dr._with_rewritten_spec(messages, before, after)
+    assert out and "status is 404" in out[0]["content"]
+    (tmp_path / "bad.md").write_bytes(b"# Spec \xff\n")
+    assert dr._read_text(str(tmp_path / "bad.md")).startswith("# Spec")

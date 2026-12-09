@@ -2837,6 +2837,12 @@ DEFAULT_LOW_BUDGET_SKIP_USD = 0.10        # skip optional review / node work bel
 # Product-spec characters the requirements reviewer reads
 # (``node_throttle.spec_review_product_spec_chars``).
 DEFAULT_SPEC_REVIEW_PRODUCT_SPEC_CHARS = 16000
+# Requirements characters the architecture review and its rewrite read
+# (``node_throttle.spec_review_requirements_chars``).
+DEFAULT_SPEC_REVIEW_REQUIREMENTS_CHARS = 120000
+# Smallest size, as a fraction of the reviewed document, a review's full
+# rewrite may have (``node_throttle.spec_revise_min_size_ratio``).
+DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO = 0.8
 # Rewrites asked for when the architecture departs from the locked technology
 # stack (``node_throttle.architecture_stack_fix_attempts``).
 DEFAULT_ARCHITECTURE_STACK_FIX_ATTEMPTS = 1
@@ -3372,6 +3378,13 @@ class GatewayConfig:
     # head holds the vision and functional requirements. Clamped
     # [1000, 400000].
     spec_review_product_spec_chars: int = DEFAULT_SPEC_REVIEW_PRODUCT_SPEC_CHARS
+    # How much of SPEC_REQUIREMENTS.md the architecture review, and its
+    # rewrite, read. Past it the story text is cut, never the assumptions or
+    # the ``Checked by hand`` table. Clamped [4000, 400000].
+    spec_review_requirements_chars: int = DEFAULT_SPEC_REVIEW_REQUIREMENTS_CHARS
+    # A review's rewrite of a whole specification that is smaller than this
+    # fraction of the original is not written. Clamped [0.0, 1.0].
+    spec_revise_min_size_ratio: float = DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO
     # How many times the architecture step asks for a rewrite when its
     # document departs from the locked technology stack (core_languages).
     # 0 = fail at once. Clamped [0, 5].
@@ -6265,6 +6278,23 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             name="node_throttle.spec_review_product_spec_chars",
             default=DEFAULT_SPEC_REVIEW_PRODUCT_SPEC_CHARS,
             floor=1000, ceiling=400000,
+        ),
+        spec_review_requirements_chars=_clamp_positive_int(
+            node_throttle.get(
+                "spec_review_requirements_chars",
+                DEFAULT_SPEC_REVIEW_REQUIREMENTS_CHARS,
+            ),
+            name="node_throttle.spec_review_requirements_chars",
+            default=DEFAULT_SPEC_REVIEW_REQUIREMENTS_CHARS,
+            floor=4000, ceiling=400000,
+        ),
+        spec_revise_min_size_ratio=_clamp_positive_float(
+            node_throttle.get(
+                "spec_revise_min_size_ratio", DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO,
+            ),
+            name="node_throttle.spec_revise_min_size_ratio",
+            default=DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO,
+            floor=0.0, ceiling=1.0,
         ),
         architecture_stack_fix_attempts=_clamp_positive_int(
             node_throttle.get(

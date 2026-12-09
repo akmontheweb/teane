@@ -276,14 +276,14 @@ def test_complete_resets_loop_counters(workspace: str):
         workspace, key,
         loop_counter={
             "patching": 5, "repair": 3, "compiler": 7,
-            "total_repairs": 2, "review_spec": 1,
+            "total_repairs": 2, "review_spec:REQUIREMENTS": 1,
         },
     ))
     lc = out["loop_counter"]
     assert lc["patching"] == 0
     assert lc["repair"] == 0
     assert lc["total_repairs"] == 0
-    assert lc["review_spec"] == 0
+    assert lc["review_spec:REQUIREMENTS"] == 0
 
 
 def test_complete_commits_when_commit_on_story_set(workspace: str):

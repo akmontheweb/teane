@@ -2465,7 +2465,7 @@ async def decomposition_node(state: dict[str, Any]) -> dict[str, Any]:
     # Decomposition is a WHOLE-SPEC reader: ``prompt`` above already carries
     # SPEC_REQUIREMENTS.md + SPEC_ARCHITECTURE.md, read from disk, in full.
     # ``messages[0]`` additionally anchors a SLIMMED copy of the same spec —
-    # ``_slim_spec_for_prompt`` drops business drivers, success metrics, size,
+    # ``slim_spec_for_prompt`` drops business drivers, size,
     # priority and wave as "planner-only" — so taking it here handed the
     # PLANNER every story twice: once with its priority/size/wave and once
     # with them silently missing. Measured on lumina 01a1de20 call 1:

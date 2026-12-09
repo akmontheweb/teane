@@ -3904,7 +3904,7 @@ class TestHitlFlagsWiring:
         # The auto-approve path returns the on-disk spec content
         # unchanged — locking the synthesised spec without operator
         # interaction.
-        assert result == "# Spec body\n"
+        assert result == ("# Spec body\n", None)
 
 
 # ===========================================================================

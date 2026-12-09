@@ -233,8 +233,13 @@ def _hand_table(lines: list[str]) -> Optional[tuple[int, int]]:
     for i, line in enumerate(lines):
         if not _is_table_line(line):
             continue
-        head = [c.casefold() for c in _cells(line)]
-        if head[:3] == ["story", "criterion", "kind"]:
+        # Emphasis and a longer name for the story column ("Story ID") are
+        # the same header: a rewrite restyles tables (review of the spec
+        # check, 2026-12-09: a bold header read as no table, and a second
+        # table was written above it).
+        head = [re.sub(r"[*_`]", "", c).strip().casefold() for c in _cells(line)]
+        if (len(head) >= 3 and head[0].startswith("story")
+                and head[1] == "criterion" and head[2] == "kind"):
             end = i + 1
             while end < len(lines) and _is_table_line(lines[end]):
                 end += 1
@@ -637,6 +642,34 @@ def _then_split(text: str) -> tuple[list[str], list[str]]:
     return setup, expected
 
 
+def _tolerating_dropped_markup(check: Callable[[Criterion, str], str]) -> Callable[[Criterion, str], str]:
+    """``check`` that also accepts a correction which only dropped backticks
+    and closing full stops from the steps it kept.
+
+    Models strip markup often, and the right correction (a UUID for an id
+    that is not one) was refused as changing the wording of a step (review
+    of the spec check, 2026-12-09). The steps are then compared without that
+    markup on both sides, which is stricter about words, never looser: only
+    a change of values that carry a digit, an underscore, ``/`` or ``=``
+    passes. The first refusal is the one reported."""
+    import functools
+
+    @functools.wraps(check)
+    def wrapped(old: Criterion, new: str) -> str:
+        reason = check(old, new)
+        if not reason or "`" not in (old.detail or "") or "`" in new:
+            return reason
+        plain_new = "\n".join(
+            line.rstrip()[:-1].rstrip() if line.rstrip().endswith(".")
+            and not line.rstrip().endswith("..") else line
+            for line in new.split("\n"))
+        plain_old = dataclasses.replace(old, detail=old.detail.replace("`", ""))
+        return "" if not check(plain_old, plain_new) else reason
+
+    return wrapped
+
+
+@_tolerating_dropped_markup
 def correction_refusal(old: Criterion, new: str) -> str:
     """Why ``new`` may not correct ``old``'s expected result. "" when it may.
 
@@ -879,6 +912,7 @@ def _then_refusal(old_then: list[str], new_then: list[str], changed: dict[str, s
     return ""
 
 
+@_tolerating_dropped_markup
 def input_correction_refusal(old: Criterion, new: str) -> str:
     """Why ``new`` may not correct the values in ``old``'s example. "" when it may.
 
@@ -966,12 +1000,31 @@ def _rewrite_one(
         # Which of them is meant cannot be told from the title.
         return spec_text, "", "the story has more than one criterion with this title"
     found = same[0]
+    if not found.detail:
+        # A one-line criterion is written back as the line it replaces: a
+        # list marker or bold markup the model put on it would be doubled
+        # (review of the spec check, 2026-12-09: "- - text").
+        flat = " ".join(new.split())
+        flat = _STEP_MARKER_RE.sub("", flat)
+        if flat.startswith("**") and flat.endswith("**") and len(flat) > 4:
+            flat = flat[2:-2].strip()
+        if "\n" not in new.strip():
+            new = flat
     why = refusal(found, new)
     if why:
         return spec_text, "", why
     steps = [line.strip() for line in new.split("\n") if line.strip()]
     if found.detail:
         first, end = offset + found.first, offset + found.end
+        after = next((ln for ln in lines[end:end + 6] if ln.strip()), "")
+        # A fence that opens (an even number of fence lines before it in the
+        # story); one that closes a block the scenario sits in is harmless.
+        opened = sum(1 for ln in lines[offset:end]
+                     if re.match(r"^[ \t>]*(?:`{3,}|~{3,})", ln))
+        if re.match(r"^[ \t>]*(?:`{3,}|~{3,})", after) and opened % 2 == 0:
+            # The steps are cut short by a code block (a request body): the
+            # rest of the scenario would stay behind the new steps.
+            return spec_text, "", "its steps hold a code block, which it cannot rewrite safely"
         prefix = re.match(r"^((?:[ \t]*>[ \t]?)*[ \t]*)", lines[first]).group(1)  # type: ignore[union-attr]
         # Steps written as a list stay a list: a correction that comes back
         # without the bullets takes the old steps' marker.
@@ -984,9 +1037,10 @@ def _rewrite_one(
     else:
         for index in range(offset, offset + body.count("\n") + 1):
             bare = lines[index].rstrip("\r")
-            bullet = _AC_BULLET_RE.match(bare)
+            quote = re.match(r"^(?:[ \t]*>[ \t]?)*", bare).group(0)  # type: ignore[union-attr]
+            bullet = _AC_BULLET_RE.match(bare[len(quote):])
             if bullet and bullet.group("text").strip().strip("*").strip() == found.title:
-                head = bare[:bare.index(bullet.group("text"))]
+                head = quote + bare[len(quote):][:bare[len(quote):].index(bullet.group("text"))]
                 lines[index:index + 1] = [f"{head}{steps[0]}{cr}"]
                 break
         else:

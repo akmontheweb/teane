@@ -625,3 +625,56 @@ def test_the_table_comes_back_where_it_was_and_keeps_a_persons_notes():
     assert again.index("| STORY-002 |") < again.index("### Sub-notes")
     assert spec_criteria.parse_hand_checks(again) == [
         spec_criteria.HandCheck("STORY-002", "B", "usability", "x")]
+
+
+# Review of the spec check, 2026-12-09.
+
+sc = spec_criteria
+
+_OLD = sc.Criterion(
+    "Missing", "- Given no contact exists with `id=missing-id`\n"
+    "- When the client sends `GET /api/v1/birthdays/missing-id`\n"
+    "- Then the response status is 404")
+_UUID = "11111111-1111-4111-8111-111111111111"
+_NEW = _OLD.detail.replace("missing-id", _UUID)
+
+
+@pytest.mark.parametrize("new", [_NEW, _NEW.replace("`", ""), _NEW.replace("`", "") + "."])
+def test_an_input_correction_may_drop_backticks_and_a_full_stop(new):
+    assert sc.input_correction_refusal(_OLD, new) == ""
+
+
+def test_dropping_backticks_does_not_let_a_status_change_through():
+    assert sc.input_correction_refusal(_OLD, _NEW.replace("`", "").replace("404", "410"))
+
+
+_ONE_LINE = ("# S\n\n### Story: STORY-001 — A\n\n**Acceptance Criteria:**\n\n"
+             "> - Age filter returns contacts aged 18 to 30\n- Other returns 5 items\n")
+
+
+@pytest.mark.parametrize("new", [
+    "- Age filter returns contacts aged 18 to 31",
+    "**Age filter returns contacts aged 18 to 31**",
+    "Age filter returns contacts aged 18 to 31"])
+def test_a_one_line_correction_is_written_once_in_a_blockquote(new):
+    text, applied, refused = sc.rewrite(
+        _ONE_LINE, {("STORY-001", "Age filter returns contacts aged 18 to 30"): new},
+        refusal=sc.one_line_correction_refusal)
+    assert not refused
+    assert "> - Age filter returns contacts aged 18 to 31" in text and "- - " not in text
+
+
+def test_a_hand_table_with_a_restyled_header_is_still_the_table():
+    spec = ("# S\n\n## Checked by hand\n\n| **Story ID** | **Criterion** | **Kind** | **Why** |\n"
+            "| --- | --- | --- | --- |\n| STORY-001 | x | open-contradiction | y |\n")
+    assert [r.title for r in sc.parse_hand_checks(spec)] == ["x"]
+    out = sc.write_hand_checks(spec, [])
+    assert out.count("| Story") + out.count("Story ID") == 0 or "STORY-001" not in out
+
+
+def test_steps_cut_short_by_a_code_block_are_not_rewritten():
+    spec = ("### Story: STORY-001 — A\n\n**Acceptance Criteria:**\n\n- **Scenario: Create**\n"
+            "  - Given the request body:\n    ```json\n    {\"a\": 1}\n    ```\n"
+            "  - When it is sent\n  - Then 201\n")
+    _text, applied, refused = sc.rewrite(spec, {("STORY-001", "Create"): "- Given a body\n- When sent\n- Then 202"})
+    assert not applied and "code block" in " ".join(refused.values())

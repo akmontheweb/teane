@@ -213,3 +213,67 @@ def test_a_fence_of_the_other_kind_does_not_close_a_block():
             "still A\n## Trace\n")
     (_key, _title, start, end), = story_spans(text)
     assert "still A" in text[start:end] and "## Trace" not in text[start:end]
+
+
+# Review of the spec sync, 2026-12-09.
+
+_SPEC = (
+    "# S\n\n## 2. Features\n\n### FEAT-001 — F\n\n"
+    "### Story: STORY-001 — Reject two‑factor code\n\n**Parent feature:** FEAT-001\n\n"
+    "**Acceptance Criteria:**\n\n- **Scenario: Reject two‑factor code**\n"
+    "  - Given a code\n  - When sent\n  - Then 400\n\n"
+    "### Story: STORY-002 — Second\n\n**Acceptance Criteria:**\n\n- **Scenario: One**\n"
+    "  - Given a\n  - When b\n  - Then 200\n"
+)
+
+
+def test_a_title_keeps_the_characters_the_spec_wrote():
+    from harness.spec_reconciler import parse_spec_requirements, story_spans
+    parsed = parse_spec_requirements(_SPEC)
+    assert parsed["stories"][0]["title"] == "Reject two‑factor code"
+    assert parsed["stories"][0]["acceptance_criteria"] == ["Reject two‑factor code"]
+    assert story_spans(_SPEC)[0][0] == "STORY-001"
+
+
+def test_a_story_key_written_two_ways_is_one_story():
+    from harness.spec_reconciler import story_spans
+    spec = _SPEC + "\n## Appendix\n\n### Enabler Story: STORY-2 — Second again\n\nText\n"
+    assert [k for k, *_ in story_spans(spec)] == ["STORY-001", "STORY-002"]
+
+
+def test_a_story_heading_inside_a_code_fence_is_not_a_story():
+    from harness.spec_reconciler import story_spans
+    spec = _SPEC.replace(
+        "  - Then 400\n",
+        "  - Then 400\n\n```markdown\n#### Story: STORY-099 — Example\n```\n")
+    keys = [k for k, *_ in story_spans(spec)]
+    assert keys == ["STORY-001", "STORY-002"]
+    first = story_spans(spec)[0]
+    assert "STORY-099" in spec[first[2]:first[3]]  # the fence stays in STORY-001's text
+
+
+@pytest.mark.parametrize("heading", [
+    "#### Story: STORY-001: One", "### 5.1 STORY-001 — One", "### STORY-001 - One"])
+def test_story_spans_and_requirements_read_the_same_headings(heading):
+    from harness.req_ids import parse_spec_requirements as req
+    from harness.spec_reconciler import story_spans
+    text = f"# S\n\n{heading}\n\nBody\n"
+    assert [k for k, *_ in story_spans(text)] == ["STORY-001"]
+    assert [p.req_key for p in req(text)] == ["STORY-001"]
+
+
+def test_a_requirement_listed_twice_is_its_first_heading():
+    from harness.decomposition import requirement_items
+    text = "# S\n\n### Story: STORY-001 — One\n\nfirst body\n\n## Appendix\n\n### Story: STORY-001 — One\n\nlater body\n"
+    items = [i for i in requirement_items(text) if i["req_key"] == "STORY-001"]
+    assert len(items) == 1 and items[0]["body"] == "first body"
+
+
+def test_a_spec_that_parses_to_no_stories_does_not_wipe_the_stored_ones(conn, tmp_path):
+    from harness.spec_reconciler import reconcile_workspace_from_spec
+    story_state.create_stories(conn, "ws", [_story("STORY-001", "Stored")])
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text("# S\n\nNo stories here, only prose.\n")
+    with pytest.raises(ValueError, match="no story headings"):
+        reconcile_workspace_from_spec(conn, "ws", str(spec))
+    assert [s["story_key"] for s in story_state.list_stories(conn, "ws")] == ["STORY-001"]

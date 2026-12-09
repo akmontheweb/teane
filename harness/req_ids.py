@@ -136,6 +136,9 @@ _ID_ALTERNATION = (
 
 _HEADING_RE = re.compile(
     r"^\s*#{2,}\s+"
+    # Optional section number (``5.1 STORY-001 — Title``), as the
+    # reconciler's story heading allows.
+    r"(?:\d+(?:\.\d+)*\.?\s+)?"
     # Optional label prefix (e.g. ``Epic:``, ``Feature:``, ``Story:``,
     # ``Enabler Story:``) — matched permissively and discarded.
     r"(?:[A-Za-z][A-Za-z ]{0,30}:\s+)?"

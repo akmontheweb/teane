@@ -2843,6 +2843,9 @@ DEFAULT_SPEC_REVIEW_REQUIREMENTS_CHARS = 120000
 # Smallest size, as a fraction of the reviewed document, a review's full
 # rewrite may have (``node_throttle.spec_revise_min_size_ratio``).
 DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO = 0.8
+# Extra architecture rewrites asked for when the written architecture still
+# lacks names the requirements use (``node_throttle.spec_contract_rewrite_passes``).
+DEFAULT_SPEC_CONTRACT_REWRITE_PASSES = 1
 # Rewrites asked for when the architecture departs from the locked technology
 # stack (``node_throttle.architecture_stack_fix_attempts``).
 DEFAULT_ARCHITECTURE_STACK_FIX_ATTEMPTS = 1
@@ -3385,6 +3388,10 @@ class GatewayConfig:
     # A review's rewrite of a whole specification that is smaller than this
     # fraction of the original is not written. Clamped [0.0, 1.0].
     spec_revise_min_size_ratio: float = DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO
+    # Extra rewrites of the architecture, after the review's own, while it
+    # still lacks error codes, settings, fields or values the requirements
+    # name. 0 only reports them. Clamped [0, 3].
+    spec_contract_rewrite_passes: int = DEFAULT_SPEC_CONTRACT_REWRITE_PASSES
     # How many times the architecture step asks for a rewrite when its
     # document departs from the locked technology stack (core_languages).
     # 0 = fail at once. Clamped [0, 5].
@@ -6295,6 +6302,14 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             name="node_throttle.spec_revise_min_size_ratio",
             default=DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO,
             floor=0.0, ceiling=1.0,
+        ),
+        spec_contract_rewrite_passes=_clamp_positive_int(
+            node_throttle.get(
+                "spec_contract_rewrite_passes", DEFAULT_SPEC_CONTRACT_REWRITE_PASSES,
+            ),
+            name="node_throttle.spec_contract_rewrite_passes",
+            default=DEFAULT_SPEC_CONTRACT_REWRITE_PASSES,
+            floor=0, ceiling=3,
         ),
         architecture_stack_fix_attempts=_clamp_positive_int(
             node_throttle.get(

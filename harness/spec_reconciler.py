@@ -113,7 +113,7 @@ _STORY_RE = re.compile(
     # reconciler can't rebuild the story from the spec, its requirement gets no
     # satisfying story, and the coverage gate trips.
     r"^#{3,6}\s+(?:[\d.]+\s+)?(?:(?:Enabler\s+)?Story:\s+)?"
-    r"(STORY-[\w-]+)\s*[–—\-]\s*(.+?)\s*$",
+    r"(STORY-[\w-]+)\s*[–—\-:]\s*(.+?)\s*$",
     re.M,
 )
 
@@ -196,35 +196,43 @@ _SO_THAT_RE = re.compile(r"\*\*So that\*\*\s+(.+?)\s*\n", re.M)
 def story_spans(text: str) -> list[tuple[str, str, int, int]]:
     """``(story_key, title, start, end)`` of each story's text.
 
-    Offsets also hold for ``text`` before hyphen folding, which preserves length.
+    Offsets also hold for ``text`` before hyphen folding, which preserves
+    length; the titles are read from ``text`` as given, so they keep the
+    characters the model wrote (a folded title never matched the criteria
+    parsed from the unfolded spec). A heading inside a code fence is not a
+    story, and ``STORY-1`` and ``STORY-001`` are one story.
     """
+    original = text
     text = text.translate(_KEY_HYPHEN_TO_ASCII)
+    fences = _fences(text)
     starts = [
-        (m.start(), m.group(1), m.group(2).strip())
+        (m.start(), m.group(1), original[m.start(2):m.end(2)].strip())
         for m in _STORY_RE.finditer(text)
+        if not _in_fence(fences, m.start())
     ]
     out: list[tuple[str, str, int, int]] = []
     seen: set[str] = set()
-    fences = _fences(text)
     for i, (start, key, title) in enumerate(starts):
         # Some specs list an enabler story once under its parent feature
         # AND again in a standalone NFR appendix. First occurrence wins:
         # it's the one that carries the explicit ``**Parent feature:**``
         # marker (the appendix copy usually doesn't).
-        if key in seen:
+        if story_state._canon(key) in seen:
             logger.info(
                 "[spec_reconciler] spec has duplicate %s heading — keeping "
                 "first occurrence, ignoring subsequent",
                 key,
             )
             continue
-        seen.add(key)
+        seen.add(story_state._canon(key))
         # A story body ends at the next story heading OR the next feature
         # heading — whichever comes first.
         candidates: list[int] = []
         if i + 1 < len(starts):
             candidates.append(starts[i + 1][0])
-        next_feat = _FEAT_RE.search(text, start + 1)
+        next_feat = next(
+            (m for m in _FEAT_RE.finditer(text, start + 1)
+             if not _in_fence(fences, m.start())), None)
         if next_feat is not None:
             candidates.append(next_feat.start())
         # A heading above the story's own level opens another part of the
@@ -273,6 +281,7 @@ def parse_spec_requirements(text: str) -> dict[str, Any]:
     # em-dash ``—`` as the key/title separator, so a blanket normalize_dashes
     # (which folds em/en-dash too) would destroy the separator instead. Length-
     # preserving, so any offsets stay valid.
+    original = text
     text = text.translate(_KEY_HYPHEN_TO_ASCII)
     features: list[dict[str, Any]] = []
     feat_matches = list(_FEAT_RE.finditer(text))
@@ -297,13 +306,15 @@ def parse_spec_requirements(text: str) -> dict[str, Any]:
         })
 
     stories: list[dict[str, Any]] = []
-    for key, title, start, end in story_spans(text):
+    for key, title, start, end in story_spans(original):
         body = text[start:end]
 
         pf = _PARENT_FEAT_RE.search(body)
         parent_feature = pf.group(1) if pf else None
 
-        criteria = spec_criteria.parse_criteria(body)
+        # From the text as written, not the key-folded copy: a criterion
+        # title with a non-breaking hyphen is stored and looked up as it is.
+        criteria = spec_criteria.parse_criteria(original[start:end])
 
         description = _reconstruct_intent(body)
 
@@ -798,6 +809,15 @@ def reconcile_workspace_from_spec(
             "story matched and are not kept: %s",
             len(dropped_deps), ", ".join(dropped_deps[:10]),
         )
+
+    if llm_stories and not parsed["stories"]:
+        # A specification whose story headings nothing parses is not one that
+        # has no stories: wiping the decomposition for it would leave nothing
+        # for the build, and a coverage failure later that hides the cause.
+        raise ValueError(
+            f"{spec_path} has no story headings the reconciler can read, but "
+            f"{len(llm_stories)} stories are stored; the stored stories are kept. "
+            "A heading is `### Story: STORY-001 — Title` (a dash or a colon after the key).")
 
     now = story_state._utcnow_iso()
     with conn:

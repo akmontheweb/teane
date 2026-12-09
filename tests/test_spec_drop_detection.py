@@ -458,8 +458,8 @@ REQ = """# Spec
 """
 
 
-def _planning_prompt(gw) -> str:
-    return next(str(m[-1]["content"]) for role, m in gw.calls if role == NodeRole.PLANNING)
+def _planning_prompt(gw, index: int = 0) -> str:
+    return [str(m[-1]["content"]) for role, m in gw.calls if role == NodeRole.PLANNING][index]
 
 
 @pytest.mark.parametrize("revised, lost", [
@@ -739,3 +739,117 @@ def test_a_review_that_fails_still_charges_its_spend(tmp_path, monkeypatch):
     monkeypatch.setattr(graph, "review_and_revise_spec", _fail)
     delta = asyncio.run(graph.spec_review_node(_discovery_state(tmp_path, "ARCHITECTURE")))
     assert delta["budget_remaining_usd"] == 0.7
+
+
+# Review of the cf14b7b fixes, second round: the architecture uses the
+# requirements' names.
+
+_CONTRACT_REQ = (
+    "# Requirements\n\n## 3. Rules\n\n- A repeated id is reported as `DUPLICATE_ID`.\n"
+    "- `sort` is `alpha_asc` or `calendar_asc`; `age_group` is `50_69`.\n"
+    "\n## 8. Traceability Matrix\n\n| `ghost_name` | STORY-001 |\n")
+_ARCH0 = "# Architecture\n\n## Components\n\n- api: sorts by `name_asc`\n" + "- a component\n" * 6
+
+
+class _Sequence(_StubGateway):
+    def __init__(self, critique_json, revised):
+        super().__init__(critique_json, revised[0])
+        self._seq = list(revised)
+
+    async def dispatch(self, messages, role, budget_remaining_usd, **_kw):
+        self.calls.append((role, messages))
+        if role == NodeRole.DOC_REVIEWER:
+            return _Resp(self._critique), budget_remaining_usd - 0.01
+        text = self._seq.pop(0) if len(self._seq) > 1 else self._seq[0]
+        return _Resp(text), budget_remaining_usd - 0.01
+
+
+def _contract_setup(tmp_path):
+    (tmp_path / "SPEC_REQUIREMENTS.md").write_text(_CONTRACT_REQ)
+    spec = tmp_path / "SPEC_ARCHITECTURE.md"
+    spec.write_text(_ARCH0)
+    return spec
+
+
+def test_contract_gaps_are_certain_findings_for_the_rewrite(tmp_path):
+    spec = _contract_setup(tmp_path)
+    full = _ARCH0 + "- `DUPLICATE_ID` `alpha_asc` `calendar_asc` `50_69` `age_group`\n"
+    gw = _Sequence(json.dumps({"followup_questions": []}), [full])
+    _run(gw, str(spec), "ARCHITECTURE")
+    first = _planning_prompt(gw)
+    assert "`DUPLICATE_ID`" in first and "`50_69`" in first
+    gap_line = next(ln for ln in first.splitlines() if "Requirements contract" in ln)
+    assert "ghost_name" not in gap_line
+
+
+def test_a_second_rewrite_adds_the_names_the_first_left_out(tmp_path):
+    spec = _contract_setup(tmp_path)
+    partial = _ARCH0 + "- `DUPLICATE_ID`\n"
+    full = partial + "- `alpha_asc` `calendar_asc` `50_69` `age_group`\n"
+    gw = _Sequence(json.dumps({"followup_questions": []}), [partial, full])
+    result = _run(gw, str(spec), "ARCHITECTURE")
+    assert spec.read_text().strip() == full.strip()
+    assert result["contract_gaps"] == []
+    assert "Names the architecture must use" in _planning_prompt(gw, -1)
+
+
+def test_a_second_rewrite_that_adds_no_names_is_not_written(tmp_path):
+    spec = _contract_setup(tmp_path)
+    partial = _ARCH0 + "- `DUPLICATE_ID`\n"
+    gw = _Sequence(json.dumps({"followup_questions": []}),
+                   [partial, partial + "- more words here\n"])
+    result = _run(gw, str(spec), "ARCHITECTURE")
+    assert spec.read_text().strip() == partial.strip()
+    assert "`alpha_asc`" in " ".join(result["contract_gaps"])
+
+
+def test_no_second_rewrite_when_the_passes_are_zero(tmp_path, monkeypatch):
+    from harness import graph
+
+    class _Config:
+        spec_contract_rewrite_passes = 0
+
+    monkeypatch.setattr(graph, "get_gateway_config", lambda: _Config())
+    spec = _contract_setup(tmp_path)
+    gw = _Sequence(json.dumps({"followup_questions": []}), [_ARCH0 + "- `DUPLICATE_ID`\n"])
+    _run(gw, str(spec), "ARCHITECTURE")
+    planning = [c for c in gw.calls if c[0] != NodeRole.DOC_REVIEWER]
+    assert len(planning) == 1
+
+
+_ARCH_BLOCKS = (
+    "# Architecture\n\n## Components\n\n" + "- a component described\n" * 12
+    + '\n## Layout\n\n```json\n{"workspace_layout": {"roots": [{"path": "server", '
+    '"stack": "python"}]}}\n```\n\n## Files\n\n```json\n{"files": [{"path": '
+    '"server/app/main.py", "purpose": "entry"}]}\n```\n')
+
+
+def test_an_architecture_rewrite_must_keep_its_machine_read_blocks():
+    from harness.graph import _rewrite_losses
+    prose = _ARCH_BLOCKS.split("## Layout")[0] + "## Layout\n\nsee components\n\n## Files\n\nsee components\n" + "- more words\n" * 4
+    losses = " ".join(_rewrite_losses(_ARCH_BLOCKS, prose, "ARCHITECTURE"))
+    assert "file inventory" in losses and "workspace_layout" in losses
+    assert _rewrite_losses(_ARCH_BLOCKS, _ARCH_BLOCKS + "- one more\n", "ARCHITECTURE") == []
+    renamed = _ARCH_BLOCKS.replace("server/app/main.py", "server/app/other.py")
+    assert _rewrite_losses(_ARCH_BLOCKS, renamed, "ARCHITECTURE") == []
+    empty = _ARCH_BLOCKS.replace('{"path": "server/app/main.py", "purpose": "entry"}', "")
+    assert "inventory" in " ".join(_rewrite_losses(_ARCH_BLOCKS, empty, "ARCHITECTURE"))
+
+
+def test_a_fenced_rewrite_is_unwrapped_and_a_bad_one_refused(tmp_path):
+    from harness.trust import unwrap_document_fence
+    doc = "# Spec\n\n## A\n\ntext\n"
+    assert unwrap_document_fence(f"```markdown\n{doc}```") == doc.strip()
+    part = "intro\n\n```python\nx = 1\n```\n"
+    assert unwrap_document_fence(part) == part
+    two = "```markdown\n# A\n\n```py\nx\n```\n\nmore\n```"
+    assert unwrap_document_fence(two) == two.strip().removeprefix("```markdown\n").removesuffix("\n```")
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text(REQ)
+    gw = _StubGateway(json.dumps({"followup_questions": []}), "```markdown\n" + REQ + "\n- more\n```")
+    _run(gw, str(spec), "REQUIREMENTS")
+    assert not spec.read_text().startswith("```")
+    bad = _StubGateway(json.dumps({"followup_questions": []}), REQ + "\n### Story: STORY-001a — x\n")
+    spec.write_text(REQ)
+    _run(bad, str(spec), "REQUIREMENTS")
+    assert spec.read_text().strip() == REQ.strip()

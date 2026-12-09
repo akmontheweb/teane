@@ -1501,3 +1501,64 @@ def test_an_edit_is_checked_and_a_correction_shown_again(monkeypatch, tmp_path):
     (text, budget), rounds, checks = _gate(monkeypatch, tmp_path, ["v1"], ["v1-fixed"])
     assert checks == ["v1"] and rounds == ["v0", "v1-fixed"]
     assert text == "v1-fixed" and budget == pytest.approx(0.6)
+
+
+# Review of the spec check, 2026-12-09.
+
+
+def _conflict(a, b, outcome=spec_check.OPEN):
+    return spec_check.Finding(kind=spec_check.CONFLICT, quote_a=a, quote_b=b,
+                              outcome=outcome, working="they disagree")
+
+
+def test_the_same_two_rules_found_again_are_one_row():
+    spec = "# S\n"
+    first = spec_check._hand_rows(spec, [_conflict("A is 400.", "B is 404.")], {}, "")
+    spec2 = spec_criteria.write_hand_checks(spec, first)
+    again = spec_check._hand_rows(spec2, [_conflict("B is 404", "A is 400")], {},
+                                  "a is 400. b is 404.")
+    assert [r for r in again if not r.story_key] and len([r for r in again if not r.story_key]) == 1
+
+
+def test_an_unverifiable_reading_does_not_settle_an_open_contradiction():
+    row = spec_criteria.HandCheck("STORY-001", "Delete", spec_criteria.OPEN_CONTRADICTION, "x")
+    spec = spec_criteria.write_hand_checks("# S\n", [row])
+    dropped = spec_check.Finding(
+        kind=spec_check.UNVERIFIABLE, story_key="STORY-001", title="Delete",
+        outcome=spec_check.DROPPED, note="a second reading found part of it can be checked")
+    rows = spec_check._hand_rows(spec, [dropped], {"STORY-001": {"Delete": set()}}, "")
+    assert [r.title for r in rows] == ["Delete"]
+    marked = spec_check.Finding(
+        kind=spec_check.UNVERIFIABLE, story_key="STORY-001", title="Delete",
+        outcome=spec_check.MARKED, category="human-participants", why="people")
+    rows = spec_check._hand_rows(spec, [marked], {"STORY-001": {"Delete": set()}}, "")
+    assert rows[0].kind == spec_criteria.OPEN_CONTRADICTION
+
+
+def test_a_decision_already_in_the_assumptions_is_not_added_twice():
+    spec = "# S\n\n## 9. Assumptions and Dependencies\n\n- **ASM-001:** Ids are UUIDs.\n"
+    decided = spec_check.Finding(kind=spec_check.CONFLICT, quote_a="a", quote_b="b",
+                                 decision="Ids are UUIDs.", outcome=spec_check.DECIDED)
+    assert spec_check._add_decisions(spec, [decided]) == spec
+
+
+def test_a_changed_limit_does_not_count_as_another_unfinished_run():
+    a = spec_check._Stamp("a" * 64, "b" * 64, "resolve", True, complete=False, runs=2, limits="deadbeef")
+    assert spec_check._Stamp.parse(a.line()) == a
+    assert spec_check._Stamp.parse(
+        spec_check._Stamp("a" * 64, "b" * 64, "resolve", True).line()).limits == ""
+
+
+def test_a_spec_that_is_not_utf8_does_not_break_the_report(tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "SPEC_REQUIREMENTS.md").write_bytes(b"# S\n\xff\xfe\n")
+    assert spec_check.unfinished(str(tmp_path), {}) == ""
+
+
+def test_the_table_of_what_is_checked_by_hand_is_not_in_the_story_prompts(tmp_path):
+    (tmp_path / "docs").mkdir()
+    row = spec_criteria.HandCheck("STORY-001", "Delete", spec_criteria.OPEN_CONTRADICTION, "x")
+    (tmp_path / "docs" / "SPEC_REQUIREMENTS.md").write_text(
+        spec_criteria.write_hand_checks(ONE_STORY, [row]))
+    rules = _cross_cutting_rules(str(tmp_path))
+    assert "Checked by hand" not in rules and "open-contradiction" not in rules

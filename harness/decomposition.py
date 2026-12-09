@@ -1069,6 +1069,13 @@ def requirement_items(spec_text: str) -> list[dict[str, Any]]:
     """The specification's requirements as ``create_requirements`` rows."""
     from harness.req_ids import parse_spec_requirements
 
+    # A requirement listed twice (a story under its feature and again in an
+    # appendix) is its first heading: the one story_spans and the
+    # reconciler read, which carries the parent marker. The database upserts,
+    # so the last would have won.
+    first: dict[str, Any] = {}
+    for p in parse_spec_requirements(spec_text):
+        first.setdefault(p.req_key, p)
     return [
         {
             "req_key": p.req_key,
@@ -1078,7 +1085,7 @@ def requirement_items(spec_text: str) -> list[dict[str, Any]]:
             "source_path": SPEC_REQUIREMENTS_RELPATH,
             "source_line": p.source_line,
         }
-        for p in parse_spec_requirements(spec_text)
+        for p in first.values()
     ]
 
 

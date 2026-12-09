@@ -1890,6 +1890,11 @@ def _cross_cutting_rules(
     except Exception:  # noqa: BLE001 — discovery is best-effort
         return ""
     head = _TRACE_MATRIX_RE.sub("", head)
+    # The table of what is checked by hand is the spec check's record, with
+    # its fingerprints; a criterion's own mark already says it is checked by
+    # hand. Left in, it went into every story's prompt (review of the spec
+    # sync, 2026-12-09).
+    head = spec_criteria.section_re("Checked by hand").sub("", head)
     if len(head) <= max_chars:
         return head
     decided = _ASSUMPTIONS_RE.search(head)

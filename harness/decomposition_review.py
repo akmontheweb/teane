@@ -80,7 +80,8 @@ def _finding(story_key: str, dimension: str, severity: str, problem: str,
              suggested_action: str, *, source: str,
              remediable: bool = True,
              criteria: Sequence[str] = (),
-             conflicts_with: Sequence[str] = ()) -> dict[str, Any]:
+             conflicts_with: Sequence[str] = (),
+             needs: Sequence[str] = ()) -> dict[str, Any]:
     """``remediable=False`` marks a finding the Phase-2 pass must not act
     on even though its ``suggested_action`` says otherwise.
 
@@ -109,6 +110,7 @@ def _finding(story_key: str, dimension: str, severity: str, problem: str,
         "remediable": remediable,
         "criteria": [str(c) for c in criteria if str(c).strip()],
         "conflicts_with": [str(c) for c in conflicts_with if str(c).strip()],
+        "needs": [str(c) for c in needs if str(c).strip()],
     }
 
 
@@ -257,14 +259,17 @@ Return ONLY a JSON array (no prose, no code fence). One element per problem foun
 "severity": "high"|"medium"|"low", "problem": "<one sentence>", \
 "suggested_action": "split"|"merge"|"rewrite_ac"|"split_ac"|"add_dependency"|"resize", \
 "criteria": ["<title of each criterion the problem is in, copied exactly>"], \
-"conflicts_with": ["<key of each other story whose criterion this one contradicts>"]}
+"conflicts_with": ["<key of each other story whose criterion this one contradicts>"], \
+"needs": ["<key of each story this one uses and does not declare, for add_dependency>"]}
 For an ac_quality or overlap finding, "criteria" names the criteria of that \
 story the problem is in, and only those: they are what will be rewritten. \
 "rewrite_ac" is for a criterion whose wording can be made testable or exact \
 in place; a non-atomic criterion is "split_ac". "conflicts_with" is only for \
 a criterion that contradicts a criterion of another story (the two cannot \
 both pass); a story you mention for comparison does not belong there. \
-Otherwise leave it empty.
+Otherwise leave it empty. "needs" is only for an add_dependency finding: the \
+stories that build what this one uses, which are built first once it is \
+declared.
 
 SEVERITY — judge IMPACT, never the dimension. Any dimension can be any \
 severity; an ac_quality finding is high when the criterion cannot be \
@@ -449,11 +454,17 @@ def _parse_findings(data: list[Any], stories: list[dict[str, Any]]) -> list[dict
             key = _canon_key(other)
             if key and key != sk and key not in conflicts:
                 conflicts.append(key)
+        needs_raw = item.get("needs")
+        needs = []
+        for other in needs_raw if isinstance(needs_raw, list) else []:
+            key = _canon_key(other)
+            if key and key != sk and key in by_key and key not in needs:
+                needs.append(by_key[key]["story_key"])
         findings.append(_finding(
             by_key[sk]["story_key"], dim, sev, str(item.get("problem") or "").strip(),
             action, source="llm",
             criteria=[str(c) for c in named] if isinstance(named, list) else (),
-            conflicts_with=conflicts))
+            conflicts_with=conflicts, needs=needs))
     return findings
 
 
@@ -699,6 +710,67 @@ def _remediation_payload(work: list[dict[str, Any]], rules: str) -> str:
     )
 
 
+def apply_dependencies(
+    conn: Any, workspace: str, stories: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+) -> int:
+    """Declare the dependencies the review found missing (``add_dependency``
+    findings that name the stories needed): a story built before what it
+    uses is written against code that is not there, and its repair rounds
+    pay for it (lumina 01a25661: five stories used the date-resolution
+    module of STORY-003 and did not declare it). Unlike the structural
+    findings that reshape the decomposition, this one only orders it: a
+    dependency is added when its story exists, is not the story itself, is
+    not declared already, and closes no cycle. Returns how many were added.
+    """
+    import json
+
+    deps = {_canon_key(s["story_key"]): [_canon_key(d) for d in s.get("depends_on") or []]
+            for s in stories}
+    keys = {_canon_key(s["story_key"]): s["story_key"] for s in stories}
+
+    def reaches(start: str, goal: str) -> bool:
+        seen, todo = set(), [start]
+        while todo:
+            node = todo.pop()
+            if node == goal:
+                return True
+            if node not in seen:
+                seen.add(node)
+                todo.extend(deps.get(node, []))
+        return False
+
+    added = 0
+    for finding in findings:
+        if finding.get("suggested_action") != "add_dependency" or not finding.get("needs"):
+            continue
+        story = _canon_key(finding["story_key"])
+        took, why = [], []
+        for need in (_canon_key(n) for n in finding["needs"]):
+            if need not in keys or need == story:
+                why.append(f"{need} is not another story")
+            elif need in deps.get(story, []):
+                why.append(f"{need} is declared already")
+            elif reaches(need, story):
+                why.append(f"{need} would close a cycle")
+            else:
+                deps.setdefault(story, []).append(need)
+                took.append(keys[need])
+        if took:
+            conn.execute(
+                "UPDATE stories SET depends_on = ? WHERE workspace = ? AND story_key = ?",
+                (json.dumps([keys.get(d, d) for d in deps[story]]), workspace,
+                 keys.get(story, story)))
+            finding["remediated"] = True
+            finding["remediation"] = "declared a dependency on " + ", ".join(took)
+            added += len(took)
+        else:
+            finding["remediation"] = "not addressed: " + "; ".join(why)
+    if added:
+        conn.commit()
+    return added
+
+
 def _leave(targets: list[dict[str, Any]], why: str) -> None:
     """Record why remediation stopped for every target it had not reached."""
     for finding in targets:
@@ -841,7 +913,8 @@ async def _remediate(
         criteria_of[key] = [
             {"ac_key": ac.get("ac_key"), "text": str(ac.get("text") or ""),
              "detail": str(ac.get("detail") or ""), "story_id": int(story["id"]),
-             "ordinal": ac.get("ordinal"), "story_key": key}
+             "ordinal": ac.get("ordinal"), "story_key": key,
+             "manual": str(ac.get("manual") or "")}
             for ac in story_state.list_acceptance_criteria(conn, workspace, int(story["id"]))
             if str(ac.get("text") or "")
         ]
@@ -850,7 +923,12 @@ async def _remediate(
     for finding in targets:
         key = _canon_key(finding.get("story_key"))
         every = criteria_of.get(key, [])
-        own = [c for c in every if _ac_is_remediable(c["text"])]
+        # A criterion checked by hand is not rewritten here: its row in the
+        # specification is under its title, and a new title would leave the
+        # mark behind (review of the spec sync, 2026-12-09).
+        # (An open contradiction is the opposite: the rewrite settles its row.)
+        own = [c for c in every if _ac_is_remediable(c["text"]) and (
+            not c["manual"] or c["manual"].startswith(spec_criteria.OPEN_CONTRADICTION))]
         if not own:
             finding["remediation"] = "not addressed: no criterion it may rewrite"
             continue
@@ -1010,6 +1088,15 @@ async def _remediate(
             write_atomic(spec_path, spec_text)
             spec_check.restamp(spec_path, new_spec, spec_text)
             try:
+                # A one-line criterion's title was renamed in the database;
+                # sync_from_spec never touches titles, so put each back.
+                for change, title in applied.items():
+                    item = proposed[change][2]
+                    if title != item["text"]:
+                        story_state.create_acceptance_criteria(
+                            conn, workspace, item["story_id"],
+                            [{"ac_key": item["ac_key"], "text": item["text"],
+                              "ordinal": item["ordinal"]}])
                 spec_criteria.sync_from_spec(conn, workspace, spec_path)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
@@ -1150,12 +1237,13 @@ def render_review_doc(
     lines.append("| Story | Dimension | Severity | Source | Problem | Action | Remediation |")
     lines.append("|---|---|---|---|---|---|---|")
     for f in sorted(findings, key=lambda x: (x["severity"] != "high", x["story_key"])):
-        prob = f["problem"].replace("|", "\\|")
+        prob = " ".join(str(f["problem"]).split()).replace("|", "\\|")
         # A structural recommendation is never applied automatically; say so
         # rather than leave a blank that reads as "not tried".
         outcome = str(f.get("remediation") or (
             "" if f.get("suggested_action") == "rewrite_ac"
-            else "advisory: not applied automatically")).replace("|", "\\|")
+            else "advisory: not applied automatically"))
+        outcome = " ".join(outcome.split()).replace("|", "\\|")
         lines.append(
             f"| {f['story_key']} | {f['dimension']} | {f['severity']} | "
             f"{f['source']} | {prob} | {f['suggested_action']} | {outcome} |")
@@ -1271,7 +1359,13 @@ async def decomposition_quality_review_node(state: dict[str, Any]) -> dict[str, 
     findings = deterministic_findings(stories)
     gateway = get_gateway()
     failures: list[str] = []
-    if gateway is not None:
+    # An optional model step does not run below the budget floor, as the
+    # other optional steps do (review of the spec sync, 2026-12-09).
+    floor = _low_budget_skip_usd(state.get("harness_config") or {})
+    below_floor = budget < floor
+    if below_floor:
+        failures.append(f"the budget (${budget:.2f}) is below the floor (${floor:.2f})")
+    elif gateway is not None:
         llm_findings, budget = await review_decomposition_quality(
             gateway, stories, budget, max_stories=max_stories, failures=failures)
         findings.extend(llm_findings)
@@ -1287,7 +1381,25 @@ async def decomposition_quality_review_node(state: dict[str, Any]) -> dict[str, 
     remediated = 0
     spec_path = os.path.join(workspace_path, spec_criteria.SPEC_RELPATH)
     spec_before = _read_text(spec_path)
-    if remediate and gateway is not None:
+    if remediate and any(f.get("needs") for f in findings):
+        try:
+            conn = story_state.open_story_db(workspace_path=workspace_path)
+            try:
+                added = apply_dependencies(conn, app, stories, findings)
+                if added:
+                    story_state.regenerate_markdown_views(conn, workspace_path)
+                    logger.info(
+                        "[decomposition_review] %d missing dependenc%s declared.",
+                        added, "y" if added == 1 else "ies")
+                node_state["decomposition_dependencies_added"] = added
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001 — advisory, fail open
+            logger.warning("[decomposition_review] dependencies not applied: %s", exc)
+    if remediate and gateway is not None and below_floor:
+        _leave(_remediable_findings(findings, remediable_severities),
+               "the budget is below the floor")
+    elif remediate and gateway is not None:
         try:
             conn = story_state.open_story_db(workspace_path=workspace_path)
         except Exception as exc:  # noqa: BLE001

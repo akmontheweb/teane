@@ -979,6 +979,8 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "spec_review_requirements_chars",
         # Smallest size a review's full rewrite of a specification may have.
         "spec_revise_min_size_ratio",
+        # Extra architecture rewrites for names the requirements use and it lacks.
+        "spec_contract_rewrite_passes",
         # Rewrites the architecture step asks for when its document departs
         # from the locked technology stack (core_languages).
         "architecture_stack_fix_attempts",
@@ -1593,6 +1595,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "node_throttle.spec_review_product_spec_chars": (int,),
     "node_throttle.spec_review_requirements_chars": (int,),
     "node_throttle.spec_revise_min_size_ratio": (int, float),
+    "node_throttle.spec_contract_rewrite_passes": (int,),
     "node_throttle.architecture_stack_fix_attempts": (int,),
     "node_throttle.total_hard_cap_multiplier": (int,),
     "node_throttle.max_doc_review_cycles": (int,),
@@ -6083,6 +6086,29 @@ For each module the implementation will contain:
 ### 8. Required Inventory Blocks
 {inventory_instruction}
 
+## Contract Rules
+The acceptance tests are written from the requirements and the code from this
+document, so where the two differ every test that touches the difference
+fails.
+- Use the requirements' names exactly: every error code, setting, field, and
+  sort, filter or enum value the requirements put in backticks appears here
+  under the same name, in the model, endpoint or component that owns it.
+  Never rename one or substitute another (`50_69` is not `50_plus`).
+- Take every number, range, default, status and error code from the
+  requirements; invent none. A rule the requirements do not state (a rate
+  limit, a duplicate check, an idempotent delete) is not added: where one is
+  truly needed, make it a setting that can be raised or turned off.
+- An enumerated column stores the value string the API shows (`Friend`), not
+  the Python member name: use a plain string column with validation, or
+  `Enum(..., values_callable=lambda e: [m.value for m in e])`. A bare
+  `Enum(PyEnum)` stores `FRIEND` and every read of a stored `Friend` fails.
+- Where a router has a path parameter (`/items/{{id}}`) and static sibling
+  paths (`/items/today`, `/items/export`), state that the static paths are
+  registered first: otherwise `{{id}}` takes them.
+- For each value the requirements take from the caller or the device (the
+  time zone, today's date, the locale), name the request field or the setting
+  that carries it. Never leave it to the server's own environment.
+
 ## Approved Requirements Specification
 {requirements}
 
@@ -6799,10 +6825,12 @@ async def _refine_requirements(
 {additional_notes}
 
 ## Task
-Integrate the user's feedback into the specification. Keep the same structure
-(Functional Requirements, System Scope, Technical Constraints, Edge Cases, NFRs).
-Add, modify, or clarify sections as directed by the feedback. Output the complete
-updated SPEC_REQUIREMENTS.md document."""
+Integrate the user's feedback into the specification. Keep every heading, id
+(epic, feature, story, requirement, assumption), acceptance criterion, table
+and the "Checked by hand" section that the feedback does not touch, exactly as
+they are, and keep each requirement's `**Class:**` marker. Add, modify, or
+clarify only what the feedback directs. Output the complete updated
+SPEC_REQUIREMENTS.md document, with no code fence around it."""
 
     from harness.gateway import NodeRole
     messages = [
@@ -6820,10 +6848,23 @@ updated SPEC_REQUIREMENTS.md document."""
         cache_family="planning:requirements_refine",
     )
 
-    content = content_raw.strip()
+    from harness.trust import unwrap_document_fence, validate_synthesized_spec
+
+    content = unwrap_document_fence(content_raw.strip()).strip()
     if not content:
         raise _SynthesisFailed(
             "LLM returned empty content for specification refinement.", cost_usd=cost_total)
+    content, trust_errors = validate_synthesized_spec(content)
+    if trust_errors:
+        raise _SynthesisFailed(
+            f"The refined specification failed validation: {trust_errors}", cost_usd=cost_total)
+    from harness.graph import _rewrite_losses
+
+    losses = _rewrite_losses(current_spec, content, "REQUIREMENTS")
+    if losses:
+        raise _SynthesisFailed(
+            "The refinement lost content from the specification, so it was not "
+            "written: " + "; ".join(losses), cost_usd=cost_total)
 
     from harness.metrics import write_atomic
 
@@ -8861,6 +8902,30 @@ async def cmd_run(args: argparse.Namespace) -> int:
             # stderr describing whether the folder is missing or empty.
             return 1
 
+    # The documents on disk are reused only when they were made from this
+    # product specification and these settings, and the run that made them
+    # finished (harness.spec_source). An explicit --reuse-specs true is the
+    # operator's word and only draws a warning.
+    _source = None
+    if not change_request_mode and getattr(args, "flow", "build") == "build":
+        from harness import spec_source
+
+        _source = spec_source.fingerprint(
+            preloaded_consolidated_spec or "", config,
+            agile=bool(getattr(args, "decomposition_enabled", False)))
+    if _source is not None and getattr(args, "reuse_docs", False):
+        _stale = spec_source.stale_reason(workspace_path, _source)
+        if _stale and getattr(args, "reuse_specs", None) is True:
+            logger.warning(
+                "[build] Reusing the specification documents as asked, but "
+                "%s: they may not match this run.", _stale)
+        elif _stale:
+            logger.warning(
+                "[build] Not reusing the specification documents: %s. They "
+                "are written again; pass --reuse-specs true to use them as "
+                "they are.", _stale)
+            args.reuse_docs = False
+
     # --new-build cleanup runs BEFORE GitGuardian creates the session's
     # patch branch, so the new branch forks from a clean base. The reset is
     # destructive (deletes most files at workspace root and commits the
@@ -9224,6 +9289,10 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 budget_floor_usd=low_budget_skip_usd,
             )
             spec_override = _slim_spec_for_prompt(_raw_reviewed_spec)
+            if _source is not None:
+                # Written first, finished last: a run that stops before the
+                # architecture is never taken for a finished stage.
+                spec_source.write(workspace_path, _source, complete=False)
             logger.info(
                 "[requirements] Specification locked. %d characters "
                 "approved, %d after planner-only strip (%d%% smaller).",
@@ -9267,6 +9336,8 @@ async def cmd_run(args: argparse.Namespace) -> int:
                             "[architecture] SPEC_ARCHITECTURE.md (%d chars) appended to system prompt.",
                             len(arch_content),
                         )
+                        if _source is not None:
+                            spec_source.write(workspace_path, _source, complete=True)
                 except Exception as exc:
                     budget_usd = getattr(exc, "budget_usd", budget_usd)
                     logger.warning(
@@ -9279,6 +9350,8 @@ async def cmd_run(args: argparse.Namespace) -> int:
                     "[architecture] Disabled in config (architecture.enabled=false). "
                     "Skipping SPEC_ARCHITECTURE.md synthesis."
                 )
+                if _source is not None:
+                    spec_source.write(workspace_path, _source, complete=True)
         except Exception as exc:
             logger.error("[requirements] Requirement refinement failed: %s", exc)
             return 1
@@ -10562,6 +10635,7 @@ async def cmd_resume(args: argparse.Namespace) -> int:
     _report_hand_checks(
         final_state, workspace_path, str(final_state.get("flow") or ""),
     )
+    _report_spec_check(workspace_path, config, str(final_state.get("flow") or ""))
 
     await checkpointer.conn.close()
     await _drain_mcp_pools()

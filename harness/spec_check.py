@@ -80,6 +80,9 @@ MANUAL_KINDS: dict[str, str] = {
     "specific-hardware": "pass or fail is defined on named hardware",
     "external-service": "needs a real third-party service or account",
     "delivery-process": "is about the repository or release process, not the running application",
+    "load-at-scale": "needs a load or concurrency the build container cannot produce (hundreds of simultaneous users, a sustained throughput target)",
+    "fault-injection": "needs the database, the network or the disk made to fail, and the specification gives no setting or seam to cause it",
+    "unreachable-state": "needs an actor or a state the specification gives no way to create (a second kind of caller, a record that can only exist after a failure)",
 }
 
 _CAPABILITIES = (
@@ -918,7 +921,11 @@ async def _confirm_conflict(
     second = await model.ask(
         "Can one implementation obey both statements for this input? Read each "
         "in its context first; one may be an exception to, or a detail of, the "
-        f"other. {_SETTLED}\n\n{base}"
+        "other. Both can hold only when ONE result satisfies both for this "
+        "input. If they give the input different values of a single-valued "
+        "field (a group, a status, a category, a code), different status "
+        "codes or different orders, they cannot both hold, even when each "
+        f"has a reading of its own. {_SETTLED}\n\n{base}"
         'Return ONLY a JSON object: {"working": "...", "both_can_hold": true '
         "or false}", "confirm")
     if second is None:
@@ -997,14 +1004,19 @@ def _add_decisions(spec: str, decided: list[Finding]) -> str:
     cr = "\r" if "\r\n" in spec else ""
     number = max((int(n) for n in _ASM_RE.findall(spec)), default=0)
     lines = []
+    have = " ".join(spec.split()).casefold()
     for finding in decided:
-        number += 1
         decision = " ".join(finding.decision.split()).rstrip(".")
+        if decision.casefold() in have:
+            continue  # an incomplete run's retry decided the same thing again
+        number += 1
         lines.append(
             f"- **ASM-{number:03d}:** {decision}. This settles "
             f"\"{' '.join(finding.quote_a.split())}\" against "
             f"\"{' '.join(finding.quote_b.split())}\" (specification check)."
             f"{cr}")
+    if not lines:
+        return spec
     block = "\n".join(lines) + "\n"
     section = _ASSUMPTIONS_RE.search(spec)
     if not section:
@@ -1032,6 +1044,10 @@ def _row_keys(finding: Finding) -> list[tuple[str, str]]:
         return [(finding.story_key, _title_key(finding.title))]
     a, b = _title_key(finding.quote_a), _title_key(finding.quote_b)
     return [("", f"{a} / {b}"), ("", f"{b} / {a}")]
+
+
+def _word_bag(text: str) -> tuple[str, ...]:
+    return tuple(sorted(re.findall(r"\w+", (text or "").casefold())))
 
 
 def _fingerprint(text: str) -> str:
@@ -1065,7 +1081,11 @@ def _hand_rows(
     row disappeared on a run whose first reading happened not to raise it
     again).
     """
-    settled = {key for f in findings if _resolved(f) for key in _row_keys(f)}
+    # Only a finding about the same fault settles its row: a criterion read
+    # as unverifiable and then found checkable says nothing about an open
+    # contradiction in it.
+    settled = {key for f in findings
+               if _resolved(f) and f.kind in (WRONG, CONFLICT) for key in _row_keys(f)}
     rows: dict[tuple[str, str], spec_criteria.HandCheck] = {}
     for row in spec_criteria.parse_hand_checks(spec):
         key = (row.story_key, _title_key(row.title))
@@ -1084,6 +1104,10 @@ def _hand_rows(
         rows[key] = row
     for finding in findings:
         if finding.outcome == MARKED:
+            if (rows.get((finding.story_key, _title_key(finding.title)))
+                    and rows[(finding.story_key, _title_key(finding.title))].kind
+                    == spec_criteria.OPEN_CONTRADICTION):
+                continue  # a fault found there is not hidden by a mark
             row = spec_criteria.HandCheck(
                 finding.story_key, _title_key(finding.title), finding.category, finding.why)
         elif finding.outcome == OPEN:
@@ -1093,6 +1117,14 @@ def _hand_rows(
                 why = spec_criteria.with_hand_fingerprint(why, finding.checked)
             row = spec_criteria.HandCheck(
                 finding.story_key, _title_key(title), spec_criteria.OPEN_CONTRADICTION, why)
+            if not row.story_key:
+                # The same two rules found again with the quotes swapped or a
+                # full stop added are the same row, not a second one.
+                bag = _word_bag(row.title)
+                for old_key in [k for k, r in rows.items() if not r.story_key
+                                and r.kind == spec_criteria.OPEN_CONTRADICTION
+                                and _word_bag(r.title) == bag]:
+                    del rows[old_key]
         else:
             continue
         rows[(row.story_key, row.title)] = row
@@ -1121,15 +1153,19 @@ class _Stamp:
     decide: bool
     complete: bool = True
     runs: int = 1          # unfinished checks of this text in a row
+    limits: str = ""       # the limits an unfinished check ran under
 
     _RE = re.compile(
         r"^<!-- spec-check (?P<incomplete>incomplete )?sha256=(?P<spec>[0-9a-f]{64}) "
         r"product=(?P<product>[0-9a-f]{64}) mode=(?P<mode>\w+) "
-        r"decide=(?P<decide>true|false)(?: runs=(?P<runs>\d+))? -->$")
+        r"decide=(?P<decide>true|false)(?: runs=(?P<runs>\d+))?"
+        r"(?: limits=(?P<limits>[0-9a-f]{8}))? -->$")
 
     def line(self) -> str:
         head = "spec-check" if self.complete else "spec-check incomplete"
         runs = "" if self.complete else f" runs={self.runs}"
+        if not self.complete and self.limits:
+            runs += f" limits={self.limits}"
         return (f"<!-- {head} sha256={self.spec} product={self.product} "
                 f"mode={self.mode} decide={str(self.decide).lower()}{runs} -->")
 
@@ -1140,7 +1176,7 @@ class _Stamp:
             return None
         return cls(match["spec"], match["product"], match["mode"],
                    match["decide"] == "true", not match["incomplete"],
-                   int(match["runs"] or 1))
+                   int(match["runs"] or 1), match["limits"] or "")
 
     def covers(self, other: "_Stamp") -> bool:
         """Whether a check stamped ``self`` read the same input as one that
@@ -1157,7 +1193,7 @@ def _read_stamp(report_path: str) -> Optional[_Stamp]:
     try:
         with open(report_path, "r", encoding="utf-8") as fh:
             return _Stamp.parse(fh.readline())
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -1173,7 +1209,7 @@ def unfinished(workspace_path: str, config: dict[str, Any]) -> str:
     try:
         with open(spec_path, "r", encoding="utf-8", newline="") as fh:
             spec = fh.read()
-    except OSError:
+    except (OSError, ValueError):  # unreadable or not UTF-8: the check reports it
         return ""
     if not any(s.entries for s in _read_stories(spec)):
         return ""  # nothing to check: no report is written for it
@@ -1365,14 +1401,17 @@ async def _check(
         spec = fh.read()
     report_path = os.path.join(os.path.dirname(spec_path), os.path.basename(REPORT_RELPATH))
     previous = _read_stamp(report_path)
-    now = _Stamp(_sha(spec), _sha(product_spec), settings.mode, decide)
+    now = _Stamp(_sha(spec), _sha(product_spec), settings.mode, decide,
+                 limits=_sha(repr((settings.max_findings, settings.max_chars_per_call,
+                                   settings.max_correction_attempts)))[:8])
     same = previous is not None and previous.covers(now)
     if same and previous.complete:
         result.skipped = "the specification has not changed since it was checked"
         result.complete = True
         logger.info("[spec-check] %s.", result.skipped)
         return
-    if same and settings.max_incomplete_runs and previous.runs >= settings.max_incomplete_runs:
+    if (same and previous.limits == now.limits and settings.max_incomplete_runs
+            and previous.runs >= settings.max_incomplete_runs):
         # Every run of an unchanged specification ends the same way (over
         # the finding limit, a reading that never finishes): asking again
         # only pays for it again.
@@ -1414,7 +1453,8 @@ async def _check(
     else:
         stamp = dataclasses.replace(
             now, spec=_sha(updated), complete=False,
-            runs=(previous.runs + 1 if same and not previous.complete else 1))
+            runs=(previous.runs + 1 if same and not previous.complete
+                  and previous.limits == now.limits else 1))
     _write_atomic(report_path, _report(result, stamp.line(), settings.mode))
     logger.info(
         "[spec-check] %d criteria: %d corrected, %d settled by an assumption, "

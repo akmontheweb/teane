@@ -335,3 +335,9 @@ A review of the 2026-12-08 changes found that remediation still wrote rewrites n
 - **Large decompositions are reviewed whole.** More stories than `max_stories_per_review` were cut off; they are now reviewed in several prompts, and a prompt that fails is named in the review document ("The review did not finish") instead of reading as a clean review.
 - **The specification and its check stay in step.** Rows of the `Checked by hand` table for the criteria rewritten are removed, a finished specification check is carried over to the rewritten text (`spec_check.restamp`), and the run's `messages[0]` is refreshed from the rewritten specification, so later prompts do not build from the old examples.
 - **Low findings are reported.** The rubric no longer tells the reviewer to leave them out; they are advisory and never remediated unless `remediable_severities` includes `"low"`.
+
+## Amendment (2026-12-09, later): review of all spec generation work
+
+- **Missing dependencies are declared.** `add_dependency` findings now carry `needs` (the stories built first). With `quality_remediate` on they are applied when the story exists, is not the story itself, is not declared already and closes no cycle (`apply_dependencies`); it orders the build and changes no criterion. Lumina's review found five stories using STORY-003's module and applied none.
+- **A criterion checked by hand is not rewritten** (its row is under its title; an open contradiction is the exception). A failure after a rewrite also puts the criterion titles back in the story database.
+- **The review and remediation skip below the budget floor**, as the other optional steps do; table cells are flattened.

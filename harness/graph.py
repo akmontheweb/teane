@@ -28519,6 +28519,32 @@ def _rewrite_losses(original: str, revised: str, gate: str) -> list[str]:
         if lost_sections:
             losses.append("it drops the section(s) " + "; ".join(lost_sections[:5]))
     if gate != "REQUIREMENTS":
+        # The harness reads two blocks of the architecture as data: the file
+        # inventory (the plan's cross-check) and the workspace layout (the
+        # patcher's directory allowlist). A rewrite that turns either into
+        # prose passes the size and heading tests, so each is checked.
+        from harness.architecture_inventory import parse_inventory, parse_layout
+
+        inv_before, inv_after = parse_inventory(original), parse_inventory(revised)
+        if inv_before.ok:
+            if not inv_after.ok:
+                losses.append("it drops the machine-read file inventory block")
+            elif len(inv_after.files) < ratio * len(inv_before.files):
+                # Files may be renamed (a stack fix turns `app.js` into
+                # `App.tsx`); a rewrite that drops most of them has lost
+                # the plan.
+                losses.append(
+                    f"it lists {len(inv_after.files)} files in its inventory "
+                    f"against {len(inv_before.files)}")
+        lay_before, lay_after = parse_layout(original), parse_layout(revised)
+        if lay_before.ok and lay_before.raw_block and not lay_before.derived_from_inventory:
+            if not (lay_after.ok and lay_after.raw_block and not lay_after.derived_from_inventory):
+                losses.append("it drops the machine-read workspace_layout block")
+            else:
+                gone_roots = sorted(
+                    {r.path for r in lay_before.roots} - {r.path for r in lay_after.roots})
+                if gone_roots:
+                    losses.append("it drops workspace_layout roots " + ", ".join(gone_roots[:5]))
         return losses
     before_ids, after_ids = _spec_ids(original), _spec_ids(revised)
     gone = sorted(before_ids[k] for k in set(before_ids) - set(after_ids))
@@ -28606,6 +28632,18 @@ async def _dispatch_rewrite(
             f" The findings in {findings_path} are NOT applied." if findings_path else "",
         )
         text = ""
+    if text:
+        # The same checks a synthesised document passes (review of the
+        # 2026-12-09 fixes: a rewrite was written as returned): an outer
+        # fence removed, then the id, heading, size and language checks.
+        from harness.trust import unwrap_document_fence, validate_synthesized_spec
+
+        text, errors = validate_synthesized_spec(unwrap_document_fence(text))
+        if errors:
+            logger.warning(
+                "[spec_review] The revised %s spec failed validation — keeping "
+                "the unrevised spec: %s", gate, "; ".join(errors))
+            text = ""
     return text, budget, response.usage
 
 
@@ -28619,6 +28657,7 @@ _WORK_IN_ANSWERS_PROMPT = """The {gate} specification below ends with a section 
 async def _work_in_answers(
     spec_path: str, gate: str, *, gateway: Any, budget: float,
     llm_dispatch_config: Optional[dict[str, Any]],
+    harness_config: Optional[dict[str, Any]] = None,
 ) -> tuple[bool, float, Any]:
     """Work the interview's answers (:data:`_ANSWERS_HEADING`) into a
     reviewed specification. ``(rewritten, budget left, usage)``.
@@ -28643,6 +28682,9 @@ async def _work_in_answers(
     if not text:
         return False, budget, usage
     losses = _rewrite_losses(original, text, gate)
+    if gate == "ARCHITECTURE" and isinstance(harness_config, dict):
+        losses += [f"locked stack: {v}" for v in architecture_stack_violations(
+            text, _configured_backend_language(harness_config))]
     if losses:
         logger.warning(
             "[spec_review] Working the interview's answers into %s lost content — "
@@ -28658,7 +28700,7 @@ async def _work_in_answers(
 
 
 _SPEC_REVISE_INSTRUCTION_TEMPLATE = """The original specification draft is below, followed by an independent reviewer's critique JSON. \
-Produce a fully revised specification document that addresses every actionable item in the critique. \
+Produce a fully revised specification document that addresses the actionable items in the critique, within the rules stated before this prompt (they say which kinds of item are not yours to settle). \
 If the specification ends with a section "## Answers from the discovery interview", work each answer into the specification where it belongs and remove that section. \
 Output ONLY the revised Markdown — no preamble, no postscript, no code fences.
 
@@ -28761,6 +28803,7 @@ async def review_and_revise_spec(
         "ok": False,
         "revised": False,
         "stack_violations": [],
+        "contract_gaps": [],
         "review_path": None,
         "critique": None,
         "new_budget_usd": budget_remaining_usd,
@@ -28800,6 +28843,7 @@ async def review_and_revise_spec(
     # repair-loop trap). Without this the architecture reviewer never sees the
     # requirements and CANNOT detect the divergence.
     requirements_block = ""
+    _req_text = ""
     if gate == "ARCHITECTURE":
         _req_path = os.path.join(
             os.path.dirname(spec_path), "SPEC_REQUIREMENTS.md"
@@ -28835,6 +28879,12 @@ async def review_and_revise_spec(
             "\"contradictions\".\n\n"
         )
         stack_violations = architecture_stack_violations(original_spec, stack_backend)
+    # Names the requirements use and the architecture lacks: found by a set
+    # difference, not by the reviewer (who misses them), so they are certain.
+    contract_gaps: list[str] = []
+    if gate == "ARCHITECTURE" and _req_text.strip():
+        from harness.contract_check import contract_divergences
+        contract_gaps = contract_divergences(_req_text, original_spec)
     critique_user_prompt = (
         f"## User Goal\n{user_goal}\n\n"
         f"{stack_block}"
@@ -28987,6 +29037,17 @@ async def review_and_revise_spec(
             "stack; the rewrite must fix: %s",
             gate, "; ".join(v[:160] for v in stack_violations),
         )
+    if contract_gaps:
+        _contradictions = critique.get("contradictions")
+        if not isinstance(_contradictions, list):
+            _contradictions = []
+        critique["contradictions"] = (
+            [f"Requirements contract: {g}" for g in contract_gaps] + _contradictions
+        )
+        logger.warning(
+            "[spec_review] The %s spec lacks names the requirements use; the "
+            "rewrite must fix: %s", gate, "; ".join(g[:200] for g in contract_gaps),
+        )
     result["critique"] = critique
 
     # Surface dropped-requirement findings prominently — this is the signal
@@ -29099,10 +29160,101 @@ async def review_and_revise_spec(
             except OSError as exc:
                 logger.warning("[spec_review] Failed to overwrite %s: %s", spec_path, exc)
 
+    if gate == "ARCHITECTURE" and _req_text.strip():
+        new_budget = await _contract_passes(
+            spec_path, gate, result, requirements=_req_text,
+            requirements_block=requirements_block, stack_block=stack_block,
+            stack_backend=stack_backend, gateway=gateway, budget=new_budget,
+            llm_dispatch_config=llm_dispatch_config, review_path=review_path,
+        )
+        result["new_budget_usd"] = new_budget
+
     # What is on disk now: the rewrite (checked above) or the original.
     result["stack_violations"] = [] if result["revised"] else stack_violations
     result["ok"] = True
     return result
+
+
+async def _contract_passes(
+    spec_path: str, gate: str, result: dict[str, Any], *, requirements: str,
+    requirements_block: str, stack_block: str, stack_backend: str,
+    gateway: Any, budget: float, llm_dispatch_config: Any, review_path: str,
+) -> float:
+    """Rewrite the architecture again while it lacks names the requirements
+    use (:mod:`harness.contract_check`), up to
+    ``node_throttle.spec_contract_rewrite_passes`` times, and say what is
+    still missing in ``result["contract_gaps"]``.
+
+    The review's own rewrite is one reading of a long critique; a set
+    difference is certain, so what it left is asked for alone. A pass is
+    written only when it is checked like any rewrite (locked stack, no loss)
+    and names more of the requirements' names than the text it replaces."""
+    from harness.contract_check import contract_divergences, missing_names
+    from harness.gateway import DEFAULT_SPEC_CONTRACT_REWRITE_PASSES
+    from harness.metrics import write_atomic
+
+    passes = int(_review_setting(
+        "spec_contract_rewrite_passes", DEFAULT_SPEC_CONTRACT_REWRITE_PASSES))
+    try:
+        with open(spec_path, "r", encoding="utf-8") as fh:
+            current = fh.read()
+    except OSError:
+        return budget
+    for _ in range(max(0, passes)):
+        gaps = contract_divergences(requirements, current)
+        if not gaps or budget <= 0:
+            break
+        prompt = (
+            f"{_ARCHITECTURE_REVISE_RULE}{requirements_block}"
+            "## Names the architecture must use\n"
+            + "\n".join(f"- {g}" for g in gaps)
+            + "\n\nRewrite the COMPLETE architecture below so that it uses "
+            "every one of these names where it owns the thing named, and "
+            "keep everything else as it is.\n\n"
+            f"## Architecture\n{current}"
+        )
+        if stack_block:
+            prompt = f"{stack_block}{prompt}"
+        text, budget, usage = await _dispatch_rewrite(
+            gateway, [
+                MessageDict(role="system", content="You are a senior specification author. Output clean Markdown only."),
+                MessageDict(role="user", content=prompt),
+            ], gate, budget, llm_dispatch_config,
+            label="contract", findings_path=review_path)
+        if usage is not None:
+            result["token_usage_list"].append(usage)
+        if not text:
+            break
+        before = sum(len(v) for v in missing_names(requirements, current))
+        after = sum(len(v) for v in missing_names(requirements, text))
+        reason = ""
+        if after >= before:
+            reason = "it names no more of the requirements' names"
+        elif stack_block and architecture_stack_violations(text, stack_backend):
+            reason = "it departs from the locked stack"
+        else:
+            losses = _rewrite_losses(current, text, gate)
+            if losses:
+                reason = "it lost content: " + "; ".join(losses)
+        if reason:
+            logger.warning(
+                "[spec_review] A contract rewrite of the %s spec was not "
+                "written: %s", gate, reason)
+            break
+        try:
+            write_atomic(spec_path, text)
+        except OSError as exc:
+            logger.warning("[spec_review] Failed to overwrite %s: %s", spec_path, exc)
+            break
+        current = text
+        result["revised"] = True
+    left = contract_divergences(requirements, current)
+    result["contract_gaps"] = left
+    if left:
+        logger.warning(
+            "[spec_review] The %s spec still lacks names the requirements "
+            "use: %s", gate, "; ".join(g[:200] for g in left))
+    return budget
 
 
 async def spec_review_node(state: AgentState) -> dict[str, Any]:
@@ -29187,7 +29339,8 @@ async def _review_discovery_spec(state: AgentState) -> dict[str, Any]:
             # though no further review runs.
             _done, budget, usage = await _work_in_answers(
                 spec_path, gate, gateway=gateway, budget=budget,
-                llm_dispatch_config=state.get("llm_dispatch_config", {}))
+                llm_dispatch_config=state.get("llm_dispatch_config", {}),
+                harness_config=state.get("harness_config") or {})
             tracker = state.get("token_tracker", {})
             if usage is not None:
                 tracker = gateway.aggregate_tokens(tracker, usage)

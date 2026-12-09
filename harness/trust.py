@@ -353,6 +353,32 @@ _KNOWN_STRUCTURAL_ID_RE = re.compile(
 )
 
 
+_DOC_FENCE_RE = re.compile(
+    r"\A[ \t]*(`{3,}|~{3,})[ \t]*(markdown|md)?[ \t]*\r?\n(.*)\r?\n[ \t]*\1[ \t]*\Z",
+    re.DOTALL | re.IGNORECASE)
+
+
+def unwrap_document_fence(text: str) -> str:
+    """``text`` without an outer ```markdown fence that wraps all of it.
+
+    A model asked for a document sometimes returns it fenced; written as it
+    is, the whole specification is one code block and nothing in it parses
+    (ids and headings survive the loss checks, since they are still there).
+    A fence around only part of the document is left alone."""
+    stripped = (text or "").strip()
+    match = _DOC_FENCE_RE.match(stripped)
+    if match is None:
+        return text
+    fence, tag, inner = match.group(1), match.group(2), match.group(3)
+    # An opener that says "markdown" wraps a document, whatever fences are
+    # inside it. A bare opener followed by a closing fence of the same kind
+    # inside means the first one closed early: a fenced block, then more
+    # document.
+    if not tag and re.search(rf"(?m)^[ \t]*{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", inner):
+        return text
+    return inner.strip()
+
+
 def validate_synthesized_spec(content: str) -> tuple[str, list[str]]:
     """
     Validate a synthesised SPEC_REQUIREMENTS.md / SPEC_ARCHITECTURE.md string.

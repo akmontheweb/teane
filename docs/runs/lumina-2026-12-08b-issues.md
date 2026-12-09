@@ -192,3 +192,66 @@ Three independent reviews of the fixes found 19 more faults, all fixed (working 
 | R19 | The reset registry still reset only the old shared counter | low | `SPEC_REVIEW_COUNTERS` |
 
 Left as known limits: sections below level 2 are guarded only by the size ratio; an open row whose story is deleted entirely still stays (as before).
+
+### Third review (2026-12-09, later): four independent reviews of all spec generation and strengthening work
+
+Four reviewers read the generation pipeline, the spec check, the decomposition and database sync, and, separately, the specs lumina actually generated. They found 37 faults and weaknesses. 32 are fixed (working tree, not build-proven); five are left, listed at the end. "Caught before?" says whether the machinery already in place would have found it.
+
+**What lumina's generated specs still got wrong** (found by reading the files, then checked against the machinery):
+
+| # | Defect in the generated specs | Caught before? | Fix |
+|---|---|---|---|
+| E1 | The architecture stored `Enum` columns by member name, so a stored `Friend` read back as `FRIEND` and every read was a 500 (the batch-114 failure) | No | Architecture prompt "Contract Rules": store the value string (`values_callable` or a plain string column) |
+| E2 | The architecture used other names than the requirements for the same things: `50_plus` for `50_69`, `name_asc` for `alpha_asc`, no `DUPLICATE_ID`, `next_week`/`this_week` groups missing; also a different upcoming window, response shape, birth-year range, import body and delete behaviour | No: the reviewer misses them, and the rewrite is never read against the requirements | `harness/contract_check.py`: every backticked error code, setting, field and value the requirements name must appear in the architecture; the gaps go to the rewrite as certain contradictions and up to `node_throttle.spec_contract_rewrite_passes` extra rewrites run while any are left. On lumina's files it finds 13 missing names. The prompt also says never to invent a rule the requirements do not state |
+| E3 | A `{id}` route could take `/export`, `/today` and `/upcoming` | No | Prompt rule: static paths registered first |
+| E4 | "Cross-month grouping" expects `next_month_or_later` for a date the rules put in `next_week`; the check found it and then dropped it because "both can hold" | Found, then lost | The confirming reading asks whether ONE result satisfies both; two groups, statuses or orders for one input cannot |
+| E5 | Two criteria need a caller the spec cannot create (a key without full access); "preferably", "omitted or nulled" in a Then | No | New reason for a hand check: `unreachable-state`; also `load-at-scale` and `fault-injection` (the 500-user load target, a failing database) |
+| E6 | The time zone is "the device's" in the requirements and the server's environment in the architecture | No | Prompt rule: name the request field or setting that carries any value taken from the caller or device |
+| E7 | Stories that use STORY-003's module did not declare it; the review found five such dependencies and applied none | Found, advisory only | `add_dependency` findings now name the stories needed (`needs`) and are applied when the story exists, is not the story itself, is not declared and closes no cycle |
+| E8 | An invented rate limit (10 per minute) would trip about 14 import/export calls of the acceptance run | Partly | Prompt rule: a rule the requirements do not state is not added; where needed it is a setting that can be raised |
+
+**Pipeline**
+
+| # | Finding | Severity | Fix |
+|---|---|---|---|
+| P1 | A stale specification was reused: editing `product_spec/`, switching `--agile` or the stack still built the old document on a non-interactive run | high | `docs/.spec_source.json` (`harness/spec_source.py`): product hash, agile, backend, `embed_constraint_nfrs`, `architecture.enabled`, and whether the stage finished. A default reuse needs a match; an explicit `--reuse-specs true` only draws a warning |
+| P2 | A run that stopped between requirements and architecture left a pair every later reuse run took for finished, building with no architecture | medium | The record is written incomplete after the requirements and complete after the architecture; incomplete means regenerate |
+| P3 | An architecture rewrite could replace the file-inventory and `workspace_layout` blocks by prose and pass every check | medium | `_rewrite_losses` requires both blocks, every layout root and most of the inventory's files (a stack fix renames some) |
+| P4 | Rewrites skipped the id, heading, size and language checks and an outer ```markdown fence was written as the document | medium | `_dispatch_rewrite` and the gate's refinement unwrap the fence and run `validate_synthesized_spec` |
+| P5 | The gate's refinement told the model to keep a structure the spec does not have, with no loss check | medium | The prompt keeps every heading, id, table and class marker the feedback does not touch; `_rewrite_losses` refuses a refinement that loses content |
+| P6 | `_work_in_answers` could write an off-stack architecture | low-medium | The locked-stack check |
+| P7 | `teane resume` never reported an unfinished spec check | low | `_report_spec_check` |
+| P8 | The revise prompt said "address every item" where the rule before it says not to settle some | minor | Reworded |
+
+**Sync and decomposition**
+
+| # | Finding | Severity | Fix |
+|---|---|---|---|
+| S1 | `STORY-1` and `STORY-001` were one story to the reconciler and two to the spec reader | medium | `story_spans` dedupes by canonical key; the requirement of a story listed twice is its first heading (it was the last) |
+| S2 | A story heading with a colon, or a section number, was read by one parser and not the other | medium | One vocabulary in both |
+| S3 | A story heading inside a code fence made a phantom story and cut the real one short | low-medium | Fence-aware |
+| S4 | A non-breaking hyphen in a criterion title was folded in the database and not in the spec: corrections and hand marks for it never matched | medium | Titles are read from the text as written; only keys are folded |
+| S5 | A spec with no parseable story headings wiped every stored story | medium | The reconcile refuses and says what a heading is |
+| S6 | Remediation rewrote criteria checked by hand, and the mark stayed on the old title | medium | They are left alone (an open contradiction is the exception: the rewrite settles its row) |
+| S7 | A failure after a rewrite left renamed titles in the database | medium | They are put back |
+| S8 | The `Checked by hand` table, with its fingerprints, went into every story's acceptance prompt | medium | Removed from the shared rules (10,254 to 8,273 characters on lumina) |
+| S9 | The decomposition review and remediation ignored the budget floor; newlines in a finding broke the review table | low | Floor; cells flattened |
+
+**Spec check and criteria**
+
+| # | Finding | Severity | Fix |
+|---|---|---|---|
+| C1 | The right correction (a UUID for `missing-id`) was refused when the model dropped backticks or added a full stop | medium-high | Compared again without that markup, which is stricter about words: a status change still fails |
+| C2 | A one-line correction with a list marker or bold was written as `- - text`; one in a blockquote could not be located | medium-low | Normalised and located through the quote |
+| C3 | Steps with a code block (a request body) were cut short and a correction left the old tail behind | medium | Refused |
+| C4 | A restyled hand-table header (bold, "Story ID") parsed as no table and a second one was written | medium-low | Header cells are compared without emphasis |
+| C5 | The same contradiction found again with the quotes swapped became a second row | low-medium | One row |
+| C6 | An unverifiable reading settled an open contradiction row, and a mark replaced it | low | Only a finding of the same kind settles it |
+| C7 | An incomplete check stayed skipped after `max_findings` was raised; a decision could be recorded twice; a non-UTF-8 spec raised out of the report | low | Limits in the stamp; skipped duplicates; caught |
+
+**Left, with the reason**
+- A manual edit at the discovery gatekeeper (`--spec-discovery`, "manual") is not checked: it would need a graph node of its own. The pre-flight path checks it.
+- `--spec-discovery true` still runs the whole pre-flight first and then rewrites the requirements from the transcript, discarding that spend. Not changed; the flow is rarely used.
+- A key match binds a stored story with an unrelated title (STORY-005 "Configure logging sinks" taking STORY-005 "Delete a record"'s files). Deliberate: the planner keeps keys and rewords titles; a floor would break that.
+- `section_re` is not fence-aware, so a `## Checked by hand` heading inside a code fence would be read as the section. Not seen in a real spec.
+- `sync_workspace` logs only when it changes something, so drift applied on an earlier batch is not reported again.

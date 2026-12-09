@@ -1229,3 +1229,79 @@ def test_the_prompt_is_refreshed_for_a_crlf_spec(tmp_path):
     assert out and "status is 404" in out[0]["content"]
     (tmp_path / "bad.md").write_bytes(b"# Spec \xff\n")
     assert dr._read_text(str(tmp_path / "bad.md")).startswith("# Spec")
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_a_rename_puts_the_old_title_back(tmp_path, monkeypatch):
+    from harness import story_state
+    spec = ("### Story: STORY-001 — View upcoming birthdays\n\n"
+            "**Acceptance Criteria:**\n\n- handles an empty list\n\n---\n")
+    ws, app, conn, path = _seeded(tmp_path, spec)
+
+    def boom(*a, **kw):
+        raise RuntimeError("views are locked")
+
+    monkeypatch.setattr(story_state, "regenerate_markdown_views", boom)
+    n, _ = await _remediate(_reply("an empty list returns 200 with []"), ws, app, conn)
+
+    assert n == 0 and _read(path) == spec
+    assert [a["text"] for a in _acs(conn, app)] == ["handles an empty list"]
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_a_criterion_checked_by_hand_is_not_rewritten(tmp_path):
+    from harness import spec_criteria
+    spec = ("### Story: STORY-001 — View upcoming birthdays\n\n"
+            "**Acceptance Criteria:**\n\n- the page is nice looking\n\n---\n")
+    row = spec_criteria.HandCheck("STORY-001", "the page is nice looking", "human-participants", "needs eyes")
+    ws, app, conn, path = _seeded(tmp_path, spec_criteria.write_hand_checks(spec, [row]))
+    finding = _finding_rewrite("STORY-001")
+    n, _ = await _remediate(_reply("the page uses the product colours"), ws, app, conn, [finding])
+    assert n == 0 and "no criterion it may rewrite" in finding["remediation"]
+    conn.close()
+
+
+def test_a_review_row_with_newlines_stays_one_line():
+    finding = dr._finding("STORY-001", "ac_quality", "high", "line one\nline two | x", "rewrite_ac", source="llm")
+    finding["remediation"] = "a\nb"
+    doc = dr.render_review_doc([finding], 1)
+    row = next(ln for ln in doc.splitlines() if "STORY-001" in ln and "line one" in ln)
+    assert "line two \\| x" in row and row.endswith("|")
+
+
+def _dep_conn(tmp_path):
+    ws, app, conn, path = _seeded(tmp_path, TWO_STORIES)
+    from harness import story_state
+    return ws, app, conn, story_state.list_stories(conn, app)
+
+
+def test_a_missing_dependency_is_declared_when_it_closes_no_cycle(tmp_path):
+    from harness import decomposition_review as dr, story_state
+    ws, app, conn, stories = _dep_conn(tmp_path)
+    a, b = stories[0]["story_key"], stories[1]["story_key"]
+    findings = [dr._finding(b, "dependency", "high", "uses a's module", "add_dependency",
+                            source="llm", needs=[a])]
+    assert dr.apply_dependencies(conn, app, stories, findings) == 1
+    assert findings[0]["remediated"] is True
+    now = {s["story_key"]: s["depends_on"] for s in story_state.list_stories(conn, app)}
+    assert now[b] == [a]
+    # The same finding again changes nothing; the reverse edge would close a cycle.
+    stories = story_state.list_stories(conn, app)
+    again = [dr._finding(b, "dependency", "high", "x", "add_dependency", source="llm", needs=[a])]
+    assert dr.apply_dependencies(conn, app, stories, again) == 0
+    reverse = [dr._finding(a, "dependency", "high", "x", "add_dependency", source="llm", needs=[b])]
+    assert dr.apply_dependencies(conn, app, stories, reverse) == 0
+    assert "cycle" in reverse[0]["remediation"]
+    conn.close()
+
+
+def test_the_review_reads_the_stories_a_finding_needs():
+    from harness import decomposition_review as dr
+    stories = [{"story_key": "STORY-001", "depends_on": [], "title": "a", "criteria": []},
+               {"story_key": "STORY-002", "depends_on": [], "title": "b", "criteria": []}]
+    found = dr._parse_findings([{
+        "story_key": "STORY-002", "dimension": "dependency", "severity": "high",
+        "problem": "uses the date module", "suggested_action": "add_dependency",
+        "needs": ["story-1", "STORY-002", "STORY-099"]}], stories)
+    assert found[0]["needs"] == ["STORY-001"]

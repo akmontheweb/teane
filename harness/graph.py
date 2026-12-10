@@ -28454,7 +28454,7 @@ _H2_RE = re.compile(r"^##[ \t]+(?:\d+(?:\.\d+)*\.?[ \t]+)?(.+?)[ \t#]*$", re.M)
 #: The heading :func:`write_spec_node` puts the interview's answers under
 #: once the review has revised the document. A rewrite works them in and
 #: drops it.
-_ANSWERS_HEADING = "Answers from the discovery interview"
+_ANSWERS_HEADING = "Answers to open questions"
 #: The line a discovery transcript opens with. Its headings are the
 #: interview's, not the specification's: a rewrite that turns it into a
 #: specification drops them.
@@ -28647,7 +28647,7 @@ async def _dispatch_rewrite(
     return text, budget, response.usage
 
 
-_WORK_IN_ANSWERS_PROMPT = """The {gate} specification below ends with a section "## {heading}": a person's answers to questions about the document. Work each answer into the specification where it belongs (a rule, a product decision, an acceptance criterion, an assumption, a component), then remove that section. An answer is the person's decision: record it as they gave it. Change nothing the answers do not touch, and keep every epic, feature, story, requirement id, assumption, acceptance criterion title, section heading and the 'Checked by hand' table. Never change a rule to fit an example. Output ONLY the revised Markdown — no preamble, no postscript, no code fences.
+_WORK_IN_ANSWERS_PROMPT = """The {gate} specification below ends with a section "## {heading}": answers to questions about the document. Work each answer into the specification where it belongs (a rule, a product decision, an acceptance criterion, an assumption, a component), then remove that section. An answer is a decision: record it as given. One marked "(harness)" was decided without a person: apply it and also state it as one line in the assumptions section (add that section if there is none), so a reader can see and change it; it never adds a feature the document does not ask for. Change nothing the answers do not touch, and keep every epic, feature, story, requirement id, assumption, acceptance criterion title, section heading and the 'Checked by hand' table. Never change a rule to fit an example unless an answer decides it. Output ONLY the revised Markdown — no preamble, no postscript, no code fences.
 
 ## Specification ({gate})
 {spec}
@@ -28659,7 +28659,7 @@ async def _work_in_answers(
     llm_dispatch_config: Optional[dict[str, Any]],
     harness_config: Optional[dict[str, Any]] = None,
 ) -> tuple[bool, float, Any]:
-    """Work the interview's answers (:data:`_ANSWERS_HEADING`) into a
+    """Work the answers (:data:`_ANSWERS_HEADING`) into a
     reviewed specification. ``(rewritten, budget left, usage)``.
 
     With ``max_doc_review_cycles`` 1 the review that asked the questions is
@@ -28701,7 +28701,7 @@ async def _work_in_answers(
 
 _SPEC_REVISE_INSTRUCTION_TEMPLATE = """The original specification draft is below, followed by an independent reviewer's critique JSON. \
 Produce a fully revised specification document that addresses the actionable items in the critique, within the rules stated before this prompt (they say which kinds of item are not yours to settle). \
-If the specification ends with a section "## Answers from the discovery interview", work each answer into the specification where it belongs and remove that section. \
+If the specification ends with a section "## Answers to open questions", work each answer into the specification where it belongs and remove that section. \
 Output ONLY the revised Markdown — no preamble, no postscript, no code fences.
 
 ## Original Spec ({gate})
@@ -29286,6 +29286,62 @@ async def spec_review_node(state: AgentState) -> dict[str, Any]:
         budget_floor_usd=_budget_knob("low_budget_skip_usd"),
     )
     return {**delta, "budget_remaining_usd": result.budget_remaining_usd}
+
+
+async def requirements_check_node(state: AgentState) -> dict[str, Any]:
+    """Check (ADR-0017) a requirements specification a person edited by hand
+    at the human gate.
+
+    The edit is the person's last word on the text, and went to the
+    architecture unchecked. A text the check leaves alone goes on; a text it
+    corrected goes back to the gate (``node_state["requirements_corrected"]``)
+    so the person sees what they approve. An unchanged text is covered by the
+    stamp and costs nothing. Failing to check changes nothing."""
+    spec_path = str(state.get("spec_requirements_path", "") or "")
+    gateway = get_gateway()
+    budget = float(state.get("budget_remaining_usd", 0.0))
+    delta: dict[str, Any] = {"node_state": {
+        "current_node": "requirements_check", "requirements_corrected": False}}
+    if gateway is None or not spec_path or not os.path.isfile(spec_path):
+        return delta
+    from harness import spec_check
+
+    def _text() -> str:
+        try:
+            with open(spec_path, "r", encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    config = state.get("harness_config") or {}
+    before = _text()
+    result = await spec_check.check_spec(
+        spec_path, gateway, budget,
+        settings=spec_check.CheckSettings.from_config(config),
+        product_spec=read_product_spec(
+            str(state.get("workspace_path") or ""), config.get("product_spec_dir", "")),
+        decide_conflicts=True,
+        budget_floor_usd=_budget_knob("low_budget_skip_usd"),
+    )
+    delta["budget_remaining_usd"] = result.budget_remaining_usd
+    after = _text()
+    if after and after != before:
+        logger.info("[requirements_check] The check corrected the edited "
+                    "specification; showing it at the gate again.")
+        delta["node_state"]["requirements_corrected"] = True
+        messages = list(state.get("messages", []))
+        if messages:
+            messages[0] = {"role": "system", "content": after}
+            delta["messages"] = messages
+    return delta
+
+
+def route_after_requirements_check(state: AgentState) -> str:
+    """Back to the gate when the check corrected the text, else on to the
+    architecture, as an approval does."""
+    if (state.get("node_state") or {}).get("requirements_corrected"):
+        return "human_gatekeeper_node"
+    return "architecture_discovery_node"
 
 
 async def _review_discovery_spec(state: AgentState) -> dict[str, Any]:
@@ -30562,8 +30618,11 @@ def route_after_gatekeeper(state: AgentState) -> str:
             # before the second pass runs.
             return "decomposition_node"
 
-    # approve or manual: proceed forward
+    # approve or manual: proceed forward. A requirements text a person edited
+    # by hand is checked first.
     if gate == "REQUIREMENTS":
+        if action == "manual":
+            return "requirements_check_node"
         return "architecture_discovery_node"
     elif gate == "ARCHITECTURE":
         # Story-mode opt-in: when ``decomposition_enabled``, the approved
@@ -31473,6 +31532,7 @@ def build_graph() -> Any:
         {
             "requirements_discovery_node": "requirements_discovery_node",
             "architecture_discovery_node": "architecture_discovery_node",
+            "requirements_check_node": "requirements_check_node",
             "patching_node": "patching_node",
             # Story-mode targets — inert when decomposition_enabled=False.
             "decomposition_node": "decomposition_node",
@@ -31482,6 +31542,16 @@ def build_graph() -> Any:
             # through to decomposition_node in augment mode.
             "story_reopen_node": "story_reopen_node",
             "__end__": END,
+        },
+    )
+
+    graph.add_node("requirements_check_node", requirements_check_node)  # type: ignore[type-var]
+    graph.add_conditional_edges(
+        "requirements_check_node",
+        route_after_requirements_check,
+        {
+            "human_gatekeeper_node": "human_gatekeeper_node",
+            "architecture_discovery_node": "architecture_discovery_node",
         },
     )
 

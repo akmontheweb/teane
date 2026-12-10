@@ -515,15 +515,15 @@ def _ask_new_build(channel: "HitlChannel") -> bool:
 
 
 def _ask_discover(channel: "HitlChannel") -> bool:
-    print("\nStep 5 of 5: Run the full discovery pipeline?")
+    print("\nStep 5 of 5: Answer the specification's questions yourself?")
     print(
-        "  Discovery walks through requirements / architecture / deployment\n"
-        "  Q&A before code generation. Recommended for greenfield projects;\n"
-        "  skip for incremental patching. Defaults to no."
+        "  y: you confirm or replace the recommended answer to each open\n"
+        "  question before code generation. n: the harness answers them and\n"
+        "  records the answers in docs/SPEC_QUESTIONS.md. Defaults to no."
     )
     print("  q = quit teane")
     choice = channel.prompt(
-        "Run discovery? [y/n/q]", options=["y", "n", "q"], default="n",
+        "Answer them yourself? [y/n/q]", options=["y", "n", "q"], default="n",
     ).strip().lower()
     _quit_if_requested(choice)
     return choice == "y"

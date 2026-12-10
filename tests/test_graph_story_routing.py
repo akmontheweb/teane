@@ -47,6 +47,71 @@ def test_gatekeeper_requirements_approve_routes_to_architecture_discovery():
     assert out == "architecture_discovery_node"
 
 
+def test_gatekeeper_requirements_manual_edit_is_checked_first():
+    out = route_after_gatekeeper(_gate_state("REQUIREMENTS", "manual"))
+    assert out == "requirements_check_node"
+
+
+def test_requirements_check_goes_back_to_the_gate_when_it_corrected_the_text():
+    from harness.graph import route_after_requirements_check
+
+    corrected = {"node_state": {"requirements_corrected": True}}
+    untouched = {"node_state": {"requirements_corrected": False}}
+    assert route_after_requirements_check(corrected) == "human_gatekeeper_node"
+    assert route_after_requirements_check(untouched) == "architecture_discovery_node"
+
+
+def test_requirements_check_node_checks_the_edited_text(tmp_path, monkeypatch):
+    import asyncio
+
+    from harness import graph, spec_check
+
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text("edited by hand\n", encoding="utf-8")
+    seen = {}
+
+    async def fake_check(path, gateway, budget, **kwargs):
+        seen["budget"] = budget
+        seen["decide"] = kwargs.get("decide_conflicts")
+        spec.write_text("edited by hand, corrected\n", encoding="utf-8")
+        return spec_check.CheckResult(budget_remaining_usd=budget - 0.5)
+
+    monkeypatch.setattr(spec_check, "check_spec", fake_check)
+    monkeypatch.setattr(graph, "get_gateway", lambda: object())
+    monkeypatch.setattr(graph, "read_product_spec", lambda *_a, **_k: "")
+    state = {"spec_requirements_path": str(spec), "budget_remaining_usd": 5.0,
+             "workspace_path": str(tmp_path), "harness_config": {},
+             "messages": [{"role": "system", "content": "edited by hand\n"}]}
+
+    out = asyncio.run(graph.requirements_check_node(state))
+
+    assert seen == {"budget": 5.0, "decide": True}
+    assert out["budget_remaining_usd"] == 4.5
+    assert out["node_state"]["requirements_corrected"] is True
+    assert out["messages"][0]["content"] == "edited by hand, corrected\n"
+
+
+def test_requirements_check_node_leaves_an_unchanged_text_alone(tmp_path, monkeypatch):
+    import asyncio
+
+    from harness import graph, spec_check
+
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text("fine\n", encoding="utf-8")
+
+    async def fake_check(path, gateway, budget, **kwargs):
+        return spec_check.CheckResult(budget_remaining_usd=budget)
+
+    monkeypatch.setattr(spec_check, "check_spec", fake_check)
+    monkeypatch.setattr(graph, "get_gateway", lambda: object())
+    monkeypatch.setattr(graph, "read_product_spec", lambda *_a, **_k: "")
+    out = asyncio.run(graph.requirements_check_node(
+        {"spec_requirements_path": str(spec), "budget_remaining_usd": 5.0,
+         "workspace_path": str(tmp_path), "harness_config": {}, "messages": []}))
+    assert out["node_state"]["requirements_corrected"] is False
+    assert "messages" not in out
+
+
 def test_gatekeeper_suspend_always_ends():
     for gate in ("REQUIREMENTS", "ARCHITECTURE", "STORIES"):
         out = route_after_gatekeeper(_gate_state(gate, "suspend"))

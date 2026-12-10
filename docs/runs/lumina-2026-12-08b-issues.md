@@ -195,7 +195,7 @@ Left as known limits: sections below level 2 are guarded only by the size ratio;
 
 ### Third review (2026-12-09, later): four independent reviews of all spec generation and strengthening work
 
-Four reviewers read the generation pipeline, the spec check, the decomposition and database sync, and, separately, the specs lumina actually generated. They found 37 faults and weaknesses. 32 are fixed (working tree, not build-proven); five are left, listed at the end. "Caught before?" says whether the machinery already in place would have found it.
+Four reviewers read the generation pipeline, the spec check, the decomposition and database sync, and, separately, the specs lumina actually generated. They found 37 faults and weaknesses. All 37 are fixed (32 in `98ec8e8`, five in the follow-up below; none build-proven). "Caught before?" says whether the machinery already in place would have found it.
 
 **What lumina's generated specs still got wrong** (found by reading the files, then checked against the machinery):
 
@@ -249,9 +249,15 @@ Four reviewers read the generation pipeline, the spec check, the decomposition a
 | C6 | An unverifiable reading settled an open contradiction row, and a mark replaced it | low | Only a finding of the same kind settles it |
 | C7 | An incomplete check stayed skipped after `max_findings` was raised; a decision could be recorded twice; a non-UTF-8 spec raised out of the report | low | Limits in the stamp; skipped duplicates; caught |
 
-**Left, with the reason**
-- A manual edit at the discovery gatekeeper (`--spec-discovery`, "manual") is not checked: it would need a graph node of its own. The pre-flight path checks it.
-- `--spec-discovery true` still runs the whole pre-flight first and then rewrites the requirements from the transcript, discarding that spend. Not changed; the flow is rarely used.
-- A key match binds a stored story with an unrelated title (STORY-005 "Configure logging sinks" taking STORY-005 "Delete a record"'s files). Deliberate: the planner keeps keys and rewords titles; a floor would break that.
-- `section_re` is not fence-aware, so a `## Checked by hand` heading inside a code fence would be read as the section. Not seen in a real spec.
-- `sync_workspace` logs only when it changes something, so drift applied on an earlier batch is not reported again.
+**The five that were first left, fixed afterwards**
+
+| # | Finding | Fix |
+|---|---|---|
+| L1 | A manual edit at the discovery human gate went to the architecture unchecked | `requirements_check_node`: `route_after_gatekeeper` sends a "manual" at the REQUIREMENTS gate there; the check runs on the edited text (a text it already checked costs nothing); a text the check corrected goes back to the gate, otherwise on to the architecture |
+| L3 | A key match bound a stored story with an unrelated title (STORY-005 "Configure logging sinks" taking STORY-005 "Delete a record"'s files) | A key alone no longer matches when both stories have a description and the title (`_KEY_TITLE_FLOOR`), the feature and what the user wants (`_want`, `_KEY_WANT_FLOOR`) all disagree; a reworded story keeps its key because the feature or the want still agrees. Without a description the key stands as before |
+| L4 | `section_re` read a `## Checked by hand` heading inside a code block as the section, or ended a section at a `# comment` there | `section_re` masks the headings of fenced blocks; `fenced_blocks` and `in_fence` moved from `spec_reconciler` to `spec_criteria` and are shared |
+| L5 | `sync_workspace` said nothing about criteria left on one side unless it also changed one | It reports the unmatched rows when they change from the last report for the workspace, so once and not every batch |
+
+**L2: `--spec-discovery true` did nothing on the build path (fixed 2026-12-10)**
+
+The earlier note said the flag ran the pre-flight and then discarded its spend. It did not: `create_initial_state` sets `skip_discovery = True` whenever a `spec_override` exists (since `ed27f96`), so the interview never ran after the pre-flight, and the reviewer's questions for the author were dropped. Akhila's intent for the flag: a person answers the specification's questions before it is finalised; and when discovery is skipped the harness finds the best answer itself, keeping it simple. Now (FR-103, `harness/spec_questions.py`): the reviewer's questions, lines marked open and the check's open contradictions are each answered, by a person with the flag (a recommended answer shown) and by the harness without it, worked into the document and recorded in `docs/SPEC_QUESTIONS.md`. Lumina's current requirements hold 8 open contradictions this step would take up. Not build-proven.

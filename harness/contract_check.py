@@ -31,7 +31,7 @@ _TICKS = re.compile(r"`([^`\n]+)`")
 #: Sections that are not requirements: they repeat or record ids and names.
 _NOT_REQUIREMENTS = re.compile(
     r"(?ims)^#{1,6}[ \t]*(?:\d+\.?[ \t]*)?\**"
-    r"(?:Traceability(?: matrix)?|Checked by hand|Answers from the discovery interview)"
+    r"(?:Traceability(?: matrix)?|Checked by hand|Answers to open questions)"
     r"\**[ \t]*$.*?(?=^#{1,6}[ \t]|\Z)")
 
 

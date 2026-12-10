@@ -579,7 +579,7 @@ def test_discovery_answers_are_added_to_the_reviewed_spec(tmp_path):
     }))
     written = (docs / "SPEC_REQUIREMENTS.md").read_text()
     assert written.startswith(REQ.rstrip("\n"))
-    assert "## Answers from the discovery interview" in written
+    assert "## Answers to open questions" in written
     assert "Soft delete, please." in written and "old answer" not in written
     assert out["loop_counter"]["spec_written_messages:REQUIREMENTS"] == 2
 
@@ -698,7 +698,7 @@ def test_a_transcript_becomes_a_spec_without_its_interview_headings():
 def test_answers_are_worked_in_once_no_review_is_left(tmp_path, monkeypatch):
     from harness import graph
 
-    answered = REQ + "\n## Answers from the discovery interview\n\n### USER\nSoft delete.\n"
+    answered = REQ + "\n## Answers to open questions\n\n### USER\nSoft delete.\n"
     (tmp_path / "SPEC_REQUIREMENTS.md").write_text(answered)
     worked = REQ.replace("- R1: ids are UUIDs.", "- R1: ids are UUIDs.\n- R2: deletion is soft.")
 

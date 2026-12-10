@@ -189,18 +189,111 @@ OPEN_CONTRADICTION = "open-contradiction"
 SECTION_NUMBER = r"(?:\d+(?:\.\d+)*\.?[ \t]+)?"
 
 
-def section_re(name: str, *, exact: bool = True, also_ends_at: str = "") -> re.Pattern[str]:
+_FENCE_RE = re.compile(r"^[ \t>]*(?P<fence>`{3,}|~{3,})(?P<rest>[^\n]*)", re.M)
+
+
+def fenced_blocks(text: str) -> list[tuple[int, int]]:
+    """``(start, end)`` of each fenced block: a Gherkin ``# comment`` inside
+    one is not a heading. A block is closed only by a fence of the same
+    character at least as long, with nothing after it, as in CommonMark:
+    pairing fence lines blindly let a ```` ``` ```` line inside a ``~~~``
+    block shift every later pair (review of cf14b7b). An unclosed block runs
+    to the end."""
+    blocks: list[tuple[int, int]] = []
+    opened: Optional[tuple[int, str]] = None
+    for m in _FENCE_RE.finditer(text):
+        fence = m["fence"]
+        if opened is None:
+            opened = (m.start(), fence)
+        elif (fence[0] == opened[1][0] and len(fence) >= len(opened[1])
+              and not m["rest"].strip()):
+            blocks.append((opened[0], m.start()))
+            opened = None
+    if opened is not None:
+        blocks.append((opened[0], len(text)))
+    return blocks
+
+
+def in_fence(fences: list[tuple[int, int]], at: int) -> bool:
+    return any(a < at < b for a, b in fences)
+
+
+#: A heading marker at the start of a line.
+_HASH_RE = re.compile(r"^([ \t]*)#", re.M)
+
+
+def _mask_fenced_headings(text: str) -> str:
+    """``text`` with the ``#`` that opens a line inside a code block replaced
+    by a space, so a heading-shaped line in a code block neither opens nor
+    ends a section. Same length, so positions carry over to ``text``."""
+    blocks = fenced_blocks(text)
+    if not blocks:
+        return text
+    chars = list(text)
+    for m in _HASH_RE.finditer(text):
+        at = m.end() - 1
+        if in_fence(blocks, at):
+            chars[at] = " "
+    return "".join(chars)
+
+
+class _Section:
+    """What :func:`section_re` returns: the match of a compiled pattern read
+    from ``text`` with its code blocks' headings masked, reported as spans of
+    the real ``text``. Offers the calls this module's users make of a
+    compiled pattern: ``search``, ``finditer`` and ``sub`` with a plain
+    replacement string."""
+
+    def __init__(self, pattern: re.Pattern[str]) -> None:
+        self.pattern = pattern
+
+    class _Match:
+        def __init__(self, text: str, start: int, end: int) -> None:
+            self._text, self._start, self._end = text, start, end
+
+        def group(self, index: int = 0) -> str:
+            if index != 0:
+                raise IndexError("a section match has no groups")
+            return self._text[self._start:self._end]
+
+        def start(self) -> int:
+            return self._start
+
+        def end(self) -> int:
+            return self._end
+
+    def finditer(self, text: str):
+        for m in self.pattern.finditer(_mask_fenced_headings(text)):
+            yield self._Match(text, m.start(), m.end())
+
+    def search(self, text: str):
+        m = self.pattern.search(_mask_fenced_headings(text))
+        return self._Match(text, m.start(), m.end()) if m else None
+
+    def sub(self, repl: str, text: str) -> str:
+        out: list[str] = []
+        at = 0
+        for m in self.finditer(text):
+            out.append(text[at:m.start()])
+            out.append(repl)
+            at = m.end()
+        out.append(text[at:])
+        return "".join(out)
+
+
+def section_re(name: str, *, exact: bool = True, also_ends_at: str = "") -> _Section:
     """A level-2 section of the specification, from its heading to the next
     level-1 or level-2 heading. ``name`` is a regular expression, matched
     case-insensitively after any section number; with ``exact`` the heading
     holds nothing else. ``also_ends_at`` is another line pattern that ends
-    the section."""
+    the section. A heading inside a code block is not one: it neither starts
+    the section nor ends it."""
     # Emphasis around the name is still the heading (``## **Checked by
     # hand**``): a rewrite that bolds a heading lost the section's table.
     rest = r"[*_]*[ \t]*\r?$" if exact else r"[^\n]*$"
     end = r"^#{1,2}[ \t]|\Z" + (f"|{also_ends_at}" if also_ends_at else "")
-    return re.compile(
-        rf"^##[ \t]+[*_]*{SECTION_NUMBER}(?:{name}){rest}.*?(?={end})", re.M | re.S | re.I)
+    return _Section(re.compile(
+        rf"^##[ \t]+[*_]*{SECTION_NUMBER}(?:{name}){rest}.*?(?={end})", re.M | re.S | re.I))
 
 
 _HAND_SECTION_RE = section_re("Checked by hand")
@@ -477,10 +570,19 @@ def sync_workspace(workspace_path: str) -> Optional[SyncReport]:
     except Exception as exc:  # noqa: BLE001
         logger.warning("[criteria] could not sync the database from the spec: %s", exc)
         return None
-    # This runs every batch; report drift when something actually moved.
-    if report.updated:
+    # This runs every batch: report drift when something moved or the
+    # unmatched rows changed since this workspace was last reported, so a
+    # criterion left out of one side is said once, not every batch and not
+    # never.
+    drift = (tuple(report.not_in_spec), tuple(report.not_in_db))
+    if report.updated or _last_drift.get(workspace_path, ((), ())) != drift:
         log_report(report)
+    _last_drift[workspace_path] = drift
     return report
+
+
+#: The unmatched rows :func:`sync_workspace` last reported, by workspace.
+_last_drift: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
 
 
 def log_report(report: SyncReport) -> None:

@@ -2846,6 +2846,11 @@ DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO = 0.8
 # Extra architecture rewrites asked for when the written architecture still
 # lacks names the requirements use (``node_throttle.spec_contract_rewrite_passes``).
 DEFAULT_SPEC_CONTRACT_REWRITE_PASSES = 1
+# Open questions about one specification that are answered before it is final
+# (``node_throttle.spec_questions_max``), and how much of the workspace the
+# harness reads to draft the answers (``spec_questions_surroundings_chars``).
+DEFAULT_SPEC_QUESTIONS_MAX = 20
+DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS = 8000
 # Rewrites asked for when the architecture departs from the locked technology
 # stack (``node_throttle.architecture_stack_fix_attempts``).
 DEFAULT_ARCHITECTURE_STACK_FIX_ATTEMPTS = 1
@@ -3392,6 +3397,13 @@ class GatewayConfig:
     # still lacks error codes, settings, fields or values the requirements
     # name. 0 only reports them. Clamped [0, 3].
     spec_contract_rewrite_passes: int = DEFAULT_SPEC_CONTRACT_REWRITE_PASSES
+    # Questions about one specification answered before it is final (by the
+    # harness, or by a person with --spec-discovery true). 0 turns it off.
+    # Clamped [0, 60].
+    spec_questions_max: int = DEFAULT_SPEC_QUESTIONS_MAX
+    # Characters of the workspace (stack, files, manifests) read to draft
+    # those answers. Clamped [0, 100000].
+    spec_questions_surroundings_chars: int = DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS
     # How many times the architecture step asks for a rewrite when its
     # document departs from the locked technology stack (core_languages).
     # 0 = fail at once. Clamped [0, 5].
@@ -6310,6 +6322,21 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             name="node_throttle.spec_contract_rewrite_passes",
             default=DEFAULT_SPEC_CONTRACT_REWRITE_PASSES,
             floor=0, ceiling=3,
+        ),
+        spec_questions_max=_clamp_positive_int(
+            node_throttle.get("spec_questions_max", DEFAULT_SPEC_QUESTIONS_MAX),
+            name="node_throttle.spec_questions_max",
+            default=DEFAULT_SPEC_QUESTIONS_MAX,
+            floor=0, ceiling=60,
+        ),
+        spec_questions_surroundings_chars=_clamp_positive_int(
+            node_throttle.get(
+                "spec_questions_surroundings_chars",
+                DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS,
+            ),
+            name="node_throttle.spec_questions_surroundings_chars",
+            default=DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS,
+            floor=0, ceiling=100000,
         ),
         architecture_stack_fix_attempts=_clamp_positive_int(
             node_throttle.get(

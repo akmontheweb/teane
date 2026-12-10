@@ -981,6 +981,8 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "spec_revise_min_size_ratio",
         # Extra architecture rewrites for names the requirements use and it lacks.
         "spec_contract_rewrite_passes",
+        "spec_questions_max",
+        "spec_questions_surroundings_chars",
         # Rewrites the architecture step asks for when its document departs
         # from the locked technology stack (core_languages).
         "architecture_stack_fix_attempts",
@@ -1596,6 +1598,8 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "node_throttle.spec_review_requirements_chars": (int,),
     "node_throttle.spec_revise_min_size_ratio": (int, float),
     "node_throttle.spec_contract_rewrite_passes": (int,),
+    "node_throttle.spec_questions_max": (int,),
+    "node_throttle.spec_questions_surroundings_chars": (int,),
     "node_throttle.architecture_stack_fix_attempts": (int,),
     "node_throttle.total_hard_cap_multiplier": (int,),
     "node_throttle.max_doc_review_cycles": (int,),
@@ -6327,6 +6331,7 @@ async def _synthesize_reviewed_architecture(
     config: dict[str, Any],
     low_budget_skip_usd: float,
     user_goal: str,
+    ask_person: bool = False,
 ) -> tuple[str, float]:
     """Write SPEC_ARCHITECTURE.md and run the doc-reviewer cycles on it.
 
@@ -6369,18 +6374,19 @@ async def _synthesize_reviewed_architecture(
             "[architecture] doc_reviewer_primary not configured — skipping "
             "architecture spec review."
         )
-        return arch_path, budget_usd
-    if max_review_cycles <= 0:
+        max_review_cycles = 0
+    elif max_review_cycles <= 0:
         logger.info(
             "[architecture] max_doc_review_cycles=0 — skipping architecture "
             "spec review."
         )
-        return arch_path, budget_usd
-    logger.info(
-        "[architecture] doc_reviewer_primary=%s configured — running "
-        "architecture spec review (up to %d cycle(s)).",
-        doc_reviewer_primary, max_review_cycles,
-    )
+    else:
+        logger.info(
+            "[architecture] doc_reviewer_primary=%s configured — running "
+            "architecture spec review (up to %d cycle(s)).",
+            doc_reviewer_primary, max_review_cycles,
+        )
+    critiques: list[Any] = []
     for cycle in range(1, max_review_cycles + 1):
         if budget_usd < low_budget_skip_usd:
             logger.info(
@@ -6401,6 +6407,7 @@ async def _synthesize_reviewed_architecture(
             harness_config=config,
         )
         budget_usd = review.get("new_budget_usd", budget_usd)
+        critiques.append(review.get("critique"))
         if not (review["ok"] and review.get("review_path")):
             logger.info(
                 "[architecture] Cycle %d/%d: reviewer did not complete cleanly "
@@ -6420,6 +6427,17 @@ async def _synthesize_reviewed_architecture(
                 "the reviewed architecture departs from the locked technology "
                 "stack: " + "; ".join(review["stack_violations"]),
                 budget_usd=budget_usd)
+    from harness import spec_questions
+
+    budget_usd, _changed = await _answer_spec_questions(
+        arch_path, "ARCHITECTURE",
+        spec_questions.from_critiques(critiques)
+        + spec_questions.marked_open(_read_spec_file(arch_path) or ""),
+        gateway=gateway, config=config, budget_usd=budget_usd,
+        product_spec=_read_spec_file(requirements_path) or "",
+        ask_person=ask_person, budget_floor_usd=low_budget_skip_usd,
+        answered=[],
+    )
     return arch_path, budget_usd
 
 
@@ -7075,6 +7093,75 @@ async def _check_requirements_spec(
         budget_floor_usd=budget_floor_usd,
     )
     return result.budget_remaining_usd
+
+
+async def _answer_spec_questions(
+    spec_path: str, gate: str, questions: list[Any], *, gateway: Any,
+    config: dict[str, Any], budget_usd: float, product_spec: str,
+    ask_person: bool, budget_floor_usd: float, answered: list[Any],
+) -> tuple[float, bool]:
+    """Answer ``questions`` about the specification at ``spec_path`` and work
+    the answers into it: ``(budget left, the document changed)``.
+
+    The harness drafts each answer from the product specification, the
+    workspace and experience; with ``--spec-discovery true`` (``ask_person``)
+    a person confirms or replaces each draft, otherwise the drafts are applied.
+    ``answered`` collects this gate's answers for ``docs/SPEC_QUESTIONS.md``.
+    Nothing here stops the build but the person typing SUSPEND
+    (:class:`spec_questions.Stopped`)."""
+    from harness import spec_questions
+    from harness.gateway import (
+        DEFAULT_SPEC_QUESTIONS_MAX,
+        DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS,
+    )
+    from harness.graph import _ANSWERS_HEADING, _work_in_answers, get_gateway_config
+    from harness.hitl import get_channel
+
+    gw_cfg = get_gateway_config()
+    questions = spec_questions.merge(
+        questions,
+        limit=int(getattr(gw_cfg, "spec_questions_max", DEFAULT_SPEC_QUESTIONS_MAX)))
+    spec_text = _read_spec_file(spec_path) or ""
+    if not questions or not spec_text:
+        return budget_usd, False
+    workspace = os.path.dirname(os.path.dirname(os.path.abspath(spec_path)))
+    if budget_usd >= budget_floor_usd:
+        budget_usd = await spec_questions.draft(
+            questions, gateway=gateway, gate=gate, spec_text=spec_text,
+            product_spec=product_spec,
+            around=spec_questions.surroundings(workspace, config, int(getattr(
+                gw_cfg, "spec_questions_surroundings_chars",
+                DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS))),
+            budget=budget_usd, llm_dispatch_config=config.get("llm_dispatch", {}),
+        )
+    if ask_person:
+        print(f"\n[Spec questions] {len(questions)} open question(s) about the "
+              f"{gate.lower()} specification.")
+        try:
+            answers = spec_questions.ask_person(get_channel(), gate, questions)
+        except spec_questions.Stopped as stop:
+            spec_questions.record(workspace, gate, answered + stop.answers)
+            raise
+    else:
+        answers = spec_questions.drafted(questions)
+    answered.extend(answers)
+    record = spec_questions.record(workspace, gate, answered)
+    lines = spec_questions.answers_markdown(answers)
+    left = sum(1 for a in answers if not a.text)
+    logger.info("[spec_questions] %s: %d question(s) answered, %d left open. See %s.",
+                gate, len(answers) - left, left, record)
+    if not lines:
+        return budget_usd, False
+    from harness.metrics import write_atomic
+
+    write_atomic(spec_path, f"{spec_text.rstrip()}\n\n## {_ANSWERS_HEADING}\n\n{lines}\n")
+    if budget_usd >= budget_floor_usd:
+        # On a loss or a failed call the answers stay as their own section.
+        _done, budget_usd, _usage = await _work_in_answers(
+            spec_path, gate, gateway=gateway, budget=budget_usd,
+            llm_dispatch_config=config.get("llm_dispatch", {}),
+            harness_config=config)
+    return budget_usd, True
 
 
 async def _reviewed_and_checked(
@@ -8606,6 +8693,22 @@ async def cmd_run(args: argparse.Namespace) -> int:
         )
         return 2
 
+    # Asked for a person, and none can be asked: say so before anything is
+    # reset or spent.
+    if getattr(args, "spec_discovery", False):
+        from harness.hitl import get_channel as _get_hitl_channel
+
+        if not _get_hitl_channel().is_interactive():
+            _why = (
+                "--spec-discovery true asks a person to answer the "
+                "specification's open questions, and nobody can be asked here "
+                "(no terminal, CI or HARNESS_AUTO_APPROVE). Run it in a "
+                "terminal or set a HITL channel, or pass --spec-discovery false "
+                "to let the harness answer them.")
+            logger.error("[build] %s", _why)
+            print(f"\n{_why}", file=sys.stderr)
+            return 2
+
     # FIRST: deterministic config check. Reads + validates the canonical
     # config file with no side effects. Raises ConfigError (caught by
     # main()) on any problem — missing file, JSON syntax error, unknown
@@ -9096,6 +9199,32 @@ async def cmd_run(args: argparse.Namespace) -> int:
                     product_spec=preloaded_consolidated_spec or "",
                     decide_conflicts=False, budget_floor_usd=low_budget_skip_usd,
                 )
+                # A reused document was answered when it was written; a person
+                # asked for now is shown what is still undecided in it.
+                if getattr(args, "spec_discovery", False):
+                    from harness import spec_questions
+
+                    _reused = _read_spec_file(spec_req_path) or ""
+                    try:
+                        budget_usd, _changed = await _answer_spec_questions(
+                            spec_req_path, "REQUIREMENTS",
+                            spec_questions.open_contradictions(_reused)
+                            + spec_questions.marked_open(_reused),
+                            gateway=gateway, config=config, budget_usd=budget_usd,
+                            product_spec=preloaded_consolidated_spec or "",
+                            ask_person=True, budget_floor_usd=low_budget_skip_usd,
+                            answered=[],
+                        )
+                    except spec_questions.Stopped as stop:
+                        logger.warning("[spec_questions] %s. Nothing is built.", stop)
+                        return 1
+                    if _changed:
+                        budget_usd = await _check_requirements_spec(
+                            spec_req_path, gateway, config, budget_usd,
+                            product_spec=preloaded_consolidated_spec or "",
+                            decide_conflicts=False,
+                            budget_floor_usd=low_budget_skip_usd,
+                        )
             _raw_spec = _read_spec_file(spec_req_path) or ""
             spec_override = _slim_spec_for_prompt(_raw_spec)
             logger.info(
@@ -9159,6 +9288,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
 
     if manifest_path:
         logger.info("[requirements] Synthesizing specification from %s", manifest_path)
+        from harness import spec_questions
+        from harness.hitl import HitlChannelUnavailable
+
         try:
             # Specs always land under the workspace's `docs/` directory.
             # The standalone --output-dir flag was dropped; the only
@@ -9202,6 +9334,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 int(getattr(gw_cfg, "max_doc_review_cycles", 1) or 0)
                 if gw_cfg is not None else 1
             )
+            critiques: list[Any] = []
             if doc_reviewer_primary and max_review_cycles > 0:
                 logger.info(
                     "[requirements] doc_reviewer_primary=%s configured — "
@@ -9239,6 +9372,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
                     # What the review spent comes off the budget whether or
                     # not it finished (review of cf14b7b).
                     budget_usd = review_result.get("new_budget_usd", budget_usd)
+                    critiques.append(review_result.get("critique"))
                     if review_result["ok"] and review_result.get("review_path"):
                         logger.info(
                             "[requirements] Cycle %d/%d: review written to %s; "
@@ -9265,6 +9399,19 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 logger.info(
                     "[requirements] max_doc_review_cycles=0 — skipping pre-flight spec review."
                 )
+            # What the review asked and the document marks as undecided is
+            # answered before the document is checked and built from.
+            ask_person = bool(getattr(args, "spec_discovery", False))
+            answered: list[Any] = []
+            budget_usd, _changed = await _answer_spec_questions(
+                spec_path, "REQUIREMENTS",
+                spec_questions.from_critiques(critiques)
+                + spec_questions.marked_open(_read_spec_file(spec_path) or ""),
+                gateway=gateway, config=config, budget_usd=budget_usd,
+                product_spec=preloaded_consolidated_spec or "",
+                ask_person=ask_person, budget_floor_usd=low_budget_skip_usd,
+                answered=answered,
+            )
             # ADR-0004 #1 — classify NFRs and write **Class:** markers into the
             # (now reviewed) spec before it is locked, so decomposition can embed
             # constraint NFRs. Gated + non-fatal; no-op when the flag is off.
@@ -9277,11 +9424,26 @@ async def cmd_run(args: argparse.Namespace) -> int:
             )
             # ADR-0017 — before the review gate and the architecture, so both
             # see the corrected specification.
+            # With a person to ask, contradictions are theirs to decide.
             budget_usd = await _check_requirements_spec(
                 spec_path, gateway, config, budget_usd,
                 product_spec=preloaded_consolidated_spec or "",
-                decide_conflicts=True, budget_floor_usd=low_budget_skip_usd,
+                decide_conflicts=not ask_person, budget_floor_usd=low_budget_skip_usd,
             )
+            budget_usd, _changed = await _answer_spec_questions(
+                spec_path, "REQUIREMENTS",
+                spec_questions.open_contradictions(_read_spec_file(spec_path) or ""),
+                gateway=gateway, config=config, budget_usd=budget_usd,
+                product_spec=preloaded_consolidated_spec or "",
+                ask_person=ask_person, budget_floor_usd=low_budget_skip_usd,
+                answered=answered,
+            )
+            if _changed:
+                budget_usd = await _check_requirements_spec(
+                    spec_path, gateway, config, budget_usd,
+                    product_spec=preloaded_consolidated_spec or "",
+                    decide_conflicts=True, budget_floor_usd=low_budget_skip_usd,
+                )
             logger.info("[requirements] Specification synthesized. Entering review loop.")
             _raw_reviewed_spec, budget_usd = await _reviewed_and_checked(
                 spec_path, gateway, config, budget_usd,
@@ -9323,6 +9485,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
                             getattr(args, "prompt", None),
                             preloaded_consolidated_spec,
                         ),
+                        ask_person=ask_person,
                     )
                     arch_content = _read_spec_file(arch_path)
                     if arch_content:
@@ -9338,6 +9501,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
                         )
                         if _source is not None:
                             spec_source.write(workspace_path, _source, complete=True)
+                except (spec_questions.Stopped, HitlChannelUnavailable):
+                    # A person was to answer: never build on without them.
+                    raise
                 except Exception as exc:
                     budget_usd = getattr(exc, "budget_usd", budget_usd)
                     logger.warning(
@@ -9352,6 +9518,11 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 )
                 if _source is not None:
                     spec_source.write(workspace_path, _source, complete=True)
+        except spec_questions.Stopped as stop:
+            logger.warning(
+                "[spec_questions] %s. Nothing is built. The answers given are in "
+                "docs/SPEC_QUESTIONS.md.", stop)
+            return 1
         except Exception as exc:
             logger.error("[requirements] Requirement refinement failed: %s", exc)
             return 1
@@ -14208,8 +14379,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="true|false",
         dest="spec_discovery",
         help=(
-            "When true, run BOTH the requirements and architecture "
-            "discovery interviews before code generation. Defaults to false."
+            "When true, you answer the open questions about the "
+            "requirements and architecture before code generation (each "
+            "comes with a recommended answer). When false (default), the "
+            "harness answers them itself and records the answers in "
+            "docs/SPEC_QUESTIONS.md."
         ),
     )
     build_parser.add_argument(
@@ -14279,8 +14453,10 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="true|false",
         dest="spec_discovery",
         help=(
-            "When true, re-run the requirements + architecture discovery "
-            "interviews to revise the specs before patching. Defaults to false."
+            "When true, you answer the open questions about the "
+            "specifications before patching (in change-request mode, the "
+            "full discovery interview). When false (default), the harness "
+            "answers them itself."
         ),
     )
     patch_parser.add_argument(

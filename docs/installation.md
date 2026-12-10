@@ -604,7 +604,7 @@ The harness will:
 
 A successful smoke test exits 0. Inspect the run with `teane status --session-id <id>` or by tailing the JSONL log file. After the run, `teane metrics --session-id <id>` shows cost, burn rate, and projected exhaustion against your `token_budget.hard_cap_usd`.
 
-**Bare `teane build` / `teane patch`** with no `-w`/`-p` flags drops into the interactive wizard — it walks API keys, workspace, prompt, `--git`, and `--spec-discovery` (the greenfield-vs-brownfield choice is already made by the target you invoked), then hands off to the engine or `cmd_resume`. The wizard never persists anything.
+**Bare `teane build` / `teane patch`** with no `-w`/`-p` flags drops into the interactive wizard — it walks API keys, workspace, prompt, `--git`, and `--spec-discovery` (whether you answer the specification's open questions yourself; the greenfield-vs-brownfield choice is already made by the target you invoked), then hands off to the engine or `cmd_resume`. The wizard never persists anything.
 
 For diagnostics on a stuck or failed run, start with [`docs/RUNBOOK.md`](RUNBOOK.md).
 

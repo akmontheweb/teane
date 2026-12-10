@@ -1462,6 +1462,29 @@ class TestRunParserSurface:
         assert rc == 2
         assert "--yes can only be used with --new-build true" in buf.getvalue()
 
+    def test_spec_discovery_without_anyone_to_ask_is_refused_at_once(
+            self, tmp_path, capsys, monkeypatch):
+        import argparse
+        import asyncio
+
+        from harness import cli as cli_mod
+        from harness import hitl
+
+        monkeypatch.setenv("HARNESS_AUTO_APPROVE", "true")
+        hitl.reset_channel()
+        a = argparse.Namespace(
+            workspace=str(tmp_path), prompt="do x", spec_discovery=True,
+            new_build=False, assume_yes=False,
+            hitl_requirement=False, hitl_architecture=False, hitl_repair=False,
+            hitl_deployment=False, force_lock=False,
+        )
+        try:
+            rc = asyncio.run(cli_mod.cmd_run(a))
+        finally:
+            hitl.reset_channel()
+        assert rc == 2
+        assert "--spec-discovery true asks a person" in capsys.readouterr().err
+
     def test_deploy_and_test_reuse_specs_and_never_overwrite(self, tmp_path, monkeypatch):
         # deploy/test operate on an already-built workspace: the docs/ specs
         # are authoritative and must NEVER be overwritten. Both must set

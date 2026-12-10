@@ -109,6 +109,27 @@ def test_both_directions_of_drift_are_reported(tmp_path):
     conn.close()
 
 
+def test_unmatched_rows_are_reported_once_per_change(tmp_path, caplog):
+    import logging
+
+    ws, app, conn, path = _workspace(tmp_path)
+    conn.close()
+    with open(path, encoding="utf-8") as fh:
+        spec = fh.read()
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(spec.replace("Scenario: Empty", "Scenario: Renamed"))
+    spec_criteria._last_drift.pop(ws, None)
+
+    with caplog.at_level(logging.WARNING, logger=spec_criteria.logger.name):
+        spec_criteria.sync_workspace(ws)
+        first = [r for r in caplog.records if "[criteria]" in r.getMessage()]
+        caplog.clear()
+        spec_criteria.sync_workspace(ws)
+        again = [r for r in caplog.records if "[criteria]" in r.getMessage()]
+
+    assert first and not again
+
+
 def test_changed_steps_are_classified_afresh(tmp_path):
     _, app, conn, path = _workspace(tmp_path)
     ac = _all(conn, app)["STORY-001.AC-1"]
@@ -678,3 +699,26 @@ def test_steps_cut_short_by_a_code_block_are_not_rewritten():
             "  - When it is sent\n  - Then 201\n")
     _text, applied, refused = sc.rewrite(spec, {("STORY-001", "Create"): "- Given a body\n- When sent\n- Then 202"})
     assert not applied and "code block" in " ".join(refused.values())
+
+
+class TestSectionReFences:
+    """A heading inside a code block is not a heading."""
+
+    def test_heading_in_code_block_does_not_end_the_section(self):
+        text = ("## Checked by hand\n\nkept\n\n```\n## not a heading\n# nor this\n```\n\n"
+                "tail\n\n## Next\n\nother\n")
+        found = sc.section_re("Checked by hand").search(text)
+        assert found is not None
+        assert "not a heading" in found.group(0) and "tail" in found.group(0)
+        assert "other" not in found.group(0)
+        assert text[found.start():found.end()] == found.group(0)
+
+    def test_heading_in_code_block_does_not_start_a_section(self):
+        text = "## Intro\n\n```\n## Checked by hand\nx\n```\n\n## Next\n"
+        assert sc.section_re("Checked by hand").search(text) is None
+        assert sc.section_re("Checked by hand").sub("", text) == text
+
+    def test_sub_removes_only_real_sections(self):
+        text = ("## A\n\n~~~\n## Assumptions\n~~~\n\n## Assumptions\n\ngone\n\n## B\n\nstays\n")
+        out = sc.section_re("Assumptions", exact=False).sub("", text)
+        assert "gone" not in out and "stays" in out and "~~~" in out

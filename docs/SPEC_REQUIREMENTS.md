@@ -127,7 +127,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - **Description:** Before code generation, the system MUST run a multi-phase discovery pipeline (requirements → architecture) where the LLM cross-examines the developer across structured sectors, with interactive question/answer loops and critical-unknown tracking.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
-  - Given `--spec-discovery true` is passed (opt-in), requirements discovery runs with an 8-sector cross-examination prompt. Discovery is skipped by default.
+  - Given the run has no pre-flight specification (change-request mode), requirements discovery runs with an 8-sector cross-examination prompt. A build from `product_spec/` does not interview; its open questions are handled by FR-103.
   - Given all discovery questions are answered, `discovery_complete` is set to true and the spec is written.
   - Given critical questions remain unanswered and the user types DONE, the loop refuses to exit.
 
@@ -930,6 +930,15 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a product specification edited since the documents were written, or a run that stopped before the architecture, a default `teane build` writes them again; with `--reuse-specs true` it warns and reuses them.
   - Given a specification with no story headings and stored stories, the reconcile leaves the stored stories and says why.
   - Given a missing-dependency finding naming a story that exists and closes no cycle, the dependency is declared.
+
+### FR-103: Open Questions Are Answered Before the Specification Is Final
+- **Description:** The questions a specification leaves open (the reviewer's questions for the author, the contradictions the specification check did not settle, lines marked TBD or open) MUST be answered, and the answers worked into the document, before anything is built from it.
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given `--spec-discovery true`, a person is shown each question with a recommended answer and its basis; Enter accepts it, text replaces it, DONE accepts the rest, SUSPEND stops the run before code generation.
+  - Given discovery is skipped (default), the harness answers each question from the product specification, the workspace and stack, or experience, preferring the simplest answer, and states each in the document's assumptions.
+  - Given `--spec-discovery true` and nobody can be asked (no terminal, CI, auto-approve), the run exits before anything is reset or spent.
+  - Every question, answer and who gave it is recorded in `docs/SPEC_QUESTIONS.md`.
 
 ### FR-101: The Requirements Reviewer Reads the Whole Product Specification Folder
 - **Description:** When the doc reviewer critiques a generated requirements specification, it and the revise pass MUST be given the operator's product specification: every `.txt`, `.md` and `.pdf` file in `product_spec_dir`, read as the build reads it (`harness/spec_files.py`). The same reader MUST serve the drafting of specifications from existing code. The text given to the reviewer is cut at `node_throttle.spec_review_product_spec_chars` (default 16000), and a cut MUST be logged. The architecture review MUST NOT ask for requirements the architecture does not restate: it MUST ask only for behaviour of the requirements specification that no component, endpoint, data field, job or screen would own (`structural_gaps`); the controls, state, handlers and calls inside a component the architecture names are not gaps. Its rewrite MUST refer to that behaviour by story id rather than copy it, close each gap with the smallest addition and leave sections the critique does not name as they are; the size change MUST be logged. Where the architecture and a rule of the requirements disagree, the architecture MUST change; a disagreement inside the requirements (an example that breaks a stated rule) MUST be marked `REQUIREMENTS-INTERNAL` and the architecture MUST keep following the stated rule. The architecture review and its rewrite MUST read the requirements up to `node_throttle.spec_review_requirements_chars`, always with their assumptions and `Checked by hand` table. The requirements rewrite MUST correct an example, never a rule, and MUST NOT invent a decision; no rewrite may answer the reviewer's questions for the human author. A rewrite that loses an id, a section heading, a criterion title or a hand-check row, or shrinks below `node_throttle.spec_revise_min_size_ratio` of the original, MUST NOT be written. In the discovery flow each document MUST have its own review cycles, and the interview's answers MUST be added to the reviewed document, not replace it, and worked into it even when no review cycle is left. Restyling (emphasis, quotes, `&`, `STORY-1` for `STORY-001`) MUST NOT count as a loss.

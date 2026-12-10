@@ -118,33 +118,6 @@ _STORY_RE = re.compile(
 )
 
 _ANY_HEADING_RE = re.compile(r"^(#{1,6})[ \t]", re.M)
-_FENCE_RE = re.compile(r"^[ \t>]*(?P<fence>`{3,}|~{3,})(?P<rest>[^\n]*)", re.M)
-
-
-def _fences(text: str) -> list[tuple[int, int]]:
-    """``(start, end)`` of each fenced block: a Gherkin ``# comment`` inside
-    one is not a heading. A block is closed only by a fence of the same
-    character at least as long, with nothing after it, as in CommonMark:
-    pairing fence lines blindly let a ```` ``` ```` line inside a ``~~~``
-    block shift every later pair (review of cf14b7b). An unclosed block runs
-    to the end."""
-    blocks: list[tuple[int, int]] = []
-    opened: Optional[tuple[int, str]] = None
-    for m in _FENCE_RE.finditer(text):
-        fence = m["fence"]
-        if opened is None:
-            opened = (m.start(), fence)
-        elif (fence[0] == opened[1][0] and len(fence) >= len(opened[1])
-              and not m["rest"].strip()):
-            blocks.append((opened[0], m.start()))
-            opened = None
-    if opened is not None:
-        blocks.append((opened[0], len(text)))
-    return blocks
-
-
-def _in_fence(fences: list[tuple[int, int]], at: int) -> bool:
-    return any(a < at < b for a, b in fences)
 
 # ``**Parent feature:** FEAT-001``
 # Case-insensitive: a spec that capitalizes "Feature" must still link its
@@ -204,11 +177,11 @@ def story_spans(text: str) -> list[tuple[str, str, int, int]]:
     """
     original = text
     text = text.translate(_KEY_HYPHEN_TO_ASCII)
-    fences = _fences(text)
+    fences = spec_criteria.fenced_blocks(text)
     starts = [
         (m.start(), m.group(1), original[m.start(2):m.end(2)].strip())
         for m in _STORY_RE.finditer(text)
-        if not _in_fence(fences, m.start())
+        if not spec_criteria.in_fence(fences, m.start())
     ]
     out: list[tuple[str, str, int, int]] = []
     seen: set[str] = set()
@@ -232,7 +205,7 @@ def story_spans(text: str) -> list[tuple[str, str, int, int]]:
             candidates.append(starts[i + 1][0])
         next_feat = next(
             (m for m in _FEAT_RE.finditer(text, start + 1)
-             if not _in_fence(fences, m.start())), None)
+             if not spec_criteria.in_fence(fences, m.start())), None)
         if next_feat is not None:
             candidates.append(next_feat.start())
         # A heading above the story's own level opens another part of the
@@ -243,7 +216,7 @@ def story_spans(text: str) -> list[tuple[str, str, int, int]]:
         # about STORY-NFR-004).
         level = len(text[start:].split(None, 1)[0])
         for heading in _ANY_HEADING_RE.finditer(text, start + 1):
-            if len(heading.group(1)) < level and not _in_fence(fences, heading.start()):
+            if len(heading.group(1)) < level and not spec_criteria.in_fence(fences, heading.start()):
                 candidates.append(heading.start())
                 break
         out.append((key, title, start, min(candidates) if candidates else len(text)))
@@ -373,6 +346,42 @@ def _title_similarity(a: str, b: str) -> float:
 #: two title matches together outweigh two key matches with unrelated titles.
 _KEY_MATCH_BONUS = 0.5
 
+#: A stored story under a spec story's key is still that story when its title
+#: is this alike, however reworded; below it the key alone is not enough
+#: (the key can be reused for a story that replaced it) unless something else
+#: agrees: the feature, or what the story says the user wants.
+_KEY_TITLE_FLOOR = 0.2
+_KEY_WANT_FLOOR = 0.3
+
+_WANT_RE = re.compile(r"\bI\s+(?:want|need)\s+(?:to\s+)?(.+?)(?:,?\s+so\s+that\b|[.\n]|$)", re.I | re.S)
+
+
+def _want(description: Any) -> str:
+    """What a story's ``As a …, I want …, so that …`` description says the
+    user wants; the description itself when it is not in that form."""
+    text = str(description or "").strip()
+    found = _WANT_RE.search(text)
+    return found.group(1).strip() if found else text
+
+
+def _key_match_supported(spec: dict[str, Any], stored: dict[str, Any]) -> bool:
+    """Whether a stored story under a spec story's key is that story.
+
+    The key is trusted for a reworded title, but a key can also be reused by a
+    different story, which then inherits the old one's files. Nothing speaks
+    against the key unless both stories have a description and all three of
+    title, feature and what the user wants disagree."""
+    if not (str(spec.get("description") or "").strip()
+            and str(stored.get("description") or "").strip()):
+        return True
+    if _title_similarity(spec["title"], stored["title"]) >= _KEY_TITLE_FLOOR:
+        return True
+    spec_feature = str(spec.get("feature") or "").strip().upper()
+    if spec_feature and spec_feature == str(stored.get("feature_key") or "").strip().upper():
+        return True
+    return _title_similarity(_want(spec.get("description")),
+                             _want(stored.get("description"))) >= _KEY_WANT_FLOOR
+
 
 def _max_weight_assignment(weights: list[list[float]]) -> list[tuple[int, int]]:
     """The ``(row, column)`` pairs of a maximum-weight assignment of the rows
@@ -457,7 +466,8 @@ def _match_llm_to_spec(
         row = []
         for ll in llm_stories:
             score = _title_similarity(spec["title"], ll["title"])
-            same_key = canon(spec["story_key"]) == canon(ll["story_key"])
+            same_key = (canon(spec["story_key"]) == canon(ll["story_key"])
+                        and _key_match_supported(spec, ll))
             row.append(score + _KEY_MATCH_BONUS if same_key
                        else score if score >= _MATCH_THRESHOLD else 0.0)
         weights.append(row)

@@ -181,6 +181,39 @@ class TestReconcilerKeyMatchNeedsTheTitle:
         assert _match_llm_to_spec(spec, stored)["STORY-004"]["story_key"] == "STORY-4"
 
 
+class TestAKeyAloneIsNotAlwaysEnough:
+    """A stored story under a spec story's key whose title, feature and
+    wants all disagree is another story that reused the key."""
+
+    _SPEC = [{"story_key": "STORY-004", "title": "Export contacts to a file",
+              "feature": "FEAT-002",
+              "description": "As an admin, I want to export every contact, so that I can back them up."}]
+
+    def test_an_unrelated_story_under_the_key_is_not_matched(self):
+        stored = [{"story_key": "STORY-004", "title": "Quick insights zone",
+                   "feature_key": "FEAT-005",
+                   "description": "As a user, I want to see who has a birthday next, so that I can plan.",
+                   "scope_files": ["app/insights.py"]}]
+        assert _match_llm_to_spec(self._SPEC, stored) == {}
+
+    def test_the_same_feature_keeps_a_reworded_story(self):
+        stored = [{"story_key": "STORY-004", "title": "Quick insights zone",
+                   "feature_key": "FEAT-002",
+                   "description": "As a user, I want to see who has a birthday next, so that I can plan."}]
+        assert _match_llm_to_spec(self._SPEC, stored)["STORY-004"]["story_key"] == "STORY-004"
+
+    def test_the_same_want_keeps_a_reworded_story(self):
+        stored = [{"story_key": "STORY-004", "title": "Dump everything",
+                   "feature_key": "FEAT-009",
+                   "description": "As a user, I want to export every contact, so that I keep a copy."}]
+        assert _match_llm_to_spec(self._SPEC, stored)["STORY-004"]["story_key"] == "STORY-004"
+
+    def test_without_a_description_the_key_stands(self):
+        stored = [{"story_key": "STORY-004", "title": "Quick insights zone",
+                   "feature_key": "FEAT-005"}]
+        assert _match_llm_to_spec(self._SPEC, stored)["STORY-004"]["story_key"] == "STORY-004"
+
+
 def test_max_weight_assignment_finds_the_best_total():
     from harness.spec_reconciler import _max_weight_assignment
     # Greedy would take (0, 0)=0.9 and leave row 1 with nothing.

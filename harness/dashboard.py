@@ -4731,12 +4731,11 @@ def make_request_handler(
             entry = get_hitl_queue().get(request_id)
             kind = str(entry.prompt.get("type") or "") if entry is not None else ""
             response = {"choice": choice, "extra_notes": extra_notes}
-            # Queued chat notes are never part of an answer: merged into one,
-            # they turned SUSPEND into ordinary text and put unrelated words
-            # in a person's decision. The harness reads only ``answer``, so
-            # they stay queued; only a prompt that declares no type takes
-            # them, in ``extra_notes``.
-            if not kind:
+            # Queued chat notes go beside the answer, never into it: merged,
+            # they turned a command into ordinary text and put unrelated
+            # words in a person's decision. A free-text prompt is answered by
+            # what was typed, so there they wait for the next gate.
+            if kind != "notes":
                 try:
                     pending = consume_chat_notes(db_path=cfg.web_db_path, session_id=session_id)
                     if pending:
@@ -4788,7 +4787,13 @@ def make_request_handler(
         # other side) ------------------------------------------------------
 
         def _handle_hitl_webhook(self, parsed_url: urllib.parse.ParseResult) -> None:
-            # Optional shared-secret check via query param or header.
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(length) if length > 0 else b""
+            # Optional shared-secret check. The harness's HttpChannel signs
+            # the body with it; another client may send the secret itself.
             secret_required = cfg.hitl_webhook_secret
             if secret_required:
                 qs = urllib.parse.parse_qs(parsed_url.query)
@@ -4796,14 +4801,17 @@ def make_request_handler(
                     self.headers.get("X-HITL-Secret")
                     or (qs.get("secret") or [""])[0]
                 )
-                if not provided or not hmac.compare_digest(provided, secret_required):
+                signature = "sha256=" + hmac.new(
+                    secret_required.encode("utf-8"), raw, "sha256").hexdigest()
+                if not (
+                    (provided and hmac.compare_digest(
+                        provided.encode("utf-8"), secret_required.encode("utf-8")))
+                    or hmac.compare_digest(
+                        (self.headers.get("X-Harness-Signature") or "").encode("utf-8"),
+                        signature.encode("utf-8"))
+                ):
                     self._send(401, "text/plain", "401 hitl webhook secret mismatch\n")
                     return
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = 0
-            raw = self.rfile.read(length) if length > 0 else b""
             try:
                 prompt = json.loads(raw.decode("utf-8")) if raw else {}
             except (ValueError, UnicodeDecodeError):

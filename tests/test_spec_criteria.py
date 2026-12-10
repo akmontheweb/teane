@@ -752,3 +752,46 @@ def test_a_stray_fence_before_a_bare_block_hides_nothing():
     spec = f"## Notes\n\n```\n\n{_TABLE}\n## Layout\n\n```\n  app/\n```\n"
     assert [r.title for r in spec_criteria.parse_hand_checks(spec)] == ["Empty"]
     assert spec_criteria.section_re("Layout").search(spec)
+
+
+def test_an_unclosed_gherkin_block_hides_nothing():
+    spec = ("## Stories\n\n```gherkin\nGiven a task\n\n"
+            f"{_TABLE}\n## Layout\n\n```\n  app/\n```\n")
+    assert [r.title for r in spec_criteria.parse_hand_checks(spec)] == ["Empty"]
+    assert spec_criteria.section_re("Layout").search(spec)
+
+
+def test_a_markdown_block_keeps_its_headings_beside_a_stray_fence():
+    spec = "## A\n\n```markdown\n## Example\n```\n\nThen:\n\n```\n"
+    assert not spec_criteria.section_re("Example").search(spec)
+
+
+def test_the_table_is_not_written_into_a_code_block():
+    spec = "## S\n\n```\n## Traceability matrix\n```\n\n## Traceability matrix\n\n| a |\n"
+    written = spec_criteria.write_hand_checks(
+        spec, [spec_criteria.HandCheck("STORY-001", "Empty", "load-at-scale", "500 users")])
+    assert len(spec_criteria.parse_hand_checks(written)) == 1
+    assert written.index("## Checked by hand") > written.index("```\n\n")
+
+
+def test_a_fold_on_an_unmatched_story_does_not_drop_the_policy_story(tmp_path):
+    # The standalone NFR story was dropped because some stored story carried
+    # its criteria, even one no spec story matched: its requirement was left
+    # uncovered.
+    ws = str(tmp_path / "app")
+    os.makedirs(os.path.join(ws, "docs"))
+    path = os.path.join(ws, "docs", "SPEC_REQUIREMENTS.md")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(POLICY_SPEC)
+    app = story_state.app_name_for_workspace(ws)
+    conn = story_state.open_story_db(workspace_path=ws)
+    story_state.ensure_feature(conn, app, "other", name="Other", description="d")
+    story_state.create_stories(conn, app, [{
+        "title": "Zebra migration", "feature": "other", "depends_on": [],
+        "scope_files": [],
+        "acceptance_criteria": ["Herd moved", "[NFR:NFR-004] The zone header wins"],
+    }])
+    spec_reconciler.reconcile_workspace_from_spec(
+        conn, app, path, embed_constraint_nfrs=True)
+    assert "STORY-NFR-004" in [s["story_key"] for s in story_state.list_stories(conn, app)]
+    conn.close()

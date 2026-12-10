@@ -85,7 +85,7 @@
         "spec_review_requirements_chars": 120000,
         "spec_revise_min_size_ratio": 0.8,
         "spec_contract_rewrite_passes": 1,
-        "spec_questions_max": 20,
+        "spec_questions_per_call": 20,
         "spec_questions_surroundings_chars": 8000,
         "architecture_stack_fix_attempts": 1,
         "total_hard_cap_multiplier": 4,

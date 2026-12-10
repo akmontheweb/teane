@@ -1533,6 +1533,30 @@ def test_what_is_answered_in_the_dashboard_reaches_the_harness(
     finally:
         handle.shutdown()
     assert received == {"answer": expected}
-    # The queued note is neither merged into the answer nor thrown away.
-    assert [n["note"] for n in pending_chat_notes(
-        db_path=cfg.web_db_path, session_id="sess-a")] == ["queued"]
+    # The queued note is never part of the answer. Beside a menu choice it
+    # reaches the harness; at a free-text prompt it waits for the next gate.
+    waiting = [n["note"] for n in pending_chat_notes(
+        db_path=cfg.web_db_path, session_id="sess-a")]
+    assert (channel.take_notes(), waiting) == (
+        ("queued", []) if expected == "s" else ("", ["queued"]))
+    assert channel.take_notes() == ""
+
+
+def test_the_dashboard_accepts_the_harness_signature(tmp_path):
+    # With a secret set every prompt was refused: the harness signs the body
+    # and the dashboard looked for the secret itself.
+    from harness.hitl import HitlChannelUnavailable, HttpChannel
+
+    cfg = _make_cfg(tmp_path)
+    cfg.hitl_webhook_secret = "s3cret"
+    cfg.hitl_webhook_timeout_seconds = 0.1
+    handle, base_url = _start(cfg)
+    url = base_url + "/hitl/webhook?session=sess-sig"
+    try:
+        for secret, status in (("s3cret", "504"), ("wrong", "401")):
+            channel = HttpChannel(url, secret=secret, timeout=6.0, max_retries=0)
+            # 504: accepted, and nobody answered within the tiny wait.
+            with pytest.raises(HitlChannelUnavailable, match=status):
+                channel.notes("Database?")
+    finally:
+        handle.shutdown()

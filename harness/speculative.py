@@ -210,7 +210,15 @@ class SpeculativeConfig:
     def from_state(cls, state: dict[str, Any]) -> "SpeculativeConfig":
         raw = dict(state.get("speculative_config") or {})
         raw = _upgrade_legacy_config(raw)
-        return cls.normalize(raw)
+        cfg = cls.normalize(raw)
+        # The winner is copied into the workspace file by file, past the
+        # approval every write must have.
+        from harness.patcher import approval_required
+
+        if cfg.enabled and approval_required():
+            logger.info("[speculative] Off while security.diff_approval_required is set.")
+            cfg.enabled = False
+        return cfg
 
     @classmethod
     def normalize(cls, raw: dict[str, Any]) -> "SpeculativeConfig":
@@ -776,6 +784,7 @@ async def speculate_node(state: dict[str, Any]) -> dict[str, Any]:
                 response.content,
                 worktree_path,
                 existing_modified_files=[],
+                require_approval=False,
             )
             vr.patch_results = patch_results
             vr.modified_files = modified_files
@@ -1916,6 +1925,7 @@ async def maybe_run_repair_fanout(
                     _apply_payload(response.content), worktree_path,
                     existing_modified_files=[],
                     allowed_paths=fanout_allowed_paths,
+                    require_approval=False,
                 )
                 vr.patch_results = patch_results
                 vr.modified_files = modified

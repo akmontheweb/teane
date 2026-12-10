@@ -16,6 +16,7 @@ specification is ``graph._work_in_answers``.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
 import os
@@ -23,7 +24,7 @@ import re
 from typing import Any, Iterable, Optional
 
 from harness import spec_criteria
-from harness.hitl import HitlChannelUnavailable
+from harness.hitl import QUESTION_MARK, HitlChannelUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,14 @@ RECORD_PATH = os.path.join("docs", "SPEC_QUESTIONS.md")
 ANSWERS_HEADING = "Answers to open questions"
 #: The basis of a draft that is a person's own answer from an earlier run.
 EARLIER = "your earlier answer"
+#: What a person types instead of an answer. A word alone can be an answer
+#: ("done" is a status, "skip" a button).
+SKIP, DONE, SUSPEND = "/skip", "/done", "/suspend"
+#: "Answered by" of an answer given before the run stopped, not yet in the text.
+_TO_APPLY = ", to apply"
+_ANSWERED_BEFORE = "you answered before: "
+_CONTRADICTS = "these cannot both hold"
+_LEFT_OPEN = "The specification leaves this open: "
 
 
 @dataclasses.dataclass
@@ -55,7 +64,7 @@ class Answer:
 
 
 class Stopped(Exception):
-    """The person typed SUSPEND: nothing more is to be built. ``answers`` are
+    """The person typed /suspend: nothing more is to be built. ``answers`` are
     those given before."""
 
     def __init__(self, message: str, answers: Optional[list["Answer"]] = None) -> None:
@@ -120,7 +129,7 @@ def marked_open(spec_text: str) -> list[Question]:
             continue
         if _MARK_RE.search(_LITERAL_RE.sub(" ", line).rstrip()):
             said = " ".join(line.strip(" \t>-*|").split())
-            out.append(Question(f"The specification leaves this open: {said}", False, "document"))
+            out.append(Question(f"{_LEFT_OPEN}{said}", False, "document"))
     return out
 
 
@@ -133,7 +142,7 @@ def open_contradictions(spec_text: str) -> list[Question]:
         where = f"{row.story_key} {row.title}: " if row.story_key else f"{row.title}: "
         why = re.sub(r"\s*\[as checked:[^\]]*\]", "", row.why)
         out.append(Question(
-            f"{where}these cannot both hold. {why} Which is right?", True, "check",
+            f"{where}{_CONTRADICTS}. {why} Which is right?", True, "check",
             row=(row.story_key, row.title)))
     return out
 
@@ -170,21 +179,27 @@ def _key(text: str) -> str:
     return " ".join(re.findall(r"\w+", text.casefold()))
 
 
-def merge(*groups: list[Question], limit: int) -> list[Question]:
-    """One list without repeats, critical questions first, at most ``limit``."""
+def _identity(text: str) -> str:
+    """What makes two wordings the same question. A contradiction's wording
+    carries a model's example and quotations, which differ every run; what it
+    is about is the story's criterion, or the two rules in either order."""
+    where, found, _rest = text.partition(f": {_CONTRADICTS}")
+    if not found:
+        return _key(text)
+    words = _key(where).split()
+    return " ".join(["contradiction", *(words if where.startswith("STORY") else sorted(words))])
+
+
+def merge(*groups: list[Question]) -> list[Question]:
+    """One list without repeats, critical questions first."""
     seen: dict[str, Question] = {}
     for question in (q for group in groups for q in group):
-        key = _key(question.text)
+        key = _identity(question.text)
         if key in seen:
             seen[key].critical = seen[key].critical or question.critical
         else:
             seen[key] = question
-    ordered = sorted(seen.values(), key=lambda q: not q.critical)
-    if len(ordered) > limit:
-        logger.warning(
-            "[spec_questions] %d questions; the first %d are taken "
-            "(node_throttle.spec_questions_max).", len(ordered), limit)
-    return ordered[:max(0, limit)]
+    return sorted(seen.values(), key=lambda q: not q.critical)
 
 
 _SKIP_DIRS = {".git", ".teane", "node_modules", "__pycache__", ".venv", "venv",
@@ -261,10 +276,11 @@ Output ONLY JSON: {{"answers": [{{"n": 1, "answer": "...", "basis": "..."}}]}}
 async def draft(
     questions: list[Question], *, gateway: Any, gate: str, spec_text: str,
     product_spec: str, around: str, budget: float,
-    earlier: Iterable[tuple[str, str, str]] = (),
+    earlier: Iterable[tuple[str, str, str]] = (), per_call: int = 0,
 ) -> float:
-    """Fill each question's ``recommended`` and ``basis``; returns the budget
-    left. A failed call leaves the questions without a draft."""
+    """Fill each question's ``recommended`` and ``basis``, ``per_call``
+    questions at a time (0 for all at once); returns the budget left. A failed
+    call leaves its questions without a draft."""
     from harness.gateway import NodeRole
     from harness.spec_check import _salvage_rows
     from harness.trust import strip_code_fences
@@ -272,6 +288,13 @@ async def draft(
     if not questions:
         return budget
     earlier = list(earlier)
+    if 0 < per_call < len(questions):
+        for at in range(0, len(questions), per_call):
+            budget = await draft(
+                questions[at:at + per_call], gateway=gateway, gate=gate,
+                spec_text=spec_text, product_spec=product_spec, around=around,
+                budget=budget, earlier=earlier)
+        return budget
     prompt = _DRAFT_PROMPT.format(
         gate=gate,
         questions="\n".join(f"{n}. {q.text}" for n, q in enumerate(questions, 1)),
@@ -312,18 +335,40 @@ async def draft(
     return budget
 
 
-def recall(questions: list[Question], earlier: Iterable[tuple[str, str, str]]) -> None:
-    """A question a person answered before gets their answer as its draft,
-    unless the new draft says the product specification now decides it
-    otherwise; their answer is then shown beside it."""
-    said = {_key(q): a for _gate, q, a in earlier}
+def _digest(product_spec: str) -> str:
+    return hashlib.sha256(product_spec.encode("utf-8")).hexdigest()[:8] if product_spec else ""
+
+
+class Decision(tuple):
+    """``(gate, question, answer)`` a person gave; ``source`` is the
+    fingerprint of the product specification they gave it for."""
+
+    source: str
+
+    def __new__(cls, gate: str, question: str, answer: str, source: str = "") -> "Decision":
+        self = super().__new__(cls, (gate, question, answer))
+        self.source = source
+        return self
+
+
+def recall(
+    questions: list[Question], earlier: Iterable[tuple[str, str, str]],
+    product_spec: str = "",
+) -> None:
+    """A question a person answered before gets their answer as its draft.
+    Only a product specification changed since can decide it otherwise, and
+    their answer is then shown beside the new draft."""
+    said = {_identity(d[1]): d for d in earlier}
     for question in questions:
-        old = said.get(_key(question.text))
-        if old is None:
+        decision = said.get(_identity(question.text))
+        if decision is None:
             continue
-        if (question.recommended and question.basis.casefold() == "product spec"
+        old = decision[2]
+        unchanged = bool(product_spec) and getattr(decision, "source", "") == _digest(product_spec)
+        if (not unchanged and question.recommended
+                and question.basis.casefold() == "product spec"
                 and _key(question.recommended) != _key(old)):
-            question.basis = f"product spec; you answered before: {old}"
+            question.basis = f"product spec; {_ANSWERED_BEFORE}{old}"
         else:
             question.recommended, question.basis = old, EARLIER
 
@@ -342,8 +387,8 @@ def _accepted(question: Question) -> Answer:
 
 def ask_person(channel: Any, gate: str, questions: list[Question]) -> list[Answer]:
     """Ask each question, showing the draft. Enter accepts the draft, text
-    replaces it, SKIP leaves it to the harness, DONE leaves all that remain to
-    the harness, SUSPEND raises :class:`Stopped`, and so do input that is
+    replaces it, /skip leaves it to the harness, /done leaves all that remain
+    to the harness, /suspend raises :class:`Stopped`, and so do input that is
     closed or interrupted and a channel that cannot be reached: nobody
     answered, and what was answered before is kept."""
     answers: list[Answer] = []
@@ -353,15 +398,16 @@ def ask_person(channel: Any, gate: str, questions: list[Question]) -> list[Answe
         # Twice at most: a blank reply may be blank every time.
         for _attempt in range(0 if done else 2):
             # The whole question is the prompt: a dashboard shows nothing else.
-            lines = [f"[{gate} question {n}/{len(questions)}"
-                     f"{', critical' if question.critical else ''}] {question.text}"]
+            lines = [f"{QUESTION_MARK} {gate} question {n}/{len(questions)}"
+                     f"{', critical' if question.critical else ''}: {question.text}"]
             if question.recommended:
                 lines.append(f"  Recommended ({question.basis or 'experience'}): "
                              f"{question.recommended}")
-                lines.append("  Enter = accept, or type your answer. DONE = accept all "
-                             "remaining, SUSPEND = stop the run.")
+                lines.append(f"  Enter = accept, or type your answer. {DONE} = accept all "
+                             f"remaining, {SUSPEND} = stop the run.")
             else:
-                lines.append("  Type your answer. SKIP = leave open, SUSPEND = stop the run.")
+                lines.append(f"  Type your answer. {SKIP} = leave open, "
+                             f"{SUSPEND} = stop the run.")
             try:
                 reply = (channel.notes("\n".join(lines)) or "").strip()
             except HitlChannelUnavailable as exc:
@@ -373,12 +419,12 @@ def ask_person(channel: Any, gate: str, questions: list[Question]) -> list[Answe
                     f"input was closed at {gate} question {n} of {len(questions)}", answers)
             if reply or question.recommended:
                 break
-        command = reply.upper()
-        if command == "SUSPEND":
+        command = reply.lower()
+        if command == SUSPEND:
             raise Stopped(f"stopped at {gate} question {n} of {len(questions)}", answers)
-        if command == "DONE":
+        if command == DONE:
             done = True
-        if done or command == "SKIP":
+        if done or command == SKIP:
             answers.append(_accepted(question))
         elif not reply:
             answers.append(Answer(question, question.recommended, PERSON))
@@ -439,32 +485,78 @@ def _row_line(cells: list[str]) -> str:
         " ".join(c.split()).replace("|", "\\|") for c in cells) + " |"
 
 
-def record(workspace: str, gate: str, answers: list[Answer]) -> str:
-    """Add ``gate``'s questions and answers to ``docs/SPEC_QUESTIONS.md``. A
-    question already there is updated; the others stay. Returns the path;
-    never raises."""
-    path = os.path.join(workspace, RECORD_PATH)
-    old = _read_record(workspace)
-    rows = {_key(r[0]): r for r in _record_rows(old, gate)}
-    for a in answers:
-        rows[_key(a.question.text)] = [
-            " ".join(a.question.text.split()), " ".join(a.text.split()) or "*(open)*",
-            a.by if a.text else "-",
-            (a.question.basis or "-") if a.by == HARNESS else "-"]
+def _save_rows(workspace: str, gate: str, old: str, rows: dict[str, list[str]]) -> None:
     if not rows:
-        return path
+        return
     section = [f"## {gate}", "", *_RECORD_HEAD, *(_row_line(r) for r in rows.values())]
     rest = spec_criteria.section_re(re.escape(gate)).sub("", old).strip()
     _write_record(workspace, f"{rest or _RECORD_TITLE}\n\n" + "\n".join(section) + "\n")
-    return path
 
 
-def person_answers(workspace: str) -> list[tuple[str, str, str]]:
-    """``(gate, question, answer)`` for every answer a person gave."""
+def record(
+    workspace: str, gate: str, answers: list[Answer], *,
+    product_spec: str = "", unapplied: bool = False,
+) -> str:
+    """Add ``gate``'s questions and answers to ``docs/SPEC_QUESTIONS.md``. A
+    question already there is updated; the others stay. ``unapplied`` answers
+    are not yet in the specification. Returns the path; never raises."""
+    old = _read_record(workspace)
+    rows = {_identity(r[0]): r for r in _record_rows(old, gate)}
+    for a in answers:
+        if a.by == HARNESS:
+            basis = a.question.basis or "-"
+        else:
+            basis = f"spec {_digest(product_spec)}" if product_spec else "-"
+        by = a.by + (_TO_APPLY if unapplied else "")
+        rows[_identity(a.question.text)] = [
+            " ".join(a.question.text.split()), " ".join(a.text.split()) or "*(open)*",
+            by if a.text else "-", basis if a.text else "-"]
+    _save_rows(workspace, gate, old, rows)
+    return os.path.join(workspace, RECORD_PATH)
+
+
+def note_open(workspace: str, gate: str, questions: list[Question]) -> None:
+    """Record questions not yet answered, so a later run answers them. One
+    already recorded keeps its row."""
+    old = _read_record(workspace)
+    rows = {_identity(r[0]): r for r in _record_rows(old, gate)}
+    for q in questions:
+        rows.setdefault(_identity(q.text),
+                        [" ".join(q.text.split()), "*(open)*", "-", "-"])
+    _save_rows(workspace, gate, old, rows)
+
+
+def pending(workspace: str, gate: str, spec_text: str) -> tuple[list[Question], list[Answer]]:
+    """What a stopped run left: the questions still open, and the answers
+    given that are not in ``spec_text`` yet. A contradiction or a marked line
+    still in the text is found there, so only the reviewers' questions are
+    reopened from the record."""
+    rows_of = {_identity(q.text): q.row for q in open_contradictions(spec_text)}
+    still_open: list[Question] = []
+    given: list[Answer] = []
+    for text, answer, by, _basis in _record_rows(_read_record(workspace), gate):
+        if by.endswith(_TO_APPLY):
+            given.append(Answer(
+                Question(text, row=rows_of.get(_identity(text))), answer,
+                by[:-len(_TO_APPLY)]))
+        elif by == "-" and not text.startswith(_LEFT_OPEN) and _CONTRADICTS not in text:
+            still_open.append(Question(text, source="record"))
+    return still_open, given
+
+
+def person_answers(workspace: str) -> list[Decision]:
+    """Every answer a person gave, one since overruled by a changed product
+    specification included: it stays theirs."""
     text = _read_record(workspace)
-    return [(gate, r[0], r[1])
-            for gate in re.findall(r"^## (\S+)[ \t]*$", text, re.M)
-            for r in _record_rows(text, gate) if r[2] == PERSON]
+    out: list[Decision] = []
+    for gate in re.findall(r"^## (\S+)[ \t]*$", text, re.M):
+        for question, answer, by, basis in _record_rows(text, gate):
+            if by.startswith(PERSON):
+                out.append(Decision(
+                    gate, question, answer, basis[5:] if basis.startswith("spec ") else ""))
+            elif _ANSWERED_BEFORE in basis:
+                out.append(Decision(gate, question, basis.split(_ANSWERED_BEFORE, 1)[1]))
+    return out
 
 
 def restart(workspace: str, kept: list[tuple[str, str, str]]) -> None:
@@ -477,8 +569,11 @@ def restart(workspace: str, kept: list[tuple[str, str, str]]) -> None:
             pass
         return
     gates: dict[str, list[str]] = {}
-    for gate, question, answer in kept:
-        gates.setdefault(gate, []).append(_row_line([question, answer, PERSON, "-"]))
+    for decision in kept:
+        gate, question, answer = decision
+        source = getattr(decision, "source", "")
+        gates.setdefault(gate, []).append(_row_line(
+            [question, answer, PERSON, f"spec {source}" if source else "-"]))
     body = "\n\n".join(
         "\n".join([f"## {gate}", "", *_RECORD_HEAD, *rows]) for gate, rows in gates.items())
     _write_record(workspace, f"{_RECORD_TITLE}\n\n{body}\n")

@@ -2602,6 +2602,9 @@ def set_gateway(gateway: Any) -> None:
     global _gateway
     _gateway = gateway
     config = getattr(gateway, "config", None)
+    from harness.patcher import set_approval_required
+
+    set_approval_required(getattr(config, "diff_approval_required", False) is True)
     if config is not None:
         set_gateway_config(config)
     logger.info("[graph] Gateway instance injected.")
@@ -28083,7 +28086,10 @@ def _discovery_sections(messages: list[dict[str, Any]]) -> list[str]:
             except json.JSONDecodeError:
                 pass
         elif role in ("user", "assistant"):
-            sections.append(f"### {role.upper()}\n{content[:3000]}\n")
+            # The answers are the specification: cut, the later ones were lost.
+            if not content.startswith("[Discovery Response"):
+                content = content[:3000]
+            sections.append(f"### {role.upper()}\n{content}\n")
     return sections
 
 
@@ -29285,19 +29291,48 @@ async def spec_review_node(state: AgentState) -> dict[str, Any]:
     gateway = get_gateway()
     if gateway is None or not spec_path or not os.path.isfile(spec_path):
         return delta
-    from harness import spec_check
+    budget = float(delta.get("budget_remaining_usd", state.get("budget_remaining_usd", 0.0)))
+    budget, stopped = await _check_for_gate(state, spec_path, gateway, budget)
+    if stopped:
+        delta = {**delta, "node_state": {**delta.get("node_state", {}), **_SUSPENDED_AT_GATE}}
+    return {**delta, "budget_remaining_usd": budget}
+
+
+#: As a gatekeeper save-and-quit: a resume shows the gate again.
+_SUSPENDED_AT_GATE = {"hitl_suspend": True, "suspended_from": "gatekeeper"}
+
+
+async def _check_for_gate(
+    state: AgentState, spec_path: str, gateway: Any, budget: float,
+) -> tuple[float, bool]:
+    """Check (ADR-0017) the requirements the human gate is about to show:
+    ``(budget left, the person stopped the run)``. With
+    ``--spec-discovery true`` a contradiction is the person's to decide, so it
+    is asked; otherwise the check decides it."""
+    from harness import spec_check, spec_questions
+    from harness.hitl import HitlChannelUnavailable, get_channel
 
     config = state.get("harness_config") or {}
-    budget = float(delta.get("budget_remaining_usd", state.get("budget_remaining_usd", 0.0)))
+    product_spec = read_product_spec(
+        str(state.get("workspace_path") or ""), config.get("product_spec_dir", ""))
+    floor = _budget_knob("low_budget_skip_usd")
+    if not state.get("harness_answers_discovery") and get_channel().can_ask():
+        from harness.cli import _settle_contradictions
+
+        try:
+            return await _settle_contradictions(
+                spec_path, gateway=gateway, config=config, budget_usd=budget,
+                product_spec=product_spec, ask_person=True, budget_floor_usd=floor,
+                answered=[]), False
+        except (spec_questions.Stopped, HitlChannelUnavailable) as stop:
+            logger.warning("[spec_questions] %s. The run is saved.", stop)
+            return budget, True
     result = await spec_check.check_spec(
         spec_path, gateway, budget,
         settings=spec_check.CheckSettings.from_config(config),
-        product_spec=read_product_spec(
-            str(state.get("workspace_path") or ""), config.get("product_spec_dir", "")),
-        decide_conflicts=True,
-        budget_floor_usd=_budget_knob("low_budget_skip_usd"),
+        product_spec=product_spec, decide_conflicts=True, budget_floor_usd=floor,
     )
-    return {**delta, "budget_remaining_usd": result.budget_remaining_usd}
+    return result.budget_remaining_usd, False
 
 
 async def requirements_check_node(state: AgentState) -> dict[str, Any]:
@@ -29316,7 +29351,6 @@ async def requirements_check_node(state: AgentState) -> dict[str, Any]:
         "current_node": "requirements_check", "requirements_corrected": False}}
     if gateway is None or not spec_path or not os.path.isfile(spec_path):
         return delta
-    from harness import spec_check
 
     def _text() -> str:
         try:
@@ -29325,17 +29359,12 @@ async def requirements_check_node(state: AgentState) -> dict[str, Any]:
         except OSError:
             return ""
 
-    config = state.get("harness_config") or {}
     before = _text()
-    result = await spec_check.check_spec(
-        spec_path, gateway, budget,
-        settings=spec_check.CheckSettings.from_config(config),
-        product_spec=read_product_spec(
-            str(state.get("workspace_path") or ""), config.get("product_spec_dir", "")),
-        decide_conflicts=True,
-        budget_floor_usd=_budget_knob("low_budget_skip_usd"),
-    )
-    delta["budget_remaining_usd"] = result.budget_remaining_usd
+    delta["budget_remaining_usd"], stopped = await _check_for_gate(
+        state, spec_path, gateway, budget)
+    if stopped:
+        delta["node_state"].update(_SUSPENDED_AT_GATE)
+        return delta
     after = _text()
     if after and after != before:
         logger.info("[requirements_check] The check corrected the edited "
@@ -29350,7 +29379,11 @@ async def requirements_check_node(state: AgentState) -> dict[str, Any]:
 
 def route_after_requirements_check(state: AgentState) -> str:
     """Back to the gate when the check corrected the text, else on to the
-    architecture, as an approval does."""
+    architecture, as an approval does. A run the person stopped ends."""
+    from langgraph.graph import END
+
+    if (state.get("node_state") or {}).get("hitl_suspend"):
+        return END
     if (state.get("node_state") or {}).get("requirements_corrected"):
         return "human_gatekeeper_node"
     return "architecture_discovery_node"
@@ -31506,14 +31539,14 @@ def build_graph() -> Any:
     # user follow-up questions, or short-circuits to the human gatekeeper.
     graph.add_edge("write_spec_node", "spec_review_node")
 
-    def route_after_spec_review(state: AgentState) -> Literal[
-        "discovery_interview_loop", "human_gatekeeper_node"
-    ]:
+    def route_after_spec_review(state: AgentState) -> str:
         """The human gatekeeper is the FINAL review gate. The LLM reviewer
         either bails (no model configured / cycle cap / no follow-ups) and we
         route straight to the gatekeeper, or it produces follow-up questions
         and we route through one more pass of the discovery interview loop
         before the gatekeeper sees the upgraded spec."""
+        if (state.get("node_state") or {}).get("hitl_suspend"):
+            return END
         if state.get("skip_discovery", False):
             return "human_gatekeeper_node"
         node_state = state.get("node_state", {}) or {}
@@ -31534,6 +31567,7 @@ def build_graph() -> Any:
         {
             "discovery_interview_loop": "discovery_interview_loop",
             "human_gatekeeper_node": "human_gatekeeper_node",
+            END: END,
         },
     )
 
@@ -31564,6 +31598,7 @@ def build_graph() -> Any:
         {
             "human_gatekeeper_node": "human_gatekeeper_node",
             "architecture_discovery_node": "architecture_discovery_node",
+            END: END,
         },
     )
 

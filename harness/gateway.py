@@ -2846,10 +2846,10 @@ DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO = 0.8
 # Extra architecture rewrites asked for when the written architecture still
 # lacks names the requirements use (``node_throttle.spec_contract_rewrite_passes``).
 DEFAULT_SPEC_CONTRACT_REWRITE_PASSES = 1
-# Open questions about one specification that are answered before it is final
-# (``node_throttle.spec_questions_max``), and how much of the workspace the
+# Open questions about one specification drafted in one planning call
+# (``node_throttle.spec_questions_per_call``), and how much of the workspace the
 # harness reads to draft the answers (``spec_questions_surroundings_chars``).
-DEFAULT_SPEC_QUESTIONS_MAX = 20
+DEFAULT_SPEC_QUESTIONS_PER_CALL = 20
 DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS = 8000
 # Rewrites asked for when the architecture departs from the locked technology
 # stack (``node_throttle.architecture_stack_fix_attempts``).
@@ -3400,7 +3400,9 @@ class GatewayConfig:
     # Questions about one specification answered before it is final (by the
     # harness, or by a person with --spec-discovery true). 0 turns it off.
     # Clamped [0, 60].
-    spec_questions_max: int = DEFAULT_SPEC_QUESTIONS_MAX
+    spec_questions_per_call: int = DEFAULT_SPEC_QUESTIONS_PER_CALL
+    # ``security.diff_approval_required``: a person approves every patch.
+    diff_approval_required: bool = False
     # Characters of the workspace (stack, files, manifests) read to draft
     # those answers. Clamped [0, 100000].
     spec_questions_surroundings_chars: int = DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS
@@ -6323,10 +6325,12 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             default=DEFAULT_SPEC_CONTRACT_REWRITE_PASSES,
             floor=0, ceiling=3,
         ),
-        spec_questions_max=_clamp_positive_int(
-            node_throttle.get("spec_questions_max", DEFAULT_SPEC_QUESTIONS_MAX),
-            name="node_throttle.spec_questions_max",
-            default=DEFAULT_SPEC_QUESTIONS_MAX,
+        diff_approval_required=bool(
+            (config_dict.get("security", {}) or {}).get("diff_approval_required", False)),
+        spec_questions_per_call=_clamp_positive_int(
+            node_throttle.get("spec_questions_per_call", DEFAULT_SPEC_QUESTIONS_PER_CALL),
+            name="node_throttle.spec_questions_per_call",
+            default=DEFAULT_SPEC_QUESTIONS_PER_CALL,
             floor=0, ceiling=60,
         ),
         spec_questions_surroundings_chars=_clamp_positive_int(

@@ -4683,6 +4683,19 @@ def _serialise_blocks_for_approval(
     return out
 
 
+#: ``security.diff_approval_required``, set when the gateway is injected.
+_approval_required = False
+
+
+def set_approval_required(required: bool) -> None:
+    global _approval_required
+    _approval_required = required
+
+
+def approval_required() -> bool:
+    return _approval_required
+
+
 def _apply_approval_decision(
     blocks: list[PatchBlock], raw_answer: str,
 ) -> tuple[list[PatchBlock], list[PatchBlock]]:
@@ -4690,20 +4703,12 @@ def _apply_approval_decision(
 
     Returns ``(approved, rejected)``.
 
-    - ``"approve"`` (or any string that starts with ``a``): approve all.
-    - ``"reject"``  (or any string that starts with ``r``): reject all.
-    - ``"edit"``    (or any string that starts with ``e``): approve
-      everything (the ``extra_notes`` field would carry the subset
-      selection when the wire contract is refined; today we fall back
-      to approve-all to avoid a silent reject).
-    - Anything else: approve all (safe default; matches the ``default``
-      passed to ``channel.prompt``).
+    Only an approval writes: ``"approve"`` (or any string that starts with
+    ``a``). Anything else rejects all.
     """
-    a = (raw_answer or "").strip().lower()
-    if a.startswith("r"):
-        return [], list(blocks)
-    # approve / edit / unknown → approve all
-    return list(blocks), []
+    if (raw_answer or "").strip().lower().startswith("a"):
+        return list(blocks), []
+    return [], list(blocks)
 
 
 async def process_llm_patch_output(
@@ -4714,7 +4719,7 @@ async def process_llm_patch_output(
     *,
     files_seen_by_llm: Optional[dict[str, str]] = None,
     enforce_read_before_edit: bool = False,
-    require_approval: bool = False,
+    require_approval: Optional[bool] = None,
 ) -> tuple[list[PatchResult], list[str]]:
     """
     Parse LLM output for patch blocks, apply them using the hybrid patcher,
@@ -4813,7 +4818,7 @@ async def apply_patch_blocks(
     *,
     files_seen_by_llm: Optional[dict[str, str]] = None,
     enforce_read_before_edit: bool = False,
-    require_approval: bool = False,
+    require_approval: Optional[bool] = None,
 ) -> tuple[list[PatchResult], list[str]]:
     """Apply pre-parsed :class:`PatchBlock` instances using the same
     allowlist / B5 / hybrid-patcher pipeline as
@@ -5091,6 +5096,8 @@ async def apply_patch_blocks(
     # The webhook payload rides the same HITL channel as every other
     # gate; the dashboard's ``_render_pending_hitl_rows`` renders a
     # split-diff card via ``harness.diff_render.render_patch_list``.
+    if require_approval is None:
+        require_approval = approval_required()
     if require_approval and blocks_to_apply:
         try:
             from harness.hitl import get_channel
@@ -5101,12 +5108,11 @@ async def apply_patch_blocks(
             raw_answer = await asyncio.to_thread(
                 channel.prompt,
                 "Review proposed file changes before they are written.",
-                ["approve", "reject", "edit"],
-                default="approve",
+                ["approve", "reject"],
+                default="reject",
                 option_labels={
                     "approve": "Approve all",
                     "reject": "Reject all — skip these writes",
-                    "edit": "Approve subset — list paths to keep in the notes",
                 },
                 metadata={
                     "kind": "patch_approval",
@@ -5118,9 +5124,9 @@ async def apply_patch_blocks(
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "[patcher] diff-approval gate failed (%s); "
-                "falling through to write without approval.", exc,
+                "nothing is written without approval.", exc,
             )
-            raw_answer = "approve"
+            raw_answer = "reject"
         approved, rejected = _apply_approval_decision(blocks_to_apply, raw_answer)
         for reject_block in rejected:
             results.append(PatchResult(

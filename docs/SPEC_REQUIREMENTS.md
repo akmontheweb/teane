@@ -96,7 +96,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given no fallback model configured, the primary model is reused for all attempts.
 
 ### FR-009: Human-in-the-Loop Intervention
-- **Description:** When the repair limit is hit or budget is exhausted, the system MUST present an interactive HITL menu with options: view diffs, resume, inject hint, pause for manual edits, increase budget, save and quit (resumable), or abandon with git rollback. The transport is pluggable via `harness/hitl.py` (`StdinChannel`, `FileChannel`, `HttpChannel`).
+- **Description:** When the repair limit is hit or budget is exhausted, the system MUST present an interactive HITL menu with options: view diffs, resume, inject hint, pause for manual edits, increase budget, save and quit (resumable), or abandon with git rollback. The transport is pluggable via `harness/hitl.py` (`StdinChannel`, `FileChannel`, `HttpChannel`). Ctrl-C or Ctrl-D at an approval, confirmation or manual-edit pause MUST stop the run (exit 130) and approve nothing. With `security.diff_approval_required` every proposed patch MUST be approved before it is written.
 - **Priority:** Must Have
 - **Acceptance Criteria:**
   - Given HITL triggered, a menu with [v/r/e/m/b/s/q] options is displayed.
@@ -129,7 +129,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - **Acceptance Criteria:**
   - Given the run has no pre-flight specification (change-request mode), requirements discovery runs with an 8-sector cross-examination prompt. A person answers it with `--spec-discovery true`; otherwise the harness answers each question (the interview's recommendation, else a drafted one) and one round settles the phase. Either way each answer, with its question, is part of the written specification. A build from `product_spec/` does not interview; its open questions are handled by FR-103.
   - Given all discovery questions are answered, `discovery_complete` is set to true and the spec is written.
-  - Given critical questions remain unanswered and the user types DONE, the loop refuses to exit.
+  - Given critical questions remain unanswered and the user types `/done`, the loop refuses to exit.
 
 ### FR-013: Spec File Generation from Discovery
 - **Description:** The discovery pipeline MUST serialize interview Q&A into `SPEC_REQUIREMENTS.md` and `SPEC_ARCHITECTURE.md` in `{workspace}/docs/`.
@@ -542,7 +542,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given `dashboard.token_env` names an empty env var, `start_server` raises `RuntimeError` and the subcommand exits 2.
 
 ### FR-064: Interactive Web App (Dashboard Tier B + C)
-- **Description:** When `dashboard.writes_enabled` is true (the default), the dashboard MUST add form-based editing of config sections (form schema derived from the live `_KNOWN_NESTED_KEYS` + `_TYPE_SCHEMA` tables), memory-file editing, schedule-job CRUD, and a "New run" form with both "Run now" (spawns `teane run` subprocess) and "Schedule it" (enqueues `web.db:web_oneshot_jobs` row picked up by the schedule daemon). Live event streams MUST flow via Server-Sent Events at `/api/sessions/<id>/events`. HITL prompts MUST surface in the UI via the existing `harness/hitl.py:HttpChannel`: the dashboard registers as the webhook URL, blocks the harness's POST while the UI displays the prompt, and signals back when the operator answers. Chat notes MUST queue per session and MUST NOT become part of an answer: the harness reads only `answer`, so they stay queued (only a prompt that declares no type receives them, in `extra_notes`). Write paths MUST require a CSRF double-submit cookie + `X-CSRF-Token` header. Config writes MUST be atomic (tempfile + `os.replace`) and re-validated through `validate_config_strict` before landing.
+- **Description:** When `dashboard.writes_enabled` is true (the default), the dashboard MUST add form-based editing of config sections (form schema derived from the live `_KNOWN_NESTED_KEYS` + `_TYPE_SCHEMA` tables), memory-file editing, schedule-job CRUD, and a "New run" form with both "Run now" (spawns `teane run` subprocess) and "Schedule it" (enqueues `web.db:web_oneshot_jobs` row picked up by the schedule daemon). Live event streams MUST flow via Server-Sent Events at `/api/sessions/<id>/events`. HITL prompts MUST surface in the UI via the existing `harness/hitl.py:HttpChannel`: the dashboard registers as the webhook URL, blocks the harness's POST while the UI displays the prompt, and signals back when the operator answers. Chat notes MUST queue per session and MUST NOT become part of an answer: they travel beside it in `extra_notes` (not with a free-text reply, where they wait), and the approval gate and repair menu add them to the conversation. Write paths MUST require a CSRF double-submit cookie + `X-CSRF-Token` header. Config writes MUST be atomic (tempfile + `os.replace`) and re-validated through `validate_config_strict` before landing.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given the default `dashboard.writes_enabled: true` and a valid CSRF token, `POST /config/<section>` with a valid form body updates `config.json` atomically and re-renders the section with "Saved." flash.
@@ -936,9 +936,11 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - **Description:** The questions a specification leaves open (the reviewer's questions for the author, the contradictions the specification check did not settle, lines marked TBD or open) MUST be answered, and the answers worked into the document, before anything is built from it.
 - **Priority:** Must Have
 - **Acceptance Criteria:**
-  - Given `--spec-discovery true`, a person is shown each question with a recommended answer and its basis; Enter accepts it, text replaces it, DONE accepts the rest, SUSPEND (or closed or interrupted input) stops the run before code generation. This includes every contradiction between two rules the specification check confirms, and what a reused or rewritten architecture leaves open.
+  - Given `--spec-discovery true`, a person is shown each question with a recommended answer and its basis; Enter accepts it, text replaces it, `/done` accepts the rest, `/suspend` (or closed or interrupted input) stops the run before code generation; the words without the slash are answers. This includes every contradiction between two rules the specification check confirms, and what a reused or rewritten architecture leaves open.
   - Given discovery is skipped (default), the harness answers each question from the product specification, the workspace and stack, or experience, preferring the simplest answer, and states each in the document's assumptions.
-  - Given `--spec-discovery true` and nobody can be asked (no terminal, CI, auto-approve), the run exits before anything is reset or spent. Answers recorded in `HARNESS_HITL_FILE` count as asked; a question the file does not cover stops the run.
+  - Given `--spec-discovery true` and nobody can be asked (no terminal, CI, auto-approve), the run exits before anything is reset or spent. Answers recorded in `HARNESS_HITL_FILE` count as asked; only entries of `"kind": "question"` answer a specification question, and a question none covers stops the run.
+  - Given a run stopped at a question, the next run that reuses the specification applies what was answered and answers what was not.
+  - Given a person answered a question before, their answer stands unless the product specification has changed since and decides it otherwise.
   - Given a contradiction that was answered and worked into the document, its `Checked by hand` row is removed.
   - Given a prompt answered in the dashboard, the harness receives what was chosen or typed there; an empty reply to a question takes its recommendation.
   - Every question, answer and who gave it is recorded in `docs/SPEC_QUESTIONS.md`. A later run adds to the record; a rebuild keeps what a person answered and offers it again.

@@ -755,7 +755,16 @@ def reconcile_workspace_from_spec(
         # functional stories, so EVERY spec NFR story is absent (capability ones
         # included). Keying off absence wrongly dropped capability NFRs too and
         # left their requirements uncovered → fail-fast (regression 01a00dfb).
+        # Only a story that matches a spec story is written, so only its fold
+        # survives: a fold on an unmatched one counted as embedded dropped the
+        # standalone NFR story and left its requirement uncovered.
+        carried = {
+            m["story_key"] for key, m in matches.items()
+            if not _is_nfr_story_key(key)
+        }
         for ll in llm_stories:
+            if ll["story_key"] not in carried:
+                continue
             try:
                 acs = story_state.list_acceptance_criteria(
                     conn, workspace, ll["id"],

@@ -593,3 +593,40 @@ class TestFileChannelEdgeCases:
             ch = FileChannel(response_file)
             with pytest.raises(RuntimeError, match="No pre-recorded answer"):
                 ch.prompt("unrelated prompt", ["a", "b"])
+
+
+@pytest.mark.parametrize("raised", [EOFError, KeyboardInterrupt])
+def test_an_interrupt_at_an_approval_approves_nothing(monkeypatch, raised):
+    from harness import hitl
+
+    def _input(*_a):
+        raise raised
+
+    monkeypatch.setattr(hitl, "_auto_approve", lambda: False)
+    monkeypatch.setattr("builtins.input", _input)
+    channel = hitl.StdinChannel()
+    for ask in (lambda: channel.prompt("Go?", ["a", "s"], default="a"),
+                lambda: channel.confirm("Reuse?", default=True),
+                lambda: channel.wait_for_manual_edit("spec.md")):
+        with pytest.raises(hitl.HitlStopped):
+            ask()
+    # Free text keeps its flag: the question flows save what was answered.
+    assert channel.notes("Q?") == "" and channel.interrupted
+
+
+def test_a_gate_answer_in_the_file_never_answers_a_spec_question(tmp_path):
+    from harness import hitl
+
+    path = tmp_path / "answers.json"
+    path.write_text(json.dumps([
+        {"prompt": "REQUIREMENTS", "answer": "a"},
+        {"prompt": "currency", "answer": "GBP", "kind": "question"},
+    ]))
+    channel = hitl.FileChannel(str(path))
+    question = f"{hitl.QUESTION_MARK} REQUIREMENTS question 1/1: Which "
+    assert channel.notes(question + "currency?") == "GBP"
+    with pytest.raises(hitl.HitlChannelUnavailable):
+        channel.notes(question + "database?")
+    with pytest.raises(hitl.HitlChannelUnavailable):
+        channel.prompt("Which currency?", ["a"])
+    assert channel.prompt("Review the REQUIREMENTS", ["a"]) == "a"

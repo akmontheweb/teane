@@ -208,11 +208,13 @@ def _quote_end(text: str, start: int, depth: int) -> int:
 _LEVEL2_RE = re.compile(r"^##[ \t]", re.M)
 
 
-def _pair_fences(text: str, stray: set[int]) -> tuple[list[tuple[int, int, bool]], bool]:
-    """The ``(start, end, bare)`` blocks when the fences at ``stray`` are
+def _pair_fences(
+    text: str, stray: Optional[int] = None,
+) -> tuple[list[tuple[int, int, str]], bool]:
+    """The ``(start, end, info)`` blocks when the fence at ``stray`` is
     ignored, and whether one outside a quote was left open."""
-    blocks: list[tuple[int, int, bool]] = []
-    opened: Optional[tuple[int, str, int, bool]] = None  # start, fence, quote depth, bare
+    blocks: list[tuple[int, int, str]] = []
+    opened: Optional[tuple[int, str, int, str]] = None  # start, fence, quote depth, info
     for m in _FENCE_RE.finditer(text):
         fence, rest, depth = m["fence"], m["rest"], m["lead"].count(">")
         if opened is not None and opened[2]:
@@ -220,13 +222,13 @@ def _pair_fences(text: str, stray: set[int]) -> tuple[list[tuple[int, int, bool]
             if end <= m.start():
                 blocks.append((opened[0], end, opened[3]))
                 opened = None
-        if m.start() in stray or (fence[0] == "`" and "`" in rest):
+        if m.start() == stray or (fence[0] == "`" and "`" in rest):
             continue
-        this = (m.start(), fence, depth, not rest.strip())
+        this = (m.start(), fence, depth, rest.strip().lower())
         if opened is None:
             opened = this
         elif fence[0] == opened[1][0] and len(fence) >= len(opened[1]) and depth == opened[2]:
-            if this[3]:
+            if not this[3]:
                 blocks.append((opened[0], m.start(), opened[3]))
                 opened = None
             else:
@@ -250,17 +252,24 @@ def fenced_blocks(text: str) -> list[tuple[int, int]]:
     (review of b52d2fa: the hand-check table and the assumptions were no
     longer found). One never closed hides nothing; a fence naming a language
     inside an open block of its kind shows the earlier one was stray; and
-    when one is left over, a bare block holding a section heading was opened
-    by the stray one."""
-    stray: set[int] = set()
-    while True:
-        blocks, unclosed = _pair_fences(text, stray)
-        suspect = next(
-            (a for a, b, bare in blocks if bare and _LEVEL2_RE.search(text, a, b)),
-            None) if unclosed else None
-        if suspect is None:
-            return [(a, b) for a, b, _bare in blocks]
-        stray.add(suspect)
+    when one is left over, the stray one opened a block holding a section
+    heading if ignoring it pairs every fence and hides fewer headings. A
+    Markdown block holds headings by right."""
+    blocks, unclosed = _pair_fences(text)
+    if unclosed:
+        def _hidden(found: list[tuple[int, int, str]]) -> int:
+            return sum(len(_LEVEL2_RE.findall(text, a, b)) for a, b, _info in found)
+
+        fewest = _hidden(blocks)
+        best = blocks
+        for start, end, info in blocks:
+            if info.startswith(("markdown", "md")) or not _LEVEL2_RE.search(text, start, end):
+                continue
+            trial, still_open = _pair_fences(text, start)
+            if not still_open and _hidden(trial) < fewest:
+                best, fewest = trial, _hidden(trial)
+        blocks = best
+    return [(a, b) for a, b, _info in blocks]
 
 
 def in_fence(fences: list[tuple[int, int]], at: int) -> bool:
@@ -490,7 +499,9 @@ def write_hand_checks(spec_text: str, rows: list[HandCheck]) -> str:
         return spec_text[:existing.start()] + block + spec_text[existing.end():]
     if not block:
         return spec_text
-    before = _TRACEABILITY_HEADING_RE.search(spec_text)
+    blocks = fenced_blocks(spec_text)
+    before = next((m for m in _TRACEABILITY_HEADING_RE.finditer(spec_text)
+                   if not in_fence(blocks, m.start())), None)
     if before:
         return spec_text[:before.start()] + block + spec_text[before.start():]
     return f"{spec_text.rstrip()}{cr}\n{cr}\n{block.rstrip()}{cr}\n"

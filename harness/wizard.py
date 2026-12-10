@@ -46,11 +46,10 @@ def _wizard_signal_handlers():
     """Install SIGINT/SIGTERM/SIGHUP/SIGQUIT handlers that hard-exit the
     wizard, then restore the previous handlers.
 
-    HitlChannel's stdin path swallows KeyboardInterrupt and falls back
-    to the default answer, which is fine mid-run but traps the operator
-    inside the wizard — Ctrl+C just advances to the next question. Our
-    handlers raise SystemExit(130), which is not caught by the channel's
-    ``except (EOFError, KeyboardInterrupt)`` block and unwinds cleanly.
+    HitlChannel's free-text read turns an interrupt into an empty reply,
+    which would trap the operator inside the wizard — Ctrl+C just advances
+    to the next question. Our handlers raise SystemExit(130), which the
+    channel does not catch, so it unwinds cleanly.
 
     SIGKILL and SIGSTOP are not catchable and are the operator's escape
     hatch if the wizard is somehow wedged past this point.

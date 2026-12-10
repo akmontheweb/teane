@@ -981,7 +981,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "spec_revise_min_size_ratio",
         # Extra architecture rewrites for names the requirements use and it lacks.
         "spec_contract_rewrite_passes",
-        "spec_questions_max",
+        "spec_questions_per_call",
         "spec_questions_surroundings_chars",
         # Rewrites the architecture step asks for when its document departs
         # from the locked technology stack (core_languages).
@@ -1598,7 +1598,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "node_throttle.spec_review_requirements_chars": (int,),
     "node_throttle.spec_revise_min_size_ratio": (int, float),
     "node_throttle.spec_contract_rewrite_passes": (int,),
-    "node_throttle.spec_questions_max": (int,),
+    "node_throttle.spec_questions_per_call": (int,),
     "node_throttle.spec_questions_surroundings_chars": (int,),
     "node_throttle.architecture_stack_fix_attempts": (int,),
     "node_throttle.total_hard_cap_multiplier": (int,),
@@ -3508,6 +3508,15 @@ def _gatekeeper_auto_approves(gate_name: Optional[str] = None) -> bool:
     )
 
 
+def _sent_notes() -> str:
+    """Notes sent beside a gate's answer (the dashboard's chat box)."""
+    from harness.hitl import get_channel
+
+    take = getattr(get_channel(), "take_notes", None)
+    notes = take() if take else ""
+    return notes if isinstance(notes, str) else ""
+
+
 def human_gatekeeper_node(state: dict[str, Any]) -> dict[str, Any]:
     """
     Adaptive three-phase HITL gatekeeper node.
@@ -3661,6 +3670,10 @@ def human_gatekeeper_node(state: dict[str, Any]) -> dict[str, Any]:
             default="a",
             option_labels=gate_options,
         )
+        sent = _sent_notes()
+        if sent:
+            messages.append(
+                {"role": "user", "content": f"[HITL Feedback - {gate_label}]: {sent}"})
 
         if choice == "a":
             logger.info("[gatekeeper] %s approved by developer.", gate_label)
@@ -3784,13 +3797,13 @@ def discovery_interview_loop(state: dict[str, Any]) -> dict[str, Any]:
     Walks the operator through one question at a time. Each question shows the
     LLM's recommended answer (from the discovery node's ``suggested_answer``
     field); pressing Enter accepts it, typing text overrides it. Commands:
-        SUSPEND — save & quit (resumable via ``teane resume``).
-        DONE    — finish the round now. If critical questions remain
-                  unanswered, the loop refuses to finalize and routes back
-                  to the discovery node for a follow-up round.
-        SKIP    — leave a non-critical question blank. Critical questions
-                  cannot be skipped — the loop re-asks once and, if skipped
-                  again, marks the round incomplete so the LLM re-emits it.
+        /suspend — save & quit (resumable via ``teane resume``).
+        /done    — finish the round now. If critical questions remain
+                   unanswered, the loop refuses to finalize and routes back
+                   to the discovery node for a follow-up round.
+        /skip    — leave a non-critical question blank. Critical questions
+                   cannot be skipped — the loop re-asks once and, if skipped
+                   again, marks the round incomplete so the LLM re-emits it.
 
     The collected answers are concatenated into one structured
     ``[Discovery Response - <phase>]`` message appended to the conversation
@@ -3823,6 +3836,7 @@ def discovery_interview_loop(state: dict[str, Any]) -> dict[str, Any]:
     total = len(flat)
     critical_total = sum(1 for _, q in flat if q.get("critical"))
 
+    from harness.hitl import QUESTION_MARK
     from harness.hitl import get_channel as _get_channel
     channel = _get_channel()
 
@@ -3837,12 +3851,14 @@ def discovery_interview_loop(state: dict[str, Any]) -> dict[str, Any]:
         # drift). Let the operator either finalize or save & quit so they
         # aren't stuck staring at an empty interview.
         print("No questions returned this round.")
-        print("Type 'DONE' to finalize this phase or 'SUSPEND' to save & quit.")
+        print("Type '/done' to finalize this phase or '/suspend' to save & quit.")
         print("-" * 80)
-        response = (channel.notes("User Response") or "").strip()
-        if response.upper() == "SUSPEND" or getattr(channel, "interrupted", False) is True:
+        response = (channel.notes(
+            f"{QUESTION_MARK} {phase_label}: no questions this round. "
+            "/done = finalize this phase, /suspend = save and quit.") or "").strip()
+        if response.lower() == "/suspend" or getattr(channel, "interrupted", False) is True:
             return _discovery_suspend(state, node_state, messages, phase_label)
-        if response.upper() == "DONE":
+        if response.lower() == "/done":
             node_state["discovery_complete"] = True
             print("[Discovery] Finalizing specification...")
             return {"messages": messages, "node_state": node_state}
@@ -3856,7 +3872,7 @@ def discovery_interview_loop(state: dict[str, Any]) -> dict[str, Any]:
         "Answer one at a time."
     )
     print("Per question: [Enter] accept the recommendation, type to override,")
-    print("              SUSPEND = save & quit · DONE = finish now · SKIP = skip non-critical.")
+    print("              /suspend = save & quit · /done = finish now · /skip = skip non-critical.")
     print("-" * 80)
     print()
 
@@ -3883,7 +3899,7 @@ def discovery_interview_loop(state: dict[str, Any]) -> dict[str, Any]:
             print(f"  Recommended: {suggested}")
 
         answer, control = _ask_one_discovery_question(
-            channel, qid, suggested, is_critical,
+            channel, qid, suggested, is_critical, text,
         )
 
         if control == "SUSPEND":
@@ -3913,6 +3929,17 @@ def discovery_interview_loop(state: dict[str, Any]) -> dict[str, Any]:
         else:
             print("  → recorded")
         print()
+
+    # The person's own answers, kept as the other questions' are: through a
+    # suspend and a rebuild, and not decided otherwise later.
+    from harness import spec_questions
+
+    spec_questions.record(
+        state.get("workspace_path") or os.getcwd(), phase_label, [
+            spec_questions.Answer(
+                spec_questions.Question(item["text"]), str(item["answer"]),
+                spec_questions.PERSON)
+            for item in collected if not item["skipped"] and item["answer"]])
 
     if suspended:
         return _discovery_suspend(state, node_state, messages, phase_label)
@@ -4002,7 +4029,7 @@ async def _answer_discovery_unattended(state: dict[str, Any]) -> dict[str, Any]:
     experience, preferring the simplest. One round settles the phase."""
     from harness import spec_questions
     from harness.gateway import (
-        DEFAULT_SPEC_QUESTIONS_MAX,
+        DEFAULT_SPEC_QUESTIONS_PER_CALL,
         DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS,
     )
     from harness.graph import _budget_knob, get_gateway, get_gateway_config
@@ -4022,14 +4049,13 @@ async def _answer_discovery_unattended(state: dict[str, Any]) -> dict[str, Any]:
         return {"messages": messages, "node_state": node_state}
 
     gw_cfg = get_gateway_config()
-    limit = int(getattr(gw_cfg, "spec_questions_max", DEFAULT_SPEC_QUESTIONS_MAX))
     questions = spec_questions.merge([
         spec_questions.Question(
             " ".join(str(q.get("text") or "").split()), bool(q.get("critical")),
             "interview",
             recommended=" ".join(str(q.get("suggested_answer") or "").split()),
             basis="the interview's recommendation")
-        for q in asked if str(q.get("text") or "").strip()], limit=limit)
+        for q in asked if str(q.get("text") or "").strip()])
     workspace = state.get("workspace_path") or os.getcwd()
     config = state.get("harness_config") or {}
     earlier = spec_questions.person_answers(workspace)
@@ -4048,7 +4074,9 @@ async def _answer_discovery_unattended(state: dict[str, Any]) -> dict[str, Any]:
             around=spec_questions.surroundings(workspace, config, int(getattr(
                 gw_cfg, "spec_questions_surroundings_chars",
                 DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS))),
-            budget=budget, earlier=earlier)
+            budget=budget, earlier=earlier,
+            per_call=int(getattr(
+                gw_cfg, "spec_questions_per_call", DEFAULT_SPEC_QUESTIONS_PER_CALL)))
     spec_questions.recall(questions, earlier)
     for question in questions:
         if not question.recommended:
@@ -4067,37 +4095,43 @@ async def _answer_discovery_unattended(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def _ask_one_discovery_question(
-    channel: Any, qid: str, suggested: str, is_critical: bool,
+    channel: Any, qid: str, suggested: str, is_critical: bool, text: str = "",
 ) -> tuple[str, str]:
     """Prompt for a single discovery question and resolve special commands.
 
     Returns ``(answer, control)`` where control ∈ {"ACCEPT", "OVERRIDE",
     "SUSPEND", "DONE", "SKIP"}. For ACCEPT/OVERRIDE the ``answer`` field
-    holds the final value to record. Empty input → ACCEPT (uses
-    ``suggested`` if present, else empty string).
+    is what to record.
 
-    Critical questions cannot be SKIPped — on a first SKIP we re-prompt
+    SKIP on a critical question is rejected once and the user is re-prompted
     with an explicit "no skip" message; on a second SKIP we return
     control=SKIP anyway so the caller can record the unresolved state
     and let route_after_discovery loop the round.
     """
+    from harness.hitl import QUESTION_MARK
+
+    # The whole question is the prompt: a dashboard shows nothing else.
+    lines = [f"{QUESTION_MARK} {qid}{' (critical)' if is_critical else ''}: {text}"]
     if suggested:
-        prompt_label = f"Q {qid} (Enter = accept, type to override)"
+        lines.append(f"  Recommended: {suggested}")
+        lines.append("  Enter = accept, or type your answer.")
     else:
-        prompt_label = f"Q {qid} (type your answer)"
+        lines.append("  Type your answer.")
+    lines.append("  /skip = skip, /done = finish now, /suspend = save and quit.")
+    prompt_label = "\n".join(lines)
 
     for attempt in range(2):
         raw = (channel.notes(prompt_label) or "").strip()
-        upper = raw.upper()
+        command = raw.lower()
         # Closed or interrupted input accepts nothing: save and quit.
-        if upper == "SUSPEND" or getattr(channel, "interrupted", False) is True:
+        if command == "/suspend" or getattr(channel, "interrupted", False) is True:
             return ("", "SUSPEND")
-        if upper == "DONE":
+        if command == "/done":
             return ("", "DONE")
-        if upper == "SKIP":
+        if command == "/skip":
             if is_critical and attempt == 0:
                 print(
-                    "  [REJECTED] Cannot SKIP a critical question. "
+                    "  [REJECTED] Cannot skip a critical question. "
                     "Type an answer or press Enter to accept the recommendation."
                 )
                 continue
@@ -5633,6 +5667,11 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                 option_labels={k: lbl for k, lbl in menu_options},
                 metadata=hitl_metadata,
             )
+            sent = _sent_notes()
+            if sent:
+                state["messages"] = [
+                    *state.get("messages", []),
+                    {"role": "user", "content": f"[HITL Hint]: {sent}"}]
 
         if choice == "v":
             print()
@@ -6538,6 +6577,7 @@ async def _reusable_architecture(
     low_budget_skip_usd: float,
     user_goal: str,
     ask_person: bool = False,
+    carried: Optional[list[Any]] = None,
 ) -> tuple[str, float]:
     """``(the architecture text a --reuse-specs run may build from, budget)``.
 
@@ -6577,13 +6617,14 @@ async def _reusable_architecture(
 
     violations = architecture_stack_violations(arch_content, backend)
     if not violations:
-        if ask_person and os.path.isfile(current):
+        if os.path.isfile(current):
             budget_usd, changed = await _answer_spec_questions(
-                current, "ARCHITECTURE", spec_questions.marked_open(arch_content),
+                current, "ARCHITECTURE",
+                spec_questions.marked_open(arch_content) if ask_person else [],
                 gateway=gateway, config=config, budget_usd=budget_usd,
                 product_spec=_read_spec_file(requirements_path) or "",
-                ask_person=True, budget_floor_usd=low_budget_skip_usd,
-                answered=[],
+                ask_person=ask_person, budget_floor_usd=low_budget_skip_usd,
+                answered=[], carried=carried,
             )
             if changed:
                 arch_content = _read_spec_file(current) or arch_content
@@ -7208,6 +7249,7 @@ async def _answer_spec_questions(
     spec_path: str, gate: str, questions: list[Any], *, gateway: Any,
     config: dict[str, Any], budget_usd: float, product_spec: str,
     ask_person: bool, budget_floor_usd: float, answered: list[Any],
+    carried: Optional[list[Any]] = None,
 ) -> tuple[float, bool]:
     """Answer ``questions`` about the specification at ``spec_path`` and work
     the answers into it: ``(budget left, the document changed)``.
@@ -7215,27 +7257,33 @@ async def _answer_spec_questions(
     The harness drafts each answer from the product specification, the
     workspace and experience; with ``--spec-discovery true`` (``ask_person``)
     a person confirms or replaces each draft, otherwise the drafts are applied.
+    What a stopped run left open or unapplied is answered and applied with
+    them, as are ``carried`` answers, given about the other document.
     ``answered`` collects this gate's answers for ``docs/SPEC_QUESTIONS.md``.
-    Nothing here stops the build but the person typing SUSPEND
+    Nothing here stops the build but the person typing /suspend
     (:class:`spec_questions.Stopped`)."""
     from harness import spec_questions
     from harness.gateway import (
-        DEFAULT_SPEC_QUESTIONS_MAX,
+        DEFAULT_SPEC_QUESTIONS_PER_CALL,
         DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS,
     )
     from harness.graph import _work_in_answers, get_gateway_config
     from harness.hitl import get_channel
 
-    gw_cfg = get_gateway_config()
-    questions = spec_questions.merge(
-        questions,
-        limit=int(getattr(gw_cfg, "spec_questions_max", DEFAULT_SPEC_QUESTIONS_MAX)))
     spec_text = _read_spec_file(spec_path) or ""
-    if not questions or not spec_text:
+    if not spec_text:
         return budget_usd, False
     workspace = os.path.dirname(os.path.dirname(os.path.abspath(spec_path)))
+    still_open, given = spec_questions.pending(workspace, gate, spec_text)
+    known = {a.question.text for a in answered}
+    questions = [q for q in spec_questions.merge(questions, still_open)
+                 if q.text not in known and q.text not in {a.question.text for a in given}]
+    carried = list(carried or [])
+    if not (questions or given or carried):
+        return budget_usd, False
+    gw_cfg = get_gateway_config()
     earlier = spec_questions.person_answers(workspace)
-    if budget_usd >= budget_floor_usd:
+    if questions and budget_usd >= budget_floor_usd:
         budget_usd = await spec_questions.draft(
             questions, gateway=gateway, gate=gate, spec_text=spec_text,
             product_spec=product_spec,
@@ -7243,21 +7291,29 @@ async def _answer_spec_questions(
                 gw_cfg, "spec_questions_surroundings_chars",
                 DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS))),
             budget=budget_usd, earlier=earlier,
+            per_call=int(getattr(
+                gw_cfg, "spec_questions_per_call", DEFAULT_SPEC_QUESTIONS_PER_CALL)),
         )
-    spec_questions.recall(questions, earlier)
-    if ask_person:
+    spec_questions.recall(questions, earlier, product_spec)
+    if ask_person and questions:
         print(f"\n[Spec questions] {len(questions)} open question(s) about the "
               f"{gate.lower()} specification.")
         try:
             answers = spec_questions.ask_person(get_channel(), gate, questions)
         except spec_questions.Stopped as stop:
-            spec_questions.record(workspace, gate, answered + stop.answers)
+            # Kept for the next run: what was answered is applied then, and
+            # the rest is asked.
+            spec_questions.record(workspace, gate, answered, product_spec=product_spec)
+            spec_questions.record(
+                workspace, gate, stop.answers, product_spec=product_spec, unapplied=True)
+            spec_questions.note_open(workspace, gate, questions)
             raise
     else:
         answers = spec_questions.drafted(questions)
+    answers = given + answers
     answered.extend(answers)
-    record = spec_questions.record(workspace, gate, answered)
-    lines = spec_questions.answers_markdown(answers)
+    record = spec_questions.record(workspace, gate, answered, product_spec=product_spec)
+    lines = spec_questions.answers_markdown(answers + carried)
     left = sum(1 for a in answers if not a.text)
     logger.info("[spec_questions] %s: %d question(s) answered, %d left open. See %s.",
                 gate, len(answers) - left, left, record)
@@ -8882,6 +8938,18 @@ async def cmd_run(args: argparse.Namespace) -> int:
     # vars for routed models. By running this before _acquire_workspace_lock
     # we avoid leaving a stale lock file when the operator's config is bad.
     config = discover_config(workspace_path)
+    if (config.get("security") or {}).get("diff_approval_required"):
+        from harness.hitl import get_channel as _get_approval_channel
+
+        if not _get_approval_channel().can_ask():
+            _why = (
+                "security.diff_approval_required asks a person to approve every "
+                "patch, and nobody can be asked here (no terminal, CI or "
+                "HARNESS_AUTO_APPROVE). Run it in a terminal or set a HITL "
+                "channel, or set security.diff_approval_required to false.")
+            logger.error("[build] %s", _why)
+            print(f"\n{_why}", file=sys.stderr)
+            return 2
     _preflight_config_env_report(config)
     _init_infra(config, args)
 
@@ -9371,6 +9439,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
             from harness import spec_questions
             from harness.hitl import HitlChannelUnavailable
 
+            # What is answered about the reused requirements must reach the
+            # architecture kept beside them.
+            _answers: list[Any] = []
             if not _verifying and _ask:
                 # A reused document was answered when it was written; a person
                 # asked for now is shown what is still undecided in it.
@@ -9380,7 +9451,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
                         budget_usd=budget_usd,
                         product_spec=preloaded_consolidated_spec or "",
                         ask_person=True, budget_floor_usd=low_budget_skip_usd,
-                        answered=[],
+                        answered=_answers,
                         also_ask=spec_questions.marked_open(
                             _read_spec_file(spec_req_path) or ""),
                     )
@@ -9392,6 +9463,14 @@ async def cmd_run(args: argparse.Namespace) -> int:
                     spec_req_path, gateway, config, budget_usd,
                     product_spec=preloaded_consolidated_spec or "",
                     decide_conflicts=False, budget_floor_usd=low_budget_skip_usd,
+                )
+                # Only what a stopped run left open or unapplied.
+                budget_usd, _changed = await _answer_spec_questions(
+                    spec_req_path, "REQUIREMENTS", [], gateway=gateway,
+                    config=config, budget_usd=budget_usd,
+                    product_spec=preloaded_consolidated_spec or "",
+                    ask_person=False, budget_floor_usd=low_budget_skip_usd,
+                    answered=_answers,
                 )
             _raw_spec = _read_spec_file(spec_req_path) or ""
             spec_override = _slim_spec_for_prompt(_raw_spec)
@@ -9420,7 +9499,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
                         user_goal=_derive_user_goal(
                             getattr(args, "prompt", None), preloaded_consolidated_spec,
                         ),
-                        ask_person=_ask,
+                        ask_person=_ask, carried=_answers,
                     )
                 except (spec_questions.Stopped, HitlChannelUnavailable) as stop:
                     logger.warning("[spec_questions] %s. Nothing is built.", stop)
@@ -15349,10 +15428,17 @@ def main() -> int:
     crashed run from one still in flight. The exit code travels with the
     event, so the sessions table can show WHY it ended.
     """
+    from harness.hitl import HitlStopped
     from harness.observability import emit_session_end
     rc = 1
     try:
         rc = _main_dispatch()
+        return rc
+    except HitlStopped as stop:
+        rc = 130
+        print(f"\nStopped; nothing was approved ({stop}). A session already "
+              "building continues with `teane resume --session-id <id>`.",
+              file=sys.stderr)
         return rc
     except SystemExit as exc:  # explicit sys.exit() somewhere downstream
         rc = int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)

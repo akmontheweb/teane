@@ -176,7 +176,9 @@ def _state(ws, **over):
 
 def _fake_apply(success=True, seen=None):
     async def _apply(content, worktree, existing_modified_files,
-                     allowed_paths=None):
+                     allowed_paths=None, require_approval=None):
+        # A candidate goes to a throwaway worktree: nobody is asked.
+        assert require_approval is False
         if seen is not None:
             seen.append({"content": content, "allowed_paths": allowed_paths})
         return ([SimpleNamespace(success=success, no_op=False)],

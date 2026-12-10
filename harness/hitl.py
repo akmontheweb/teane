@@ -61,6 +61,18 @@ class HitlChannelUnavailable(RuntimeError):
     """
 
 
+#: Opens a question about a specification. Answers recorded in advance for
+#: approval gates never answer one (:class:`FileChannel`).
+QUESTION_MARK = "[SPEC QUESTION]"
+
+
+class HitlStopped(KeyboardInterrupt):
+    """Ctrl-C or Ctrl-D at an approval: stop the run, approving nothing.
+
+    A ``KeyboardInterrupt``, so that no ``except Exception`` around a gate
+    turns it into an answer."""
+
+
 class HitlChannel(ABC):
     """Abstract base for all HITL I/O transports."""
 
@@ -125,6 +137,10 @@ class HitlChannel(ABC):
         """Return True when a question put to this channel gets an answer
         chosen for it: a live human, or answers recorded in advance."""
         return self.is_interactive()
+
+    def take_notes(self) -> str:
+        """Notes the person sent alongside their answers, once."""
+        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -198,9 +214,8 @@ class StdinChannel(HitlChannel):
         while True:
             try:
                 answer = input(f"{message} [{opts_str}]: ").strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                print("\n[HITL] Input interrupted.", file=sys.stderr)
-                return default if default is not None else (options[0] if options else "")
+            except (EOFError, KeyboardInterrupt) as exc:
+                raise HitlStopped(f"stopped at: {message}") from exc
             if not options or answer in opts_lower:
                 return answer
             # Explicit invalid-input feedback. The previous behaviour
@@ -228,9 +243,8 @@ class StdinChannel(HitlChannel):
         while True:
             try:
                 answer = input(f"{message} {hint}: ").strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                print("\n[HITL] Input interrupted.", file=sys.stderr)
-                return default
+            except (EOFError, KeyboardInterrupt) as exc:
+                raise HitlStopped(f"stopped at: {message}") from exc
             if not answer:
                 return default
             if answer in ("y", "yes"):
@@ -261,8 +275,8 @@ class StdinChannel(HitlChannel):
             return
         try:
             input(f"[HITL] Edit {filepath} then press Enter to continue...")
-        except (EOFError, KeyboardInterrupt):
-            print("\n[HITL] Continuing.", file=sys.stderr)
+        except (EOFError, KeyboardInterrupt) as exc:
+            raise HitlStopped(f"stopped while {filepath} was being edited") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -279,8 +293,15 @@ class FileChannel(HitlChannel):
         [
           {"prompt": "REQUIREMENTS", "answer": "a"},
           {"prompt": "deploy preview", "answer": "y"},
-          {"prompt": "refine", "answer": "add more detail about auth"}
+          {"prompt": "refine", "answer": "add more detail about auth"},
+          {"prompt": "currency", "answer": "GBP", "kind": "question"},
+          {"prompt": "", "answer": "", "kind": "question"}
         ]
+
+    A question about a specification (:data:`QUESTION_MARK`) is answered only
+    by an entry of ``"kind": "question"``, and such an entry answers nothing
+    else. An entry whose ``prompt`` is empty matches every question, and an
+    empty ``answer`` accepts the recommendation.
 
     Matching is by substring — the first entry whose ``prompt`` value is a
     substring of the actual prompt message (case-insensitive) is used.
@@ -294,8 +315,9 @@ class FileChannel(HitlChannel):
     def __init__(self, answers_path: str) -> None:
         with open(answers_path, "r", encoding="utf-8") as f:
             raw: list[dict[str, str]] = json.load(f)
-        self._answers: list[tuple[str, str]] = [
-            (entry["prompt"], entry["answer"]) for entry in raw
+        self._answers: list[tuple[str, str, bool]] = [
+            (entry["prompt"], entry["answer"], entry.get("kind") == "question")
+            for entry in raw
         ]
         self._used: set[int] = set()
         logger.info("[hitl:file] Loaded %d pre-recorded answers from %s", len(self._answers), answers_path)
@@ -309,13 +331,14 @@ class FileChannel(HitlChannel):
         # on the second occurrence of an identical prompt (e.g. two
         # batches both hitting the STORIES gate), even though an entry
         # for it existed.
-        for i, (prompt, answer) in enumerate(self._answers):
-            if prompt.lower() in message_lower and i not in self._used:
+        question = message.startswith(QUESTION_MARK)
+        for i, (prompt, answer, for_question) in enumerate(self._answers):
+            if for_question == question and prompt.lower() in message_lower and i not in self._used:
                 self._used.add(i)
                 logger.info("[hitl:file] Matched prompt %r → %r", prompt, answer)
                 return answer
-        for prompt, answer in self._answers:
-            if prompt.lower() in message_lower:
+        for prompt, answer, for_question in self._answers:
+            if for_question == question and prompt.lower() in message_lower:
                 logger.info(
                     "[hitl:file] Replaying prompt %r → %r (all matching "
                     "entries already used; falling back to replay).",
@@ -414,6 +437,7 @@ class HttpChannel(HitlChannel):
         self._secret = secret
         self.timeout = timeout
         self.max_retries = max_retries
+        self._notes: list[str] = []
         logger.info("[hitl:http] Webhook channel configured → %s", url)
 
     def is_interactive(self) -> bool:
@@ -501,6 +525,10 @@ class HttpChannel(HitlChannel):
                     raw = resp.read().decode("utf-8")
                     data = json.loads(raw)
                     answer = str(data.get("answer", default_answer))
+                    extra = str(data.get("extra_notes") or "").strip()
+                    # A free-text reply is already the answer.
+                    if extra and meta_type != "notes":
+                        self._notes.append(extra)
                     try:
                         from harness.observability import emit_event
                         emit_event(
@@ -621,6 +649,10 @@ class HttpChannel(HitlChannel):
         answer = self._post(payload, "")
         logger.info("[hitl:http] notes → %d chars", len(answer))
         return answer
+
+    def take_notes(self) -> str:
+        notes, self._notes = "\n".join(self._notes), []
+        return notes
 
     def wait_for_manual_edit(self, filepath: str) -> None:
         payload = self._build_payload("wait_for_edit", filepath, None, "done")

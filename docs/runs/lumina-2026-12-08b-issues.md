@@ -285,3 +285,24 @@ Two independent read-only reviews found that the statement "All 37 are fixed" di
 Found while fixing Q11, and older than any of this work: the interview's answers never reached the written specification, because `_discovery_sections` dropped every message with "discovery" in its first 50 characters, the answers among them. Fixed.
 
 A third review, of these fixes before they were committed, found eight more faults in them, all fixed: a queued chat note merged into a dashboard answer turned `SUSPEND` into text; a channel lost part-way lost the answers already given; the question about a contradiction on a story did not quote the two statements; the narrowed markers missed "to be decided by the product owner" and "before launch"; Ctrl-D still accepted every recommendation in the discovery interview; a stray bare fence followed by a bare block still hid sections; the first tightening of the key match dropped genuine rewordings; and an earlier answer overrode a product specification that had changed since.
+
+## Review of `372d1a5` (2026-12-10)
+
+| # | Fault | Fix |
+|---|---|---|
+| T1 | A standalone NFR story was dropped although the story carrying its criteria matched no spec story: requirement uncovered | Only folds on matched stories count |
+| T2 | An unclosed gherkin block still hid sections; the table could be written into a code block | The stray fence is found whatever its language (Markdown blocks excepted); the insert point skips code |
+| T3 | A person's answer to a contradiction was not recognised in new wording, and a draft could erase it | Recognised by story and criterion; stands while the product spec is unchanged; kept on record when overruled |
+| T4 | A `HARNESS_HITL_FILE` approval entry answered every requirements question | Specification questions are answered only by `"kind": "question"` entries |
+| T5 | `done`, `skip` and `suspend` as answers ran commands | Commands are `/done`, `/skip`, `/suspend` |
+| T6 | After a stop, a reusing run lost the answers given and most open questions | Recorded as to apply or open, and taken up by the next run |
+| T7 | The graph's checks decided contradictions although a person was to answer | They ask; a stop saves the run at the gate |
+| T8 | The dashboard showed an interview question as its id only | The whole question is the prompt |
+| T9 | Interview answers were not recorded and were cut at 3000 characters | Recorded as the person's; not cut |
+| T10 | Questions over the cap vanished; answers on a reuse run left the architecture stale | `spec_questions_per_call` drafts them all; requirement answers are worked into the architecture |
+| T11 | `security.diff_approval_required` was never passed to the code that writes files; the gate failed open | Wired; only an approval writes |
+| T12 | `dashboard.hitl_webhook_secret` rejected every prompt | The dashboard verifies the harness's signature |
+| T13 | Ctrl-C or Ctrl-D at an approval gate approved | Stops the run, approving nothing |
+| T14 | Dashboard chat notes never reached the harness | Sent beside the answer and added at the gate and repair menu |
+
+All are fixed in the working tree; none is build-proven.

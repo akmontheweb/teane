@@ -102,17 +102,10 @@ def test_decision_reject_returns_nothing():
     assert rejected == blocks
 
 
-def test_decision_unknown_answer_defaults_to_approve():
-    """Safe default: an unexpected answer must not silently reject
-    patches — an operator whose network drops mid-answer should not
-    also lose their work."""
+def test_only_an_approval_writes():
     blocks = [PatchBlock(operation=OperationType.CREATE_FILE, file="a.py")]
-    approved, rejected = _apply_approval_decision(blocks, "")
-    assert approved == blocks
-    assert rejected == []
-    approved, rejected = _apply_approval_decision(blocks, "who knows")
-    assert approved == blocks
-    assert rejected == []
+    for answer in ("", "who knows", "edit"):
+        assert _apply_approval_decision(blocks, answer) == ([], blocks)
 
 
 # ---------------------------------------------------------------------------
@@ -207,10 +200,9 @@ def test_apply_without_approval_flag_is_byte_identical_to_pre_phase_5(tmp_path, 
     assert stub.calls == [], "approval channel must not fire when require_approval=False"
 
 
-def test_apply_gate_channel_error_falls_through_to_approve(tmp_path, monkeypatch):
-    """If the HITL channel raises (webhook down mid-run), fall
-    through to writes instead of losing patches. Better to write than
-    to silently discard the LLM's work."""
+def test_apply_gate_channel_error_writes_nothing(tmp_path, monkeypatch):
+    """An approval that cannot be asked for is not one: the setting exists
+    so that nothing is written without it."""
     class _BrokenChannel(_StubChannel):
         def prompt(self, *args, **kwargs):
             raise RuntimeError("webhook unreachable")
@@ -222,4 +214,27 @@ def test_apply_gate_channel_error_falls_through_to_approve(tmp_path, monkeypatch
     results, modified = _run(apply_patch_blocks(
         [block], str(tmp_path), require_approval=True,
     ))
-    assert (tmp_path / "fallback.py").exists()
+    assert not (tmp_path / "fallback.py").exists()
+    assert any(not r.success for r in results) and modified == []
+
+
+def test_the_setting_asks_without_the_caller_saying_so(tmp_path, monkeypatch):
+    # security.diff_approval_required was read by nothing that writes files.
+    from types import SimpleNamespace
+
+    from harness import graph, patcher
+    from harness.gateway import GatewayConfig
+    from harness.speculative import SpeculativeConfig
+
+    stub = _StubChannel("reject")
+    monkeypatch.setattr(_hitl_mod, "get_channel", lambda: stub)
+    monkeypatch.setattr(graph, "_gateway", None)
+    monkeypatch.setattr(graph, "_gateway_config", None)
+    monkeypatch.setattr(patcher, "_approval_required", False)
+    graph.set_gateway(SimpleNamespace(config=GatewayConfig(diff_approval_required=True)))
+    block = PatchBlock(
+        operation=OperationType.CREATE_FILE, file="hello.py", content="OK = 1\n")
+    _run(apply_patch_blocks([block], str(tmp_path)))
+    assert stub.calls and not (tmp_path / "hello.py").exists()
+    # A speculative winner is copied past the gate, so none is made.
+    assert not SpeculativeConfig.from_state({"speculative_config": {"enabled": True}}).enabled

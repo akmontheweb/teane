@@ -346,14 +346,29 @@ def _title_similarity(a: str, b: str) -> float:
 #: two title matches together outweigh two key matches with unrelated titles.
 _KEY_MATCH_BONUS = 0.5
 
-#: A stored story under a spec story's key is still that story when its title
-#: is this alike, however reworded; below it the key alone is not enough
-#: (the key can be reused for a story that replaced it) unless something else
-#: agrees: the feature, or what the story says the user wants.
-_KEY_TITLE_FLOOR = 0.2
-_KEY_WANT_FLOOR = 0.3
+#: A stored story under a spec story's key is that story only when something
+#: besides the key says so (the key can be reused by a story that replaced
+#: it): a criterion they share (titles at least this alike), or a share of the
+#: words that carry meaning in the shorter of the two, read from the title and
+#: what the user wants — less of them within the same feature, since a
+#: reworded story often keeps only a third. Neither the feature alone nor
+#: character similarity says it (review of b52d2fa: 41 of 110 unrelated
+#: lumina pairs still matched; with these floors 4 of 210 do, pairs such as
+#: import and export whose titles match them anyway).
+_KEY_CRITERION_FLOOR = 0.8
+_KEY_WORD_FLOOR = 0.5
+_KEY_SAME_FEATURE_WORD_FLOOR = 0.3
 
-_WANT_RE = re.compile(r"\bI\s+(?:want|need)\s+(?:to\s+)?(.+?)(?:,?\s+so\s+that\b|[.\n]|$)", re.I | re.S)
+_COMMON_WORDS = frozenset(
+    "a an and are as at be by can for from has have i in into is it its my need new "
+    "of on only or so than that the their them then there this to up via want when "
+    "where which will with without all any each not".split())
+
+#: What the user wants ends at "so that" or the end of its line, not at the
+#: first full stop (".ics", "e.g.", "v2.0").
+_WANT_RE = re.compile(
+    r"\bI\s+(?:want|need)\s+(?:to\s+)?(.+?)(?:,?\s+so\s+that\b|\.?[ \t]*(?:\n|$))",
+    re.I | re.S)
 
 
 def _want(description: Any) -> str:
@@ -364,23 +379,33 @@ def _want(description: Any) -> str:
     return found.group(1).strip() if found else text
 
 
+def _content_words(text: str) -> set[str]:
+    return {w[:-1] if len(w) > 3 and w.endswith("s") else w
+            for w in _normalize(text).split()
+            if len(w) > 1 and w not in _COMMON_WORDS}
+
+
 def _key_match_supported(spec: dict[str, Any], stored: dict[str, Any]) -> bool:
     """Whether a stored story under a spec story's key is that story.
 
-    The key is trusted for a reworded title, but a key can also be reused by a
-    different story, which then inherits the old one's files. Nothing speaks
-    against the key unless both stories have a description and all three of
-    title, feature and what the user wants disagree."""
-    if not (str(spec.get("description") or "").strip()
-            and str(stored.get("description") or "").strip()):
+    A stored story that records neither a description nor criteria has only
+    its key to go by, so the key stands."""
+    described = all(str(s.get("description") or "").strip() for s in (spec, stored))
+    mine = spec.get("acceptance_criteria") or []
+    theirs = stored.get("acceptance_criteria") or []
+    if not described and not (mine and theirs):
         return True
-    if _title_similarity(spec["title"], stored["title"]) >= _KEY_TITLE_FLOOR:
+    if any(_title_similarity(a, b) >= _KEY_CRITERION_FLOOR for a in mine for b in theirs):
         return True
-    spec_feature = str(spec.get("feature") or "").strip().upper()
-    if spec_feature and spec_feature == str(stored.get("feature_key") or "").strip().upper():
-        return True
-    return _title_similarity(_want(spec.get("description")),
-                             _want(stored.get("description"))) >= _KEY_WANT_FLOOR
+    words = [
+        _content_words(f"{s['title']} {_want(s.get('description')) if described else ''}")
+        for s in (spec, stored)]
+    smaller = min(len(w) for w in words)
+    feature = str(spec.get("feature") or "").strip().upper()
+    same_feature = bool(feature) and feature == str(
+        stored.get("feature_key") or "").strip().upper()
+    floor = _KEY_SAME_FEATURE_WORD_FLOOR if same_feature else _KEY_WORD_FLOOR
+    return bool(smaller) and len(words[0] & words[1]) / smaller >= floor
 
 
 def _max_weight_assignment(weights: list[list[float]]) -> list[tuple[int, int]]:

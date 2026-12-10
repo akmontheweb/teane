@@ -280,6 +280,26 @@ async def test_with_a_reused_architecture_rules_are_only_reported(spec_path):
 
 
 @pytest.mark.asyncio
+async def test_with_a_person_to_decide_a_rule_conflict_is_left_open_for_them(spec_path):
+    # Review of b52d2fa: reported only, it wrote no row and was never asked.
+    from harness import spec_questions
+
+    async def _ask(gateway):
+        return await spec_check.check_spec(
+            spec_path, gateway, 5.0, settings=spec_check.CheckSettings(),
+            decide_conflicts=False, ask_conflicts=True)
+
+    await _run(spec_path, FakeGateway(conflicts=[CONFLICT]), decide=False)
+    # A check that only reported does not stand for one that asks.
+    result = await _ask(FakeGateway(conflicts=[CONFLICT]))
+    assert not result.skipped and result.count(spec_check.OPEN) >= 1
+    asked = spec_questions.open_contradictions(_read(spec_path))
+    assert any(not q.row[0] for q in asked)  # between two rules
+    assert "ASM-002" not in _read(spec_path)
+    assert (await _ask(FakeGateway(conflicts=[CONFLICT]))).skipped
+
+
+@pytest.mark.asyncio
 async def test_a_decision_that_is_not_accepted_leaves_it_open(spec_path):
     await _run(spec_path, FakeGateway(conflicts=[CONFLICT], acceptable=False))
 

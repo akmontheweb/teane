@@ -121,6 +121,11 @@ class HitlChannel(ABC):
         """Return True when the channel is connected to a live human."""
         return False
 
+    def can_ask(self) -> bool:
+        """Return True when a question put to this channel gets an answer
+        chosen for it: a live human, or answers recorded in advance."""
+        return self.is_interactive()
+
 
 # ---------------------------------------------------------------------------
 # 2. StdinChannel
@@ -166,6 +171,10 @@ class StdinChannel(HitlChannel):
     returning the ``default`` value without blocking. If no default is
     provided in auto-approve mode, the first option is used.
     """
+
+    #: True when the last free-text read ended with the input closed or
+    #: interrupted rather than with a reply.
+    interrupted = False
 
     def is_interactive(self) -> bool:
         return not _auto_approve()
@@ -236,12 +245,14 @@ class StdinChannel(HitlChannel):
             )
 
     def notes(self, message: str) -> str:
+        self.interrupted = False
         if _auto_approve():
             return ""
         try:
             return input(f"{message}\n> ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\n[HITL] Input interrupted.", file=sys.stderr)
+            self.interrupted = True
             return ""
 
     def wait_for_manual_edit(self, filepath: str) -> None:
@@ -274,7 +285,8 @@ class FileChannel(HitlChannel):
     Matching is by substring — the first entry whose ``prompt`` value is a
     substring of the actual prompt message (case-insensitive) is used.
 
-    Unmatched prompts raise ``RuntimeError`` (fail-closed). This is
+    Unmatched prompts raise :class:`HitlChannelUnavailable`, a
+    ``RuntimeError`` (fail-closed). This is
     intentional: a script that doesn't pre-record all prompts should fail
     loudly rather than silently proceeding or hanging.
     """
@@ -310,13 +322,16 @@ class FileChannel(HitlChannel):
                     prompt, answer,
                 )
                 return answer
-        raise RuntimeError(
+        raise HitlChannelUnavailable(
             f"[hitl:file] No pre-recorded answer for prompt: {message[:120]!r}. "
             f"Add an entry to the HARNESS_HITL_FILE to cover this prompt."
         )
 
     def is_interactive(self) -> bool:
         return False
+
+    def can_ask(self) -> bool:
+        return True
 
     def prompt(
         self,

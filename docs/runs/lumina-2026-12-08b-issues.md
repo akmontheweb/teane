@@ -261,3 +261,27 @@ Four reviewers read the generation pipeline, the spec check, the decomposition a
 **L2: `--spec-discovery true` did nothing on the build path (fixed 2026-12-10)**
 
 The earlier note said the flag ran the pre-flight and then discarded its spend. It did not: `create_initial_state` sets `skip_discovery = True` whenever a `spec_override` exists (since `ed27f96`), so the interview never ran after the pre-flight, and the reviewer's questions for the author were dropped. Akhila's intent for the flag: a person answers the specification's questions before it is finalised; and when discovery is skipped the harness finds the best answer itself, keeping it simple. Now (FR-103, `harness/spec_questions.py`): the reviewer's questions, lines marked open and the check's open contradictions are each answered, by a person with the flag (a recommended answer shown) and by the harness without it, worked into the document and recorded in `docs/SPEC_QUESTIONS.md`. Lumina's current requirements hold 8 open contradictions this step would take up. Not build-proven.
+
+### Review of `b52d2fa` (2026-12-10): faults in the answering of questions, and in the five fixes above
+
+Two independent read-only reviews found that the statement "All 37 are fixed" did not hold: L2's feature failed in cases its tests did not cover, L3's guard still bound 41 of 110 unrelated lumina story pairs, and L4 introduced a regression. All are fixed; none is build-proven.
+
+| # | Finding | Severity | Fix |
+|---|---|---|---|
+| Q1 | With `--spec-discovery true`, a contradiction between two rules was only reported: no row, so no question | high | `ask_conflicts`: left as an open row and asked; stamped `decide=ask`, which a report-only check does not stand for |
+| Q2 | Every dashboard answer was replaced by the prompt's default: the reply had no `answer` field (older than this feature, gates included) | high | The reply carries `answer`; a question may be submitted empty; queued chat notes are never part of an answer |
+| Q3 | An answered contradiction stayed open when the criterion's wording did not change | high | The answered row is removed before the rewrite, restored if the rewrite is refused |
+| Q4 | A stray code fence hid every later section (regression from L4) | high | An inline backtick span opens nothing, a quoted fence ends with its quote, a fence never closed hides nothing |
+| Q5 | A reused or rewritten architecture was never asked about | medium | `_reusable_architecture(ask_person=…)` |
+| Q6 | Answers could be lost: the record was replaced, and a rebuild deleted it | medium | Added to; a person's answers survive the rebuild and are offered again |
+| Q7 | The temporary answers section counted against the rewrite's size guard | medium | Left out of the comparison |
+| Q8 | "to be confirmed by the user", a `TBC` status and answers not yet worked in were asked as open | low | Narrower markers; literals, the answers section and the hand table are skipped |
+| Q9 | Ctrl-D recorded the drafts as the person's answers | low | Stops the run |
+| Q10 | `HARNESS_HITL_FILE` runs were refused with the flag | low | Allowed; an uncovered question stops the run |
+| Q11 | In change-request mode the interview asked whatever the flag said | low | The harness answers without the flag |
+| Q12 | A manual edit at the gate used up a refinement | low | Not counted |
+| Q13 | L3's guard was weak; the want ended at any full stop; one bad row lost every draft | low | Shared criterion, half the meaningful words, or three tenths within one feature (4 of 210 unrelated lumina pairs bind, 15 of 15 identical); ends at "so that" or the line; complete rows are salvaged |
+
+Found while fixing Q11, and older than any of this work: the interview's answers never reached the written specification, because `_discovery_sections` dropped every message with "discovery" in its first 50 characters, the answers among them. Fixed.
+
+A third review, of these fixes before they were committed, found eight more faults in them, all fixed: a queued chat note merged into a dashboard answer turned `SUSPEND` into text; a channel lost part-way lost the answers already given; the question about a contradiction on a story did not quote the two statements; the narrowed markers missed "to be decided by the product owner" and "before launch"; Ctrl-D still accepted every recommendation in the discovery interview; a stray bare fence followed by a bare block still hid sections; the first tightening of the key match dropped genuine rewordings; and an earlier answer overrode a product specification that had changed since.

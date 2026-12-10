@@ -182,8 +182,8 @@ class TestReconcilerKeyMatchNeedsTheTitle:
 
 
 class TestAKeyAloneIsNotAlwaysEnough:
-    """A stored story under a spec story's key whose title, feature and
-    wants all disagree is another story that reused the key."""
+    """A stored story under a spec story's key is that story only when a
+    criterion or enough of its words agree; else the key was reused."""
 
     _SPEC = [{"story_key": "STORY-004", "title": "Export contacts to a file",
               "feature": "FEAT-002",
@@ -196,11 +196,41 @@ class TestAKeyAloneIsNotAlwaysEnough:
                    "scope_files": ["app/insights.py"]}]
         assert _match_llm_to_spec(self._SPEC, stored) == {}
 
-    def test_the_same_feature_keeps_a_reworded_story(self):
+    def test_the_same_feature_is_not_enough(self):
+        # Review of b52d2fa: stories of one feature are different stories.
         stored = [{"story_key": "STORY-004", "title": "Quick insights zone",
                    "feature_key": "FEAT-002",
                    "description": "As a user, I want to see who has a birthday next, so that I can plan."}]
-        assert _match_llm_to_spec(self._SPEC, stored)["STORY-004"]["story_key"] == "STORY-004"
+        assert _match_llm_to_spec(self._SPEC, stored) == {}
+
+    @pytest.mark.parametrize("title, want, stored_title, stored_want", [
+        ("Update an existing record and refresh dashboard data",
+         "edit contact attributes via modal or inline editing",
+         "Edit a birthday record", "to change the details of a saved birthday record"),
+        ("Bulk import", "to import many contacts at once from a file",
+         "Import contacts from spreadsheet", "to upload a spreadsheet of people"),
+        ("Export calendar", "to download an .ics file of upcoming dates",
+         "Calendar export", "to subscribe to celebrations in another calendar app"),
+    ])
+    def test_a_rewording_within_the_feature_keeps_its_key(
+            self, title, want, stored_title, stored_want):
+        spec = [{"story_key": "STORY-006", "title": title, "feature": "FEAT-002",
+                 "description": f"As a user, I want {want}, so that it works."}]
+        stored = [{"story_key": "STORY-006", "title": stored_title, "feature_key": "FEAT-002",
+                   "description": f"As a user, I want {stored_want}, so that it works."}]
+        assert _match_llm_to_spec(spec, stored)["STORY-006"]["story_key"] == "STORY-006"
+
+    def test_a_shared_criterion_keeps_a_reworded_story(self):
+        spec = [{**self._SPEC[0], "acceptance_criteria": ["Export returns every contact"]}]
+        stored = [{"story_key": "STORY-004", "title": "Back up the address book",
+                   "description": "As an owner, I need a safety copy, so that nothing is lost.",
+                   "acceptance_criteria": ["Export returns every contact"]}]
+        assert _match_llm_to_spec(spec, stored)["STORY-004"]["story_key"] == "STORY-004"
+
+    @pytest.mark.parametrize("want", ["import an .ics file", "add dates, e.g. birthdays"])
+    def test_a_full_stop_does_not_cut_the_want_short(self, want):
+        from harness.spec_reconciler import _want
+        assert _want(f"As a user, I want to {want}, so that it works.") == want
 
     def test_the_same_want_keeps_a_reworded_story(self):
         stored = [{"story_key": "STORY-004", "title": "Dump everything",

@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterable, Literal, Optional, cast
 
 from typing_extensions import TypedDict
 
-from harness import _platform, screen_criteria
+from harness import _platform, screen_criteria, spec_questions
 from harness.sandbox import BUILDER_IMAGE
 from harness.spec_files import list_spec_files, read_product_spec, read_spec_file
 from harness.stack_policy import (
@@ -180,6 +180,9 @@ class AgentState(TypedDict, total=False):
     spec_requirements_path: str
     spec_architecture_path: str
     skip_discovery: bool
+    # True when --spec-discovery was not asked for: an interview that runs
+    # anyway (change requests, generated specs) is answered by the harness.
+    harness_answers_discovery: bool
     # Paths of test files the test_generation_node has written this session.
     # Telemetry / status display only; the patcher continues to use
     # `modified_files` as the source of truth for git staging.
@@ -489,6 +492,7 @@ def create_initial_state(
     session_id: str = "",
     spec_override: Optional[str] = None,
     skip_discovery: bool = False,
+    harness_answers_discovery: bool = False,
     change_request_mode: bool = False,
     change_requests_dir_abs: str = "",
     archive_target_dir: str = "",
@@ -584,6 +588,7 @@ def create_initial_state(
         exit_code=-1,
         node_state={},
         skip_discovery=skip_discovery,
+        harness_answers_discovery=bool(harness_answers_discovery),
         change_request_mode=change_request_mode,
         change_requests_dir_abs=change_requests_dir_abs,
         change_request_files=[],
@@ -26777,9 +26782,10 @@ async def ingest_change_requests_node(state: AgentState) -> dict[str, Any]:
         "change_request_files": records,
         # Discovery pipeline runs in delta mode for change-request sessions
         # regardless of the operator's --spec-discovery flag — the gatekeeper is
-        # the whole point of the folder convention. Clear skip_discovery
-        # so route_after_spec_review honors interview follow-ups instead
-        # of short-circuiting to the gatekeeper.
+        # the whole point of the folder convention; the flag says who answers
+        # the interview. Clear skip_discovery so route_after_spec_review
+        # honors interview follow-ups instead of short-circuiting to the
+        # gatekeeper.
         "skip_discovery": False,
         **extra_state,
     }
@@ -28057,7 +28063,10 @@ def _discovery_sections(messages: list[dict[str, Any]]) -> list[str]:
         role = msg.get("role", "")
         content = msg.get("content", "")
 
-        if role == "user" and ("discovery" in content[:50].lower() or "You are a" in content[:100]):
+        # The answers open "[Discovery Response - …]": they are what the
+        # document is for, and the prompt filter below once dropped them all.
+        if (role == "user" and not content.startswith("[Discovery Response")
+                and ("discovery" in content[:50].lower() or "You are a" in content[:100])):
             continue  # Skip the discovery prompts themselves
 
         if role == "assistant" and content.strip().startswith("{"):
@@ -28454,7 +28463,7 @@ _H2_RE = re.compile(r"^##[ \t]+(?:\d+(?:\.\d+)*\.?[ \t]+)?(.+?)[ \t#]*$", re.M)
 #: The heading :func:`write_spec_node` puts the interview's answers under
 #: once the review has revised the document. A rewrite works them in and
 #: drops it.
-_ANSWERS_HEADING = "Answers to open questions"
+_ANSWERS_HEADING = spec_questions.ANSWERS_HEADING
 #: The line a discovery transcript opens with. Its headings are the
 #: interview's, not the specification's: a rewrite that turns it into a
 #: specification drops them.
@@ -28502,6 +28511,9 @@ def _rewrite_losses(original: str, revised: str, gate: str) -> list[str]:
     from harness.spec_reconciler import story_spans
 
     losses: list[str] = []
+    # Answers waiting to be worked in are not content the rewrite must keep:
+    # counted, they refused a correct rewrite as too small.
+    original = spec_criteria.section_re(re.escape(_ANSWERS_HEADING)).sub("", original)
     # A discovery transcript is not yet a specification: its size and its
     # headings are the interview's.
     transcript = _TRANSCRIPT_MARK in original
@@ -31301,8 +31313,8 @@ def build_graph() -> Any:
     graph.add_node("requirements_discovery_node", requirements_discovery_node)
     graph.add_node("architecture_discovery_node", architecture_discovery_node)
     graph.add_node("write_spec_node", write_spec_node)
-    from harness.cli import discovery_interview_loop as _discovery_interview_loop
-    graph.add_node("discovery_interview_loop", _discovery_interview_loop)  # type: ignore[type-var]
+    from harness.cli import discovery_interview_node as _discovery_interview_node
+    graph.add_node("discovery_interview_loop", _discovery_interview_node)  # type: ignore[type-var]
 
     # Register human gatekeeper node for final review
     from harness.cli import human_gatekeeper_node as _human_gatekeeper_node
@@ -32820,6 +32832,7 @@ async def run_graph(
     thread_id: Optional[str] = None,
     spec_override: Optional[str] = None,
     skip_discovery: bool = False,
+    harness_answers_discovery: bool = False,
     is_resume: bool = False,
     lintgate_config: Optional[dict[str, Any]] = None,
     diagnostics_config: Optional[dict[str, Any]] = None,
@@ -32895,6 +32908,7 @@ async def run_graph(
         session_id=session_id,
         spec_override=spec_override,
         skip_discovery=skip_discovery,
+        harness_answers_discovery=harness_answers_discovery,
         change_request_mode=change_request_mode,
         change_requests_dir_abs=change_requests_dir_abs,
         archive_target_dir=archive_target_dir,

@@ -189,7 +189,52 @@ OPEN_CONTRADICTION = "open-contradiction"
 SECTION_NUMBER = r"(?:\d+(?:\.\d+)*\.?[ \t]+)?"
 
 
-_FENCE_RE = re.compile(r"^[ \t>]*(?P<fence>`{3,}|~{3,})(?P<rest>[^\n]*)", re.M)
+_FENCE_RE = re.compile(
+    r"^(?P<lead>[ \t>]*)(?P<fence>`{3,}|~{3,})(?P<rest>[^\n]*)", re.M)
+
+
+def _quote_end(text: str, start: int, depth: int) -> int:
+    """Where the block quote ``depth`` deep that holds ``start`` ends."""
+    at = text.find("\n", start)
+    while at != -1:
+        line = re.compile(r"[ \t>]*").match(text, at + 1)
+        if line.group(0).count(">") < depth:
+            return at + 1
+        at = text.find("\n", at + 1)
+    return len(text)
+
+
+#: A section heading, which a stray fence must not swallow.
+_LEVEL2_RE = re.compile(r"^##[ \t]", re.M)
+
+
+def _pair_fences(text: str, stray: set[int]) -> tuple[list[tuple[int, int, bool]], bool]:
+    """The ``(start, end, bare)`` blocks when the fences at ``stray`` are
+    ignored, and whether one outside a quote was left open."""
+    blocks: list[tuple[int, int, bool]] = []
+    opened: Optional[tuple[int, str, int, bool]] = None  # start, fence, quote depth, bare
+    for m in _FENCE_RE.finditer(text):
+        fence, rest, depth = m["fence"], m["rest"], m["lead"].count(">")
+        if opened is not None and opened[2]:
+            end = _quote_end(text, opened[0], opened[2])
+            if end <= m.start():
+                blocks.append((opened[0], end, opened[3]))
+                opened = None
+        if m.start() in stray or (fence[0] == "`" and "`" in rest):
+            continue
+        this = (m.start(), fence, depth, not rest.strip())
+        if opened is None:
+            opened = this
+        elif fence[0] == opened[1][0] and len(fence) >= len(opened[1]) and depth == opened[2]:
+            if this[3]:
+                blocks.append((opened[0], m.start(), opened[3]))
+                opened = None
+            else:
+                opened = this
+    if opened is not None and opened[2]:
+        blocks.append((opened[0], _quote_end(text, opened[0], opened[2]), opened[3]))
+        opened = None
+    return blocks, opened is not None
 
 
 def fenced_blocks(text: str) -> list[tuple[int, int]]:
@@ -197,21 +242,25 @@ def fenced_blocks(text: str) -> list[tuple[int, int]]:
     one is not a heading. A block is closed only by a fence of the same
     character at least as long, with nothing after it, as in CommonMark:
     pairing fence lines blindly let a ```` ``` ```` line inside a ``~~~``
-    block shift every later pair (review of cf14b7b). An unclosed block runs
-    to the end."""
-    blocks: list[tuple[int, int]] = []
-    opened: Optional[tuple[int, str]] = None
-    for m in _FENCE_RE.finditer(text):
-        fence = m["fence"]
-        if opened is None:
-            opened = (m.start(), fence)
-        elif (fence[0] == opened[1][0] and len(fence) >= len(opened[1])
-              and not m["rest"].strip()):
-            blocks.append((opened[0], m.start()))
-            opened = None
-    if opened is not None:
-        blocks.append((opened[0], len(text)))
-    return blocks
+    block shift every later pair (review of cf14b7b). A line whose backticks
+    open an inline span is not a fence, and a block opened in a quote ends
+    with the quote.
+
+    A stray fence must not take later sections with it, unlike in CommonMark
+    (review of b52d2fa: the hand-check table and the assumptions were no
+    longer found). One never closed hides nothing; a fence naming a language
+    inside an open block of its kind shows the earlier one was stray; and
+    when one is left over, a bare block holding a section heading was opened
+    by the stray one."""
+    stray: set[int] = set()
+    while True:
+        blocks, unclosed = _pair_fences(text, stray)
+        suspect = next(
+            (a for a, b, bare in blocks if bare and _LEVEL2_RE.search(text, a, b)),
+            None) if unclosed else None
+        if suspect is None:
+            return [(a, b) for a, b, _bare in blocks]
+        stray.add(suspect)
 
 
 def in_fence(fences: list[tuple[int, int]], at: int) -> bool:

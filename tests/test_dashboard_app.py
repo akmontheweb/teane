@@ -1298,7 +1298,8 @@ def test_hitl_render_notes_kind_renders_required_textarea(tmp_path):
         body = _fetch_hitl_card(base_url, csrf, "sess-notes")
         assert "Enter repair hint" in body
         assert "<input type='hidden' name='choice' value='ok'>" in body
-        assert "<textarea name='extra_notes'" in body and "required" in body
+        # Not required: an empty reply takes the default.
+        assert "<textarea name='extra_notes'" in body and "required" not in body
         assert "Submit notes" in body
     finally:
         handle.shutdown()
@@ -1492,3 +1493,46 @@ def test_dashboard_cli_parses_without_writes_enabled_flag():
     assert args.command == "web"
     # The flag was removed; the argparse Namespace shouldn't carry it.
     assert not hasattr(args, "writes_enabled")
+
+
+@pytest.mark.parametrize("ask, form, expected", [
+    # A question: what is typed is the answer, and only that.
+    (lambda ch: ch.notes("Database?"), {"choice": "ok", "extra_notes": "SUSPEND"}, "SUSPEND"),
+    # An empty reply takes the default.
+    (lambda ch: ch.notes("Database?"), {"choice": "ok", "extra_notes": ""}, ""),
+    # A menu: the choice is the answer, not the prompt's default.
+    (lambda ch: ch.prompt("Approve?", ["a", "s"], default="a"), {"choice": "s"}, "s"),
+])
+def test_what_is_answered_in_the_dashboard_reaches_the_harness(
+        tmp_path, ask, form, expected):
+    # Review of b52d2fa: the reply carried no "answer", so HttpChannel used
+    # the default for every prompt.
+    from harness.hitl import HttpChannel
+    from harness.web_state import queue_chat_note
+
+    cfg = _make_cfg(tmp_path)
+    handle, base_url = _start(cfg)
+    queue_chat_note(db_path=cfg.web_db_path, session_id="sess-a", note="queued")
+    received: dict = {}
+    channel = HttpChannel(base_url + "/hitl/webhook?session=sess-a", timeout=6.0, max_retries=0)
+    thread = threading.Thread(target=lambda: received.update(answer=ask(channel)))
+    thread.start()
+    try:
+        for _ in range(100):
+            pending = get_hitl_queue().list_pending_for_session("sess-a")
+            if pending:
+                break
+            time.sleep(0.02)
+        try:
+            _post(base_url + "/sessions/sess-a/hitl/answer",
+                  body={"request_id": pending[0].request_id, **form},
+                  csrf=handle.csrf_token)
+        except urllib.error.HTTPError:
+            pass
+        thread.join(timeout=4.0)
+    finally:
+        handle.shutdown()
+    assert received == {"answer": expected}
+    # The queued note is neither merged into the answer nor thrown away.
+    assert [n["note"] for n in pending_chat_notes(
+        db_path=cfg.web_db_path, session_id="sess-a")] == ["queued"]

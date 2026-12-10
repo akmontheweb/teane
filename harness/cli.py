@@ -3728,6 +3728,10 @@ def human_gatekeeper_node(state: dict[str, Any]) -> dict[str, Any]:
             from harness.hitl import get_channel as _get_channel
             _get_channel().wait_for_manual_edit(spec_path)
 
+            # An edit is not a refinement: the visit that follows it, when
+            # the check corrects the edit, must not use one up.
+            loop_counter[gate_attempts_key] = attempt - 1
+
             # Reload the manually edited file into messages[0] (system prompt)
             if os.path.isfile(spec_path):
                 try:
@@ -3836,7 +3840,7 @@ def discovery_interview_loop(state: dict[str, Any]) -> dict[str, Any]:
         print("Type 'DONE' to finalize this phase or 'SUSPEND' to save & quit.")
         print("-" * 80)
         response = (channel.notes("User Response") or "").strip()
-        if response.upper() == "SUSPEND":
+        if response.upper() == "SUSPEND" or getattr(channel, "interrupted", False) is True:
             return _discovery_suspend(state, node_state, messages, phase_label)
         if response.upper() == "DONE":
             node_state["discovery_complete"] = True
@@ -3920,7 +3924,9 @@ def discovery_interview_loop(state: dict[str, Any]) -> dict[str, Any]:
     ]
     grouped: dict[str, list[str]] = {}
     for item in collected:
-        line = f"  - {item['qid']}: {item['answer']}"
+        # With its question: the document the answers go into does not carry
+        # the interview's ids.
+        line = f"  - {item['qid']}: {item['text']} → {item['answer']}"
         if item["accepted_recommendation"]:
             line += "  [accepted recommendation]"
         if item["skipped"]:
@@ -3981,6 +3987,85 @@ def discovery_interview_loop(state: dict[str, Any]) -> dict[str, Any]:
     return {"messages": messages, "node_state": node_state}
 
 
+async def discovery_interview_node(state: dict[str, Any]) -> dict[str, Any]:
+    """The interview step of the graph: a person answers it with
+    ``--spec-discovery true``, the harness otherwise."""
+    if state.get("harness_answers_discovery"):
+        return await _answer_discovery_unattended(state)
+    # In a thread: the interview blocks on the person.
+    return await asyncio.to_thread(discovery_interview_loop, state)
+
+
+async def _answer_discovery_unattended(state: dict[str, Any]) -> dict[str, Any]:
+    """Answer the interview without a person: the recommendation each question
+    came with, else one drafted from the specification, the workspace and
+    experience, preferring the simplest. One round settles the phase."""
+    from harness import spec_questions
+    from harness.gateway import (
+        DEFAULT_SPEC_QUESTIONS_MAX,
+        DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS,
+    )
+    from harness.graph import _budget_knob, get_gateway, get_gateway_config
+
+    node_state = dict(state.get("node_state", {}))
+    messages = list(state.get("messages", []))
+    gate = state.get("current_gate", "REQUIREMENTS")
+    phase = gate if gate in ("REQUIREMENTS", "ARCHITECTURE") else "ARCHITECTURE"
+    node_state.pop("user_done_with_critical", None)
+    already = node_state.get("discovery_complete", False)
+    node_state["discovery_complete"] = True
+    node_state["discovery_critical_remaining"] = 0
+    asked = [
+        q for module in (state.get("discovery_questions") or {}).get("modules", [])
+        for q in module.get("questions", []) or [] if isinstance(q, dict)]
+    if already or not asked:
+        return {"messages": messages, "node_state": node_state}
+
+    gw_cfg = get_gateway_config()
+    limit = int(getattr(gw_cfg, "spec_questions_max", DEFAULT_SPEC_QUESTIONS_MAX))
+    questions = spec_questions.merge([
+        spec_questions.Question(
+            " ".join(str(q.get("text") or "").split()), bool(q.get("critical")),
+            "interview",
+            recommended=" ".join(str(q.get("suggested_answer") or "").split()),
+            basis="the interview's recommendation")
+        for q in asked if str(q.get("text") or "").strip()], limit=limit)
+    workspace = state.get("workspace_path") or os.getcwd()
+    config = state.get("harness_config") or {}
+    earlier = spec_questions.person_answers(workspace)
+    budget = float(state.get("budget_remaining_usd", 0.0))
+    missing = [q for q in questions if not q.recommended]
+    gateway = get_gateway()
+    if missing and gateway is not None and budget >= _budget_knob("low_budget_skip_usd"):
+        name = "SPEC_REQUIREMENTS.md" if phase == "REQUIREMENTS" else "SPEC_ARCHITECTURE.md"
+        # The request being worked on is the first message after the system's.
+        request = next((str(m.get("content", "")) for m in messages
+                        if m.get("role") == "user"), "")
+        budget = await spec_questions.draft(
+            missing, gateway=gateway, gate=phase,
+            spec_text=_read_spec_file(os.path.join(workspace, "docs", name)) or "(none yet)",
+            product_spec=request,
+            around=spec_questions.surroundings(workspace, config, int(getattr(
+                gw_cfg, "spec_questions_surroundings_chars",
+                DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS))),
+            budget=budget, earlier=earlier)
+    spec_questions.recall(questions, earlier)
+    for question in questions:
+        if not question.recommended:
+            question.recommended = "Choose the simplest option that works with what is already there."
+            question.basis = "experience"
+    answers = spec_questions.drafted(questions)
+    record = spec_questions.record(workspace, phase, answers)
+    messages.append({"role": "user", "content": "\n".join(
+        [f"[Discovery Response - {phase}] (Round "
+         f"{node_state.get('discovery_question_count', 0)}):"]
+        + [f"  - {a.question.text} → {a.text} ({a.by})" for a in answers])})
+    logger.info("[discovery] The harness answered %d %s question(s). See %s.",
+                len(answers), phase, record)
+    return {"messages": messages, "node_state": node_state,
+            "budget_remaining_usd": budget}
+
+
 def _ask_one_discovery_question(
     channel: Any, qid: str, suggested: str, is_critical: bool,
 ) -> tuple[str, str]:
@@ -4004,7 +4089,8 @@ def _ask_one_discovery_question(
     for attempt in range(2):
         raw = (channel.notes(prompt_label) or "").strip()
         upper = raw.upper()
-        if upper == "SUSPEND":
+        # Closed or interrupted input accepts nothing: save and quit.
+        if upper == "SUSPEND" or getattr(channel, "interrupted", False) is True:
             return ("", "SUSPEND")
         if upper == "DONE":
             return ("", "DONE")
@@ -6451,6 +6537,7 @@ async def _reusable_architecture(
     config: dict[str, Any],
     low_budget_skip_usd: float,
     user_goal: str,
+    ask_person: bool = False,
 ) -> tuple[str, float]:
     """``(the architecture text a --reuse-specs run may build from, budget)``.
 
@@ -6466,6 +6553,9 @@ async def _reusable_architecture(
 
     With ``architecture.enabled`` false nothing is written: an on-stack
     document is still reused, an off-stack one is moved aside.
+
+    With ``ask_person`` a person answers what a kept document leaves open,
+    and the questions about one written again.
     """
     from harness.graph import _configured_backend_language
     from harness.stack_policy import architecture_stack_violations
@@ -6482,8 +6572,21 @@ async def _reusable_architecture(
             )
     if not arch_content:
         return "", budget_usd
+    from harness import spec_questions
+    from harness.hitl import HitlChannelUnavailable
+
     violations = architecture_stack_violations(arch_content, backend)
     if not violations:
+        if ask_person and os.path.isfile(current):
+            budget_usd, changed = await _answer_spec_questions(
+                current, "ARCHITECTURE", spec_questions.marked_open(arch_content),
+                gateway=gateway, config=config, budget_usd=budget_usd,
+                product_spec=_read_spec_file(requirements_path) or "",
+                ask_person=True, budget_floor_usd=low_budget_skip_usd,
+                answered=[],
+            )
+            if changed:
+                arch_content = _read_spec_file(current) or arch_content
         return arch_content, budget_usd
 
     def _set_aside(reason: str) -> tuple[str, float]:
@@ -6524,7 +6627,11 @@ async def _reusable_architecture(
             config=config,
             low_budget_skip_usd=low_budget_skip_usd,
             user_goal=user_goal,
+            ask_person=ask_person,
         )
+    except (spec_questions.Stopped, HitlChannelUnavailable):
+        # A person was to answer: never build on without them.
+        raise
     except Exception as exc:  # noqa: BLE001 — same fallback as a fresh run
         budget_usd = getattr(exc, "budget_usd", budget_usd)
         # A failure after the new document was written (in its review) leaves
@@ -7078,6 +7185,7 @@ async def _check_requirements_spec(
     product_spec: str,
     decide_conflicts: bool,
     budget_floor_usd: float,
+    ask_conflicts: bool = False,
 ) -> float:
     """ADR-0017 — check the requirements specification before anything is built
     from it. Returns the (possibly reduced) budget. Non-fatal."""
@@ -7090,6 +7198,7 @@ async def _check_requirements_spec(
         settings=spec_check.CheckSettings.from_config(config),
         product_spec=product_spec,
         decide_conflicts=decide_conflicts,
+        ask_conflicts=ask_conflicts,
         budget_floor_usd=budget_floor_usd,
     )
     return result.budget_remaining_usd
@@ -7114,7 +7223,7 @@ async def _answer_spec_questions(
         DEFAULT_SPEC_QUESTIONS_MAX,
         DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS,
     )
-    from harness.graph import _ANSWERS_HEADING, _work_in_answers, get_gateway_config
+    from harness.graph import _work_in_answers, get_gateway_config
     from harness.hitl import get_channel
 
     gw_cfg = get_gateway_config()
@@ -7125,6 +7234,7 @@ async def _answer_spec_questions(
     if not questions or not spec_text:
         return budget_usd, False
     workspace = os.path.dirname(os.path.dirname(os.path.abspath(spec_path)))
+    earlier = spec_questions.person_answers(workspace)
     if budget_usd >= budget_floor_usd:
         budget_usd = await spec_questions.draft(
             questions, gateway=gateway, gate=gate, spec_text=spec_text,
@@ -7132,8 +7242,9 @@ async def _answer_spec_questions(
             around=spec_questions.surroundings(workspace, config, int(getattr(
                 gw_cfg, "spec_questions_surroundings_chars",
                 DEFAULT_SPEC_QUESTIONS_SURROUNDINGS_CHARS))),
-            budget=budget_usd, llm_dispatch_config=config.get("llm_dispatch", {}),
+            budget=budget_usd, earlier=earlier,
         )
+    spec_questions.recall(questions, earlier)
     if ask_person:
         print(f"\n[Spec questions] {len(questions)} open question(s) about the "
               f"{gate.lower()} specification.")
@@ -7154,19 +7265,66 @@ async def _answer_spec_questions(
         return budget_usd, False
     from harness.metrics import write_atomic
 
-    write_atomic(spec_path, f"{spec_text.rstrip()}\n\n## {_ANSWERS_HEADING}\n\n{lines}\n")
+    # A contradiction answered here is no longer open; its row goes before
+    # the rewrite, which keeps the table as it finds it.
+    decided = spec_questions.without_rows(spec_text, answers)
+    write_atomic(spec_path, spec_questions.with_answers(decided, lines))
+    done = False
     if budget_usd >= budget_floor_usd:
-        # On a loss or a failed call the answers stay as their own section.
-        _done, budget_usd, _usage = await _work_in_answers(
+        done, budget_usd, _usage = await _work_in_answers(
             spec_path, gate, gateway=gateway, budget=budget_usd,
             llm_dispatch_config=config.get("llm_dispatch", {}),
             harness_config=config)
+    if not done and decided != spec_text:
+        # Not worked in: the answers stay as their own section, and the text
+        # still contradicts itself, so the rows stay too.
+        write_atomic(spec_path, spec_questions.with_answers(spec_text, lines))
     return budget_usd, True
+
+
+async def _settle_contradictions(
+    spec_path: str, *, gateway: Any, config: dict[str, Any], budget_usd: float,
+    product_spec: str, ask_person: bool, budget_floor_usd: float,
+    answered: list[Any], also_ask: Optional[list[Any]] = None,
+) -> float:
+    """Check the requirements and answer what the check leaves open; returns
+    the budget left. ``also_ask`` are questions asked with the first of them.
+
+    With a person to ask, every contradiction the check confirms is theirs:
+    it is left open and asked, and one found after their answers is asked
+    once more. Otherwise the check decides them and the harness answers the
+    ones it could not."""
+    from harness import spec_questions
+
+    async def _check(budget: float) -> float:
+        return await _check_requirements_spec(
+            spec_path, gateway, config, budget, product_spec=product_spec,
+            decide_conflicts=not ask_person, ask_conflicts=ask_person,
+            budget_floor_usd=budget_floor_usd)
+
+    budget_usd = await _check(budget_usd)
+    for round_ in range(2 if ask_person else 1):
+        asked = {a.question.text for a in answered}
+        questions = [
+            q for q in spec_questions.open_contradictions(_read_spec_file(spec_path) or "")
+            if q.text not in asked]
+        if round_ == 0:
+            questions = list(also_ask or []) + questions
+        budget_usd, changed = await _answer_spec_questions(
+            spec_path, "REQUIREMENTS", questions, gateway=gateway, config=config,
+            budget_usd=budget_usd, product_spec=product_spec,
+            ask_person=ask_person, budget_floor_usd=budget_floor_usd,
+            answered=answered)
+        if not changed:
+            break
+        budget_usd = await _check(budget_usd)
+    return budget_usd
 
 
 async def _reviewed_and_checked(
     spec_path: str, gateway: Any, config: dict[str, Any], budget_usd: float, *,
-    product_spec: str, budget_floor_usd: float,
+    product_spec: str, budget_floor_usd: float, ask_person: bool = False,
+    answered: Optional[list[Any]] = None,
 ) -> tuple[str, float]:
     """The requirements gate, with every text a person approves checked.
 
@@ -7185,11 +7343,19 @@ async def _reviewed_and_checked(
         if (_read_spec_file(spec_path) or "") == shown:
             return approved, budget_usd
         before_check = _read_spec_file(spec_path) or ""
-        budget_usd = await _check_requirements_spec(
-            spec_path, gateway, config, budget_usd,
-            product_spec=product_spec, decide_conflicts=True,
-            budget_floor_usd=budget_floor_usd,
-        )
+        if ask_person:
+            answered = [] if answered is None else answered
+            budget_usd = await _settle_contradictions(
+                spec_path, gateway=gateway, config=config, budget_usd=budget_usd,
+                product_spec=product_spec, ask_person=True,
+                budget_floor_usd=budget_floor_usd, answered=answered,
+            )
+        else:
+            budget_usd = await _check_requirements_spec(
+                spec_path, gateway, config, budget_usd,
+                product_spec=product_spec, decide_conflicts=True,
+                budget_floor_usd=budget_floor_usd,
+            )
         after_check = _read_spec_file(spec_path) or ""
         if after_check == before_check:
             return after_check or approved, budget_usd
@@ -8698,7 +8864,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     if getattr(args, "spec_discovery", False):
         from harness.hitl import get_channel as _get_hitl_channel
 
-        if not _get_hitl_channel().is_interactive():
+        if not _get_hitl_channel().can_ask():
             _why = (
                 "--spec-discovery true asks a person to answer the "
                 "specification's open questions, and nobody can be asked here "
@@ -9029,6 +9195,11 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 "they are.", _stale)
             args.reuse_docs = False
 
+    # What a person answered survives the reset below, which deletes docs/.
+    from harness import spec_questions as _spec_questions
+
+    _person_answers = _spec_questions.person_answers(workspace_path)
+
     # --new-build cleanup runs BEFORE GitGuardian creates the session's
     # patch branch, so the new branch forks from a clean base. The reset is
     # destructive (deletes most files at workspace root and commits the
@@ -9171,6 +9342,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
     spec_override: Optional[str] = None
     manifest_path: Optional[str] = None
     reuse_docs = getattr(args, "reuse_docs", False)
+    if (not change_request_mode and not reuse_docs
+            and getattr(args, "flow", "build") != "deploy"):
+        _spec_questions.restart(workspace_path, _person_answers)
     if getattr(args, "flow", "build") == "deploy":
         # ADR-0015: deployment involves no model, so it neither reads nor
         # synthesises a specification.
@@ -9193,38 +9367,32 @@ async def cmd_run(args: argparse.Namespace) -> int:
             # documents: it neither corrects the specification nor rewrites
             # the architecture (review of cf14b7b).
             _verifying = getattr(args, "flow", "build") == "test"
-            if not _verifying:
+            _ask = bool(getattr(args, "spec_discovery", False))
+            from harness import spec_questions
+            from harness.hitl import HitlChannelUnavailable
+
+            if not _verifying and _ask:
+                # A reused document was answered when it was written; a person
+                # asked for now is shown what is still undecided in it.
+                try:
+                    budget_usd = await _settle_contradictions(
+                        spec_req_path, gateway=gateway, config=config,
+                        budget_usd=budget_usd,
+                        product_spec=preloaded_consolidated_spec or "",
+                        ask_person=True, budget_floor_usd=low_budget_skip_usd,
+                        answered=[],
+                        also_ask=spec_questions.marked_open(
+                            _read_spec_file(spec_req_path) or ""),
+                    )
+                except (spec_questions.Stopped, HitlChannelUnavailable) as stop:
+                    logger.warning("[spec_questions] %s. Nothing is built.", stop)
+                    return 1
+            elif not _verifying:
                 budget_usd = await _check_requirements_spec(
                     spec_req_path, gateway, config, budget_usd,
                     product_spec=preloaded_consolidated_spec or "",
                     decide_conflicts=False, budget_floor_usd=low_budget_skip_usd,
                 )
-                # A reused document was answered when it was written; a person
-                # asked for now is shown what is still undecided in it.
-                if getattr(args, "spec_discovery", False):
-                    from harness import spec_questions
-
-                    _reused = _read_spec_file(spec_req_path) or ""
-                    try:
-                        budget_usd, _changed = await _answer_spec_questions(
-                            spec_req_path, "REQUIREMENTS",
-                            spec_questions.open_contradictions(_reused)
-                            + spec_questions.marked_open(_reused),
-                            gateway=gateway, config=config, budget_usd=budget_usd,
-                            product_spec=preloaded_consolidated_spec or "",
-                            ask_person=True, budget_floor_usd=low_budget_skip_usd,
-                            answered=[],
-                        )
-                    except spec_questions.Stopped as stop:
-                        logger.warning("[spec_questions] %s. Nothing is built.", stop)
-                        return 1
-                    if _changed:
-                        budget_usd = await _check_requirements_spec(
-                            spec_req_path, gateway, config, budget_usd,
-                            product_spec=preloaded_consolidated_spec or "",
-                            decide_conflicts=False,
-                            budget_floor_usd=low_budget_skip_usd,
-                        )
             _raw_spec = _read_spec_file(spec_req_path) or ""
             spec_override = _slim_spec_for_prompt(_raw_spec)
             logger.info(
@@ -9240,18 +9408,23 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 if os.path.exists(spec_arch_path) else ""
             )
             if not _verifying:
-                arch_content, budget_usd = await _reusable_architecture(
-                    arch_content,
-                    requirements_path=spec_req_path,
-                    output_dir=os.path.dirname(spec_arch_path),
-                    gateway=gateway,
-                    budget_usd=budget_usd,
-                    config=config,
-                    low_budget_skip_usd=low_budget_skip_usd,
-                    user_goal=_derive_user_goal(
-                        getattr(args, "prompt", None), preloaded_consolidated_spec,
-                    ),
-                )
+                try:
+                    arch_content, budget_usd = await _reusable_architecture(
+                        arch_content,
+                        requirements_path=spec_req_path,
+                        output_dir=os.path.dirname(spec_arch_path),
+                        gateway=gateway,
+                        budget_usd=budget_usd,
+                        config=config,
+                        low_budget_skip_usd=low_budget_skip_usd,
+                        user_goal=_derive_user_goal(
+                            getattr(args, "prompt", None), preloaded_consolidated_spec,
+                        ),
+                        ask_person=_ask,
+                    )
+                except (spec_questions.Stopped, HitlChannelUnavailable) as stop:
+                    logger.warning("[spec_questions] %s. Nothing is built.", stop)
+                    return 1
             if arch_content:
                 spec_override = (
                     f"{spec_override}\n\n"
@@ -9424,31 +9597,18 @@ async def cmd_run(args: argparse.Namespace) -> int:
             )
             # ADR-0017 — before the review gate and the architecture, so both
             # see the corrected specification.
-            # With a person to ask, contradictions are theirs to decide.
-            budget_usd = await _check_requirements_spec(
-                spec_path, gateway, config, budget_usd,
-                product_spec=preloaded_consolidated_spec or "",
-                decide_conflicts=not ask_person, budget_floor_usd=low_budget_skip_usd,
-            )
-            budget_usd, _changed = await _answer_spec_questions(
-                spec_path, "REQUIREMENTS",
-                spec_questions.open_contradictions(_read_spec_file(spec_path) or ""),
-                gateway=gateway, config=config, budget_usd=budget_usd,
+            budget_usd = await _settle_contradictions(
+                spec_path, gateway=gateway, config=config, budget_usd=budget_usd,
                 product_spec=preloaded_consolidated_spec or "",
                 ask_person=ask_person, budget_floor_usd=low_budget_skip_usd,
                 answered=answered,
             )
-            if _changed:
-                budget_usd = await _check_requirements_spec(
-                    spec_path, gateway, config, budget_usd,
-                    product_spec=preloaded_consolidated_spec or "",
-                    decide_conflicts=True, budget_floor_usd=low_budget_skip_usd,
-                )
             logger.info("[requirements] Specification synthesized. Entering review loop.")
             _raw_reviewed_spec, budget_usd = await _reviewed_and_checked(
                 spec_path, gateway, config, budget_usd,
                 product_spec=preloaded_consolidated_spec or "",
                 budget_floor_usd=low_budget_skip_usd,
+                ask_person=ask_person, answered=answered,
             )
             spec_override = _slim_spec_for_prompt(_raw_reviewed_spec)
             if _source is not None:
@@ -9595,6 +9755,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
             # Discovery (both requirements + architecture interviews)
             # runs only when --spec-discovery true is explicitly passed.
             skip_discovery=not getattr(args, "spec_discovery", False),
+            # An interview that runs all the same (change requests,
+            # generated specs) is then the harness's to answer.
+            harness_answers_discovery=not getattr(args, "spec_discovery", False),
             # When False (default), the security-scan router short-circuits to
             # END instead of routing into deployment_discovery_node. See
             # route_after_security_scan in harness/graph.py.
@@ -14455,8 +14618,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "When true, you answer the open questions about the "
             "specifications before patching (in change-request mode, the "
-            "full discovery interview). When false (default), the harness "
-            "answers them itself."
+            "discovery interview). When false (default), nobody is asked: the "
+            "harness answers them and records the answers in "
+            "docs/SPEC_QUESTIONS.md."
         ),
     )
     patch_parser.add_argument(

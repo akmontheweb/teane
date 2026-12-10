@@ -85,7 +85,7 @@ def test_suspend_stops_with_the_answers_so_far():
     assert [a.text for a in stop.value.answers] == ["yes"]
 
 
-def test_the_record_replaces_one_gates_answers(tmp_path):
+def test_the_record_updates_a_question_per_gate(tmp_path):
     q = sq.Question("A | B?", basis="stack")
     sq.record(str(tmp_path), "REQUIREMENTS", [sq.Answer(q, "old", sq.HARNESS)])
     sq.record(str(tmp_path), "ARCHITECTURE", [sq.Answer(q, "arch", sq.PERSON)])
@@ -170,3 +170,291 @@ def test_with_a_person_their_answer_is_used(tmp_path, monkeypatch):
         hitl.reset_channel()
     assert changed and "A: PostgreSQL (person)" in handed[0]
     assert "| Database? | PostgreSQL | person | - |" in record
+
+
+# Review of b52d2fa, 2026-12-10.
+
+
+@pytest.mark.parametrize("line", [
+    "- The booking is to be confirmed by the user.",
+    "- The status shown is `TBC` until it is paid.",
+    '- A row without a date shows "TBD".',
+    "- An open question type accepts free text.",
+])
+def test_ordinary_requirement_words_are_not_open_questions(line):
+    assert sq.marked_open(f"# Spec\n\n{line}\n") == []
+
+
+@pytest.mark.parametrize("line", [
+    "- Retention: to be decided.", "- Hosting is to be confirmed with the client",
+    "- Open question: which currency?", "- Currency TBC",
+])
+def test_what_is_marked_undecided_still_is(line):
+    assert len(sq.marked_open(f"# Spec\n\n{line}\n")) == 1
+
+
+def test_answers_not_yet_worked_in_are_not_asked_again():
+    spec = "# Spec\n\n## Answers to open questions\n\n- Q: Retention is TBD?\n  A: 1y (person)\n"
+    assert sq.marked_open(spec) == []
+
+
+def test_later_answers_join_the_section_already_there():
+    once = sq.with_answers("# Spec\n", "- Q: A?\n  A: a (person)")
+    twice = sq.with_answers(once, "- Q: B?\n  A: b (harness)")
+    assert twice.count("## Answers to open questions") == 1
+    assert twice.index("Q: A?") < twice.index("Q: B?")
+
+
+def test_the_record_keeps_earlier_questions(tmp_path):
+    root = str(tmp_path)
+    sq.record(root, "REQUIREMENTS", [sq.Answer(sq.Question("A?"), "a", sq.PERSON)])
+    sq.record(root, "REQUIREMENTS", [sq.Answer(sq.Question("B?"), "b", sq.HARNESS)])
+    sq.record(root, "REQUIREMENTS", [])
+    text = (tmp_path / "docs" / "SPEC_QUESTIONS.md").read_text()
+    assert "| A? | a | person |" in text and "| B? | b | harness |" in text
+
+
+def test_a_rebuild_keeps_only_what_a_person_answered(tmp_path):
+    root = str(tmp_path)
+    sq.record(root, "REQUIREMENTS", [
+        sq.Answer(sq.Question("A | B?"), "x | y", sq.PERSON),
+        sq.Answer(sq.Question("C?"), "c", sq.HARNESS)])
+    kept = sq.person_answers(root)
+    assert kept == [("REQUIREMENTS", "A | B?", "x | y")]
+    (tmp_path / "docs" / "SPEC_QUESTIONS.md").unlink()
+    sq.restart(root, kept)
+    assert sq.person_answers(root) == kept
+    sq.restart(root, [])
+    assert not (tmp_path / "docs" / "SPEC_QUESTIONS.md").exists()
+
+
+def test_an_earlier_answer_is_the_draft_and_stays_the_persons():
+    question = sq.Question("Which database?", recommended="SQLite", basis="experience")
+    sq.recall([question], [("REQUIREMENTS", "which database", "PostgreSQL")])
+    (answer,) = sq.drafted([question])
+    assert (answer.text, answer.by) == ("PostgreSQL", sq.PERSON)
+
+
+def test_closed_input_stops_instead_of_accepting():
+    class _Closed(_Channel):
+        interrupted = True
+
+    with pytest.raises(sq.Stopped):
+        sq.ask_person(_Closed(), "REQUIREMENTS", _questions(("A?", "a")))
+
+
+def test_a_closed_terminal_is_reported_by_the_channel(monkeypatch):
+    def _eof(_prompt):
+        raise EOFError
+
+    monkeypatch.setattr(hitl, "_auto_approve", lambda: False)
+    monkeypatch.setattr("builtins.input", _eof)
+    channel = hitl.StdinChannel()
+    assert channel.notes("A?") == "" and channel.interrupted
+
+
+def test_recorded_answers_can_be_asked_and_fail_closed(tmp_path):
+    path = tmp_path / "answers.json"
+    path.write_text(json.dumps([{"prompt": "Database", "answer": "SQLite"}]))
+    channel = hitl.FileChannel(str(path))
+    assert channel.can_ask() and not channel.is_interactive()
+    with pytest.raises(hitl.HitlChannelUnavailable):
+        channel.notes("Something else?")
+
+
+def test_a_draft_reply_cut_short_keeps_the_rows_it_has():
+    questions = [sq.Question("A?"), sq.Question("B?")]
+    gateway = _Gateway('{"answers": [{"n": 1, "answer": "yes", "basis": "stack"}, {"n": 2, "ans')
+    asyncio.run(sq.draft(questions, gateway=gateway, gate="REQUIREMENTS",
+                         spec_text="S", product_spec="", around="", budget=1.0))
+    assert [q.recommended for q in questions] == ["yes", ""]
+
+
+_OPEN_ROW = (
+    "# Spec\n\nRecords are stored.\n\n## Checked by hand\n\n"
+    "| Story | Criterion | Kind | Why |\n|---|---|---|---|\n"
+    "| STORY-001 | Empty | open-contradiction | 404 here, 200 there |\n"
+    "| STORY-002 | Load | load-at-scale | 500 users |\n")
+
+
+@pytest.mark.parametrize("worked_in", [True, False])
+def test_an_answered_contradiction_is_no_longer_open(tmp_path, monkeypatch, worked_in):
+    (tmp_path / "docs").mkdir()
+    spec = tmp_path / "docs" / "SPEC_REQUIREMENTS.md"
+    spec.write_text(_OPEN_ROW)
+
+    async def work_in(path, gate, **kw):
+        return worked_in, kw["budget"], None
+
+    monkeypatch.setattr(graph, "_work_in_answers", work_in)
+    gateway = _Gateway(json.dumps({"answers": [{"n": 1, "answer": "200", "basis": "stack"}]}))
+    asyncio.run(cli._answer_spec_questions(
+        str(spec), "REQUIREMENTS", sq.open_contradictions(_OPEN_ROW), gateway=gateway,
+        config={}, budget_usd=1.0, product_spec="", ask_person=False,
+        budget_floor_usd=0.05, answered=[]))
+    from harness import spec_criteria
+    left = [r.title for r in spec_criteria.parse_hand_checks(spec.read_text())]
+    # Not worked in, the text still contradicts itself and the row stays.
+    assert left == (["Load"] if worked_in else ["Empty", "Load"])
+    assert "A: 200 (harness)" in spec.read_text()
+
+
+def test_the_answers_do_not_count_against_the_size_of_a_rewrite():
+    body = "# Spec\n\n" + "Records are stored for later reading.\n" * 40
+    answered = sq.with_answers(body, "- Q: How long?\n  A: one year (harness)\n" * 40)
+    assert graph._rewrite_losses(answered, body, "REQUIREMENTS") == []
+
+
+def test_the_interviews_answers_reach_the_document():
+    lines = "\n".join(graph._discovery_sections([
+        {"role": "user", "content": "Run discovery on this."},
+        {"role": "user", "content": "[Discovery Response - REQUIREMENTS] (Round 1):\n"
+                                    "  - Q1: Database? → PostgreSQL"}]))
+    assert "PostgreSQL" in lines and "Run discovery" not in lines
+
+
+def test_without_the_flag_the_harness_answers_the_interview(tmp_path, monkeypatch):
+    monkeypatch.setattr(graph, "get_gateway", lambda: None)
+    monkeypatch.setattr(cli, "discovery_interview_loop",
+                        lambda _state: pytest.fail("nobody is to be asked"))
+    out = asyncio.run(cli.discovery_interview_node({
+        "harness_answers_discovery": True, "current_gate": "REQUIREMENTS",
+        "workspace_path": str(tmp_path), "messages": [], "node_state": {},
+        "budget_remaining_usd": 1.0,
+        "discovery_questions": {"modules": [{"name": "Data", "questions": [
+            {"id": "Q1", "text": "Database?", "suggested_answer": "SQLite", "critical": True},
+            {"id": "Q2", "text": "Sort order?"}]}]},
+    }))
+    said = out["messages"][-1]["content"]
+    assert "Database? → SQLite (harness)" in said and "Sort order? →" in said
+    assert out["node_state"]["discovery_complete"]
+    assert graph.route_after_discovery(
+        {"node_state": out["node_state"], "current_gate": "REQUIREMENTS"}) == "write_spec_node"
+    assert "| Database? | SQLite | harness |" in (
+        tmp_path / "docs" / "SPEC_QUESTIONS.md").read_text()
+
+
+def test_a_person_is_asked_about_a_reused_architecture(tmp_path, monkeypatch):
+    (tmp_path / "docs").mkdir()
+    arch = tmp_path / "docs" / "SPEC_ARCHITECTURE.md"
+    arch.write_text("# Architecture\n\nHosting is TBD.\n")
+    asked = []
+
+    async def answer(path, gate, questions, **kw):
+        asked.extend((gate, q.text, kw["ask_person"]) for q in questions)
+        return kw["budget_usd"], False
+
+    monkeypatch.setattr(cli, "_answer_spec_questions", answer)
+    asyncio.run(cli._reusable_architecture(
+        arch.read_text(), requirements_path=str(tmp_path / "docs" / "SPEC_REQUIREMENTS.md"),
+        output_dir=str(tmp_path / "docs"), gateway=None, budget_usd=1.0, config={},
+        low_budget_skip_usd=0.05, user_goal="", ask_person=True))
+    assert [(g, p) for g, _t, p in asked] == [("ARCHITECTURE", True)]
+
+
+@pytest.mark.parametrize("ask_person, modes", [
+    # The check decides, the harness answers what it left, and it is read again.
+    (False, [(True, False), (True, False)]),
+    # Conflicts are the person's: asked, and a new one asked once more.
+    (True, [(False, True), (False, True), (False, True)]),
+])
+def test_who_settles_the_contradictions(tmp_path, monkeypatch, ask_person, modes):
+    (tmp_path / "docs").mkdir()
+    spec = tmp_path / "docs" / "SPEC_REQUIREMENTS.md"
+    spec.write_text(_OPEN_ROW)
+    seen: list = []
+    asked: list = []
+    found = iter(["Empty", "Newer", "Newest"])
+
+    async def check(path, gateway, config, budget, **kw):
+        seen.append((kw["decide_conflicts"], kw.get("ask_conflicts", False)))
+        spec.write_text(_OPEN_ROW.replace("| Empty |", f"| {next(found)} |"))
+        return budget
+
+    async def answer(path, gate, questions, **kw):
+        asked.append([q.row[1] for q in questions])
+        kw["answered"].extend(sq.Answer(q, "x", sq.PERSON) for q in questions)
+        return kw["budget_usd"], bool(questions)
+
+    monkeypatch.setattr(cli, "_check_requirements_spec", check)
+    monkeypatch.setattr(cli, "_answer_spec_questions", answer)
+    asyncio.run(cli._settle_contradictions(
+        str(spec), gateway=None, config={}, budget_usd=1.0, product_spec="",
+        ask_person=ask_person, budget_floor_usd=0.05, answered=[]))
+    assert seen == modes
+    assert asked == ([["Empty"], ["Newer"]] if ask_person else [["Empty"]])
+
+
+def test_a_manual_edit_at_the_gate_is_not_a_refinement(tmp_path, monkeypatch):
+    spec = tmp_path / "SPEC_REQUIREMENTS.md"
+    spec.write_text("# Spec\n")
+
+    class _Manual:
+        def prompt(self, *_a, **_kw):
+            return "m"
+
+        def wait_for_manual_edit(self, _path):
+            pass
+
+    monkeypatch.setattr(cli, "_gatekeeper_auto_approves", lambda **_kw: False)
+    hitl.set_channel(_Manual())
+    try:
+        out = cli.human_gatekeeper_node({
+            "current_gate": "REQUIREMENTS", "spec_requirements_path": str(spec),
+            "workspace_path": str(tmp_path), "messages": [],
+            "loop_counter": {"gate_requirements": 2}})
+    finally:
+        hitl.reset_channel()
+    assert out["loop_counter"]["gate_requirements"] == 2
+
+
+@pytest.mark.parametrize("line", [
+    "- Hosting: to be decided by the product owner", "- Date to be confirmed by the client",
+    "- Pricing is to be determined before launch", "- The layout is to be decided during design",
+    "- Open question for the client: which currency?",
+])
+def test_open_points_that_say_who_or_when(line):
+    assert len(sq.marked_open(f"# Spec\n\n{line}\n")) == 1
+
+
+def test_a_channel_lost_part_way_keeps_the_answers(tmp_path):
+    class _Lost(_Channel):
+        def notes(self, message):
+            if self.asked:
+                raise hitl.HitlChannelUnavailable("webhook gone")
+            return super().notes(message)
+
+    with pytest.raises(sq.Stopped) as stop:
+        sq.ask_person(_Lost("yes"), "REQUIREMENTS", _questions(("A?", "a"), ("B?", "b")))
+    assert [a.text for a in stop.value.answers] == ["yes"]
+
+
+@pytest.mark.parametrize("basis, expected", [
+    ("experience", "PostgreSQL"),   # their answer stands
+    ("product spec", "SQLite"),     # the product specification has changed since
+])
+def test_an_earlier_answer_yields_only_to_the_product_spec(basis, expected):
+    question = sq.Question("Database?", recommended="SQLite", basis=basis)
+    sq.recall([question], [("REQUIREMENTS", "Database?", "PostgreSQL")])
+    assert question.recommended == expected
+    # Either way the person's own answer is in front of them.
+    assert "PostgreSQL" in question.recommended + question.basis
+
+
+def test_closed_input_accepts_nothing_in_the_interview():
+    class _Closed(_Channel):
+        interrupted = True
+
+    assert cli._ask_one_discovery_question(_Closed(), "Q1", "SQLite", False) == ("", "SUSPEND")
+
+
+def test_a_contradiction_on_a_story_quotes_both_statements():
+    from harness import spec_check
+
+    rows = spec_check._hand_rows("# S\n", [spec_check.Finding(
+        kind=spec_check.CONFLICT, story_key="STORY-002", title="Leap day",
+        quote_a="shows on 28 February", quote_b="shows on 1 March",
+        example="born 29 February", outcome=spec_check.OPEN)], {}, "")
+    (question,) = sq.open_contradictions(
+        spec_check.spec_criteria.write_hand_checks("# S\n", rows))
+    assert "28 February" in question.text and "1 March" in question.text

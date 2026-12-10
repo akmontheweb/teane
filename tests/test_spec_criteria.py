@@ -722,3 +722,33 @@ class TestSectionReFences:
         text = ("## A\n\n~~~\n## Assumptions\n~~~\n\n## Assumptions\n\ngone\n\n## B\n\nstays\n")
         out = sc.section_re("Assumptions", exact=False).sub("", text)
         assert "gone" not in out and "stays" in out and "~~~" in out
+
+
+# Review of b52d2fa: one stray fence hid every later section.
+
+_TABLE = ("## Checked by hand\n\n| Story | Criterion | Kind | Why |\n|---|---|---|---|\n"
+          "| STORY-001 | Empty | open-contradiction | why |\n")
+
+
+@pytest.mark.parametrize("stray", [
+    "``` inline ``` is how code is quoted here.",
+    "```",
+    "> ```\n> quoted and never closed",
+    "```\n\ntext\n\n```gherkin\n# a comment\n```",
+])
+def test_a_stray_fence_does_not_hide_later_sections(stray):
+    spec = f"# Spec\n\n## Notes\n\n{stray}\n\n## Assumptions\n\n- one\n\n{_TABLE}"
+    assert [r.title for r in spec_criteria.parse_hand_checks(spec)] == ["Empty"]
+    assert spec_criteria.section_re("Assumptions").search(spec)
+    assert spec_criteria.write_hand_checks(spec, []).count("## Checked by hand") == 0
+
+
+def test_a_heading_in_a_closed_block_is_still_no_heading():
+    spec = "## Notes\n\n```gherkin\n## Assumptions\n```\n\n> ```\n> ## Assumptions\n> ```\n"
+    assert spec_criteria.section_re("Assumptions").search(spec) is None
+
+
+def test_a_stray_fence_before_a_bare_block_hides_nothing():
+    spec = f"## Notes\n\n```\n\n{_TABLE}\n## Layout\n\n```\n  app/\n```\n"
+    assert [r.title for r in spec_criteria.parse_hand_checks(spec)] == ["Empty"]
+    assert spec_criteria.section_re("Layout").search(spec)

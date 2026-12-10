@@ -4728,18 +4728,28 @@ def make_request_handler(
             if not request_id or not choice:
                 self._send(400, "text/plain", "request_id + choice required\n")
                 return
+            entry = get_hitl_queue().get(request_id)
+            kind = str(entry.prompt.get("type") or "") if entry is not None else ""
             response = {"choice": choice, "extra_notes": extra_notes}
-            # Also drain any queued chat notes for this session and prepend.
-            try:
-                pending = consume_chat_notes(db_path=cfg.web_db_path, session_id=session_id)
-                if pending:
-                    note_block = "\n".join(pending)
-                    response["extra_notes"] = (
-                        (extra_notes + "\n\n" + note_block).strip()
-                        if extra_notes else note_block
-                    )
-            except Exception:  # noqa: BLE001
-                pass
+            # Queued chat notes are never part of an answer: merged into one,
+            # they turned SUSPEND into ordinary text and put unrelated words
+            # in a person's decision. The harness reads only ``answer``, so
+            # they stay queued; only a prompt that declares no type takes
+            # them, in ``extra_notes``.
+            if not kind:
+                try:
+                    pending = consume_chat_notes(db_path=cfg.web_db_path, session_id=session_id)
+                    if pending:
+                        note_block = "\n".join(pending)
+                        response["extra_notes"] = (
+                            (extra_notes + "\n\n" + note_block).strip()
+                            if extra_notes else note_block
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+            # ``answer`` is what HttpChannel reads. Without it every answer
+            # given here was replaced by the prompt's default.
+            response["answer"] = extra_notes if kind == "notes" else choice
             ok = get_hitl_queue().answer(request_id, response)
             if not ok:
                 self._send(404, "text/plain", "no pending HITL with that request_id\n")
@@ -5970,7 +5980,10 @@ def _render_hitl_prompt_body(
         return question_html, input_html, "Submit decision"
 
     question_html = (
-        f"<p class='hitl-question'><strong>Question:</strong> {_esc(message)}</p>"
+        # ``pre-line``: a specification question's draft and commands are on
+        # lines of their own.
+        "<p class='hitl-question' style='white-space:pre-line'>"
+        f"<strong>Question:</strong> {_esc(message)}</p>"
         if message else ""
     )
 
@@ -6006,8 +6019,8 @@ def _render_hitl_prompt_body(
     if kind == "notes":
         input_html = (
             "<input type='hidden' name='choice' value='ok'>"
-            "<label>Your notes<br>"
-            f"<textarea name='extra_notes' rows='4' cols='80' required{autofocus}></textarea></label>"
+            "<label>Your notes (leave empty to accept the default, if one is shown)<br>"
+            f"<textarea name='extra_notes' rows='4' cols='80'{autofocus}></textarea></label>"
         )
         return question_html, input_html, "Submit notes"
 

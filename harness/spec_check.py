@@ -909,7 +909,7 @@ async def _confirm_wrong(
 
 async def _confirm_conflict(
     model: _Model, context: str, finding: Finding,
-    decide: bool, attempts: int, settled: list[str],
+    decide: bool, attempts: int, settled: list[str], ask: bool = False,
 ) -> None:
     base = (
         ("# Decisions already recorded\n"
@@ -933,6 +933,9 @@ async def _confirm_conflict(
         return
     if second.get("both_can_hold") is not False:
         finding.outcome, finding.note = DROPPED, "a second reading found both can hold"
+        return
+    if ask:
+        finding.outcome, finding.note = OPEN, "left for a person to decide"
         return
     if not decide:
         finding.outcome = REPORTED
@@ -1113,6 +1116,10 @@ def _hand_rows(
         elif finding.outcome == OPEN:
             title = finding.title or f"{finding.quote_a} / {finding.quote_b}"
             why = " ".join((finding.example or finding.working).split())
+            if finding.title and finding.quote_a and finding.quote_b:
+                # A person is asked which is right: say which two.
+                why = " ".join(
+                    f'"{finding.quote_a}" against "{finding.quote_b}". {why}'.split())
             if finding.checked:
                 why = spec_criteria.with_hand_fingerprint(why, finding.checked)
             row = spec_criteria.HandCheck(
@@ -1154,11 +1161,12 @@ class _Stamp:
     complete: bool = True
     runs: int = 1          # unfinished checks of this text in a row
     limits: str = ""       # the limits an unfinished check ran under
+    ask: bool = False      # conflicts were left open for a person
 
     _RE = re.compile(
         r"^<!-- spec-check (?P<incomplete>incomplete )?sha256=(?P<spec>[0-9a-f]{64}) "
         r"product=(?P<product>[0-9a-f]{64}) mode=(?P<mode>\w+) "
-        r"decide=(?P<decide>true|false)(?: runs=(?P<runs>\d+))?"
+        r"decide=(?P<decide>true|false|ask)(?: runs=(?P<runs>\d+))?"
         r"(?: limits=(?P<limits>[0-9a-f]{8}))? -->$")
 
     def line(self) -> str:
@@ -1166,8 +1174,9 @@ class _Stamp:
         runs = "" if self.complete else f" runs={self.runs}"
         if not self.complete and self.limits:
             runs += f" limits={self.limits}"
+        decide = "ask" if self.ask else str(self.decide).lower()
         return (f"<!-- {head} sha256={self.spec} product={self.product} "
-                f"mode={self.mode} decide={str(self.decide).lower()}{runs} -->")
+                f"mode={self.mode} decide={decide}{runs} -->")
 
     @classmethod
     def parse(cls, line: str) -> Optional["_Stamp"]:
@@ -1176,17 +1185,21 @@ class _Stamp:
             return None
         return cls(match["spec"], match["product"], match["mode"],
                    match["decide"] == "true", not match["incomplete"],
-                   int(match["runs"] or 1), match["limits"] or "")
+                   int(match["runs"] or 1), match["limits"] or "",
+                   match["decide"] == "ask")
 
     def covers(self, other: "_Stamp") -> bool:
         """Whether a check stamped ``self`` read the same input as one that
         would be stamped ``other``. A check that recorded decisions also
         did all a check without them does (review of cf14b7b: the first
         ``--reuse-specs`` run after a fresh build checked an unchanged
-        specification again)."""
+        specification again). One that left the conflicts open for a person
+        covers one that only reports them; one that only reported them covers
+        neither."""
         return (self.spec == other.spec and self.product == other.product
                 and self.mode == other.mode
-                and (self.decide == other.decide or self.decide))
+                and (self.decide
+                     or (not other.decide and (self.ask or not other.ask))))
 
 
 def _read_stamp(report_path: str) -> Optional[_Stamp]:
@@ -1341,13 +1354,16 @@ async def check_spec(
     settings: CheckSettings,
     product_spec: str = "",
     decide_conflicts: bool = True,
+    ask_conflicts: bool = False,
     budget_floor_usd: float = 0.0,
 ) -> CheckResult:
     """Check the specification at ``spec_path`` and, in resolve mode, correct it.
 
     ``decide_conflicts=False`` is for a specification whose architecture is
     being reused: wrong expected results are still corrected, since the design
-    does not change, but no decision between rules is recorded. Never raises.
+    does not change, but no decision between rules is recorded.
+    ``ask_conflicts`` is for a run where a person decides them: each is left
+    in the ``Checked by hand`` table as an open contradiction. Never raises.
     ``budget_remaining_usd`` of the result is what is left after every call
     made, also when the check failed part way.
     """
@@ -1363,7 +1379,8 @@ async def check_spec(
     else:
         try:
             await _check(spec_path, gateway, budget_usd, settings, product_spec,
-                         decide_conflicts, budget_floor_usd, result)
+                         decide_conflicts and not ask_conflicts, budget_floor_usd,
+                         result, ask_conflicts)
         except Exception as exc:  # noqa: BLE001 — the check must not stop a build
             logger.warning("[spec-check] failed; the specification is unchanged: %s",
                            exc, exc_info=True)
@@ -1396,12 +1413,13 @@ def _emit(result: CheckResult, mode: str, budget_usd: float) -> None:
 async def _check(
     spec_path: str, gateway: Any, budget_usd: float, settings: CheckSettings,
     product_spec: str, decide: bool, floor: float, result: CheckResult,
+    ask: bool = False,
 ) -> None:
     with open(spec_path, "r", encoding="utf-8", newline="") as fh:
         spec = fh.read()
     report_path = os.path.join(os.path.dirname(spec_path), os.path.basename(REPORT_RELPATH))
     previous = _read_stamp(report_path)
-    now = _Stamp(_sha(spec), _sha(product_spec), settings.mode, decide,
+    now = _Stamp(_sha(spec), _sha(product_spec), settings.mode, decide, ask=ask,
                  limits=_sha(repr((settings.max_findings, settings.max_chars_per_call,
                                    settings.max_correction_attempts)))[:8])
     same = previous is not None and previous.covers(now)
@@ -1441,7 +1459,7 @@ async def _check(
                    system=_system_prompt(rules, product_spec))
     try:
         updated = await _examine(spec, spec_path, model, stories, entries, settings,
-                                 product_spec, decide, result)
+                                 product_spec, decide, result, ask)
     finally:
         result.budget_remaining_usd = model.budget
 
@@ -1471,7 +1489,7 @@ async def _check(
 async def _examine(
     spec: str, spec_path: str, model: _Model, stories: list[_Story],
     entries: dict[str, _Entry], settings: CheckSettings, product_spec: str,
-    decide: bool, result: CheckResult,
+    decide: bool, result: CheckResult, ask: bool = False,
 ) -> str:
     """Find, confirm and resolve. Returns the specification as written."""
     source_flat = _flat(_source(spec)) + " " + _flat(product_spec)
@@ -1514,7 +1532,8 @@ async def _examine(
     settled: list[str] = []
     for finding, context in conflicts:
         await _confirm_conflict(
-            model, context, finding, decide, settings.max_correction_attempts, settled)
+            model, context, finding, decide, settings.max_correction_attempts, settled,
+            ask)
         if finding.outcome == DECIDED:
             settled.append(finding.decision)
 

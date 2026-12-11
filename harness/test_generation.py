@@ -2277,8 +2277,14 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
     # or manifest files — yet the workspace has source code that needs tests.
     # Fall back to a workspace scan for testable source so we don't return
     # empty and bounce back through compiler→test_gen→repair forever.
+    from harness import app_shell
+
+    source_files = [
+        rel for rel in source_files if not app_shell.scaffold(workspace_path, rel)]
     if not source_files and no_tests_collected:
-        scanned = _scan_workspace_for_source(workspace_path)
+        scanned = [
+            rel for rel in _scan_workspace_for_source(workspace_path)
+            if not app_shell.scaffold(workspace_path, rel)]
         if scanned:
             logger.info(
                 "[test_generation_node] no_tests_collected: modified_files had "

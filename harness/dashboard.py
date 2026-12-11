@@ -4733,9 +4733,10 @@ def make_request_handler(
             response = {"choice": choice, "extra_notes": extra_notes}
             # Queued chat notes go beside the answer, never into it: merged,
             # they turned a command into ordinary text and put unrelated
-            # words in a person's decision. A free-text prompt is answered by
-            # what was typed, so there they wait for the next gate.
-            if kind != "notes":
+            # words in a person's decision. Only a prompt whose gate reads
+            # them takes them; elsewhere they wait in the queue, where an
+            # operator still sees them.
+            if entry is not None and entry.prompt.get("takes_notes"):
                 try:
                     pending = consume_chat_notes(db_path=cfg.web_db_path, session_id=session_id)
                     if pending:

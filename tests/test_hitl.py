@@ -630,3 +630,73 @@ def test_a_gate_answer_in_the_file_never_answers_a_spec_question(tmp_path):
     with pytest.raises(hitl.HitlChannelUnavailable):
         channel.prompt("Which currency?", ["a"])
     assert channel.prompt("Review the REQUIREMENTS", ["a"]) == "a"
+
+
+def test_ctrl_c_stops_a_prompt_read_under_asyncio(monkeypatch):
+    # Review of b9cff8a: asyncio.run's handler only cancelled the task, so
+    # input() kept waiting and took the next line as the answer.
+    import asyncio
+    import signal
+
+    from harness import hitl
+
+    def _input(_prompt=""):
+        signal.raise_signal(signal.SIGINT)
+        return "approve"
+
+    monkeypatch.setattr(hitl, "_auto_approve", lambda: False)
+    monkeypatch.setattr("builtins.input", _input)
+
+    async def _gate():
+        before = signal.getsignal(signal.SIGINT)
+        try:
+            return hitl.StdinChannel().prompt("Go?", ["approve", "reject"])
+        finally:
+            assert signal.getsignal(signal.SIGINT) == before
+
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(_gate())
+
+
+def test_ctrl_c_reaches_a_prompt_on_another_thread(monkeypatch):
+    """The review gate, the interview and patch approval prompt off the main
+    thread, where Ctrl-C was swallowed and the next line became the answer."""
+    import os
+    import signal
+    import sys
+    import threading
+
+    from harness import hitl
+
+    controller, terminal = os.openpty()
+    outcome: list[object] = []
+    waiting = threading.Event()
+
+    def _prompt():
+        waiting.set()
+        try:
+            outcome.append(hitl._read_line("approve? "))
+        except KeyboardInterrupt:
+            outcome.append("interrupted")
+
+    previous = signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        with open(terminal) as stdin:
+            monkeypatch.setattr(sys, "stdin", stdin)
+            with hitl.watch_ctrl_c():
+                reader = threading.Thread(target=_prompt, daemon=True)
+                reader.start()
+                assert waiting.wait(5)
+                signal.raise_signal(signal.SIGINT)
+                reader.join(5)
+                assert outcome == ["interrupted"]
+                # And without Ctrl-C a line is read as usual.
+                hitl._CTRL_C.clear()
+                os.write(controller, b"a\n")
+                reader = threading.Thread(target=_prompt, daemon=True)
+                reader.start()
+                reader.join(5)
+                assert outcome[-1] == "a"
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        os.close(controller)

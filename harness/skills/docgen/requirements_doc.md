@@ -62,8 +62,8 @@ This skill writes a single Markdown artifact:
 The artifact must contain, at minimum:
 
 - A requirements block (format depends on Path A or Path B below).
-- At least one NFR each covering **performance**, **security**, and
-  **availability** (see Gate 6).
+- An NFR for each quality the product notes ask for, and no others (see
+  Gate 6).
 - A traceability matrix linking every requirement to a test hook stub ID
   (Phase 5 populates the actual test files; the IDs here are placeholders for
   the test-generation step to consume).
@@ -192,7 +192,7 @@ generator expects:
 - [ ] Security review completed (if PII or auth scope)
 - [ ] API docs / README updated
 - [ ] Accessibility: WCAG 2.1 AA verified (if UI scope)
-- [ ] Performance: meets NFR thresholds in STORY-NFR-NNN
+- [ ] Performance: meets NFR thresholds in STORY-NFR-NNN (when there is one)
 - [ ] Feature demo recorded
 ```
 
@@ -337,11 +337,24 @@ system (e.g. "As a billing administrator", "As an unauthenticated visitor",
 Scan all IDs for collisions before emitting. On collision: renumber the later
 occurrence.
 
-### Gate 6 — NFR coverage (mandatory)
-The document must include at least one requirement covering each of
-**performance**, **security**, and **availability**, regardless of path. If
-the product notes don't specify thresholds, supply conservative industry
-defaults and explicitly mark them as assumptions.
+### Gate 6 — Only what the product notes call for
+Every requirement is built and tested, so each one you add that nobody asked
+for is code, tests and repair for nothing.
+
+- Add no feature, screen, endpoint, stored field, limit or rule the product
+  notes do not call for. Where a feature they do call for cannot work without
+  something they leave out, add the simplest form of it and record it as an
+  `ASM-NNN` assumption.
+- Write a performance, security or availability requirement only where the
+  notes ask for that quality, or a stated feature requires it (notes that say
+  users sign in require authentication). With none, write no NFR section.
+- Do not add authentication, API keys, rate limits, audit logging, encryption,
+  uptime or latency targets, or offline support on your own.
+- When the notes ask for a quality but give no threshold, supply a
+  conservative one and record it as an assumption.
+- List what you deliberately left out in one line under §Assumptions and
+  dependencies (for example "No sign-in: the notes ask for none"), so the
+  author can ask for it.
 
 ### Gate 7 — Downstream readability
 Every requirement (Story AC or FR) must be unambiguous when read in isolation

@@ -1501,7 +1501,10 @@ def test_dashboard_cli_parses_without_writes_enabled_flag():
     # An empty reply takes the default.
     (lambda ch: ch.notes("Database?"), {"choice": "ok", "extra_notes": ""}, ""),
     # A menu: the choice is the answer, not the prompt's default.
-    (lambda ch: ch.prompt("Approve?", ["a", "s"], default="a"), {"choice": "s"}, "s"),
+    (lambda ch: ch.prompt("Approve?", ["a", "s"], default="a",
+                          metadata={"takes_notes": True}), {"choice": "s"}, "s"),
+    # A menu whose gate reads no notes leaves them queued.
+    (lambda ch: ch.prompt("Apply?", ["a", "r"], default="r"), {"choice": "a"}, "a"),
 ])
 def test_what_is_answered_in_the_dashboard_reaches_the_harness(
         tmp_path, ask, form, expected):

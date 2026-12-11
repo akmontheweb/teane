@@ -1014,6 +1014,8 @@ def _recover_batch_files(
     except Exception as exc:  # noqa: BLE001
         logger.debug("[batch_commit] unparseable started_at %r: %s", started, exc)
         return []
+    from harness import app_shell
+
     found: list[str] = []
     for root, dirs, files in os.walk(workspace_path):
         dirs[:] = [d for d in dirs if d not in _RECOVERY_SKIP_DIRS]
@@ -1027,6 +1029,9 @@ def _recover_batch_files(
             except OSError:
                 continue
             found.append(os.path.relpath(abs_p, workspace_path))
+    # The harness's own files, written at the start of a build, are no sign
+    # that a batch delivered anything.
+    found = [f for f in found if not app_shell.scaffold(workspace_path, f)]
     return sorted(found)
 
 

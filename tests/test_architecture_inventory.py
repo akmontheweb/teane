@@ -301,6 +301,7 @@ class TestGreenfieldArchSynthPromptIncludesInventoryContract:
         formatted = _ARCHITECTURE_SYNTHESIS_PROMPT.format(
             requirements="dummy reqs",
             inventory_instruction=ARCHITECTURE_INVENTORY_INSTRUCTION,
+            contract_instruction="",
         )
         # Inventory contract markers must be present.
         assert "file inventory" in formatted.lower()

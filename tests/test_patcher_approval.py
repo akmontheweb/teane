@@ -4,8 +4,7 @@ Covers three surfaces:
 1. The serializer (`_serialise_blocks_for_approval`) — payload shape
    the dashboard renders.
 2. The decision interpreter (`_apply_approval_decision`) — "approve"
-   returns everything, "reject" returns nothing, anything else
-   defaults to approve (safe default).
+   returns everything; anything else returns nothing.
 3. End-to-end: `apply_patch_blocks` with `require_approval=True`
    defers to a stubbed HITL channel; approve → writes land; reject
    → workspace unchanged, results record a rejection message.
@@ -238,3 +237,41 @@ def test_the_setting_asks_without_the_caller_saying_so(tmp_path, monkeypatch):
     assert stub.calls and not (tmp_path / "hello.py").exists()
     # A speculative winner is copied past the gate, so none is made.
     assert not SpeculativeConfig.from_state({"speculative_config": {"enabled": True}}).enabled
+
+
+def test_a_trial_apply_asks_nobody(tmp_path, monkeypatch):
+    # Review of b9cff8a: a rejected trial looked like "no change" to the
+    # test-edit review, which then let the edit through.
+    from harness import graph, patcher
+
+    def _asked():
+        raise AssertionError("a trial asked for approval")
+
+    monkeypatch.setattr(_hitl_mod, "get_channel", _asked)
+    monkeypatch.setattr(patcher, "_approval_required", True)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("x = 1\n")
+    block = PatchBlock(operation=OperationType.REPLACE_BLOCK, file="src/a.py",
+                       search="x = 1", replace="x = 2")
+    (result,) = asyncio.run(graph._experiment_applier(str(tmp_path))([block]))
+    assert result.success, result.error
+    assert (tmp_path / "src" / "a.py").read_text() == "x = 2\n"
+
+
+def test_best_of_n_is_off_while_patches_need_approval():
+    from harness.best_of_n_runner import BestOfNConfig
+
+    config = {"best_of_n": {"enabled": True, "n": 3}}
+    assert BestOfNConfig.from_config(config).is_active()
+    config["security"] = {"diff_approval_required": True}
+    assert not BestOfNConfig.from_config(config).is_active()
+
+
+def test_a_run_nobody_can_approve_does_not_start(monkeypatch, capsys):
+    from harness import cli
+
+    monkeypatch.setattr(_hitl_mod, "get_channel",
+                        lambda: type("C", (), {"can_ask": lambda s: False})())
+    assert cli._approval_cannot_be_asked({"security": {"diff_approval_required": True}})
+    assert not cli._approval_cannot_be_asked({})
+    assert "nobody can be asked" in capsys.readouterr().err

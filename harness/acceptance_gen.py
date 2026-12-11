@@ -35,7 +35,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from harness import spec_criteria
+from harness import api_contract, spec_criteria
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +101,8 @@ class StoryAcceptanceContext:
     """Best-effort discovered HTTP routes: ``{"method": "POST", "path": "/contacts"}``."""
     data_model_excerpt: str = ""
     architecture_excerpt: str = ""
+    #: The architecture's API contract block, whole (:mod:`harness.api_contract`).
+    api_contract: str = ""
     criteria_as_specified: str = ""
     """The story's criteria AS WRITTEN in the specification — the full
     Given/When/Then, not the one-line titles the DB stores.
@@ -543,6 +545,21 @@ def build_user_prompt(ctx: StoryAcceptanceContext, *, max_scenarios: int) -> str
         parts += ["", "## Data model (excerpt)", ctx.data_model_excerpt.strip()]
     if ctx.architecture_excerpt.strip():
         parts += ["", "## Architecture (excerpt)", ctx.architecture_excerpt.strip()]
+    if ctx.api_contract.strip():
+        parts += [
+            "",
+            "## API contract (agreed before the code was written)",
+            "The application is built to this. A status or error code a criterion "
+            "states comes first; take from the contract what the criterion leaves "
+            "open (paths, the error body, field names). Where a schema read from "
+            "the code differs from it, the contract is right. Where a criterion's "
+            "example "
+            "value is not of the declared type (an id such as `missing-id` where "
+            "a uuid is declared) and the criterion is not about rejecting it, "
+            "use a value of the declared type that keeps the criterion's "
+            "meaning.",
+            ctx.api_contract.strip(),
+        ]
     parts += [
         "",
         f"Emit at most {max_scenarios} scenario objects total. Produce the JSON now.",
@@ -1996,7 +2013,8 @@ def architecture_contract_excerpt(
             text = fh.read()
     except OSError:
         return ""
-    sections = _split_md_sections(text)
+    # The API contract block is given whole, on its own.
+    sections = _split_md_sections(api_contract.without_block(text))
     _routes = [str(r).strip() for r in (routes or ()) if str(r).strip()]
 
     shape: list[int] = []
@@ -2030,7 +2048,7 @@ def architecture_contract_excerpt(
             chosen[idx] = body
             used += len(body)
     if not chosen:
-        return text[:max_chars]
+        return api_contract.without_block(text)[:max_chars]
     return "\n".join(
         chosen[idx].rstrip() for idx in sorted(chosen)
     ).strip()
@@ -3628,6 +3646,7 @@ def gather_story_acceptance_context(
             workspace_path,
             routes=[str(r.get("path", "")) for r in _routes],
         ),
+        api_contract=api_contract.block_in_workspace(workspace_path),
         stack=dict(stack or {}),
     )
 

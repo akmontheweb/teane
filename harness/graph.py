@@ -4564,8 +4564,12 @@ async def _review_test_edits(
         for rel, idxs in by_file.items():
             before = _read(rel)
             with TrialWorkspace(workspace, [rel]):
+                # A throwaway copy: the real write is what a person
+                # approves. Asked here, a rejection left the file unchanged
+                # and the edit passed as "no change", unreviewed.
                 await apply_patch_blocks(
                     [copy.deepcopy(blocks[i]) for i in idxs], workspace,
+                    require_approval=False,
                 )
                 after = _read(rel)
             edits.append(_ter.FileEdit(
@@ -4762,6 +4766,9 @@ def _experiment_applier(workspace: str) -> Any:
         results, _ = await apply_patch_blocks(
             list(blocks), workspace,
             allowed_paths=_build_patcher_allowlist(workspace),
+            # Nothing a trial writes survives it, so there is nothing for
+            # a person to approve.
+            require_approval=False,
         )
         return results
 
@@ -5998,6 +6005,7 @@ async def patching_node(state: AgentState) -> dict[str, Any]:
     _ws = str(state.get("workspace_path", "") or "")
     if _ws and os.path.isdir(_ws) and _appbuild.manages(_ws, str(state.get("flow", ""))):
         _appbuild.protect(_ws)
+    await _ensure_app_shell(state)
 
     logger.info("[patching_node] Generating and applying code patches...")
 
@@ -6193,6 +6201,12 @@ async def patching_node(state: AgentState) -> dict[str, Any]:
                 and os.path.isfile(os.path.join(workspace, _app_root))
             ):
                 _scope_for_preflight.append(_app_root)
+        # The empty files the app shell wrote are shown too: a story fills them.
+        from harness import app_shell as _app_shell
+
+        _unfilled = _app_shell.placeholders(workspace)
+        _scope_for_preflight += [
+            _p for _p in _unfilled if _p not in _scope_for_preflight]
         preflight_section = ""
         if _scope_for_preflight:
             # Bug B fix (2026-07-10): make sure the dict exists on
@@ -10879,11 +10893,15 @@ def _story_scope_files_uncovered(
     def _stem(path: str) -> str:
         return os.path.splitext(os.path.basename(path))[0].casefold()
 
+    from harness import app_shell
+
     modified_stems = {
-        _stem(p) for p in modified_files or [] if isinstance(p, str)
+        _stem(p) for p in modified_files or []
+        if isinstance(p, str) and not app_shell.unwritten(workspace, p)
     }
     for p in scope:
-        if os.path.isfile(os.path.join(workspace, p)):
+        if (os.path.isfile(os.path.join(workspace, p))
+                and not app_shell.unwritten(workspace, p)):
             return []
         if _stem(p) in modified_stems:
             return []
@@ -16666,6 +16684,7 @@ def _workspace_has_source_files(workspace_path: str) -> bool:
     non-ignored directory. Used by the router to decide whether 'no tests
     collected' should route to test_generation_node (source exists, needs
     tests) or HITL (truly empty workspace — the LLM failed to scaffold)."""
+    from harness import app_shell
     from harness.impact import (
         _SOURCE_FILE_EXTENSIONS,
         _NEVER_SOURCE_DIRS,
@@ -16680,7 +16699,9 @@ def _workspace_has_source_files(workspace_path: str) -> bool:
                 and d not in {"tests", "test", "__tests__"}
             ]
             for fname in sub_files:
-                if os.path.splitext(fname)[1].lower() in _SOURCE_FILE_EXTENSIONS:
+                if (os.path.splitext(fname)[1].lower() in _SOURCE_FILE_EXTENSIONS
+                        and not app_shell.scaffold(workspace_path, os.path.relpath(
+                            os.path.join(sub_root, fname), workspace_path))):
                     return True
     except OSError:
         return False
@@ -17362,6 +17383,87 @@ async def _prepare_build_files(state: AgentState) -> list[dict[str, Any]]:
         workspace, sandbox_config=dict(state.get("sandbox_config", {}) or {}))
 
 
+#: Starts the shell's server. One expression: the command validator splits on
+#: ``;`` even inside quotes, and refused the two-statement form on every run.
+_START_SHELL_COMMAND = (
+    'python3 -c "__import__(\'server.app.main\', fromlist=[\'create_app\'])'
+    '.create_app()"')
+
+
+async def _ensure_app_shell(state: AgentState) -> list[str]:
+    """Before a new application's first code: lay down the empty shell
+    (:mod:`harness.app_shell`), then install, start and build it.
+
+    Returns what failed. A failure is reported and the build goes on: it says
+    the toolchain or the environment is at fault, not a story's code.
+    """
+    from harness import app_shell, appbuild
+
+    workspace = str(state.get("workspace_path", "") or "")
+    config = state.get("harness_config") or {}
+    flow = str(state.get("flow", ""))
+    if flow != "build" or not config or not workspace or not os.path.isdir(workspace):
+        return []
+    if not appbuild.manages(workspace, flow):
+        return []
+    if not appbuild.BuildConfig.from_dict(config.get("build")).app_shell:
+        return []
+    arch_path = state.get("spec_architecture_path") or os.path.join(
+        workspace, "docs", "SPEC_ARCHITECTURE.md")
+    try:
+        with open(arch_path, "r", encoding="utf-8", errors="replace") as fh:
+            architecture = fh.read()
+        written = app_shell.seed(workspace, architecture)
+    except OSError as exc:
+        logger.warning("[app-shell] not written: %s", exc)
+        return []
+    if not written:
+        return []
+    logger.info("[app-shell] wrote an empty application: %s", ", ".join(written))
+
+    sandbox_cfg = dict(state.get("sandbox_config", {}) or {})
+    problems: list[str] = []
+    try:
+        problems += [str(d.get("message", "")) for d in await _prepare_build_files(state)]
+        if app_shell.SERVER_ENTRY in written:
+            install = _compose_prod_smoke_install_step(workspace)
+            if install:
+                from harness.sandbox import SandboxExecutor
+
+                result = await SandboxExecutor(
+                    workspace_path=workspace, allow_network=True,
+                    sandbox_config=sandbox_cfg,
+                    session_id=str(state.get("session_id", "unknown")),
+                ).run(f"{install} && {_START_SHELL_COMMAND}")
+                if result.exit_code != 0:
+                    problems.append(
+                        "the server did not start: "
+                        + _surface_salient_errors(result.raw_output or ""))
+        if appbuild.APP_ROOT_FILE in written:
+            checked: dict[str, Any] = {}
+            problems += [str(d.get("message", "")) for d in await _client_build_gate(
+                workspace, "", dict(state.get("compiler_config") or {}),
+                sandbox_cfg, checked)]
+            problems += [f"the frontend could not be checked: {u}"
+                         for u in checked.get("client_build_unverified") or []]
+    except Exception as exc:  # noqa: BLE001 — the check must not stop a build
+        problems.append(f"the check itself failed: {exc}")
+
+    if problems:
+        logger.warning(
+            "[app-shell] the EMPTY application does not build or start. No model "
+            "code is in it yet, so the fault is in the toolchain, the network or "
+            "the harness:\n%s", "\n".join(p[:600] for p in problems[:5]))
+    else:
+        logger.info("[app-shell] the empty application builds and starts.")
+    try:
+        from harness.observability import emit_event
+        emit_event("app_shell", written=written, problems=[p[:300] for p in problems[:5]])
+    except Exception:  # noqa: BLE001 — telemetry must not block
+        pass
+    return problems
+
+
 async def _client_build_gate(
     workspace: str, build_cmd: str, compiler_cfg: dict[str, Any],
     sandbox_cfg: dict[str, Any], node_state: dict[str, Any],
@@ -17374,7 +17476,20 @@ async def _client_build_gate(
     """
     if not compiler_cfg.get("client_build_check", True):
         return []
+    from harness import app_shell, appbuild
     from harness import client_build as _cb
+
+    waiting = app_shell.unmounted(workspace)
+    if waiting:
+        return [{
+            "file": appbuild.APP_ROOT_FILE, "line": 1, "column": 1,
+            "severity": "error", "error_code": "APP_NOT_MOUNTED",
+            "message": (
+                f"{appbuild.APP_ROOT_FILE} is still the empty starting file, so "
+                "nothing shows " + ", ".join(waiting[:8]) + ". Mount the "
+                "application's pages in it."),
+            "semantic_context": "",
+        }]
 
     packages = _cb.find_client_packages(workspace, build_cmd)
     if not packages:
@@ -28367,6 +28482,8 @@ _ARCHITECTURE_REVISE_RULE = (
     "REQUIREMENTS-INTERNAL are not the architecture's to settle: keep "
     "following the rule the requirements state (data model, validation "
     "rules), not an example that breaks it.\n\n"
+    "Keep the `api_contract` JSON block, valid and complete, and make it "
+    "follow every change you make to an endpoint.\n\n"
 )
 
 
@@ -28381,10 +28498,12 @@ _REQUIREMENTS_REVISE_RULE = (
     "product decisions, assumptions) or with the Original Product Spec, "
     "correct the example so it follows the rule. Never change a rule to fit "
     "an example.\n\n"
-    "Settle an ambiguity, a missing edge case or a testability item only "
-    "where the Original Product Spec or the specification's own rules decide "
-    "it. Otherwise leave that text as it is: do not invent a decision, a "
-    "threshold, a limit or a value.\n\n"
+    "Settle an ambiguity, a missing edge case, a security gap, a "
+    "completeness item or a testability item only where the Original Product "
+    "Spec or the specification's own rules decide it. Otherwise leave that "
+    "text as it is: do not invent a decision, a threshold, a limit or a value, "
+    "and add no feature, protection or non-functional requirement the "
+    "Original Product Spec does not call for.\n\n"
     "Keep every epic, feature, story, requirement id, assumption (ASM-...), "
     "acceptance criterion title and section heading, and keep the "
     "'Checked by hand' table as it is. A rewrite that loses any of them is "
@@ -28543,6 +28662,17 @@ def _rewrite_losses(original: str, revised: str, gate: str) -> list[str]:
         # prose passes the size and heading tests, so each is checked.
         from harness.architecture_inventory import parse_inventory, parse_layout
 
+        from harness import api_contract
+
+        gone = api_contract.seams_lost(original, revised)
+        if gone:
+            losses.append("its API contract block lost the test seam(s) "
+                          + ", ".join(gone))
+        before = api_contract.endpoint_count(original)
+        after = len(api_contract.endpoints(revised))
+        if before and after < ratio * before:
+            losses.append(
+                f"its API contract block has {after} endpoint(s) against {before}")
         inv_before, inv_after = parse_inventory(original), parse_inventory(revised)
         if inv_before.ok:
             if not inv_after.ok:
@@ -29206,8 +29336,9 @@ async def _contract_passes(
     The review's own rewrite is one reading of a long critique; a set
     difference is certain, so what it left is asked for alone. A pass is
     written only when it is checked like any rewrite (locked stack, no loss)
-    and names more of the requirements' names than the text it replaces."""
-    from harness.contract_check import contract_divergences, missing_names
+    comes closer to the requirements and loosens no declared type."""
+    from harness import api_contract
+    from harness.contract_check import closes_gaps, contract_divergences, write_report
     from harness.gateway import DEFAULT_SPEC_CONTRACT_REWRITE_PASSES
     from harness.metrics import write_atomic
 
@@ -29224,11 +29355,14 @@ async def _contract_passes(
             break
         prompt = (
             f"{_ARCHITECTURE_REVISE_RULE}{requirements_block}"
-            "## Names the architecture must use\n"
+            "## Where the architecture differs from the requirements\n"
             + "\n".join(f"- {g}" for g in gaps)
-            + "\n\nRewrite the COMPLETE architecture below so that it uses "
-            "every one of these names where it owns the thing named, and "
-            "keep everything else as it is.\n\n"
+            + "\n\nRewrite the COMPLETE architecture below so that none of "
+            "these is left: use each name where it owns the thing named, and "
+            "make the API contract block carry each endpoint, status and code. "
+            "Never loosen a type the data model states so that an example "
+            "fits; leave that line instead. Keep everything else as it is.\n\n"
+            f"{api_contract.INSTRUCTION}\n\n"
             f"## Architecture\n{current}"
         )
         if stack_block:
@@ -29243,11 +29377,12 @@ async def _contract_passes(
             result["token_usage_list"].append(usage)
         if not text:
             break
-        before = sum(len(v) for v in missing_names(requirements, current))
-        after = sum(len(v) for v in missing_names(requirements, text))
         reason = ""
-        if after >= before:
-            reason = "it names no more of the requirements' names"
+        if not closes_gaps(requirements, current, text):
+            reason = "it closes none of the differences"
+        elif api_contract.loosened(current, text):
+            reason = ("it loosens a declared type: "
+                      + ", ".join(api_contract.loosened(current, text)[:5]))
         elif stack_block and architecture_stack_violations(text, stack_backend):
             reason = "it departs from the locked stack"
         else:
@@ -29270,8 +29405,11 @@ async def _contract_passes(
     result["contract_gaps"] = left
     if left:
         logger.warning(
-            "[spec_review] The %s spec still lacks names the requirements "
-            "use: %s", gate, "; ".join(g[:200] for g in left))
+            "[spec_review] The %s spec still differs from the requirements: %s",
+            gate, "; ".join(g[:200] for g in left))
+    docs = os.path.dirname(os.path.abspath(spec_path))
+    if os.path.basename(docs) == "docs":
+        write_report(os.path.dirname(docs))
     return budget
 
 
@@ -29294,12 +29432,17 @@ async def spec_review_node(state: AgentState) -> dict[str, Any]:
     budget = float(delta.get("budget_remaining_usd", state.get("budget_remaining_usd", 0.0)))
     budget, stopped = await _check_for_gate(state, spec_path, gateway, budget)
     if stopped:
-        delta = {**delta, "node_state": {**delta.get("node_state", {}), **_SUSPENDED_AT_GATE}}
+        # The gate has not been shown yet: a resume checks, then shows it.
+        delta = {**delta, "node_state": {
+            **delta.get("node_state", {}), **_SUSPENDED_AT_CHECK, "gate_pending": True}}
     return {**delta, "budget_remaining_usd": budget}
 
 
-#: As a gatekeeper save-and-quit: a resume shows the gate again.
-_SUSPENDED_AT_GATE = {"hitl_suspend": True, "suspended_from": "gatekeeper"}
+#: A stop at one of the check's questions. A resume runs the check again
+#: (:func:`_rewind_suspended_checkpoint`): rewound like a gatekeeper
+#: save-and-quit it showed the gate only, and an approval went on to the
+#: architecture with the contradiction undecided (review of b9cff8a).
+_SUSPENDED_AT_CHECK = {"hitl_suspend": True, "suspended_from": "spec_check"}
 
 
 async def _check_for_gate(
@@ -29327,6 +29470,20 @@ async def _check_for_gate(
         except (spec_questions.Stopped, HitlChannelUnavailable) as stop:
             logger.warning("[spec_questions] %s. The run is saved.", stop)
             return budget, True
+    workspace = str(state.get("workspace_path") or "")
+    try:
+        with open(spec_path, "r", encoding="utf-8") as fh:
+            _open, given = spec_questions.pending(workspace, "REQUIREMENTS", fh.read())
+    except OSError:
+        given = []
+    if given:
+        # A stopped run's answers, with nobody to ask this time.
+        from harness.cli import _answer_spec_questions
+
+        budget, _changed = await _answer_spec_questions(
+            spec_path, "REQUIREMENTS", [], gateway=gateway, config=config,
+            budget_usd=budget, product_spec=product_spec, ask_person=False,
+            budget_floor_usd=floor, answered=[])
     result = await spec_check.check_spec(
         spec_path, gateway, budget,
         settings=spec_check.CheckSettings.from_config(config),
@@ -29348,7 +29505,8 @@ async def requirements_check_node(state: AgentState) -> dict[str, Any]:
     gateway = get_gateway()
     budget = float(state.get("budget_remaining_usd", 0.0))
     delta: dict[str, Any] = {"node_state": {
-        "current_node": "requirements_check", "requirements_corrected": False}}
+        "current_node": "requirements_check", "requirements_corrected": False,
+        "gate_pending": bool((state.get("node_state") or {}).get("gate_pending"))}}
     if gateway is None or not spec_path or not os.path.isfile(spec_path):
         return delta
 
@@ -29363,7 +29521,7 @@ async def requirements_check_node(state: AgentState) -> dict[str, Any]:
     delta["budget_remaining_usd"], stopped = await _check_for_gate(
         state, spec_path, gateway, budget)
     if stopped:
-        delta["node_state"].update(_SUSPENDED_AT_GATE)
+        delta["node_state"].update(_SUSPENDED_AT_CHECK)
         return delta
     after = _text()
     if after and after != before:
@@ -29384,7 +29542,8 @@ def route_after_requirements_check(state: AgentState) -> str:
 
     if (state.get("node_state") or {}).get("hitl_suspend"):
         return END
-    if (state.get("node_state") or {}).get("requirements_corrected"):
+    node_state = state.get("node_state") or {}
+    if node_state.get("requirements_corrected") or node_state.get("gate_pending"):
         return "human_gatekeeper_node"
     return "architecture_discovery_node"
 
@@ -32678,6 +32837,27 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
                 "[run_graph] Failed to rewind discovery-suspend checkpoint: %s. "
                 "Resume may no-op; user can re-run discovery via a fresh session.",
                 exc,
+            )
+        return
+
+    if suspended_from == "spec_check":
+        # Stamp the gate as answered "edited by hand", whose one edge is the
+        # requirements check, so the check runs again and asks what is open.
+        cleared = dict(node_state)
+        cleared["hitl_suspend"] = False
+        cleared.pop("suspended_from", None)
+        cleared["gatekeeper_action"] = "manual"
+        logger.info(
+            "[run_graph] Resume rewind: stopped at a specification question. "
+            "Running the requirements check again."
+        )
+        try:
+            await compiled_graph.aupdate_state(
+                config, {"node_state": cleared}, as_node="human_gatekeeper_node")
+        except Exception as exc:  # noqa: BLE001 — log but don't crash resume
+            logger.warning(
+                "[run_graph] Failed to rewind the specification-question stop: "
+                "%s. Resume may no-op; user can start a fresh session.", exc,
             )
         return
 

@@ -357,15 +357,16 @@ def recall(
 ) -> None:
     """A question a person answered before gets their answer as its draft.
     Only a product specification changed since can decide it otherwise, and
-    their answer is then shown beside the new draft."""
+    their answer is then shown beside the new draft. With no product
+    specification there is nothing to have changed."""
     said = {_identity(d[1]): d for d in earlier}
     for question in questions:
         decision = said.get(_identity(question.text))
         if decision is None:
             continue
         old = decision[2]
-        unchanged = bool(product_spec) and getattr(decision, "source", "") == _digest(product_spec)
-        if (not unchanged and question.recommended
+        changed = bool(product_spec) and getattr(decision, "source", "") != _digest(product_spec)
+        if (changed and question.recommended
                 and question.basis.casefold() == "product spec"
                 and _key(question.recommended) != _key(old)):
             question.basis = f"product spec; {_ANSWERED_BEFORE}{old}"
@@ -529,9 +530,10 @@ def note_open(workspace: str, gate: str, questions: list[Question]) -> None:
 def pending(workspace: str, gate: str, spec_text: str) -> tuple[list[Question], list[Answer]]:
     """What a stopped run left: the questions still open, and the answers
     given that are not in ``spec_text`` yet. A contradiction or a marked line
-    still in the text is found there, so only the reviewers' questions are
-    reopened from the record."""
+    is reopened only while ``spec_text`` still holds it."""
     rows_of = {_identity(q.text): q.row for q in open_contradictions(spec_text)}
+    in_text = {_identity(q.text): q
+               for q in open_contradictions(spec_text) + marked_open(spec_text)}
     still_open: list[Question] = []
     given: list[Answer] = []
     for text, answer, by, _basis in _record_rows(_read_record(workspace), gate):
@@ -539,7 +541,12 @@ def pending(workspace: str, gate: str, spec_text: str) -> tuple[list[Question], 
             given.append(Answer(
                 Question(text, row=rows_of.get(_identity(text))), answer,
                 by[:-len(_TO_APPLY)]))
-        elif by == "-" and not text.startswith(_LEFT_OPEN) and _CONTRADICTS not in text:
+        elif by != "-":
+            continue
+        elif text.startswith(_LEFT_OPEN) or _CONTRADICTS in text:
+            if _identity(text) in in_text:
+                still_open.append(in_text[_identity(text)])
+        else:
             still_open.append(Question(text, source="record"))
     return still_open, given
 

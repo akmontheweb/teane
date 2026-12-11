@@ -103,7 +103,10 @@ def _extract_last_jsonc_block(markdown: str) -> Optional[str]:
     earlier illustrative ``json`` snippets in §10 (the error response
     shape example) or in ADRs without misreading them as the summary.
     """
-    matches = list(_FENCE_RE.finditer(markdown))
+    # The API contract block (:mod:`harness.api_contract`) is not a summary,
+    # wherever a rewrite put it.
+    matches = [m for m in _FENCE_RE.finditer(markdown)
+               if '"api_contract"' not in m.group(1)]
     if not matches:
         return None
     return matches[-1].group(1)

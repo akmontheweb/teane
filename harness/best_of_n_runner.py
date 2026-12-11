@@ -75,8 +75,14 @@ class BestOfNConfig:
             budget = float(budget) if budget is not None else None
         except (TypeError, ValueError):
             budget = None
+        enabled = bool(sec.get("enabled", False))
+        security = (config or {}).get("security") if isinstance(config, dict) else None
+        if enabled and isinstance(security, dict) and security.get("diff_approval_required"):
+            # The winner's diff is applied with git, past the approval gate.
+            logger.info("[best_of_n] Off while security.diff_approval_required is set.")
+            enabled = False
         return cls(
-            enabled=bool(sec.get("enabled", False)),
+            enabled=enabled,
             n=max(1, _int("n", 1)),
             strategy=strategy,
             max_concurrency=max(1, _int("max_concurrency", 3)),

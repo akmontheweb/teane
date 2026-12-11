@@ -115,6 +115,9 @@ class BuildConfig:
     redis_image: str = (
         "redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe")
     lock_dependencies: bool = True
+    #: Lay down, build and start an empty application before a new build's
+    #: first code (:mod:`harness.app_shell`).
+    app_shell: bool = True
     run_tests_in_image: bool = True
     verify_image: bool = True
     image_build_timeout_seconds: int = 900
@@ -152,6 +155,7 @@ class BuildConfig:
             python_image=_s("python_image"), node_image=_s("node_image"),
             postgres_image=_s("postgres_image"), redis_image=_s("redis_image"),
             lock_dependencies=bool(raw.get("lock_dependencies", d.lock_dependencies)),
+            app_shell=bool(raw.get("app_shell", d.app_shell)),
             run_tests_in_image=bool(raw.get("run_tests_in_image", d.run_tests_in_image)),
             verify_image=bool(raw.get("verify_image", d.verify_image)),
             image_build_timeout_seconds=_i("image_build_timeout_seconds", 60, 7200),
@@ -654,8 +658,10 @@ def merge_requirements(text: str) -> str:
 # The client's entry files. Boilerplate no story owns, so no story wrote them
 # and the first frontend build failed on a missing ``index.html``. Seeded when
 # absent and then the application's own: not protected, free to extend.
-# ``App.tsx`` is deliberately NOT seeded — it is where the pages are mounted,
-# and a placeholder would let a frontend that shows nothing build green.
+# ``App.tsx`` is deliberately NOT seeded here — it is where the pages are
+# mounted, and a placeholder would let a frontend that shows nothing build
+# green. :mod:`harness.app_shell` writes one for a new application and tracks
+# it as unwritten, so that cannot happen.
 # ---------------------------------------------------------------------------
 
 APP_ROOT_FILE = "client/src/App.tsx"

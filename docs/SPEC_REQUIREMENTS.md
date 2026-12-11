@@ -924,7 +924,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - **Priority:** Must Have
 - **Acceptance Criteria:**
   - Given a requirements document naming `DUPLICATE_ID` and `50_69` and an architecture that names neither, both are in the critique's contradictions and in the extra rewrite's prompt.
-  - Given an extra rewrite that names no more of them, it is not written.
+  - Given an extra rewrite that closes none of the differences (names or API contract, FR-104), it is not written.
   - Given `node_throttle.spec_contract_rewrite_passes` 0, no extra rewrite is made and the missing names are logged.
   - Given an architecture rewrite that replaces the file inventory or the `workspace_layout` block by prose, the unrevised architecture is kept.
   - Given a rewrite wrapped in a ```markdown fence, the fence is removed; given one with an id such as `STORY-001a`, it is not written.
@@ -1233,3 +1233,28 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - Diagnostic parsers are registered via a plugin registry (parser_registry.py)
 - Skills are registered via a singleton SkillRegistry for extensibility
 - Configuration is externalized to JSON files (no hardcoded model names or API keys in source)
+
+### FR-104: The Code and the Tests Are Written to One API Contract (ADR-0018)
+- **Description:** The architecture of an application with an HTTP API MUST carry one machine-read contract block giving each endpoint's types, statuses, error codes and an example. The requirements' criteria MUST be checked against it before any code, differences given to the architecture rewrite, and what is left reported in `docs/API_CONTRACT_CHECK.md`. The acceptance-test writer MUST receive the whole block.
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given a criterion expecting a status the endpoint does not list, it is reported.
+  - Given a criterion using `missing-id` where the id is a uuid and not expecting it to be rejected, it is reported and the architecture is not asked to change.
+  - Given a rewrite that opens a declared type to any text, it is not written.
+  - Given a rewrite that replaces the block by prose, the unrevised architecture is kept.
+
+### FR-105: Nothing Is Required That the Product Notes Do Not Call For (ADR-0018)
+- **Description:** Requirements synthesis and review MUST NOT add a feature, protection or non-functional requirement the product notes do not call for; what was deliberately left out is stated.
+- **Priority:** Must Have
+- **Acceptance Criteria:**
+  - Given notes that ask for no sign-in, the instructions forbid adding authentication.
+
+### FR-106: A New Build Starts From an App That Builds and Starts (ADR-0018)
+- **Description:** Before a new build of the supported shape writes its first code, the harness MUST write an empty application, install, start and build it, and report a failure as not the stories' fault without stopping. Its empty entry files MUST count as unwritten until changed.
+- **Priority:** Should Have
+- **Acceptance Criteria:**
+  - Given components exist while `App.tsx` is unchanged, the frontend build gate fails.
+  - Given an unchanged shell file, `CREATE_FILE` replaces it.
+  - Given a batch that wrote nothing, the shell's files do not make it look delivered.
+  - Given a build that ends with `main.py` or `App.tsx` unchanged, the run is partial.
+  - Given a workspace that already has server code, no server shell is written.

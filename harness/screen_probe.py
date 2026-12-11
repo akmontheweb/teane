@@ -23,7 +23,7 @@ import shutil
 from typing import Any, Optional
 
 from harness import acceptance_gen as ag
-from harness import appbuild
+from harness import app_shell, appbuild
 from harness.screen_probe_runner import RESULT_MARKER
 
 logger = logging.getLogger(__name__)
@@ -112,7 +112,9 @@ def applicability(workspace: str) -> tuple[Optional[appbuild.AppShape], str]:
     shape, why = appbuild.detect_shape(workspace)
     if shape is None:
         return None, why
-    if not shape.has_client or not os.path.isfile(os.path.join(workspace, _ROOT_COMPONENT)):
+    if (not shape.has_client
+            or not os.path.isfile(os.path.join(workspace, _ROOT_COMPONENT))
+            or app_shell.untouched(workspace, _ROOT_COMPONENT)):
         return None, "no frontend yet"
     if shape.services:
         return None, f"the app needs {', '.join(shape.services)}, which the probe does not run"

@@ -433,7 +433,7 @@ def test_a_channel_lost_part_way_keeps_the_answers(tmp_path):
 ])
 def test_an_earlier_answer_yields_only_to_the_product_spec(basis, expected):
     question = sq.Question("Database?", recommended="SQLite", basis=basis)
-    sq.recall([question], [("REQUIREMENTS", "Database?", "PostgreSQL")])
+    sq.recall([question], [("REQUIREMENTS", "Database?", "PostgreSQL")], "# Product v2")
     assert question.recommended == expected
     # Either way the person's own answer is in front of them.
     assert "PostgreSQL" in question.recommended + question.basis
@@ -571,4 +571,82 @@ def test_who_decides_a_contradiction_found_at_the_gate(
         {"harness_answers_discovery": harness_answers}, str(spec), object(), 1.0))
     assert (seen == [True], stopped) == (asked, asked)
     assert graph.route_after_requirements_check(
-        {"node_state": dict(graph._SUSPENDED_AT_GATE)}) == "__end__"
+        {"node_state": dict(graph._SUSPENDED_AT_CHECK)}) == "__end__"
+
+
+def test_without_a_product_spec_a_persons_answer_stands():
+    question = sq.Question("Database?", recommended="SQLite", basis="product spec")
+    sq.recall([question], [("REQUIREMENTS", "Database?", "PostgreSQL")])
+    assert question.recommended == "PostgreSQL"
+
+
+@pytest.mark.parametrize("gate_pending, then", [
+    (True, "human_gatekeeper_node"),   # stopped before the gate was shown
+    (False, "architecture_discovery_node"),
+])
+def test_a_resumed_check_runs_before_the_run_goes_on(gate_pending, then):
+    # Review of b9cff8a: the resume showed the gate only, and an approval
+    # went on with the contradiction undecided.
+    updates: list = []
+
+    class _Graph:
+        async def aget_state(self, _config):
+            return SimpleNamespace(next=(), values={
+                "current_gate": "REQUIREMENTS",
+                "node_state": {**graph._SUSPENDED_AT_CHECK, "gate_pending": gate_pending}})
+
+        async def aupdate_state(self, _config, update, as_node):
+            updates.append((update, as_node))
+
+    asyncio.run(graph._rewind_suspended_checkpoint(_Graph(), {}))
+    ((update, as_node),) = updates
+    state = {"current_gate": "REQUIREMENTS", "node_state": update["node_state"]}
+    assert as_node == "human_gatekeeper_node"
+    assert graph.route_after_gatekeeper(state) == "requirements_check_node"
+    checked = asyncio.run(graph.requirements_check_node(state))
+    assert graph.route_after_requirements_check(
+        {"node_state": checked["node_state"]}) == then
+
+
+def test_a_stop_keeps_the_answers_carried_from_the_other_document(tmp_path, monkeypatch):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    spec = docs / "SPEC_ARCHITECTURE.md"
+    spec.write_text("# A\n")
+    monkeypatch.setattr(hitl, "get_channel", lambda: _Channel("/suspend"))
+
+    async def _draft(*_a, **kw):
+        return kw["budget"]
+
+    monkeypatch.setattr(sq, "draft", _draft)
+    carried = [sq.Answer(sq.Question("Currency?"), "GBP", sq.PERSON)]
+    with pytest.raises(sq.Stopped):
+        asyncio.run(cli._answer_spec_questions(
+            str(spec), "ARCHITECTURE", _questions(("Cache?", "none")), gateway=object(),
+            config={}, budget_usd=1.0, product_spec="", ask_person=True,
+            budget_floor_usd=0.0, answered=[], carried=carried))
+    still_open, given = sq.pending(str(tmp_path), "ARCHITECTURE", "# A\n")
+    assert [q.text for q in still_open] == ["Cache?"]
+    assert [(a.question.text, a.text) for a in given] == [("Currency?", "GBP")]
+
+
+def test_what_a_stop_left_marked_in_the_text_is_taken_up(tmp_path):
+    spec = "## Notes\n\n- Retention period is TBD.\n"
+    (question,) = sq.marked_open(spec)
+    sq.note_open(str(tmp_path), "REQUIREMENTS", [question])
+    still_open, _given = sq.pending(str(tmp_path), "REQUIREMENTS", spec)
+    assert [q.text for q in still_open] == [question.text]
+    assert sq.pending(str(tmp_path), "REQUIREMENTS", "## Notes\n\n- Kept 30 days.\n")[0] == []
+
+
+def test_a_suspended_interview_keeps_what_was_answered(tmp_path, monkeypatch):
+    monkeypatch.setattr(hitl, "get_channel", lambda: _Channel("GBP", "/suspend"))
+    out = cli.discovery_interview_loop({
+        "current_gate": "REQUIREMENTS", "workspace_path": str(tmp_path),
+        "messages": [], "node_state": {},
+        "discovery_questions": {"modules": [{"name": "m", "questions": [
+            {"id": "Q1", "text": "Which currency?"},
+            {"id": "Q2", "text": "Which database?"}]}]}})
+    assert "Which currency? → GBP" in out["messages"][-1]["content"]
+    assert [q["id"] for m in out["discovery_questions"]["modules"]
+            for q in m["questions"]] == ["Q2"]

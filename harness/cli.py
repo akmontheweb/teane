@@ -1123,7 +1123,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
     # ADR-0015 — deterministic build and deploy (harness/appbuild.py).
     "build": frozenset({
         "python_image", "node_image", "postgres_image", "redis_image",
-        "lock_dependencies", "run_tests_in_image", "verify_image",
+        "lock_dependencies", "run_tests_in_image", "verify_image", "app_shell",
         "image_build_timeout_seconds", "verify_timeout_seconds",
         "lock_timeout_seconds", "environments",
     }),
@@ -1725,6 +1725,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "build.postgres_image": (str,),
     "build.redis_image": (str,),
     "build.lock_dependencies": (bool,),
+    "build.app_shell": (bool,),
     "build.run_tests_in_image": (bool,),
     "build.verify_image": (bool,),
     "build.image_build_timeout_seconds": (int,),
@@ -3669,6 +3670,7 @@ def human_gatekeeper_node(state: dict[str, Any]) -> dict[str, Any]:
             list(gate_options.keys()),
             default="a",
             option_labels=gate_options,
+            metadata={"takes_notes": True},
         )
         sent = _sent_notes()
         if sent:
@@ -3934,15 +3936,14 @@ def discovery_interview_loop(state: dict[str, Any]) -> dict[str, Any]:
     # suspend and a rebuild, and not decided otherwise later.
     from harness import spec_questions
 
+    workspace = state.get("workspace_path") or os.getcwd()
     spec_questions.record(
-        state.get("workspace_path") or os.getcwd(), phase_label, [
+        workspace, phase_label, [
             spec_questions.Answer(
                 spec_questions.Question(item["text"]), str(item["answer"]),
                 spec_questions.PERSON)
-            for item in collected if not item["skipped"] and item["answer"]])
-
-    if suspended:
-        return _discovery_suspend(state, node_state, messages, phase_label)
+            for item in collected if not item["skipped"] and item["answer"]],
+        product_spec=_product_spec_of(workspace, state.get("harness_config") or {}))
 
     # Build the structured response back to the LLM.
     body_lines = [
@@ -3963,6 +3964,22 @@ def discovery_interview_loop(state: dict[str, Any]) -> dict[str, Any]:
         body_lines.append(f"[{mod_name}]")
         body_lines.extend(lines)
     response_text = "\n".join(body_lines)
+
+    if suspended:
+        # What was answered goes with the saved run, and a resume asks only
+        # the rest.
+        if collected:
+            messages.append({"role": "user", "content": response_text})
+        done = {(item["module"], item["qid"], item["text"]) for item in collected}
+        left = [
+            (mod, q) for idx, (mod, q) in enumerate(flat, start=1)
+            if (mod, q.get("id", f"Q{idx}"), q.get("text", "(no question text)")) not in done
+        ]
+        saved = _discovery_suspend(state, node_state, messages, phase_label)
+        saved["discovery_questions"] = {**discovery_data, "modules": [
+            {"name": mod, "questions": [q for m, q in left if m == mod]}
+            for mod in dict.fromkeys(m for m, _q in left)]}
+        return saved
     messages.append({"role": "user", "content": response_text})
 
     # Compute remaining critical questions: those marked critical that were
@@ -4077,13 +4094,14 @@ async def _answer_discovery_unattended(state: dict[str, Any]) -> dict[str, Any]:
             budget=budget, earlier=earlier,
             per_call=int(getattr(
                 gw_cfg, "spec_questions_per_call", DEFAULT_SPEC_QUESTIONS_PER_CALL)))
-    spec_questions.recall(questions, earlier)
+    decided_by = _product_spec_of(workspace, config)
+    spec_questions.recall(questions, earlier, decided_by)
     for question in questions:
         if not question.recommended:
             question.recommended = "Choose the simplest option that works with what is already there."
             question.basis = "experience"
     answers = spec_questions.drafted(questions)
-    record = spec_questions.record(workspace, phase, answers)
+    record = spec_questions.record(workspace, phase, answers, product_spec=decided_by)
     messages.append({"role": "user", "content": "\n".join(
         [f"[Discovery Response - {phase}] (Round "
          f"{node_state.get('discovery_question_count', 0)}):"]
@@ -5656,6 +5674,7 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
             # outside-harness fix list instead of falling through to the
             # generic JSON-dump renderer.
             hitl_metadata = {
+                "takes_notes": True,
                 "hitl_trigger": trigger,
                 "hitl_escalation_summary": escalation_summary,
                 "outside_harness_actions": list(outside_actions or []),
@@ -6179,7 +6198,8 @@ For each module the implementation will contain:
 - Migration / schema-init strategy.
 
 ### 4. External Interfaces
-- HTTP/gRPC endpoints with method, path, request/response shape.
+- HTTP endpoints by method and path, with the module that serves each; their
+  request and response shapes are given once, in the API Contract block.
 - CLI commands / arguments.
 - Message-queue topics / event payloads (where applicable).
 - Third-party services consumed (with auth model).
@@ -6214,6 +6234,8 @@ For each module the implementation will contain:
 
 ### 8. Required Inventory Blocks
 {inventory_instruction}
+
+{contract_instruction}
 
 ## Contract Rules
 The acceptance tests are written from the requirements and the code from this
@@ -6342,6 +6364,7 @@ async def synthesize_architecture(
         len(requirements),
     )
 
+    from harness import api_contract
     from harness.gateway import DEFAULT_ARCHITECTURE_STACK_FIX_ATTEMPTS, NodeRole
     from harness.architecture_inventory import (
         ARCHITECTURE_INVENTORY_INSTRUCTION,
@@ -6359,6 +6382,10 @@ async def synthesize_architecture(
         requirements=requirements,
         inventory_instruction=(
             ARCHITECTURE_INVENTORY_INSTRUCTION + GREENFIELD_STACK_INVENTORY_RULE),
+        contract_instruction=(
+            api_contract.INSTRUCTION
+            + ("\n\n" + api_contract.SEAMS_INSTRUCTION
+               if _configured_backend_language(config).lower() == "python" else "")),
     )
     # The stack rule every planning and coding prompt carries. Without it the
     # architecture picks its own frontend (lumina 01a255c8: vanilla JS), and
@@ -6552,7 +6579,7 @@ async def _synthesize_reviewed_architecture(
                 "the reviewed architecture departs from the locked technology "
                 "stack: " + "; ".join(review["stack_violations"]),
                 budget_usd=budget_usd)
-    from harness import spec_questions
+    from harness import contract_check, spec_questions
 
     budget_usd, _changed = await _answer_spec_questions(
         arch_path, "ARCHITECTURE",
@@ -6563,6 +6590,7 @@ async def _synthesize_reviewed_architecture(
         ask_person=ask_person, budget_floor_usd=low_budget_skip_usd,
         answered=[],
     )
+    contract_check.write_report(os.path.dirname(os.path.abspath(output_dir)))
     return arch_path, budget_usd
 
 
@@ -6610,13 +6638,14 @@ async def _reusable_architecture(
                 "[architecture] %s holds an off-stack architecture whose rewrite "
                 "failed on an earlier run — trying the rewrite again.", aside,
             )
-    if not arch_content:
+    enabled = (config.get("architecture", {}) or {}).get("enabled", True)
+    if not arch_content and not (enabled and os.path.isfile(requirements_path)):
         return "", budget_usd
-    from harness import spec_questions
+    from harness import api_contract, contract_check, spec_questions
     from harness.hitl import HitlChannelUnavailable
 
-    violations = architecture_stack_violations(arch_content, backend)
-    if not violations:
+    violations = architecture_stack_violations(arch_content, backend) if arch_content else []
+    if arch_content and not violations:
         if os.path.isfile(current):
             budget_usd, changed = await _answer_spec_questions(
                 current, "ARCHITECTURE",
@@ -6628,6 +6657,10 @@ async def _reusable_architecture(
             )
             if changed:
                 arch_content = _read_spec_file(current) or arch_content
+            # A kept architecture with no contract block was written before
+            # there was one: nothing to report about it.
+            if api_contract.block_text(arch_content):
+                contract_check.write_report(os.path.dirname(os.path.abspath(output_dir)))
         return arch_content, budget_usd
 
     def _set_aside(reason: str) -> tuple[str, float]:
@@ -6650,15 +6683,20 @@ async def _reusable_architecture(
         return "", budget_usd
 
     summary = "; ".join(v[:160] for v in violations)
-    if not (config.get("architecture", {}) or {}).get("enabled", True):
+    if violations and not enabled:
         return _set_aside(
             "The reused SPEC_ARCHITECTURE.md departs from the locked technology "
             f"stack and architecture.enabled is false, so it is not written "
             f"again: {summary}")
-    logger.warning(
-        "[architecture] The reused SPEC_ARCHITECTURE.md departs from the locked "
-        "technology stack — writing it again: %s", summary,
-    )
+    if violations:
+        logger.warning(
+            "[architecture] The reused SPEC_ARCHITECTURE.md departs from the locked "
+            "technology stack — writing it again: %s", summary,
+        )
+    else:
+        # A run stopped at a requirements question leaves none; built from
+        # the requirements alone, the code had no design to follow.
+        logger.info("[architecture] No SPEC_ARCHITECTURE.md to reuse — writing it.")
     try:
         arch_path, budget_usd = await _synthesize_reviewed_architecture(
             requirements_path=requirements_path,
@@ -7245,6 +7283,13 @@ async def _check_requirements_spec(
     return result.budget_remaining_usd
 
 
+def _product_spec_of(workspace: str, config: dict[str, Any]) -> str:
+    """The product specification a person's answers are given for."""
+    from harness.graph import read_product_spec
+
+    return read_product_spec(workspace, (config or {}).get("product_spec_dir", ""))
+
+
 async def _answer_spec_questions(
     spec_path: str, gate: str, questions: list[Any], *, gateway: Any,
     config: dict[str, Any], budget_usd: float, product_spec: str,
@@ -7260,7 +7305,9 @@ async def _answer_spec_questions(
     What a stopped run left open or unapplied is answered and applied with
     them, as are ``carried`` answers, given about the other document.
     ``answered`` collects this gate's answers for ``docs/SPEC_QUESTIONS.md``.
-    Nothing here stops the build but the person typing /suspend
+    ``product_spec`` is what the drafts are written from (for the architecture,
+    the requirements); a person's answer is tied to the product specification
+    itself. Nothing here stops the build but the person typing /suspend
     (:class:`spec_questions.Stopped`)."""
     from harness import spec_questions
     from harness.gateway import (
@@ -7274,6 +7321,7 @@ async def _answer_spec_questions(
     if not spec_text:
         return budget_usd, False
     workspace = os.path.dirname(os.path.dirname(os.path.abspath(spec_path)))
+    decided_by = _product_spec_of(workspace, config)
     still_open, given = spec_questions.pending(workspace, gate, spec_text)
     known = {a.question.text for a in answered}
     questions = [q for q in spec_questions.merge(questions, still_open)
@@ -7294,7 +7342,7 @@ async def _answer_spec_questions(
             per_call=int(getattr(
                 gw_cfg, "spec_questions_per_call", DEFAULT_SPEC_QUESTIONS_PER_CALL)),
         )
-    spec_questions.recall(questions, earlier, product_spec)
+    spec_questions.recall(questions, earlier, decided_by)
     if ask_person and questions:
         print(f"\n[Spec questions] {len(questions)} open question(s) about the "
               f"{gate.lower()} specification.")
@@ -7303,16 +7351,17 @@ async def _answer_spec_questions(
         except spec_questions.Stopped as stop:
             # Kept for the next run: what was answered is applied then, and
             # the rest is asked.
-            spec_questions.record(workspace, gate, answered, product_spec=product_spec)
+            spec_questions.record(workspace, gate, answered, product_spec=decided_by)
             spec_questions.record(
-                workspace, gate, stop.answers, product_spec=product_spec, unapplied=True)
+                workspace, gate, carried + stop.answers, product_spec=decided_by,
+                unapplied=True)
             spec_questions.note_open(workspace, gate, questions)
             raise
     else:
         answers = spec_questions.drafted(questions)
     answers = given + answers
     answered.extend(answers)
-    record = spec_questions.record(workspace, gate, answered, product_spec=product_spec)
+    record = spec_questions.record(workspace, gate, answered, product_spec=decided_by)
     lines = spec_questions.answers_markdown(answers + carried)
     left = sum(1 for a in answers if not a.text)
     logger.info("[spec_questions] %s: %d question(s) answered, %d left open. See %s.",
@@ -8838,6 +8887,26 @@ async def _run_best_of_n_flow(
     return 0
 
 
+def _approval_cannot_be_asked(config: dict[str, Any]) -> bool:
+    """True, with the reason printed, when every patch needs a person's
+    approval and nobody can be asked: such a run would reject every patch and
+    go on spending."""
+    if not (config.get("security") or {}).get("diff_approval_required"):
+        return False
+    from harness.hitl import get_channel
+
+    if get_channel().can_ask():
+        return False
+    why = (
+        "security.diff_approval_required asks a person to approve every patch, "
+        "and nobody can be asked here (no terminal, CI or HARNESS_AUTO_APPROVE). "
+        "Run it in a terminal or set a HITL channel, or set "
+        "security.diff_approval_required to false.")
+    logger.error("[build] %s", why)
+    print(f"\n{why}", file=sys.stderr)
+    return True
+
+
 async def cmd_run(args: argparse.Namespace) -> int:
     """
     Execute the `teane run` subcommand.
@@ -8938,18 +9007,8 @@ async def cmd_run(args: argparse.Namespace) -> int:
     # vars for routed models. By running this before _acquire_workspace_lock
     # we avoid leaving a stale lock file when the operator's config is bad.
     config = discover_config(workspace_path)
-    if (config.get("security") or {}).get("diff_approval_required"):
-        from harness.hitl import get_channel as _get_approval_channel
-
-        if not _get_approval_channel().can_ask():
-            _why = (
-                "security.diff_approval_required asks a person to approve every "
-                "patch, and nobody can be asked here (no terminal, CI or "
-                "HARNESS_AUTO_APPROVE). Run it in a terminal or set a HITL "
-                "channel, or set security.diff_approval_required to false.")
-            logger.error("[build] %s", _why)
-            print(f"\n{_why}", file=sys.stderr)
-            return 2
+    if _approval_cannot_be_asked(config):
+        return 2
     _preflight_config_env_report(config)
     _init_infra(config, args)
 
@@ -8962,6 +9021,11 @@ async def cmd_run(args: argparse.Namespace) -> int:
     _best_of_flag = getattr(args, "best_of", None)
     if isinstance(_best_of_flag, int) and _best_of_flag > 1:
         _bon.enabled, _bon.n = True, _best_of_flag
+        if (config.get("security") or {}).get("diff_approval_required"):
+            # The winner's diff is applied with git, past the approval gate.
+            logger.warning(
+                "[cli] --best-of ignored: security.diff_approval_required is set.")
+            _bon.enabled = False
     if _bon.is_active() and not is_best_of_n_child():
         return await _run_best_of_n_flow(args, workspace_path, _bon)
 
@@ -9968,11 +10032,12 @@ async def cmd_run(args: argparse.Namespace) -> int:
         # handler already ran _attempt_git_rollback(workspace_path); the
         # git_guardian-level rollback below would be redundant on a clean
         # tree but is the safe-to-rerun belt-and-suspenders.
-        git_guardian.rollback(modified_files)
+        git_guardian.rollback(_git_paths(modified_files, workspace_path))
         git_guardian.pop_stash()
     elif exit_code == 0:
         # Git lifecycle: commit on success
-        git_guardian.commit_all_changes(session_id, modified_files, exit_code)
+        git_guardian.commit_all_changes(
+            session_id, _git_paths(modified_files, workspace_path), exit_code)
         git_guardian.restore_original_branch()
         git_guardian.pop_stash()
         # When --deploy-dev was not passed, the harness ended right after
@@ -9990,7 +10055,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
             )
     else:
         # Real build failure with no operator intervention — rollback as before.
-        git_guardian.rollback(modified_files)
+        git_guardian.rollback(_git_paths(modified_files, workspace_path))
         git_guardian.pop_stash()
 
     logger.info("=" * 60)
@@ -10003,6 +10068,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
     logger.info("  Session ID:     %s", session_id)
     logger.info("=" * 60)
     _report_screen_criteria(
+        final_state, workspace_path, getattr(args, "flow", "build"),
+    )
+    _report_unwritten_app(
         final_state, workspace_path, getattr(args, "flow", "build"),
     )
     _report_hand_checks(
@@ -10135,6 +10203,37 @@ def _report_spec_check(workspace_path: str, config: dict[str, Any], flow: str) -
             "[cli] SPEC CHECK: %s. The build may have tested wrong examples. "
             "See docs/SPEC_CHECK.md.", why,
         )
+
+
+def _git_paths(modified_files: list[str], workspace_path: str) -> list[str]:
+    """What to commit or roll back: the run's files and the app shell's. The
+    shell's are kept out of ``modified_files``, where an entry file would
+    count as already written by the time a story writes it."""
+    from harness import app_shell
+
+    return list(dict.fromkeys(
+        [*modified_files, *app_shell.files(workspace_path)]))
+
+
+def _report_unwritten_app(
+    final_state: dict[str, Any], workspace_path: str, flow: str,
+) -> None:
+    """Mark the run partial when an entry file is still the app shell's empty
+    one: such an application builds and starts and does nothing."""
+    if flow not in ("build", "patch"):
+        return
+    node_state = final_state.get("node_state") or {}
+    if node_state.get("hitl_abandon"):
+        return
+    from harness import app_shell
+
+    unwritten = app_shell.placeholders(workspace_path)
+    if not unwritten:
+        return
+    logger.warning(
+        "[cli] Never written, still the empty starting file: %s — the run is "
+        "partial.", ", ".join(unwritten))
+    final_state["node_state"] = {**node_state, "app_unwritten": unwritten}
 
 
 def _report_screen_criteria(
@@ -10285,8 +10384,8 @@ def _resolve_cli_exit_code(
         * ``budget_terminated`` on node_state → EXIT_BUDGET_EXHAUSTED
         * ``env_misconfig`` / ``build_command_cd_missing`` /
           ``llm_silent`` / connectivity flags → EXIT_INFRASTRUCTURE_FAILURE
-        * ``traceability_blocked``, ``screen_unverified``, ``screens_broken``
-          or ``spec_contradictions_open`` on node_state
+        * ``traceability_blocked``, ``screen_unverified``, ``screens_broken``,
+          ``app_unwritten`` or ``spec_contradictions_open`` on node_state
           → EXIT_PARTIAL_SUCCESS
         * ``hitl_abandon`` or ``hitl_suspend`` on node_state →
           EXIT_PARTIAL_SUCCESS
@@ -10324,6 +10423,7 @@ def _resolve_cli_exit_code(
         return EXIT_INFRASTRUCTURE_FAILURE
     if (node_state.get("traceability_blocked") or node_state.get("screen_unverified")
             or node_state.get("screens_broken")
+            or node_state.get("app_unwritten")
             or node_state.get("spec_contradictions_open")):
         return EXIT_PARTIAL_SUCCESS
     if node_state.get("hitl_abandon") or node_state.get("hitl_suspend"):
@@ -10707,6 +10807,8 @@ async def cmd_resume(args: argparse.Namespace) -> int:
     _set_git_enabled(bool(getattr(args, "git", True)))
 
     config = discover_config(workspace_path)
+    if _approval_cannot_be_asked(config):
+        return 2
     _preflight_config_env_report(config)
     _init_infra(config, args)
     from harness import infra as _infra_mod
@@ -11031,18 +11133,22 @@ async def cmd_resume(args: argparse.Namespace) -> int:
     if hitl_suspend:
         _log_hitl_suspend(git_guardian, modified_files, args.session_id)
     elif hitl_abandon:
-        git_guardian.rollback(modified_files)
+        git_guardian.rollback(_git_paths(modified_files, workspace_path))
         git_guardian.pop_stash()
     elif exit_code == 0:
-        git_guardian.commit_all_changes(args.session_id, modified_files, exit_code)
+        git_guardian.commit_all_changes(
+            args.session_id, _git_paths(modified_files, workspace_path), exit_code)
         git_guardian.restore_original_branch()
         git_guardian.pop_stash()
     else:
-        git_guardian.rollback(modified_files)
+        git_guardian.rollback(_git_paths(modified_files, workspace_path))
         git_guardian.pop_stash()
 
     logger.info("[resume] Session '%s' completed with exit code %d.", args.session_id, exit_code)
     _report_screen_criteria(
+        final_state, workspace_path, str(final_state.get("flow") or ""),
+    )
+    _report_unwritten_app(
         final_state, workspace_path, str(final_state.get("flow") or ""),
     )
     _report_hand_checks(
@@ -15418,6 +15524,15 @@ def _arm_exit_watchdog(code: int, grace_seconds: float = 60.0) -> None:
     _threading.Thread(target=_reap, name="exit-watchdog", daemon=True).start()
 
 
+async def _watching_ctrl_c(command: Any) -> int:
+    """Run a command that may prompt, so Ctrl-C reaches a prompt waiting on
+    another thread. Entered inside ``asyncio.run``, whose handler it wraps."""
+    from harness.hitl import watch_ctrl_c
+
+    with watch_ctrl_c():
+        return await command
+
+
 def main() -> int:
     """Entry point. Wraps the real dispatch so the session lifecycle is
     closed however the process leaves.
@@ -15549,15 +15664,15 @@ def _dispatch_command() -> int:
 
     try:
         if args.command == "build":
-            return asyncio.run(cmd_build(args))
+            return asyncio.run(_watching_ctrl_c(cmd_build(args)))
         elif args.command == "patch":
-            return asyncio.run(cmd_patch(args))
+            return asyncio.run(_watching_ctrl_c(cmd_patch(args)))
         elif args.command == "deploy":
-            return asyncio.run(cmd_deploy(args))
+            return asyncio.run(_watching_ctrl_c(cmd_deploy(args)))
         elif args.command == "test":
-            return asyncio.run(cmd_test(args))
+            return asyncio.run(_watching_ctrl_c(cmd_test(args)))
         elif args.command == "resume":
-            return asyncio.run(cmd_resume(args))
+            return asyncio.run(_watching_ctrl_c(cmd_resume(args)))
         elif args.command == "status":
             return asyncio.run(cmd_status(args))
         elif args.command == "doctor":

@@ -1736,6 +1736,23 @@ class TextPatcher(BasePatcher):
                     lines_changed=0,
                     no_op=True,
                 )
+            # A file the app shell wrote and nothing has changed since is a
+            # placeholder: the story that creates it replaces it.
+            from harness import app_shell
+
+            if app_shell.untouched(self.workspace_root, os.path.relpath(
+                    os.path.realpath(full_path),
+                    os.path.realpath(self.workspace_root))):
+                replaced = await self.rewrite_file(filepath, content)
+                return PatchResult(
+                    success=replaced.success,
+                    file=filepath,
+                    operation=OperationType.CREATE_FILE,
+                    message=f"replaced the empty starting file: {filepath}"
+                    if replaced.success else replaced.message,
+                    error=replaced.error,
+                    lines_changed=replaced.lines_changed,
+                )
             # Empty / whitespace-only file: treat CREATE_FILE as a
             # first-write, not a conflict. This is the DELETE_BLOCK +
             # CREATE_FILE trap the LLM falls into after failing REPLACE_

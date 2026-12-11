@@ -2843,8 +2843,9 @@ DEFAULT_SPEC_REVIEW_REQUIREMENTS_CHARS = 120000
 # Smallest size, as a fraction of the reviewed document, a review's full
 # rewrite may have (``node_throttle.spec_revise_min_size_ratio``).
 DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO = 0.8
-# Extra architecture rewrites asked for when the written architecture still
-# lacks names the requirements use (``node_throttle.spec_contract_rewrite_passes``).
+# Extra architecture rewrites asked for while the written architecture still
+# differs from the requirements, in names or in its API contract
+# (``node_throttle.spec_contract_rewrite_passes``).
 DEFAULT_SPEC_CONTRACT_REWRITE_PASSES = 1
 # Open questions about one specification drafted in one planning call
 # (``node_throttle.spec_questions_per_call``), and how much of the workspace the

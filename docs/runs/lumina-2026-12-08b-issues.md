@@ -306,3 +306,28 @@ A third review, of these fixes before they were committed, found eight more faul
 | T14 | Dashboard chat notes never reached the harness | Sent beside the answer and added at the gate and repair menu |
 
 All are fixed in the working tree; none is build-proven.
+
+
+## Review of `b9cff8a` (2026-12-10)
+
+T13 above was only half true: under `asyncio.run`, Ctrl-C at a prompt did not stop the run (Ctrl-D did).
+
+| # | Fault | Fix |
+|---|---|---|
+| U1 | A run saved at the review gate resumed without its requirements check | Resumed into the check (`suspended_from = "spec_check"`) |
+| U2 | Ctrl-C at a prompt was swallowed under asyncio | The prompt takes Ctrl-C itself |
+| U3 | Trial applications of a patch asked for approval | Trials ask nobody |
+| U4 | A person's answer was overruled with no product specification to compare | It stands unless the specification changed |
+| U5 | A stopped run could lose answers given, or reopen settled lines | Carried answers are recorded; a line is open only while the text holds it |
+| U6 | Approval required but nobody to ask: only `run` refused; best-of-N bypassed it | `resume` refuses too; best-of-N is off |
+| U7 | Any dashboard answer consumed queued chat notes | Only prompts that take notes |
+| U8 | A suspended interview lost the answers given | Kept; only unanswered questions are asked again |
+| U9 | A reused specification with no architecture got none | It is written |
+| U10 | U2 covered only prompts on the main thread; the review gate, interview and patch approval still swallowed Ctrl-C | A prompt on another thread waits in short steps and sees it |
+| U11 | `--best-of` turned best-of-N back on under patch approval | The flag is ignored there |
+| U12 | A resume with nobody to ask decided points a person had already answered | The stored answers are applied first |
+
+## Spec-stage changes to cut repair (ADR-0018, 2026-12-10)
+
+API contract block shared by both writers and checked against the criteria; requirements limited to what the product notes call for; test seams declared in the architecture; an empty app built and started before the first story. The last of these would not have prevented this run's four stylesheet repairs: the model wrote that file.
+\n

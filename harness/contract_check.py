@@ -1,4 +1,5 @@
-"""The architecture must use the names the requirements use.
+"""The architecture must agree with the requirements: the same names, and an
+API contract (:mod:`harness.api_contract`) their criteria fit.
 
 The architecture is written after the requirements and read by the model
 that plans and writes the code; the acceptance tests come from the
@@ -21,7 +22,16 @@ say.
 
 from __future__ import annotations
 
+import logging
+import os
 import re
+
+from harness import api_contract
+
+logger = logging.getLogger(__name__)
+
+#: What is still left between the two documents, for the person to read.
+REPORT_PATH = os.path.join("docs", "API_CONTRACT_CHECK.md")
 
 #: An error code, a setting or a constant: UPPER_CASE with an underscore.
 _UPPER = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
@@ -67,11 +77,12 @@ def missing_names(requirements: str, architecture: str) -> tuple[list[str], list
 
 
 def contract_divergences(requirements: str, architecture: str) -> list[str]:
-    """What the requirements name that the architecture does not.
+    """Where the architecture does not follow the requirements.
 
-    Returns at most two sentences (error codes and settings; fields and
-    values), each listing every name. Empty when the architecture uses all
-    of them, or when either document is empty."""
+    At most two sentences for names the requirements use that it lacks
+    (error codes and settings; fields and values), each listing every name,
+    then one for each disagreement with its API contract. Empty when there is
+    none, or when either document is empty."""
     out: list[str] = []
     codes, fields = missing_names(requirements, architecture)
     for label, missing in (
@@ -87,4 +98,63 @@ def contract_divergences(requirements: str, architecture: str) -> list[str]:
                 "for it, give it one (the model, the endpoint or the "
                 "component that owns it)."
             )
-    return out
+    return out + api_contract.mismatches(requirements, architecture)
+
+
+def closes_gaps(requirements: str, before: str, after: str) -> bool:
+    """Is ``after`` closer to the requirements than ``before``: fewer missing
+    names and unmet items of the contract, or a contract that can now be read
+    with no name lost."""
+    names_before = sum(map(len, missing_names(requirements, before)))
+    names_after = sum(map(len, missing_names(requirements, after)))
+    if not api_contract.readable(before) and api_contract.readable(after):
+        return names_after <= names_before
+    unmet = api_contract.unmet(requirements, before)
+    kept = {f"{e['method']} {e['path']}" for e in api_contract.endpoints(after)}
+    # An endpoint short of an example is not completed by deleting it.
+    deleted = sum(1 for item in unmet
+                  if item[0] == "incomplete" and item[1] not in kept)
+    return (names_after + deleted + len(api_contract.unmet(requirements, after))
+            < names_before + len(unmet))
+
+
+def write_report(workspace: str) -> list[str]:
+    """Compare the two documents on disk and leave what differs in
+    ``docs/API_CONTRACT_CHECK.md`` (removed when nothing does). Never raises;
+    returns the differences."""
+    def _read(name: str) -> str:
+        try:
+            with open(os.path.join(workspace, "docs", name), "r",
+                      encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
+    requirements, architecture = (
+        _read("SPEC_REQUIREMENTS.md"), _read("SPEC_ARCHITECTURE.md"))
+    gaps = contract_divergences(requirements, architecture)
+    misfits = api_contract.misfits(requirements, architecture)
+    path = os.path.join(workspace, REPORT_PATH)
+    try:
+        if gaps or misfits:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "# Requirements and architecture: what still differs\n\n"
+                    "The code follows the architecture and the tests follow the "
+                    "requirements, so each line below is a likely test failure. "
+                    "Where the two differ in a response's shape, the tests are "
+                    "told to follow the API contract.\n\n"
+                    + "".join(f"- {g}\n" for g in gaps)
+                    + ("\n## Example values that are not of the declared type\n\n"
+                       "The example may be what is wrong. The tests are told to "
+                       "use a value of the declared type.\n\n"
+                       + "".join(f"- {m}\n" for m in misfits) if misfits else ""))
+        elif os.path.isfile(path):
+            os.remove(path)
+    except OSError as exc:
+        logger.warning("[contract_check] Could not write %s: %s", path, exc)
+    if gaps or misfits:
+        logger.warning(
+            "[contract_check] %d difference(s) between the requirements and the "
+            "architecture remain. See %s.", len(gaps) + len(misfits), path)
+    return gaps + misfits

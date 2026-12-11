@@ -93,16 +93,22 @@ def missing_screen_files(
     def _stem(path: str) -> str:
         return os.path.splitext(os.path.basename(path))[0].casefold()
 
-    written = {_stem(str(p)) for p in modified_files or []}
-    for _root, dirs, names in os.walk(os.path.join(workspace_path, "client", "src")):
+    from harness import app_shell
+
+    written = {_stem(str(p)) for p in modified_files or []
+               if not app_shell.unwritten(workspace_path, str(p))}
+    for root, dirs, names in os.walk(os.path.join(workspace_path, "client", "src")):
         dirs[:] = [d for d in dirs if d not in ("node_modules", "dist", "__tests__")]
         written |= {
             _stem(n) for n in names
             if n.endswith(_CLIENT_SOURCE_EXTENSIONS) and not _TEST_FILE_RE.search(n)
+            and not app_shell.unwritten(workspace_path, os.path.relpath(
+                os.path.join(root, n), workspace_path))
         }
     return [
         path for path in screen_files(scope_files)
-        if not os.path.isfile(os.path.join(workspace_path, path))
+        if (not os.path.isfile(os.path.join(workspace_path, path))
+            or app_shell.unwritten(workspace_path, path))
         and _stem(path) not in written
     ]
 

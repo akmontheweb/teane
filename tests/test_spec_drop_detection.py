@@ -790,7 +790,7 @@ def test_a_second_rewrite_adds_the_names_the_first_left_out(tmp_path):
     result = _run(gw, str(spec), "ARCHITECTURE")
     assert spec.read_text().strip() == full.strip()
     assert result["contract_gaps"] == []
-    assert "Names the architecture must use" in _planning_prompt(gw, -1)
+    assert "differs from the requirements" in _planning_prompt(gw, -1)
 
 
 def test_a_second_rewrite_that_adds_no_names_is_not_written(tmp_path):

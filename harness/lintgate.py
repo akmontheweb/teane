@@ -783,7 +783,16 @@ async def _run_inventory_post_patch_check(
             parsed.error,
         )
         return []
-    return check_files_on_disk(parsed.files, workspace_path)
+    from harness import app_shell
+    from harness.architecture_inventory import InventoryDiagnostic
+
+    listed = {e.path for e in parsed.files}
+    return check_files_on_disk(parsed.files, workspace_path) + [
+        InventoryDiagnostic(
+            kind="MISSING_FROM_DISK", file=p,
+            message=f"'{p}' is still the empty starting file: nothing has written it")
+        for p in app_shell.placeholders(workspace_path) if p in listed
+    ]
 
 
 async def _run_web_asset_scan(

@@ -32,17 +32,21 @@ Usage in call sites::
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
 import logging
 import os
+import select
+import signal
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +183,73 @@ def _auto_approve() -> bool:
     )
 
 
+@contextlib.contextmanager
+def _ctrl_c_raises() -> Iterator[None]:
+    """Let Ctrl-C interrupt a prompt. ``asyncio.run`` turns it into a
+    cancellation of the running task, which a blocking ``input()`` never
+    sees: it kept waiting and took the next line typed as the answer."""
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        previous = signal.getsignal(signal.SIGINT)
+    if previous is None or previous == signal.SIG_IGN:
+        yield
+        return
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+#: Set once Ctrl-C was pressed, for a prompt waiting off the main thread.
+_CTRL_C = threading.Event()
+_watching = False
+
+
+@contextlib.contextmanager
+def watch_ctrl_c() -> Iterator[None]:
+    """From the main thread, around a run: note Ctrl-C, then do what was done
+    before. A signal reaches only the main thread, and the review gate, the
+    interview and the patch approval prompt from other threads."""
+    global _watching
+    previous = signal.getsignal(signal.SIGINT)
+    if threading.current_thread() is not threading.main_thread() \
+            or not callable(previous):
+        yield
+        return
+
+    def _note(signum: int, frame: Any) -> None:
+        _CTRL_C.set()
+        previous(signum, frame)
+
+    _CTRL_C.clear()
+    signal.signal(signal.SIGINT, _note)
+    _watching = True
+    try:
+        yield
+    finally:
+        _watching = False
+        signal.signal(signal.SIGINT, previous)
+
+
+def _read_line(prompt: str) -> str:
+    if (_watching and os.name == "posix"
+            and threading.current_thread() is not threading.main_thread()
+            and sys.stdin.isatty()):
+        # Wait in short steps so Ctrl-C is seen: nothing interrupts input().
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+        while not _CTRL_C.is_set():
+            if select.select([sys.stdin], [], [], 0.1)[0]:
+                line = sys.stdin.readline()
+                if not line:
+                    raise EOFError
+                return line.rstrip("\n")
+        raise KeyboardInterrupt
+    with _ctrl_c_raises():
+        return input(prompt)
+
+
 class StdinChannel(HitlChannel):
     """
     Interactive stdin/stdout channel — the default.
@@ -213,7 +284,7 @@ class StdinChannel(HitlChannel):
         opts_lower = [o.lower() for o in options]
         while True:
             try:
-                answer = input(f"{message} [{opts_str}]: ").strip().lower()
+                answer = _read_line(f"{message} [{opts_str}]: ").strip().lower()
             except (EOFError, KeyboardInterrupt) as exc:
                 raise HitlStopped(f"stopped at: {message}") from exc
             if not options or answer in opts_lower:
@@ -242,7 +313,7 @@ class StdinChannel(HitlChannel):
         # decline. ENTER alone still accepts the default.
         while True:
             try:
-                answer = input(f"{message} {hint}: ").strip().lower()
+                answer = _read_line(f"{message} {hint}: ").strip().lower()
             except (EOFError, KeyboardInterrupt) as exc:
                 raise HitlStopped(f"stopped at: {message}") from exc
             if not answer:
@@ -263,7 +334,7 @@ class StdinChannel(HitlChannel):
         if _auto_approve():
             return ""
         try:
-            return input(f"{message}\n> ").strip()
+            return _read_line(f"{message}\n> ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\n[HITL] Input interrupted.", file=sys.stderr)
             self.interrupted = True
@@ -274,7 +345,7 @@ class StdinChannel(HitlChannel):
             logger.info("[hitl] Auto-skipping wait_for_manual_edit: %s", filepath)
             return
         try:
-            input(f"[HITL] Edit {filepath} then press Enter to continue...")
+            _read_line(f"[HITL] Edit {filepath} then press Enter to continue...")
         except (EOFError, KeyboardInterrupt) as exc:
             raise HitlStopped(f"stopped while {filepath} was being edited") from exc
 
@@ -456,6 +527,11 @@ class HttpChannel(HitlChannel):
         }
         if option_labels:
             body["option_labels"] = option_labels
+        if metadata and metadata.get("takes_notes"):
+            # The gate reads queued chat notes (take_notes): a UI may send
+            # them with this answer.
+            body["takes_notes"] = True
+            metadata = {k: v for k, v in metadata.items() if k != "takes_notes"}
         if metadata:
             # Structured envelope for the receiving UI — e.g. the
             # dashboard's HITL panel reads ``metadata.hitl_trigger`` to

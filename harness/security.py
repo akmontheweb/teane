@@ -158,6 +158,13 @@ class GitGuardian:
         logger.info("[gitguardian] Created patch branch '%s' (from '%s').", self._patch_branch, self._original_branch)
         return True
 
+    def _not_ignored(self, paths: list[str]) -> list[str]:
+        """``paths`` less those git ignores. Naming one makes ``git add`` fail,
+        and the commit was then given up for all of them."""
+        found = self._git("-c", "core.quotepath=off", "check-ignore", "--", *paths)
+        ignored = set(found.stdout.splitlines()) if found.returncode == 0 else set()
+        return [p for p in paths if p not in ignored]
+
     def commit_repair_iteration(
         self,
         session_id: str,
@@ -196,7 +203,10 @@ class GitGuardian:
             # own working branch.
             return True
 
-        result = self._git("add", "-A", "--", *modified_files)
+        stageable = self._not_ignored(modified_files)
+        if not stageable:
+            return True
+        result = self._git("add", "-A", "--", *stageable)
         if result.returncode != 0:
             logger.warning(
                 "[gitguardian] Per-iteration `git add` failed: %s",
@@ -276,6 +286,10 @@ class GitGuardian:
 
         # Stage only the files the harness actually modified.
         # `-A -- <paths>` covers additions, modifications, and deletions.
+        modified_files = self._not_ignored(modified_files)
+        if not modified_files:
+            logger.debug("[gitguardian] Only ignored files changed.")
+            return True
         result = self._git("add", "-A", "--", *modified_files)
         if result.returncode != 0:
             logger.warning("[gitguardian] git add failed: %s", result.stderr.strip())

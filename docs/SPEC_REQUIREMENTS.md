@@ -1242,6 +1242,8 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a criterion using `missing-id` where the id is a uuid and not expecting it to be rejected, it is reported and the architecture is not asked to change.
   - Given a rewrite that opens a declared type to any text, it is not written.
   - Given a rewrite that replaces the block by prose, the unrevised architecture is kept.
+  - Given a `teane patch` run has written code, the acceptance-test writer is no longer given the block.
+  - Given a workspace with code and an architecture without a block, none is asked for.
 
 ### FR-105: Nothing Is Required That the Product Notes Do Not Call For (ADR-0018)
 - **Description:** Requirements synthesis and review MUST NOT add a feature, protection or non-functional requirement the product notes do not call for; what was deliberately left out is stated.
@@ -1256,5 +1258,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given components exist while `App.tsx` is unchanged, the frontend build gate fails.
   - Given an unchanged shell file, `CREATE_FILE` replaces it.
   - Given a batch that wrote nothing, the shell's files do not make it look delivered.
+  - Given a story that plans only files the harness owns, it is not judged unwritten.
+  - Given a `.gitignore` that covers `.teane/`, the run's changes are still committed.
   - Given a build that ends with `main.py` or `App.tsx` unchanged, the run is partial.
   - Given a workspace that already has server code, no server shell is written.

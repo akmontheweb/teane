@@ -10209,10 +10209,13 @@ def _git_paths(modified_files: list[str], workspace_path: str) -> list[str]:
     """What to commit or roll back: the run's files and the app shell's. The
     shell's are kept out of ``modified_files``, where an entry file would
     count as already written by the time a story writes it."""
-    from harness import app_shell
+    from harness import api_contract, app_shell
 
+    # A rolled-back change takes its "contract retired" mark with it.
+    marked = ([api_contract.SUPERSEDED] if os.path.isfile(
+        os.path.join(workspace_path, api_contract.SUPERSEDED)) else [])
     return list(dict.fromkeys(
-        [*modified_files, *app_shell.files(workspace_path)]))
+        [*modified_files, *app_shell.files(workspace_path), *marked]))
 
 
 def _report_unwritten_app(

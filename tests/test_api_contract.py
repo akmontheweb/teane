@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -391,3 +392,141 @@ def test_deleting_an_incomplete_endpoint_is_not_progress():
     assert not contract_check.closes_gaps(requirements, before, _architecture(_one()))
     done = _architecture(_one() + [dict(bare, example={"request": "x"})])
     assert contract_check.closes_gaps(requirements, before, done)
+
+
+# -- A fourth review ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("then, status", [
+    ("Then without a name it returns HTTP 422", 422),
+    ("Then without a token the API returns HTTP 401", 401),
+    ("Then the item is not saved and returns HTTP 409", 409),
+    ("Then the response is not HTTP 500", None),
+    ("Then it does not return HTTP 500", None),
+    ("Then no request returns HTTP 500", None),
+    ("Then it completes without returning HTTP 500", None),
+])
+def test_which_status_a_negation_covers(then, status):
+    assert api_contract._expected(then, set())[0] == status
+
+
+@pytest.mark.parametrize("then, codes", [
+    ("Then the event is rejected with HTTP 409 and code `EVENT_CLASH`", {"EVENT_CLASH"}),
+    ("Then the user must log in: HTTP 401 with code `AUTH_REQUIRED`", {"AUTH_REQUIRED"}),
+    ("Then the metric is refused with HTTP 400 and code `BAD_METRIC`", {"BAD_METRIC"}),
+    ("Then it returns HTTP 400 with code `INVALID_DATE`, and this is logged",
+     {"INVALID_DATE"}),
+    ("Then it returns HTTP 201 and an audit entry `ITEM_CREATED` is written", set()),
+    ("Then a warning with error code `POLICY_INVALID` is logged", set()),
+])
+def test_which_codes_the_response_carries(then, codes):
+    assert api_contract._expected(then, set())[1] == codes
+
+
+def test_completing_an_endpoint_while_moving_it_is_progress():
+    requirements = _requirements("When the user sends `GET /api/items`",
+                                 "Then the system returns HTTP 200")
+    bare = {"method": "GET", "path": "/items/other", "success": [{"status": 200}]}
+    before = _architecture(_one() + [bare])
+    after = _architecture(_one() + _one("/api/items/other"))
+    assert contract_check.closes_gaps(requirements, before, after)
+
+
+def test_a_removed_endpoint_is_not_mistaken_for_one_that_ends_alike():
+    before = _architecture(_one("/items", query={"limit": "integer"})
+                           + _one("/users/{id}/items"))
+    assert api_contract.loosened(before, _architecture(_one("/users/{id}/items"))) == []
+
+
+def _workspace(tmp_path, architecture):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "SPEC_ARCHITECTURE.md").write_text(architecture)
+    return str(tmp_path)
+
+
+def test_a_change_run_retires_the_contract(tmp_path):
+    ws = _workspace(tmp_path, _architecture())
+    assert api_contract.block_in_workspace(ws)
+    asyncio.run(_patch_once(ws))
+    assert api_contract.block_in_workspace(ws) == ""
+
+
+async def _patch_once(ws):
+    try:
+        await graph.patching_node({"flow": "patch", "workspace_path": ws})
+    except Exception:  # noqa: BLE001 - no model here; only the start matters
+        pass
+
+
+def test_no_contract_is_asked_for_once_there_is_code(tmp_path):
+    requirements = _requirements("When the user sends `GET /api/items`",
+                                 "Then the system returns HTTP 200")
+    bare = "# Architecture\n\nNo block here.\n"
+    ws = _workspace(tmp_path, bare)
+    assert any("contract block" in g for g in
+               contract_check.contract_divergences(requirements, bare, ws))
+    (tmp_path / "app.py").write_text("x = 1\n")
+    assert contract_check.contract_divergences(requirements, bare, ws) == []
+    assert not contract_check.closes_gaps(requirements, bare, _architecture(), ws)
+    assert contract_check.write_report(ws) == []
+
+
+# -- A review of those fixes -----------------------------------------------------
+
+
+@pytest.mark.parametrize("then, status", [
+    ("Then no HTTP 500 is returned\nAnd the response status is 200", 200),
+    ("Then it must not be HTTP 500", None),
+    ("Then there is no status 500", None),
+    ("Then no 500 response is produced", None),
+    ("Then it does not respond with a status of 500", None),
+    ("Then a request with no token returns HTTP 401", 401),
+    ("Then a user who is not logged in receives HTTP 401", 401),
+    ("Then an item that does not exist returns HTTP 404", 404),
+])
+def test_more_negations(then, status):
+    assert api_contract._expected(then, set())[0] == status
+
+
+@pytest.mark.parametrize("then", [
+    "Then the error code `A_B` is written to the log",
+    "Then the log contains the error code `A_B`",
+    "Then it is recorded in the audit log with code `X_Y`",
+    "Then the system logs the error `A_B` and `C_D`",
+])
+def test_more_recorded_codes(then):
+    assert api_contract._expected(then, set())[1] == set()
+
+
+@pytest.mark.parametrize("path", ["/users/{user_id}/items/{id}", "/tracker/items/{id}"])
+def test_loosening_is_seen_wherever_the_endpoint_moved(path):
+    before = _architecture(_one("/items/{id}", path_params={"id": "uuid"}))
+    after = _architecture(_one(path, path_params={"id": "string"}))
+    assert api_contract.loosened(before, after) != []
+
+
+def test_a_block_the_rewrite_adds_to_built_code_is_refused(tmp_path):
+    requirements = _requirements("When the user sends `GET /api/items`",
+                                 "Then it fails with code `ITEM_GONE`")
+    bare = "# Architecture\n\nNo block here.\n"
+    ws = _workspace(tmp_path, bare)
+    (tmp_path / "app.py").write_text("x = 1\n")
+    named = bare + "\n`ITEM_GONE`\n"
+    assert contract_check.closes_gaps(requirements, bare, named, ws)
+    assert not contract_check.closes_gaps(
+        requirements, bare, _architecture() + "`ITEM_GONE`\n", ws)
+
+
+def test_a_mockup_in_the_product_notes_is_not_code(tmp_path):
+    ws = _workspace(tmp_path, "# Architecture\n")
+    (tmp_path / "product_spec").mkdir()
+    (tmp_path / "product_spec" / "mockup.jsx").write_text("export default 1\n")
+    assert contract_check._contract_applies("# Architecture\n", ws)
+
+
+def test_the_retired_mark_is_committed_and_rolled_back_with_the_change(tmp_path):
+    from harness import cli
+
+    ws = _workspace(tmp_path, _architecture())
+    api_contract.supersede(ws)
+    assert api_contract.SUPERSEDED in cli._git_paths([], ws)

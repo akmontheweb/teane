@@ -6006,6 +6006,10 @@ async def patching_node(state: AgentState) -> dict[str, Any]:
     if _ws and os.path.isdir(_ws) and _appbuild.manages(_ws, str(state.get("flow", ""))):
         _appbuild.protect(_ws)
     await _ensure_app_shell(state)
+    if _ws and state.get("flow") == FLOW_PATCH:
+        from harness import api_contract
+
+        api_contract.supersede(_ws)
 
     logger.info("[patching_node] Generating and applying code patches...")
 
@@ -10895,17 +10899,20 @@ def _story_scope_files_uncovered(
 
     from harness import app_shell
 
+    # What the story has to write itself. A story that planned only files it
+    # has nothing to do to cannot be judged by them.
+    owed = [p for p in scope if not app_shell.nothing_to_write(workspace, p)]
     modified_stems = {
         _stem(p) for p in modified_files or []
-        if isinstance(p, str) and not app_shell.unwritten(workspace, p)
+        if isinstance(p, str) and not app_shell.scaffold(workspace, p)
     }
-    for p in scope:
+    for p in owed:
         if (os.path.isfile(os.path.join(workspace, p))
-                and not app_shell.unwritten(workspace, p)):
+                and not app_shell.untouched(workspace, p)):
             return []
         if _stem(p) in modified_stems:
             return []
-    return scope
+    return owed
 
 
 # ---------------------------------------------------------------------------
@@ -16679,7 +16686,9 @@ def _parse_repair_reflection_verdict(
     return result
 
 
-def _workspace_has_source_files(workspace_path: str) -> bool:
+def _workspace_has_source_files(
+    workspace_path: str, skip: tuple[str, ...] = (),
+) -> bool:
     """True when the workspace contains at least one source file under a
     non-ignored directory. Used by the router to decide whether 'no tests
     collected' should route to test_generation_node (source exists, needs
@@ -16697,6 +16706,7 @@ def _workspace_has_source_files(workspace_path: str) -> bool:
                 d for d in sub_dirs
                 if not d.startswith(".") and d not in _NEVER_SOURCE_DIRS
                 and d not in {"tests", "test", "__tests__"}
+                and not (sub_root == workspace_path and d in skip)
             ]
             for fname in sub_files:
                 if (os.path.splitext(fname)[1].lower() in _SOURCE_FILE_EXTENSIONS
@@ -29032,7 +29042,8 @@ async def review_and_revise_spec(
     contract_gaps: list[str] = []
     if gate == "ARCHITECTURE" and _req_text.strip():
         from harness.contract_check import contract_divergences
-        contract_gaps = contract_divergences(_req_text, original_spec)
+        contract_gaps = contract_divergences(
+            _req_text, original_spec, _workspace_of_spec(spec_path))
     critique_user_prompt = (
         f"## User Goal\n{user_goal}\n\n"
         f"{stack_block}"
@@ -29323,6 +29334,12 @@ async def review_and_revise_spec(
     return result
 
 
+def _workspace_of_spec(spec_path: str) -> str:
+    """The workspace of a spec kept in its ``docs/``, else ``""``."""
+    docs = os.path.dirname(os.path.abspath(spec_path))
+    return os.path.dirname(docs) if os.path.basename(docs) == "docs" else ""
+
+
 async def _contract_passes(
     spec_path: str, gate: str, result: dict[str, Any], *, requirements: str,
     requirements_block: str, stack_block: str, stack_backend: str,
@@ -29338,7 +29355,8 @@ async def _contract_passes(
     written only when it is checked like any rewrite (locked stack, no loss)
     comes closer to the requirements and loosens no declared type."""
     from harness import api_contract
-    from harness.contract_check import closes_gaps, contract_divergences, write_report
+    from harness.contract_check import (
+        _contract_applies, closes_gaps, contract_divergences, write_report)
     from harness.gateway import DEFAULT_SPEC_CONTRACT_REWRITE_PASSES
     from harness.metrics import write_atomic
 
@@ -29349,21 +29367,24 @@ async def _contract_passes(
             current = fh.read()
     except OSError:
         return budget
+    workspace = _workspace_of_spec(spec_path)
     for _ in range(max(0, passes)):
-        gaps = contract_divergences(requirements, current)
+        gaps = contract_divergences(requirements, current, workspace)
         if not gaps or budget <= 0:
             break
+        applies = _contract_applies(current, workspace)
         prompt = (
             f"{_ARCHITECTURE_REVISE_RULE}{requirements_block}"
             "## Where the architecture differs from the requirements\n"
             + "\n".join(f"- {g}" for g in gaps)
             + "\n\nRewrite the COMPLETE architecture below so that none of "
-            "these is left: use each name where it owns the thing named, and "
-            "make the API contract block carry each endpoint, status and code. "
-            "Never loosen a type the data model states so that an example "
+            "these is left: use each name where it owns the thing named"
+            + (", and make the API contract block carry each endpoint, status "
+               "and code. " if applies else ". Add no API contract block. ")
+            + "Never loosen a type the data model states so that an example "
             "fits; leave that line instead. Keep everything else as it is.\n\n"
-            f"{api_contract.INSTRUCTION}\n\n"
-            f"## Architecture\n{current}"
+            + (f"{api_contract.INSTRUCTION}\n\n" if applies else "")
+            + f"## Architecture\n{current}"
         )
         if stack_block:
             prompt = f"{stack_block}{prompt}"
@@ -29378,7 +29399,7 @@ async def _contract_passes(
         if not text:
             break
         reason = ""
-        if not closes_gaps(requirements, current, text):
+        if not closes_gaps(requirements, current, text, workspace):
             reason = "it closes none of the differences"
         elif api_contract.loosened(current, text):
             reason = ("it loosens a declared type: "
@@ -29401,15 +29422,14 @@ async def _contract_passes(
             break
         current = text
         result["revised"] = True
-    left = contract_divergences(requirements, current)
+    left = contract_divergences(requirements, current, workspace)
     result["contract_gaps"] = left
     if left:
         logger.warning(
             "[spec_review] The %s spec still differs from the requirements: %s",
             gate, "; ".join(g[:200] for g in left))
-    docs = os.path.dirname(os.path.abspath(spec_path))
-    if os.path.basename(docs) == "docs":
-        write_report(os.path.dirname(docs))
+    if workspace:
+        write_report(workspace)
     return budget
 
 

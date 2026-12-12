@@ -76,7 +76,21 @@ def missing_names(requirements: str, architecture: str) -> tuple[list[str], list
     )
 
 
-def contract_divergences(requirements: str, architecture: str) -> list[str]:
+def _contract_applies(architecture: str, workspace: str) -> bool:
+    """Is there a contract to hold the requirements against, or one to ask
+    for. Not asked for once there is code: a block written then, by a model
+    that has not read it, would be handed to the tests as the truth."""
+    if api_contract.block_text(architecture) or not workspace:
+        return True
+    from harness.graph import _workspace_has_source_files
+
+    return not _workspace_has_source_files(
+        workspace, skip=("product_spec", "docs"))
+
+
+def contract_divergences(
+    requirements: str, architecture: str, workspace: str = "",
+) -> list[str]:
     """Where the architecture does not follow the requirements.
 
     At most two sentences for names the requirements use that it lacks
@@ -98,22 +112,31 @@ def contract_divergences(requirements: str, architecture: str) -> list[str]:
                 "for it, give it one (the model, the endpoint or the "
                 "component that owns it)."
             )
+    if not _contract_applies(architecture, workspace):
+        return out
     return out + api_contract.mismatches(requirements, architecture)
 
 
-def closes_gaps(requirements: str, before: str, after: str) -> bool:
+def closes_gaps(
+    requirements: str, before: str, after: str, workspace: str = "",
+) -> bool:
     """Is ``after`` closer to the requirements than ``before``: fewer missing
     names and unmet items of the contract, or a contract that can now be read
     with no name lost."""
     names_before = sum(map(len, missing_names(requirements, before)))
     names_after = sum(map(len, missing_names(requirements, after)))
+    if not _contract_applies(before, workspace):
+        # Nor is one the rewrite added of its own accord.
+        return names_after < names_before and not api_contract.block_text(after)
     if not api_contract.readable(before) and api_contract.readable(after):
         return names_after <= names_before
     unmet = api_contract.unmet(requirements, before)
-    kept = {f"{e['method']} {e['path']}" for e in api_contract.endpoints(after)}
+    listed, kept = api_contract.endpoints(before), api_contract.endpoints(after)
     # An endpoint short of an example is not completed by deleting it.
-    deleted = sum(1 for item in unmet
-                  if item[0] == "incomplete" and item[1] not in kept)
+    deleted = sum(
+        1 for e in listed
+        if ("incomplete", f"{e['method']} {e['path']}") in unmet
+        and api_contract.counterpart(e, kept, listed) is None)
     return (names_after + deleted + len(api_contract.unmet(requirements, after))
             < names_before + len(unmet))
 
@@ -132,7 +155,7 @@ def write_report(workspace: str) -> list[str]:
 
     requirements, architecture = (
         _read("SPEC_REQUIREMENTS.md"), _read("SPEC_ARCHITECTURE.md"))
-    gaps = contract_divergences(requirements, architecture)
+    gaps = contract_divergences(requirements, architecture, workspace)
     misfits = api_contract.misfits(requirements, architecture)
     path = os.path.join(workspace, REPORT_PATH)
     try:

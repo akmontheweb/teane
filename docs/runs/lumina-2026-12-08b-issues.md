@@ -331,3 +331,16 @@ T13 above was only half true: under `asyncio.run`, Ctrl-C at a prompt did not st
 
 API contract block shared by both writers and checked against the criteria; requirements limited to what the product notes call for; test seams declared in the architecture; an empty app built and started before the first story. The last of these would not have prevented this run's four stylesheet repairs: the model wrote that file.
 \n
+
+## Review of `a5df97b` (2026-12-11)
+
+| # | Fault | Fix |
+|---|---|---|
+| V1 | A story that wrote nothing passed when its scope held a file the shell wrote (`requirements.txt`, `__init__.py`) | An unchanged shell file is no evidence; complete ones are set aside first |
+| V2 | A story scoped only to harness files (`Makefile`) was always judged unwritten | Not judged |
+| V3 | A `teane patch` run kept giving the test writer the old API contract as overriding the code; an architecture with no block could be given an invented one | Retired when a patch run writes code; none asked for once there is code |
+| V4 | The check dropped codes on lines with "event", "log in" or "metric", and the status after "without ..." | Only recorded codes are dropped, by clause; negation must govern the status |
+| V5 | A contract rewrite was refused for moving an endpoint under an API prefix, or removing one whose path ended like another | A moved endpoint is matched only to a path that was not there before |
+| V6 | An ignored path made the final `git add` fail | Ignored paths are not named |
+
+Fixed in the working tree; none is build-proven.

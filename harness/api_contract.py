@@ -130,9 +130,26 @@ _CODE_RE = re.compile(r"""[`"']([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)[`"']""")
 _STEP_START_RE = re.compile(r"(?i)^(?:[\s>*+_`-]|\d+[.)])*(given|when|then)\b")
 _STEP_WITHIN_RE = re.compile(r"(?i)(?<=[,;.])\s+\*{0,2}(when|then)\b")
 _NEGATED_RE = re.compile(r"(?i)\b(?:no|not|never|without)\b[^.,;`]{0,20}[`*]*$")
-_NEGATED_STATUS_RE = re.compile(r"(?i)\b(?:no|not|never|without)\b[^.,;]{0,30}$")
-#: A code that is written down somewhere, not sent back.
-_RECORDED_RE = re.compile(r"(?i)\b(?:log|logs|logged|audit|audited|event|metric)\b")
+#: "not HTTP 500", "there is no status 500", "no request returns 500", "without
+#: returning 500" — but not "a request with no token returns 401", "an item
+#: that does not exist returns 404" or "is not saved and returns 409".
+_NEGATED_STATUS_RE = re.compile(
+    r"(?i)(?:\b(?:no|not|never|without)(?:\s+(?:be|an?|the|any))*"
+    r"|(?:\b(?:not|never|without)|(?:^|[,;]|\bthen\b|\band\b)\W*no(?:\s+\w+){1,2}?)"
+    r"\s+(?:return|respond|answer|give|produce|yield|fail)\w*"
+    r"(?:\s+(?:with|an?|the))*)"
+    r"(?:\s+(?:HTTP|status|code|of))*[\s`*]*$")
+#: A code that is written down somewhere, not sent back. Not "log in" or "logged
+#: in", and not an application's own events or metrics.
+_RECORDED_RE = re.compile(
+    r"(?i)\b(?:logs|logged(?!\s+(?:in|out)\b)|audited"
+    r"|(?:to|in)\s+(?:the|an?)\s+(?:\w+\s+)?log(?!\s+(?:in|out)\b)"
+    r"|(?:the|an?)\s+(?:audit\s+)?log\s+(?:contains|shows|records|has|lists)"
+    r"|(?:audit|log)(?:\s+log)?\s+(?:entry|record|event|line|message)"
+    r"|(?:writes|records|emits|publishes)\b[^.;]{0,30}\b(?:audit|log|event|metric))\b")
+#: Nothing but quoted names: it belongs to the clause before it.
+_BARE_CLAUSE_RE = re.compile(r"""\s*(?:[`"'][^`"']*[`"']\s*)+[.:]?\s*""")
+_CLAUSE_RE = re.compile(r"[,;]|\band\b")
 #: Sections that record, repeat or rule out rather than require.
 _NOT_REQUIREMENTS = re.compile(
     r"(?ims)^#{1,6}[ \t]*(?:\d+(?:\.\d+)*\.?[ \t]*)?\**"
@@ -170,8 +187,28 @@ def block_text(architecture: str) -> str:
     return architecture[span[0]:span[1]].strip() if span else ""
 
 
+#: Written by a run that changes an application already built: the block then
+#: describes the code as it was. A new build wipes ``.teane/``.
+SUPERSEDED = ".teane/contract_superseded"
+
+
+def supersede(workspace: str) -> None:
+    """Stop handing this workspace's contract to anyone as overriding its code."""
+    if not block_in_workspace(workspace):
+        return
+    try:
+        os.makedirs(os.path.join(workspace, ".teane"), exist_ok=True)
+        with open(os.path.join(workspace, SUPERSEDED), "w", encoding="utf-8") as fh:
+            fh.write("The code was changed after the API contract was written.\n")
+    except OSError:
+        pass
+
+
 def block_in_workspace(workspace: str) -> str:
-    """The block of ``docs/SPEC_ARCHITECTURE.md``, or ``""``."""
+    """The block of ``docs/SPEC_ARCHITECTURE.md``, or ``""`` when there is
+    none or the code has since been changed."""
+    if os.path.exists(os.path.join(workspace, SUPERSEDED)):
+        return ""
     try:
         with open(os.path.join(workspace, "docs", "SPEC_ARCHITECTURE.md"), "r",
                   encoding="utf-8", errors="replace") as fh:
@@ -301,12 +338,15 @@ def _expected(then: str, sent: set[tuple[str, str]]) -> tuple[Optional[int], set
                 break
             status = here
         error = bool(re.search(r"(?i)\berror\b", line))
-        if _RECORDED_RE.search(line):
-            continue
         # With a success, only what the text calls an error.
         if (error if status is not None and status < 400
                 else here is not None or error or re.search(r"(?i)\bcode\b", line)):
-            codes |= set(_CODE_RE.findall(line))
+            recorded = False
+            for clause in _CLAUSE_RE.split(line):
+                recorded = bool(_RECORDED_RE.search(clause)) or (
+                    recorded and bool(_BARE_CLAUSE_RE.fullmatch(clause)))
+                if not recorded:
+                    codes |= set(_CODE_RE.findall(clause))
     return status, codes
 
 
@@ -514,20 +554,26 @@ def misfits(requirements: str, architecture: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def _counterpart(old: dict[str, Any], new: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    """The endpoint ``old`` became: the same path, else one path ending in the
-    other (``/items/{id}`` moved under ``/api/v1``)."""
-    method = str(old["method"]).upper()
-    wanted = _segments(_shape(str(old["path"])))
+def counterpart(
+    old: dict[str, Any], new: list[dict[str, Any]], before: list[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """The endpoint ``old`` became: the same path, else a path that was not
+    there before and ends the same (``/items/{id}`` moved under ``/api/v1``)."""
+    def _of(endpoint: dict[str, Any]) -> tuple[str, list[str]]:
+        return (str(endpoint["method"]).upper(),
+                _segments(_shape(str(endpoint["path"]))))
+
+    method, wanted = _of(old)
+    stayed = [_of(e) for e in before]
     close = None
     for endpoint in new:
-        if str(endpoint["method"]).upper() != method:
+        verb, have = _of(endpoint)
+        if verb != method:
             continue
-        have = _segments(_shape(str(endpoint["path"])))
         if have == wanted:
             return endpoint
         short = min(len(have), len(wanted))
-        if short and have[-short:] == wanted[-short:]:
+        if short and have[-short:] == wanted[-short:] and (verb, have) not in stayed:
             close = close or endpoint
     return close
 
@@ -535,10 +581,10 @@ def _counterpart(old: dict[str, Any], new: list[dict[str, Any]]) -> Optional[dic
 def loosened(before: str, after: str) -> list[str]:
     """Types ``before`` declared that ``after`` opens up to any text, or drops.
     A parameter renamed keeping its type is neither."""
-    now = endpoints(after)
+    now, was_listed = endpoints(after), endpoints(before)
     out: list[str] = []
-    for old in endpoints(before):
-        new = _counterpart(old, now)
+    for old in was_listed:
+        new = counterpart(old, now, was_listed)
         if new is None:
             continue
         for key in ("path_params", "query"):

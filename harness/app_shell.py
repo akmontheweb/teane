@@ -73,6 +73,9 @@ _CLIENT_FILES = {
     appbuild.APP_ROOT_FILE: _APP_TSX,
 }
 PLACEHOLDERS = (SERVER_ENTRY, appbuild.APP_ROOT_FILE)
+#: Shell files no story is expected to change.
+_COMPLETE = ("server/__init__.py", "server/app/__init__.py", "server/app/clock.py",
+             *appbuild.ENTRY_FILES)
 _TEST_HELPERS = ("setuptests", "test-setup", "test-utils", "testutils", "setup")
 
 
@@ -120,11 +123,20 @@ def scaffold(workspace: str, rel: str) -> bool:
 
 
 def unwritten(workspace: str, rel: str) -> bool:
-    """Does a story that planned ``rel`` still have it to write: a placeholder,
-    or the harness's own file. The shell's other files are complete."""
+    """Is ``rel`` no screen anybody built: the harness's own file, or a
+    placeholder still empty. The shell's other files are really there."""
     rel = os.path.normpath(rel).replace(os.sep, "/")
     return _harness_file(workspace, rel) or (
         rel in PLACEHOLDERS and untouched(workspace, rel))
+
+
+def nothing_to_write(workspace: str, rel: str) -> bool:
+    """Has a story that planned ``rel`` nothing to do to it: the harness owns
+    it, or the shell wrote it complete. The shell's other unchanged files
+    (the placeholders, the dependency lists) are still the story's to write."""
+    rel = os.path.normpath(rel).replace(os.sep, "/")
+    return _harness_file(workspace, rel) or (
+        rel in _COMPLETE and untouched(workspace, rel))
 
 
 def files(workspace: str) -> list[str]:

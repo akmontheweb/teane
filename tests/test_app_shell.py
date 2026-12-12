@@ -271,3 +271,52 @@ def test_a_component_with_test_in_its_name_is_a_component(tmp_path):
         (tmp_path / "client/src" / name).write_text("export const x = 1\n")
     assert app_shell.unmounted(str(tmp_path)) == [
         "client/src/LatestList.tsx", "client/src/SetupWizard.tsx"]
+
+
+@pytest.mark.parametrize("scope, owed", [
+    # A file the shell wrote does not stand in for the ones never written.
+    (["server/requirements.txt", "server/app/models.py"], 2),
+    (["server/app/__init__.py", "server/app/routes/items.py"], 1),
+    (["client/package.json", "client/src/pages/Dashboard.tsx"], 2),
+    (["server/requirements.txt"], 1),
+    # The harness's own files are not the story's to write.
+    (["Makefile"], 0),
+    (["Dockerfile", ".dockerignore"], 0),
+    (["client/vite.config.ts", "client/tailwind.config.js"], 0),
+])
+def test_a_story_that_wrote_nothing(tmp_path, scope, owed):
+    app_shell.seed(str(tmp_path), _BOTH)
+    state = {"current_story_id": "STORY-1", "story_scope_files": scope}
+    assert len(graph._story_scope_files_uncovered(state, str(tmp_path), [])) == owed
+
+
+def test_an_ignored_file_does_not_lose_the_commit(tmp_path):
+    import subprocess
+
+    from harness.security import GitGuardian
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(tmp_path), *args],
+                              capture_output=True, text=True, check=True).stdout
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.invalid")
+    git("config", "user.name", "t")
+    (tmp_path / ".gitignore").write_text(".teane/\n")
+    app_shell.seed(str(tmp_path), _BOTH)
+    guardian = GitGuardian(str(tmp_path))
+    assert guardian.commit_all_changes("s", [".teane/shell.json", _APP], 0)
+    assert _APP in git("show", "--name-only", "--format=", "HEAD")
+    assert guardian.commit_all_changes("s", [".teane/shell.json"], 0)
+
+
+def test_the_shells_entry_files_are_built(tmp_path):
+    from harness import screen_criteria
+
+    app_shell.seed(str(tmp_path), _BOTH)
+    ws, main = str(tmp_path), "client/src/main.tsx"
+    assert screen_criteria.missing_screen_files(ws, [main], []) == []
+    assert screen_criteria.missing_screen_files(ws, [_APP], []) == [_APP]
+    state = {"current_story_id": "STORY-1",
+             "story_scope_files": [main, "client/src/index.css", "client/index.html"]}
+    assert graph._story_scope_files_uncovered(state, ws, []) == []

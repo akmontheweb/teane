@@ -25,6 +25,7 @@ Repair rounds go on disagreements that were already in the documents, or on faul
 - The check is narrow on purpose. It reads `METHOD /path` requests in When steps, the first status and quoted codes of Then steps, and path and query values. Prose it cannot read, request bodies and response fields are not compared.
 - A review before commit found the first version counted sentences, so a rewrite that added the whole contract looked worse and was refused. It now counts each unmet endpoint, status, code and parameter.
 - A difference left over does not stop the build; it is a warning and a report.
+- The block is the design of a new build. A later `teane patch` retires it for the test writer rather than keeping it up to date: nothing compares field names, so a stale block could not be detected.
 - A shell that does not build is reported and the build goes on: stopping would let a fault in the shell itself block every build.
 - The shell does not prevent faults in files a story writes. The four repair rounds of run 01a25661 were on a stylesheet the model wrote; an empty app would not have prevented them.
 - A model that misreads the contract format produces an unreadable block, which is reported and rewritten once like any other difference.

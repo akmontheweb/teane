@@ -458,7 +458,7 @@ class TestCommitNoOpWarning:
         import logging
         caplog.set_level(logging.WARNING, logger="harness.graph")
         _warn_if_commits_will_be_no_ops(
-            str(tmp_path), decomposition_enabled=True, commit_on_story=True,
+            str(tmp_path), flow="build", commit_on_story=True,
         )
         assert any(
             "not a git repository" in r.message for r in caplog.records
@@ -469,7 +469,7 @@ class TestCommitNoOpWarning:
         (tmp_path / ".git").mkdir()
         caplog.set_level(logging.WARNING, logger="harness.graph")
         _warn_if_commits_will_be_no_ops(
-            str(tmp_path), decomposition_enabled=True, commit_on_story=False,
+            str(tmp_path), flow="build", commit_on_story=False,
         )
         assert any(
             "commit_on_story" in r.message and "false" in r.message
@@ -481,19 +481,18 @@ class TestCommitNoOpWarning:
         (tmp_path / ".git").mkdir()
         caplog.set_level(logging.WARNING, logger="harness.graph")
         _warn_if_commits_will_be_no_ops(
-            str(tmp_path), decomposition_enabled=True, commit_on_story=True,
+            str(tmp_path), flow="build", commit_on_story=True,
         )
         assert not any(
             "[commit]" in r.message for r in caplog.records
         )
 
-    def test_no_warn_when_decomposition_disabled(self, caplog, tmp_path):
-        # Single-shot runs don't go through the batch commit path, so
-        # the warn is irrelevant noise there.
+    def test_no_warn_for_flows_that_do_not_seal_batches(self, caplog, tmp_path):
+        # Deploy and test runs seal no batches, so the warning is noise there.
         import logging
         caplog.set_level(logging.WARNING, logger="harness.graph")
         _warn_if_commits_will_be_no_ops(
-            str(tmp_path), decomposition_enabled=False, commit_on_story=False,
+            str(tmp_path), flow="deploy", commit_on_story=False,
         )
         assert not any(
             "[commit]" in r.message for r in caplog.records

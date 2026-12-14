@@ -308,7 +308,6 @@ def test_run_flags_covers_run_parser_bools():
     assert names == {
         "git",
         "spec_discovery",
-        "agile",
         "generate_specs",
         "install_doc",
         "hitl_requirement",

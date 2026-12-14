@@ -1232,7 +1232,13 @@ feature lands in a single batch while a larger feature spans several.
 A **story** is one thin end-to-end slice of value INSIDE a feature
 (e.g. "user can register with email + password and receive a
 confirmation"). Stories are NOT horizontal layers — "set up the
-database schema" by itself is not a story.
+database schema" by itself is not a story — EXCEPT in a specification that
+declares layers (``**Layer:**`` lines, ADR-0019): there the foundation's
+enabler stories (the database interface, configuration, errors, logging and
+tracing, the clock) are stories on their own, an interface story is the full
+behaviour of one endpoint or command, and an experience story is what a person
+sees and does. Keep that specification's features and stories as written; do
+not merge a story into one of another layer.
 
 A good story:
 
@@ -1404,7 +1410,7 @@ def _build_decomposition_augment_prompt(
     """Compose the delta-only planner prompt for agile-patch augmentation.
 
     Shown to the LLM when the workspace already has stories on file (from
-    a prior `teane build --agile` or `teane patch --agile`) and the spec
+    a prior `teane build` or `teane patch`) and the spec
     has been revised or new CRs ingested this run. The LLM is asked to
     propose ONLY new stories — anything that overlaps an existing title
     or acceptance criterion is a duplicate the operator doesn't want.

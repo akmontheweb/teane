@@ -586,3 +586,18 @@ def test_what_is_tried_again_in_a_later_batch(app: Path, detail: str, tried: boo
         c, a, int(story_state.get_ac_by_key(c, a, ac)["id"]), ar.STATUS_ATTRIBUTABLE, detail))
     candidates, _ = st.select(str(app), [])
     assert [c.ac_key for c in candidates] == ([ac] if tried else [])
+
+
+def test_the_screen_conftest_asks_the_clock_in_utc():
+    from harness import screen_test_files
+
+    text = screen_test_files.render_conftest(
+        db_override=None, secret_env=[], auth=None, wait_seconds=10)
+    assert "datetime.now(timezone.utc).date()" in text
+    assert 'timezone_id="UTC"' in text
+    assert "date.today()" not in text
+    # The test process and the served app (which inherits its environment)
+    # run on UTC too, so `date.today()` inside a test agrees with `today`.
+    assert 'os.environ["TZ"] = "UTC"' in text and "time.tzset()" in text
+    assert text.index('os.environ["TZ"]') < text.index("def server(")
+    compile(text.replace("{{", "{").replace("}}", "}"), "conftest.py", "exec")

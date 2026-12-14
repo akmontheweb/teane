@@ -248,8 +248,9 @@ _DRAFT_PROMPT = """Below are open questions about a {gate} specification. Answer
 How to answer:
 - First look for the answer in what is given: the product specification, the specification, and the workspace and technology stack. An answer found there wins.
 - Otherwise decide from experience of how such applications are usually built.
-- Prefer the simplest answer that works: the fewest features, settings, services and moving parts. Do not add anything the product specification does not ask for.
-- Never contradict the product specification.
+- Prefer the simplest answer that works: the fewest features, settings, services and moving parts. Do not add anything the product specification does not ask for. Simplest applies only to what the product specification leaves open.
+- Never contradict the product specification. An answer must not defer, postpone, drop or shrink anything it asks for (a capability, screen, control or behaviour), even when the question offers that as an option: where the product specification states it, the answer keeps it in full.
+- In a REQUIREMENTS specification whose screens run in a separate client, they reach the server only through endpoints. Never answer that something a screen needs from the server gets no endpoint: where the listed ones lack it, say which endpoint is added. An architecture adds no endpoint the requirements do not have.
 - Give one definite decision in one or two sentences, never "it depends" and never another question.
 - Where a person already decided the same thing, give their answer, unless the product specification now says otherwise.
 - "basis" says in a few words where it came from: "product spec", "workspace", "stack" or "experience".
@@ -281,10 +282,6 @@ async def draft(
     """Fill each question's ``recommended`` and ``basis``, ``per_call``
     questions at a time (0 for all at once); returns the budget left. A failed
     call leaves its questions without a draft."""
-    from harness.gateway import NodeRole
-    from harness.spec_check import _salvage_rows
-    from harness.trust import strip_code_fences
-
     if not questions:
         return budget
     earlier = list(earlier)
@@ -295,6 +292,27 @@ async def draft(
                 spec_text=spec_text, product_spec=product_spec, around=around,
                 budget=budget, earlier=earlier)
         return budget
+    budget, drafted_ok = await _draft_once(
+        questions, gateway=gateway, gate=gate, spec_text=spec_text,
+        product_spec=product_spec, around=around, budget=budget, earlier=earlier)
+    if not drafted_ok:
+        return budget
+    return await _keep_what_the_product_spec_asks(
+        questions, gateway=gateway, gate=gate, spec_text=spec_text,
+        product_spec=product_spec, around=around, budget=budget, earlier=earlier)
+
+
+async def _draft_once(
+    questions: list[Question], *, gateway: Any, gate: str, spec_text: str,
+    product_spec: str, around: str, budget: float,
+    earlier: list[tuple[str, str, str]],
+) -> tuple[float, bool]:
+    """One call that drafts every question given; ``(budget left, whether the
+    call worked)``."""
+    from harness.gateway import NodeRole
+    from harness.spec_check import _salvage_rows
+    from harness.trust import strip_code_fences
+
     prompt = _DRAFT_PROMPT.format(
         gate=gate,
         questions="\n".join(f"{n}. {q.text}" for n, q in enumerate(questions, 1)),
@@ -332,6 +350,125 @@ async def draft(
     except Exception as exc:  # noqa: BLE001 — drafting never stops a build
         logger.warning("[spec_questions] Could not draft answers for the %s questions: %s",
                        gate, exc)
+        return budget, False
+    return budget, True
+
+
+#: Words of an answer that puts something off or leaves it out. Only such an
+#: answer can contradict the product specification by taking something away,
+#: so only those are put to the check below.
+_TAKES_AWAY = re.compile(
+    r"\b(defer(?:red|s|ring)?|postpon\w*|later (?:release|phase|version)|"
+    r"after the first release|out of scope|not (?:required|needed|in scope)|"
+    r"no need|omit(?:ted)?|skip(?:ped)?|drop(?:ped)?|only the api|api[- ]only|"
+    r"for now|instead of|not included|without a ui)\b", re.IGNORECASE)
+
+_CONTRADICTION_PROMPT = """Below are answers given to questions about a {gate} specification, and the product specification, which is the highest authority.
+For each answer say whether it contradicts the product specification by deferring, postponing, dropping or shrinking something the product specification asks for (a capability, screen, control or behaviour it states). An answer that settles something the product specification leaves open does not contradict it.
+Output ONLY JSON: {{"verdicts": [{{"n": 1, "contradicts": false, "quote": "the product specification words it contradicts, or empty"}}]}}
+
+## Product specification
+{product_spec}
+
+## Answers
+{answers}
+"""
+
+
+async def _contradicting(
+    questions: list[Question], *, gateway: Any, gate: str, product_spec: str,
+    budget: float,
+) -> tuple[dict[int, str], float]:
+    """``{index: product-specification words}`` of the drafts that take away
+    what the product specification asks for, and the budget left. A failed
+    call finds none: the check never stops a build."""
+    from harness.gateway import NodeRole
+    from harness.spec_check import _salvage_rows
+    from harness.trust import strip_code_fences
+
+    prompt = _CONTRADICTION_PROMPT.format(
+        gate=gate, product_spec=product_spec,
+        answers="\n".join(
+            f"{n}. Q: {q.text}\n   A: {q.recommended}" for n, q in enumerate(questions, 1)))
+    found: dict[int, str] = {}
+    try:
+        response, budget = await gateway.dispatch(
+            messages=[
+                {"role": "system", "content": "You check answers against a product specification. Output JSON only."},
+                {"role": "user", "content": prompt},
+            ],
+            role=NodeRole.PLANNING,
+            cache_family="planning:spec_questions_check",
+            budget_remaining_usd=budget,
+        )
+        content = strip_code_fences(getattr(response, "content", "") or "")
+        try:
+            rows = json.loads(content)["verdicts"]
+        except (ValueError, KeyError, TypeError):
+            rows = _salvage_rows(content, "verdicts")
+        for row in rows or []:
+            try:
+                n = int(row["n"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if 1 <= n <= len(questions) and row.get("contradicts") is True:
+                found[n - 1] = " ".join(str(row.get("quote") or "").split())
+    except Exception as exc:  # noqa: BLE001 — checking never stops a build
+        logger.warning("[spec_questions] Could not check the %s answers against the "
+                       "product specification: %s", gate, exc)
+    return found, budget
+
+
+async def _keep_what_the_product_spec_asks(
+    questions: list[Question], *, gateway: Any, gate: str, spec_text: str,
+    product_spec: str, around: str, budget: float,
+    earlier: list[tuple[str, str, str]],
+) -> float:
+    """Take back a draft that defers or drops what the product specification
+    asks for (review of run 01a269ec: the one-click import and export screen
+    was put off by an answer, while its story stayed in the specification).
+    The question is asked again once, with what was wrong; a draft that still
+    takes it away is cleared, so the point stays as the product specification
+    has it."""
+    if not product_spec:
+        return budget
+    suspect = [q for q in questions
+               if q.recommended and q.basis != EARLIER and _TAKES_AWAY.search(q.recommended)]
+    if not suspect:
+        return budget
+    found, budget = await _contradicting(
+        suspect, gateway=gateway, gate=gate, product_spec=product_spec, budget=budget)
+    if not found:
+        return budget
+    wrong = [(suspect[i], found[i]) for i in sorted(found)]
+    for question, quote in wrong:
+        logger.warning(
+            "[spec_questions] %s answer contradicts the product specification and is "
+            "asked again: %s — %s", gate, question.text, quote or question.recommended)
+    retry = []
+    for question, quote in wrong:
+        said = f', "{quote}"' if quote else ""
+        retry.append(dataclasses.replace(question, text=(
+            f'{question.text} (A first answer, "{question.recommended}", was refused: '
+            f"it takes away what the product specification asks for{said}. "
+            f"Answer so that it is kept in full.)"),
+            recommended="", basis=""))
+    budget, _ok = await _draft_once(
+        retry, gateway=gateway, gate=gate, spec_text=spec_text,
+        product_spec=product_spec, around=around, budget=budget, earlier=earlier)
+    again = set()
+    redrawn = [q for q in retry if q.recommended]
+    if redrawn:
+        found_again, budget = await _contradicting(
+            redrawn, gateway=gateway, gate=gate, product_spec=product_spec, budget=budget)
+        again = {id(redrawn[i]) for i in found_again}
+    for (original, _quote), second in zip(wrong, retry):
+        if not second.recommended or id(second) in again:
+            original.recommended, original.basis = "", ""
+            logger.warning("[spec_questions] %s question left open, no answer keeps what the "
+                           "product specification asks for: %s", gate, original.text)
+        else:
+            original.recommended, original.basis = second.recommended, second.basis
     return budget
 
 

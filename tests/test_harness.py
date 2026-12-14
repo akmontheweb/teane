@@ -6651,7 +6651,7 @@ class TestGatekeeperRouting:
             state = _make_state(tmpdir)
             state["current_gate"] = "ARCHITECTURE"
             state["node_state"] = {"gatekeeper_action": "approve"}
-            assert route_after_gatekeeper(state) == "patching_node"
+            assert route_after_gatekeeper(state) == "decomposition_node"
 
     def test_route_after_gatekeeper_refine(self):
         from harness.graph import route_after_gatekeeper
@@ -8133,3 +8133,31 @@ class TestResolveContinueOnLength:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])
+
+
+class TestSmokeSkipsToolHostedScripts:
+    def test_alembic_env_script_is_not_an_import_target(self, tmp_path):
+        """Run 01a269ec: importing ``migrations/env.py`` always raises
+        ``AttributeError`` (``alembic.context`` has no ``config`` outside an
+        Alembic command), and no repair could change that."""
+        from harness.graph import _walk_prod_python_modules
+        (tmp_path / "server" / "migrations" / "versions").mkdir(parents=True)
+        (tmp_path / "server" / "__init__.py").write_text("")
+        (tmp_path / "server" / "main.py").write_text("x = 1")
+        (tmp_path / "server" / "migrations" / "__init__.py").write_text("")
+        (tmp_path / "server" / "migrations" / "env.py").write_text(
+            "from alembic import context\nconfig = context.config\n")
+        (tmp_path / "server" / "migrations" / "versions" / "0001.py").write_text(
+            "from alembic import op\n")
+        result = _walk_prod_python_modules(str(tmp_path))
+        assert "server.main" in result
+        assert "server.migrations" in result
+        assert "server.migrations.env" not in result
+        assert "server.migrations.versions.0001" in result
+
+    def test_a_file_that_only_mentions_alembic_is_still_imported(self, tmp_path):
+        from harness.graph import _walk_prod_python_modules
+        (tmp_path / "app").mkdir()
+        (tmp_path / "app" / "__init__.py").write_text("")
+        (tmp_path / "app" / "db.py").write_text("# migrations run with alembic\nx = 1\n")
+        assert "app.db" in _walk_prod_python_modules(str(tmp_path))

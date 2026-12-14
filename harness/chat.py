@@ -220,7 +220,7 @@ async def _handle_user_turn(session: ChatSession, user_text: str) -> bool:
     session.budget_remaining_usd = new_budget
 
     # Resolve tool blocks (web/MCP) in the response before showing it.
-    # Mirrors the pattern planning_node uses.
+    # Mirrors the pattern the patching dispatch uses.
     try:
         from harness.graph import _run_tool_loop, _web_tool_cap_from_state
         from harness.gateway import NodeRole as _NR

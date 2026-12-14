@@ -1133,7 +1133,6 @@ def test_run_page_renders_per_flag_inputs(tmp_path, monkeypatch):
     for fname in (
         "flag.git",
         "flag.spec_discovery",
-        "flag.agile",
         "flag.hitl_requirement",
         "flag.hitl_architecture",
         "flag.hitl_repair",
@@ -1158,7 +1157,7 @@ def test_run_page_renders_per_flag_inputs(tmp_path, monkeypatch):
         assert absent not in body, f"unexpected flag input {absent!r} on Run page"
     # CLI flag names are echoed so operators learn the vocabulary.
     for flag in (
-        "--git", "--spec-discovery", "--agile",
+        "--git", "--spec-discovery",
         "--hitl-requirement", "--hitl-architecture", "--hitl-repair",
         "--hitl-layout-divergence",
     ):

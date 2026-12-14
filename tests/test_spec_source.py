@@ -9,8 +9,8 @@ from harness import spec_source
 CONFIG = {"core_languages": {"backend_language": "Python"}, "planning": {}}
 
 
-def _fp(product="a product", cfg=None, agile=True):
-    return spec_source.fingerprint(product, cfg or CONFIG, agile=agile)
+def _fp(product="a product", cfg=None):
+    return spec_source.fingerprint(product, cfg or CONFIG)
 
 
 def test_nothing_recorded_is_not_reusable(tmp_path):
@@ -32,7 +32,6 @@ def test_each_input_that_shapes_the_documents_invalidates_them(tmp_path):
     spec_source.write(str(tmp_path), _fp(), complete=True)
     changed = {
         "product specification": _fp(product="an edited product"),
-        "agile": _fp(agile=False),
         "embed": _fp(cfg={**CONFIG, "planning": {"embed_constraint_nfrs": True}}),
         "architecture": _fp(cfg={**CONFIG, "architecture": {"enabled": False}}),
     }

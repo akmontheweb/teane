@@ -41,6 +41,7 @@ from harness import acceptance_birth as abirth
 from harness import acceptance_gen as ag
 from harness import acceptance_run as ar
 from harness import contract_probe as cp
+from harness import layering
 from harness import screen_criteria
 from harness import screen_probe as sp
 from harness import screen_tests
@@ -264,6 +265,24 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
 
     if not story_keys:
         return _passthrough(state, reason="no stories in batch scope")
+
+    if all(layering.layer_of_story(workspace, k) == layering.FOUNDATION for k in story_keys):
+        # ADR-0019: a batch of foundation stories is verified by its unit
+        # tests. No scenario is written and the application's contract is not
+        # probed: the layers above it are not built, so a probe would send the
+        # repair loop after what is meant to be missing.
+        covered: dict[str, str] = {}
+        for sk in story_keys:
+            ctx = ag.gather_story_acceptance_context(
+                workspace, sk, stack={"backend": "fastapi"},
+                suite_dir=os.path.join(workspace, integ_dir_rel))
+            for a in (ctx.acceptance_criteria if ctx else []):
+                if a.get("ac_key") not in already_passed:
+                    covered[str(a["ac_key"])] = layering.FOUNDATION_COVERED
+        _persist_not_runtime_deferrals(workspace, app_name, covered)
+        return _passthrough(
+            state, reason="every story of the batch is in the foundation layer",
+            unverifiable=_unverifiable_in_build(set(), covered))
 
     gateway = None
     if scenario_source == "llm":
@@ -812,6 +831,16 @@ async def _generate_batch_scenarios(
                     "earlier pass — no scenario generation needed.", sk,
                 )
                 continue
+        if layering.layer_of_story(workspace, sk) == layering.FOUNDATION:
+            # ADR-0019: the foundation is verified by its unit tests. Decided
+            # by the layer, not by a model.
+            for a in ctx.acceptance_criteria:
+                not_runtime[str(a.get("ac_key"))] = layering.FOUNDATION_COVERED
+            logger.info(
+                "[acceptance] %s is in the foundation layer: its %d criteria are "
+                "covered by unit tests, no scenario is written.",
+                sk, len(ctx.acceptance_criteria))
+            continue
         _jobs.append((sk, ctx))
 
     # --- Phase 2: dispatch concurrently ------------------------------------

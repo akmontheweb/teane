@@ -2223,7 +2223,6 @@ def test_route_after_gatekeeper_patch_agile_with_done_stories_goes_to_reopen(wor
     state = AgentState(
         flow=FLOW_PATCH,
         workspace_path=workspace,
-        decomposition_enabled=True,
         current_gate="ARCHITECTURE",
         node_state={"gatekeeper_action": "approve"},
     )
@@ -2248,11 +2247,22 @@ def test_route_after_gatekeeper_build_agile_skips_reopen(workspace: str):
     state = AgentState(
         flow=FLOW_BUILD,
         workspace_path=workspace,
-        decomposition_enabled=True,
         current_gate="ARCHITECTURE",
         node_state={"gatekeeper_action": "approve"},
     )
     assert route_after_gatekeeper(state) == "decomposition_node"
+
+
+def test_no_node_is_left_without_a_way_out():
+    """Every registered node but the terminal ones has an outgoing edge, so
+    no run ends silently inside a node (planning_node used to)."""
+    from harness.graph import build_graph
+
+    g = build_graph()
+    has_out = {s for s, _ in g.edges} | set(g.branches)
+    terminal = {"test_node", "installation_doc_node"}
+    stuck = sorted(n for n in g.nodes if n not in has_out and n not in terminal)
+    assert stuck == [], stuck
 
 
 def test_route_after_gatekeeper_patch_agile_no_done_skips_reopen(workspace: str):
@@ -2270,7 +2280,6 @@ def test_route_after_gatekeeper_patch_agile_no_done_skips_reopen(workspace: str)
     state = AgentState(
         flow=FLOW_PATCH,
         workspace_path=workspace,
-        decomposition_enabled=True,
         current_gate="ARCHITECTURE",
         node_state={"gatekeeper_action": "approve"},
     )

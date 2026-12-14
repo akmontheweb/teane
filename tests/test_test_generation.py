@@ -1228,7 +1228,6 @@ class TestTestsMarkerGate:
             "messages": [],
             "budget_remaining_usd": 1.5,
             "token_tracker": {},
-            "decomposition_enabled": True,
         })
 
         assert result["node_state"]["test_generation"]["status"] == "passed"
@@ -1275,7 +1274,6 @@ class TestTestsMarkerGate:
             "messages": [],
             "budget_remaining_usd": 1.5,
             "token_tracker": {},
-            "decomposition_enabled": True,
         })
 
         body = (tmp_path / "tests" / "test_calculator.py").read_text()
@@ -1316,7 +1314,6 @@ class TestTestsMarkerGate:
             "messages": [],
             "budget_remaining_usd": 1.5,
             "token_tracker": {},
-            "decomposition_enabled": True,
         })
 
         assert result["node_state"]["test_generation"]["status"] == "passed"
@@ -1358,7 +1355,6 @@ class TestTestsMarkerGate:
             "messages": [],
             "budget_remaining_usd": 1.5,
             "token_tracker": {},
-            "decomposition_enabled": True,
         }
         result = await run_test_generation(state)
 
@@ -1398,7 +1394,6 @@ class TestTestsMarkerGate:
             "messages": [],
             "budget_remaining_usd": 1.5,
             "token_tracker": {},
-            "decomposition_enabled": True,
         })
 
         assert result["node_state"]["test_generation"]["status"] == "passed"
@@ -1467,7 +1462,6 @@ class TestTestsMarkerRuleInPrompt:
             "messages": [],
             "budget_remaining_usd": 1.5,
             "token_tracker": {},
-            # decomposition_enabled deliberately False / unset.
         })
         sent = gw.dispatched[0]["messages"]
         joined = "\n".join(m.get("content", "") for m in sent if m.get("role") == "user")
@@ -1532,7 +1526,6 @@ class TestTestsMarkerRuleInPrompt:
             "messages": [],
             "budget_remaining_usd": 1.5,
             "token_tracker": {},
-            "decomposition_enabled": True,
         })
         sent = gw.dispatched[0]["messages"]
         joined = "\n".join(m.get("content", "") for m in sent if m.get("role") == "user")
@@ -1590,7 +1583,6 @@ class TestStoryPreambleInjectedIntoTestGenPrompt:
             "messages": [],
             "budget_remaining_usd": 1.5,
             "token_tracker": {},
-            "decomposition_enabled": True,
             "current_story_id": "STORY-001",
         })
         sent = gw.dispatched[0]["messages"]
@@ -1650,7 +1642,6 @@ class TestStoryPreambleInjectedIntoTestGenPrompt:
             "messages": [],
             "budget_remaining_usd": 1.5,
             "token_tracker": {},
-            "decomposition_enabled": True,
             # Mid-verification state: story_loop already cleared this.
             "current_story_id": "",
             "current_batch_id": 1,
@@ -1686,7 +1677,7 @@ class TestStoryPreambleInjectedIntoTestGenPrompt:
             "messages": [],
             "budget_remaining_usd": 1.5,
             "token_tracker": {},
-            # no current_story_id, no decomposition_enabled
+            # no current_story_id
         })
         sent = gw.dispatched[0]["messages"]
         joined = "\n".join(m.get("content", "") for m in sent if m.get("role") == "user")

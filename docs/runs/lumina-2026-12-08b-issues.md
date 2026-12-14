@@ -344,3 +344,19 @@ API contract block shared by both writers and checked against the criteria; requ
 | V6 | An ignored path made the final `git add` fail | Ignored paths are not named |
 
 Fixed in the working tree; none is build-proven.
+
+## First live run of ADR-0018 (lumina 01a2682c, 2026-12-12)
+
+Stopped by me at 09:08 IST, $1.16. The specs passed every check then made (12 endpoints, nothing unmet, no invented sign-in, bad example ids corrected by the spec check) and the empty app built and started.
+
+| # | Fault | Fix |
+|---|---|---|
+| W1 | STORY-001, STORY-002 and the architecture described the `/upcoming` body three ways; whether today is in `groups.this_week` was never said; code and screen tests disagreed and STORY-002's two screen checks failed | The check compares the response keys stories name with the contract and requires `notes` on a body of several lists |
+| W2 | The harness's own screen conftest used `date.today()`, which its own hygiene check flags | `today` is the UTC date and the browser context is pinned to UTC |
+
+
+## Second run of ADR-0018, stopped for ADR-0019 (lumina, 2026-12-12)
+
+Stopped by me in batch 117 at $0.96 of $12; the specs were good (12 endpoints, nothing unmet, no invented requirements, `/upcoming` a flat list). The order of the build was the fault: the first story to run (STORY-003) had to write the database session, config and models nobody owned (16 of the 33 source files had no story), three of its patches rolled back for undefined names, and its criteria were deferred because the pages they describe did not exist. REST and screen stories overlapped, each owning the same create, update and delete.
+
+Fix: ADR-0019 (layers: foundation, interface, experience), implemented in the working tree: `harness/layering.py`, requirements instructions and Gate 10, the review's layering findings and `_layering_passes`, features stored by layer with rule dependencies and file owners, small foundation batches, a stop on a blocked foundation story, "Already built" in each story's prompts, layer-aware acceptance and screen checks, a layers report at the end. Not build-proven.

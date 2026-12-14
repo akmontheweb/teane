@@ -300,9 +300,15 @@ import subprocess
 import sys
 import time
 import types
-from datetime import date
+from datetime import datetime, timezone
 
 import pytest
+
+# One clock for the browser, the served app, ``today`` and the date a
+# test reads from the system: UTC, so none disagree when the host date is not UTC's.
+os.environ["TZ"] = "UTC"
+if hasattr(time, "tzset"):
+    time.tzset()
 
 _APP_DIR = os.environ.get("TEANE_SCREEN_APP_DIR", "")
 _LOG_DIR = os.environ.get("TEANE_SCREEN_LOG_DIR", "")
@@ -386,7 +392,9 @@ def page(browser, server, request):
     from playwright.sync_api import expect
 
     expect.set_options(timeout=_WAIT_MS)
-    context = browser.new_context(base_url=server.url)
+    # The browser's own zone is the "device" zone the application reads: fixed,
+    # so ``today`` is the date it sees wherever the tests run.
+    context = browser.new_context(base_url=server.url, timezone_id="UTC")
     page = context.new_page()
     page.set_default_timeout(_WAIT_MS)
     seen = []
@@ -411,7 +419,7 @@ def api(server):
 
 @pytest.fixture
 def today():
-    return date.today()
+    return datetime.now(timezone.utc).date()
 
 
 @pytest.fixture

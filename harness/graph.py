@@ -1,8 +1,8 @@
 """
 LangGraph StateGraph topology, typed state schema, and all node implementations.
 
-This module defines the complete graph execution pipeline:
-    planning_node → patching_node → compiler_node
+This module defines the complete graph execution pipeline. Per batch:
+    patching_node → compiler_node
                                        │
                              ┌─────────┼──────────┐
                              │ exit 0  │ exit ≠ 0 │
@@ -26,7 +26,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Callable, Iterable, Literal, Optional, cast
+from typing import Any, Callable, Iterable, Literal, Optional, Sequence, cast
 
 from typing_extensions import TypedDict
 
@@ -256,13 +256,8 @@ class AgentState(TypedDict, total=False):
     # per-role risk profile. Empty dict = inherit defaults (only
     # patching continues on length).
     llm_dispatch_config: dict[str, Any]
-    # Per-repo memory config (#7). dict shape mirrors the ``memory``
-    # section of config.json: {enabled, dir, max_bytes, inject_max_bytes}.
-    # planning_node reads it to decide whether to inject prior-session
-    # notes. Empty dict = use defaults (enabled, ~/.harness/memory).
-    repo_memory_config: dict[str, Any]
     # Semantic-retrieval index config (#6). dict shape mirrors the
-    # ``repo_index`` section of config.json. planning_node queries
+    # ``repo_index`` section of config.json. patching queries
     # top-K chunks when ``enabled`` and injects them as a system
     # message. Empty dict = disabled (no retrieval, no injection).
     repo_index_config: dict[str, Any]
@@ -351,16 +346,13 @@ class AgentState(TypedDict, total=False):
     # cover the known cases; this is defence-in-depth for future nodes that
     # forget to set their own re-verify flag.
     pre_exit_verify: bool
-    # Story-mode fields (Agile decomposition + per-story TDD). When
-    # ``decomposition_enabled`` is True, route_after_gatekeeper(ARCHITECTURE)
-    # branches to decomposition_node instead of patching_node; the per-story
-    # loop sets current_story_id / current_batch_id / story_scope_files as it
-    # walks the planned stories table in ``<workspace>/.teane/state.db``. All
-    # default to safe values (False / "" / 0 / []) so today's monolithic flow
-    # is preserved when ``--no-stories`` is passed or no decomposition has
-    # run. MUST be declared here — LangGraph drops unregistered fields on
-    # the channel layer (see the discovery_questions warning above).
-    decomposition_enabled: bool
+    # Story fields (decomposition + per-story TDD). route_after_gatekeeper
+    # (ARCHITECTURE) branches to decomposition_node; the per-story loop sets
+    # current_story_id / current_batch_id / story_scope_files as it walks the
+    # planned stories table in the global ``~/.harness/state.db``. All default
+    # to safe values ("" / 0 / []) before decomposition has run. MUST be
+    # declared here — LangGraph drops unregistered fields on the channel layer
+    # (see the discovery_questions warning above).
     current_story_id: str
     current_batch_id: int
     story_defects_open: int
@@ -445,6 +437,9 @@ class AgentState(TypedDict, total=False):
     # ``gateway.config.max_patch_repair_iterations`` (consulted inside
     # ``route_after_compiler``).
     story_batch_size: int
+    # Stories a batch of foundation stories holds (ADR-0019,
+    # ``agile_defaults.foundation_batch_size``): the base is verified in steps.
+    story_foundation_batch_size: int
     story_repair_cap: int
     # Top-level command flow that spawned this run. One of "build" / "patch"
     # / "deploy" (see FLOW_* constants). `route_after_start` consults this
@@ -503,10 +498,10 @@ def create_initial_state(
     adopt_build_files: bool = False,
     clean_deploy: bool = False,
     install_doc: bool = False,
-    decomposition_enabled: bool = False,
     stories_db_path: str = "",
     commit_on_story: bool = False,
     story_batch_size: int = 5,
+    story_foundation_batch_size: int = 2,
     story_repair_cap: int = 3,
     flow: str = FLOW_BUILD,
     generate_specs: bool = False,
@@ -605,7 +600,6 @@ def create_initial_state(
         installation_doc_path="",
         pending_mutations=[],
         pre_exit_verify=False,
-        decomposition_enabled=bool(decomposition_enabled),
         current_story_id="",
         current_batch_id=0,
         story_defects_open=0,
@@ -618,6 +612,7 @@ def create_initial_state(
         batch_patched_story_keys=[],
         commit_on_story=bool(commit_on_story),
         story_batch_size=int(story_batch_size),
+        story_foundation_batch_size=int(story_foundation_batch_size),
         story_repair_cap=int(story_repair_cap),
         flow=flow if flow in _VALID_FLOWS else FLOW_BUILD,
         generate_specs=bool(generate_specs),
@@ -5574,297 +5569,6 @@ async def _run_tool_loop(
     return final_content, messages, budget, rounds
 
 
-async def planning_node(state: AgentState) -> dict[str, Any]:
-    """
-    Node 1: The Architect.
-
-    Uses the configured reasoning model (planning_primary in .harness_config.json)
-    via the model-agnostic gateway to generate an implementation blueprint.
-    The blueprint is a structured plan that the patching_node will execute.
-
-    This node reads the user's task from the last user message and produces
-    a detailed step-by-step implementation plan.
-    """
-    logger.info("[planning_node] Generating implementation blueprint...")
-
-    messages: list[MessageDict] = list(state.get("messages", []))
-    loop_counter = state.get("loop_counter", {})
-    loop_counter = dict(loop_counter)
-    loop_counter["planning"] = loop_counter.get("planning", 0) + 1
-
-    gateway = get_gateway()
-    if gateway is None:
-        logger.error("[planning_node] No gateway configured. Cannot call LLM.")
-        return {
-            "node_state": {"current_node": "planning", "error": "No gateway configured"},
-            "loop_counter": loop_counter,
-        }
-
-    try:
-        from harness.gateway import NodeRole
-
-        # Inject per-repo memory (prior-session notes) into the planner
-        # context when memory is enabled and the file exists. The note
-        # goes in as a SECOND system message right after the canonical
-        # planner system prompt, so the cache_control marker on
-        # messages[0] still bites. Best-effort: any failure logs and
-        # falls back to the unmodified messages list.
-        try:
-            workspace_path = state.get("workspace_path", "")
-            if workspace_path:
-                from harness.repo_memory import RepoMemoryConfig, read_repo_memory
-                cfg = state.get("repo_memory_config") or {}
-                mem_cfg = RepoMemoryConfig(
-                    enabled=bool(cfg.get("enabled", True)),
-                    dir=str(cfg.get("dir", "~/.harness/memory")),
-                    max_bytes=int(cfg.get("max_bytes", 100_000)),
-                    inject_max_bytes=int(cfg.get("inject_max_bytes", 8_000)),
-                )
-                memory_text = read_repo_memory(workspace_path, mem_cfg)
-                if memory_text:
-                    # Find the index just after the last system message
-                    # so the prior-session notes ride alongside the
-                    # main system prompt rather than landing as a user
-                    # message.
-                    insert_at = 0
-                    for i, m in enumerate(messages):
-                        if m.get("role") == "system":
-                            insert_at = i + 1
-                        else:
-                            break
-                    messages.insert(
-                        insert_at,
-                        MessageDict(
-                            role="system",
-                            content=(
-                                "### Prior session memory for this repository\n\n"
-                                "Use this only as background context — do not "
-                                "echo it back. Each entry summarises a past "
-                                "run on the same workspace.\n\n"
-                                + memory_text
-                            ),
-                        ),
-                    )
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("[planning_node] memory injection skipped: %s", exc)
-
-        # Inject semantic retrieval results — top-K relevant chunks for
-        # the user's prompt. Independent of the memory injection above
-        # and gated on its own ``repo_index.enabled`` flag.
-        try:
-            workspace_path = state.get("workspace_path", "")
-            idx_cfg_dict = state.get("repo_index_config") or {}
-            idx_enabled = bool(idx_cfg_dict.get("enabled", False))
-            if workspace_path and idx_enabled:
-                from harness.repo_index import (
-                    RepoIndexConfig,
-                    async_query_top_chunks,
-                    render_results_for_injection,
-                )
-                idx_cfg = RepoIndexConfig(
-                    enabled=True,
-                    backend=str(idx_cfg_dict.get("backend", "tfidf")),
-                    top_k=int(idx_cfg_dict.get("top_k", 5)),
-                    chunk_lines=int(idx_cfg_dict.get("chunk_lines", 200)),
-                    chunk_overlap=int(idx_cfg_dict.get("chunk_overlap", 20)),
-                    inject_max_bytes=int(idx_cfg_dict.get("inject_max_bytes", 4000)),
-                    index_dir=str(idx_cfg_dict.get("index_dir", "~/.harness/repo_index")),
-                )
-                # Use the last user message as the retrieval query —
-                # that's what represents "what the operator asked for".
-                query = ""
-                for m in reversed(messages):
-                    if m.get("role") == "user":
-                        query = m.get("content", "") or ""
-                        break
-                if query:
-                    results = await async_query_top_chunks(
-                        workspace_path, query, cfg=idx_cfg,
-                    )
-                    block = render_results_for_injection(
-                        results, max_bytes=idx_cfg.inject_max_bytes,
-                    )
-                    if block:
-                        insert_at = 0
-                        for i, m in enumerate(messages):
-                            if m.get("role") == "system":
-                                insert_at = i + 1
-                            else:
-                                break
-                        messages.insert(
-                            insert_at,
-                            MessageDict(
-                                role="system",
-                                content=(
-                                    "### Repository context (semantic retrieval)\n\n"
-                                    "These are the top-scoring code chunks for the "
-                                    "current request. Use them to ground your plan "
-                                    "in the existing codebase. Lower scores = less "
-                                    "relevant; ignore if not useful.\n\n"
-                                    + block
-                                ),
-                            ),
-                        )
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("[planning_node] repo_index injection skipped: %s", exc)
-
-        budget = state.get("budget_remaining_usd", _budget_knob("default_hard_cap_usd"))
-        response, new_budget = await gateway.dispatch(
-            messages=list(messages),
-            role=NodeRole.PLANNING,
-            cache_family='planning:planning_node',
-            budget_remaining_usd=budget,
-        )
-
-        # Continuation on finish_reason=="length" — opt-in via
-        # llm_dispatch.continue_on_length.planning. See the
-        # _llm_dispatch_comment block in config/config.json for the
-        # risk profile (continuation may introduce duplicated headings
-        # / second summary paragraphs; reach for it only when planning
-        # truncation is observed in logs).
-        async def _planning_dispatch(msgs, budget_remaining):
-            return await gateway.dispatch(
-                messages=list(msgs),
-                role=NodeRole.PLANNING,
-                cache_family='planning:planning_dispatch',
-                budget_remaining_usd=budget_remaining,
-            )
-
-        response, new_budget, _planning_chunks = await _continue_on_length(
-            initial_response=response,
-            initial_budget=new_budget,
-            messages=messages,
-            dispatch=_planning_dispatch,
-            continue_prompt=(
-                "You hit the output token cap mid-plan. Continue from "
-                "where you stopped — emit only the remaining plan "
-                "sections (e.g. additional modules, deployment notes, "
-                "follow-ups). Do not restate sections you already "
-                "produced."
-            ),
-            enabled=_resolve_continue_on_length(state, "planning"),
-            role_label="planning_node",
-            max_cycles=_resolve_max_continuation_cycles(state),
-        )
-        _planning_combined_content = "\n".join(
-            chunk for chunk in _planning_chunks if chunk
-        )
-
-        # Update token tracker (per-stage attribution: planning)
-        token_tracker = state.get("token_tracker", {})
-        token_tracker = gateway.aggregate_tokens(
-            token_tracker, response.usage, role=NodeRole.PLANNING,
-        )
-
-        # Resolve any <<<WEB_FETCH ...>>> / <<<WEB_SEARCH ...>>> blocks
-        # the planner emitted. When web_tools.enabled is false the
-        # blocks fall through with a "tool not registered" notice and
-        # the LLM proceeds without them — no graph rewiring needed.
-        final_content, messages, new_budget, tool_rounds = await _run_tool_loop(
-            initial_response_content=_planning_combined_content,
-            messages=messages,
-            gateway=gateway,
-            role=NodeRole.PLANNING,
-            budget=new_budget,
-            cap=_web_tool_cap_from_state(state),
-            token_tracker=token_tracker,
-        )
-
-        # Append the planning response (with tool blocks stripped) to messages
-        messages.append(MessageDict(role="assistant", content=final_content))
-
-        # Cross-check the plan's file inventory against the architecture
-        # spec's. Best-effort: when SPEC_ARCHITECTURE.md doesn't exist
-        # yet, lacks an inventory block, or the planner produced no
-        # inventory of its own, the check no-ops. When discrepancies are
-        # found we surface them as a system message the patcher (or a
-        # follow-up planner turn) will see — that turns silent drift
-        # into a concrete instruction to reconcile.
-        inventory_diag_count = 0
-        try:
-            from harness.architecture_inventory import (
-                cross_check_inventories,
-                parse_inventory,
-            )
-            workspace_path = state.get("workspace_path", "")
-            arch_path = (
-                os.path.join(workspace_path, "docs", "SPEC_ARCHITECTURE.md")
-                if workspace_path else ""
-            )
-            arch_files: list[Any] = []
-            if arch_path and os.path.isfile(arch_path):
-                with open(arch_path, "r", encoding="utf-8") as _f:
-                    arch_md = _f.read()
-                arch_files = parse_inventory(arch_md).files
-            plan_files = parse_inventory(final_content).files
-            if arch_files and plan_files:
-                diags = cross_check_inventories(arch_files, plan_files)
-                inventory_diag_count = len(diags)
-                if diags:
-                    blocking = [d for d in diags if d.is_error]
-                    advisory = [d for d in diags if not d.is_error]
-                    lines: list[str] = [
-                        "### Plan / architecture inventory mismatch",
-                        "",
-                        (
-                            "The plan you just produced disagrees with "
-                            "docs/SPEC_ARCHITECTURE.md on the file layout. "
-                            "Reconcile before patching — adjust the plan's "
-                            "file list (or the architecture spec) so they "
-                            "match. Diagnostics:"
-                        ),
-                        "",
-                    ]
-                    for d in blocking + advisory:
-                        lines.append(f"- {d.format_compiler_style()}")
-                    messages.append(MessageDict(
-                        role="system",
-                        content="\n".join(lines),
-                    ))
-                    logger.warning(
-                        "[planning_node] inventory cross-check found %d "
-                        "diagnostic(s) (%d blocking, %d advisory).",
-                        len(diags), len(blocking), len(advisory),
-                    )
-        except Exception as exc:  # noqa: BLE001 — cross-check is advisory
-            logger.debug("[planning_node] inventory cross-check skipped: %s", exc)
-
-        logger.info(
-            "[planning_node] Blueprint generated. prompt=%d tokens_out=%d cost=$%.6f budget_left=$%.4f tool_rounds=%d inv_diags=%d",
-            response.usage.prompt_tokens,
-            response.usage.output_tokens,
-            response.usage.cost_usd,
-            new_budget,
-            tool_rounds,
-            inventory_diag_count,
-        )
-
-        return {
-            "messages": messages,
-            "token_tracker": token_tracker,
-            "budget_remaining_usd": new_budget,
-            "loop_counter": loop_counter,
-            "node_state": {
-                "current_node": "planning",
-                "plan_complete": True,
-                "inventory_diag_count": inventory_diag_count,
-            },
-        }
-    except RuntimeError as exc:
-        # Budget exhausted or other guardrail triggered
-        logger.warning("[planning_node] Gateway refused: %s", exc)
-        return {
-            "node_state": {"current_node": "planning", "error": str(exc), "budget_exhausted": True},
-            "loop_counter": loop_counter,
-        }
-    except Exception as exc:
-        logger.exception("[planning_node] Unexpected error during LLM call.")
-        return {
-            "node_state": {"current_node": "planning", "error": str(exc)},
-            "loop_counter": loop_counter,
-        }
-
-
 def _dedupe_repeated_preambles(
     messages: list, *, min_chars: int = 2000,
 ) -> tuple[int, int]:
@@ -5918,7 +5622,7 @@ async def _inject_repo_index_grounding(
     """Inject the top-K semantically-retrieved existing-code chunks as a system
     message so a code-generating node writes CONSISTENT with the codebase.
 
-    Mirrors ``planning_node``'s retrieval, but for the generation path (patching /
+    Retrieval for the generation path (patching /
     repair), which historically only *updated* the index and never *queried* it —
     so the generator had no automatic neighbour-code grounding (it relied on the
     directory tree + its own grepping). ``query`` should describe what is about to
@@ -9034,9 +8738,35 @@ _SMOKE_CHECK_SKIP_DIRS = frozenset({
 })
 
 
+# Markers of a script a tool runs itself, in a state that exists only while
+# that tool runs. Alembic's ``env.py`` reads ``context.config`` the moment it
+# is imported, and ``alembic.context`` has no ``config`` outside an Alembic
+# command, so importing it plainly always raises ``AttributeError``. The file
+# is right; the import is what is wrong, and no repair can change that.
+_TOOL_HOSTED_SCRIPT_MARKERS: tuple[str, ...] = (
+    "from alembic import context",
+    "import alembic.context",
+    "from alembic.context import",
+)
+
+
+def _is_tool_hosted_script(path: str) -> bool:
+    """True when the file at ``path`` is a script that only runs inside a
+    host tool (an Alembic migration environment). Such a file is not an
+    import target for the production smoke check. Unreadable files are not
+    skipped: the check should still try them."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            source = handle.read()
+    except OSError:
+        return False
+    return any(marker in source for marker in _TOOL_HOSTED_SCRIPT_MARKERS)
+
+
 def _walk_prod_python_modules(workspace_path: str) -> list[str]:
     """Walk ``workspace_path`` and return dotted module names for every
-    production ``*.py`` file. Skips tests, build dirs, and dotfiles.
+    production ``*.py`` file. Skips tests, build dirs, dotfiles and scripts
+    that only run inside a host tool (see ``_is_tool_hosted_script``).
 
     Used by the prod-import smoke check (fix #6 / user's two-phase
     request): produces the import list the sandbox should ``import ...``
@@ -9072,6 +8802,8 @@ def _walk_prod_python_modules(workspace_path: str) -> list[str]:
             if len(parts) == 1 and parts[0] in (
                 "setup", "conftest", "manage", "asgi", "wsgi",
             ):
+                continue
+            if _is_tool_hosted_script(full):
                 continue
             modules.append(".".join(parts))
     return sorted(set(modules))
@@ -15374,9 +15106,18 @@ def _effective_judge_named_files(
     workspace_path: str,
     *,
     contradiction: Optional[dict[str, Any]] = None,
+    already_correct: Sequence[str] = (),
 ) -> tuple[list[str], Optional[str]]:
     """Return ``(files, impl_file_promoted)`` — the effective "MUST MODIFY"
     list to use in the JUDGE'S VERDICT banner AND in the judge-ignored gate.
+
+    ``already_correct`` are files the repair model has answered with a no-op
+    (it says they need no change). A file the judge only MENTIONS in its text
+    is left off the list when it is one of them: the judge writes "the last
+    patch only touched ``db.py``, which does not matter", and that sentence
+    must not make ``db.py`` the file to modify again (lumina run 01a269ec:
+    three rounds re-patched ``db.py`` to no effect while the blocker was in
+    ``migrations/env.py``). A file named by the diagnostics themselves stays.
 
     On non-test-assertion rounds returns the standard
     ``_verdict_named_files`` output unchanged and ``impl_file_promoted=None``.
@@ -15447,6 +15188,11 @@ def _effective_judge_named_files(
             # the judge names in the recommendation.
             rel_slash = rel.replace(os.sep, "/")
             if _is_test_path(rel) or _TEST_FILENAME_RE.search(rel_slash):
+                continue
+            if any(
+                rel_slash == c or rel_slash.endswith("/" + c) or c.endswith("/" + rel_slash)
+                for c in (str(x).replace(os.sep, "/") for x in already_correct if x)
+            ):
                 continue
             base_files = base_files + [rel]
 
@@ -21574,6 +21320,7 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
                     _compiler_errors_for_seed[:3],
                     _workspace_for_persist_check,
                     contradiction=loop_counter.get("oscillation_contradiction"),
+                    already_correct=loop_counter.get("judge_target_noop_files") or [],
                 )
             )
             if _impl_promoted:
@@ -23474,6 +23221,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 _compiler_errors_for_gate[:3],
                 str(state.get("workspace_path", "") or ""),
                 contradiction=loop_counter.get("oscillation_contradiction"),
+                already_correct=loop_counter.get("judge_target_noop_files") or [],
             )
             if _judge_named_now:
                 _touched_judge_files = _patches_touched_judge_files(
@@ -23636,6 +23384,17 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             loop_counter.pop("judge_round_touched_files", None)
             loop_counter["judge_ignored_streak"] = 0
             loop_counter.pop("judge_disagreement_history", None)
+
+        # Every change that actually landed, counted for the whole session:
+        # the headless auto-resume compares it with the count at the last
+        # resume to tell a resume that followed real work from one that
+        # follows none, which only repeats the same failure.
+        loop_counter["real_patches_landed"] = int(
+            loop_counter.get("real_patches_landed", 0) or 0
+        ) + sum(
+            1 for r in patch_results
+            if getattr(r, "success", False) and not getattr(r, "no_op", False)
+        )
 
         # Per-file modification history — surfaces into the repair
         # prompt via ``_format_workspace_context_for_files`` so the LLM
@@ -26794,14 +26553,12 @@ async def ingest_change_requests_node(state: AgentState) -> dict[str, Any]:
     else:
         new_messages.append(MessageDict(role="user", content=consolidated))
 
-    # CR → STORY bridge. When ``decomposition_enabled``, every CR becomes
-    # one ``stories`` row with ``external_ref='CR-N'`` so the downstream
-    # planner can treat CRs as first-class stories and the patcher's
-    # marker contract emits BOTH `# STORY-M: …` and `# CR-N: …`. Skipped
-    # silently when story-mode is off — the existing CR-only flow keeps
-    # working byte-for-byte.
+    # CR → STORY bridge. Every CR becomes one ``stories`` row with
+    # ``external_ref='CR-N'`` so the downstream planner can treat CRs as
+    # first-class stories and the patcher's marker contract emits BOTH
+    # `# STORY-M: …` and `# CR-N: …`.
     extra_state: dict[str, Any] = {}
-    if state.get("decomposition_enabled", False) and records:
+    if records:
         try:
             from harness import story_state as _sst
             workspace = state.get("workspace_path", "")
@@ -27304,11 +27061,28 @@ def _build_story_preamble(state: AgentState, phase: str) -> str:
             "context is authoritative.\n\n"
         )
 
+    # ADR-0019: what layer this story is in, and what the layers beneath it
+    # already hold, so it edits their files instead of writing second copies.
+    layer_block = ""
+    if workspace:
+        from harness import layering as _layering
+        from harness.gateway import DEFAULT_LAYER_OUTLINE_CHARS
+
+        _layer = _layering.layer_of_story(workspace, story_key)
+        if _layer:
+            _note = (_layering.build_note(_layer) if phase == "patching"
+                     else _layering.unit_note(_layer))
+            _built = _layering.already_built_block(
+                workspace, _layer,
+                int(_review_setting("layer_outline_chars", DEFAULT_LAYER_OUTLINE_CHARS)))
+            layer_block = "### Layer\n" + _note + "\n\n" + (_built + "\n\n" if _built else "")
+
     return (
         f"## Story Scope: {story_key} — {story.get('title', '')}\n\n"
         f"{intro}\n\n"
         f"{ac_section}"
         f"{policy_block}"
+        f"{layer_block}"
         "### File scope (advisory)\n"
         f"{scope_block}\n\n"
         "Editing files outside this list is allowed when an "
@@ -27413,33 +27187,18 @@ async def reverse_spec_node(state: AgentState) -> dict[str, Any]:
         logger.warning("[reverse_spec] telemetry JSON encode failed: %s", exc)
         telemetry_json = str(telemetry)
 
-    # Phase 8c: branch the SPEC_REQUIREMENTS format on the agile flag
-    # so the reverse-engineered draft matches whatever shape the
-    # downstream discovery interview will produce. The architecture
-    # half is unchanged either way — only the requirements vocabulary
-    # differs.
-    if state.get("decomposition_enabled"):
-        requirements_shape = (
-            "  - SPEC_REQUIREMENTS.md: the WHAT in **SAFe agile** shape. "
-            "Group capabilities as `## Epic: EPIC-NNN — <title>`, decompose "
-            "each epic into `### Feature: FEAT-NNN — <title>` sections, "
-            "and decompose each feature into `#### Story: STORY-NNN — "
-            "<title>` sections with Given/When/Then acceptance criteria. "
-            "Non-functional concerns go in `#### Enabler Story: "
-            "STORY-NFR-NNN — <title>` sections under the relevant feature. "
-            "Use the agile vocabulary throughout.\n"
-        )
-    else:
-        requirements_shape = (
-            "  - SPEC_REQUIREMENTS.md: the WHAT in **flat waterfall** "
-            "shape (ISO 29148 style). List functional requirements as "
-            "`### FR-NNN: <one-line title>` sections, each stating what "
-            "the system **shall** do plus acceptance criteria. "
-            "Non-functional requirements use `### NFR-CATEGORY-NNN: "
-            "<title>` (e.g. `NFR-SEC-001`, `NFR-PERF-014`). Do NOT use "
-            "agile vocabulary (no Epic / Feature / Story sections, no "
-            "INVEST framing, no user-story \"as a … I want …\" wording).\n"
-        )
+    # The reverse-engineered requirements draft matches the shape the
+    # downstream discovery interview produces.
+    requirements_shape = (
+        "  - SPEC_REQUIREMENTS.md: the WHAT in **SAFe agile** shape. "
+        "Group capabilities as `## Epic: EPIC-NNN — <title>`, decompose "
+        "each epic into `### Feature: FEAT-NNN — <title>` sections, "
+        "and decompose each feature into `#### Story: STORY-NNN — "
+        "<title>` sections with Given/When/Then acceptance criteria. "
+        "Non-functional concerns go in `#### Enabler Story: "
+        "STORY-NFR-NNN — <title>` sections under the relevant feature. "
+        "Use the agile vocabulary throughout.\n"
+    )
     prompt = (
         "You are reverse-engineering a project specification from an "
         "existing codebase. Produce TWO markdown documents in one reply, "
@@ -27669,91 +27428,22 @@ async def story_reopen_node(state: AgentState) -> dict[str, Any]:
     }
 
 
-async def patch_reconcile_node(state: AgentState) -> dict[str, Any]:
-    """Append the ``patch`` reconcile preamble to the conversation, then
-    hand off to ``planning_node``.
-
-    Only fires when ``flow=patch`` and no ``change_requests/*.txt`` are
-    present and ``generate_specs`` was not resolved active — i.e. the
-    operator wants an incremental change against an existing codebase
-    that already has approved specs. The preamble pins the planner to
-    "reconcile what's drifted; leave conformant code untouched" rather
-    than re-emitting a from-scratch implementation blueprint.
-
-    Reads SPEC_REQUIREMENTS.md / SPEC_ARCHITECTURE.md from ``docs/`` if
-    they exist (fall-through is graceful — the user prompt + telemetry
-    is still enough for the planner to do something useful).
-    """
-    workspace_path = state.get("workspace_path", "")
-    if not workspace_path:
-        return {}
-
-    spec_excerpts: list[str] = []
-    for name, label in (
-        ("SPEC_REQUIREMENTS.md", "## Current SPEC_REQUIREMENTS.md"),
-        ("SPEC_ARCHITECTURE.md", "## Current SPEC_ARCHITECTURE.md"),
-    ):
-        path = os.path.join(workspace_path, "docs", name)
-        if os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                    spec_excerpts.append(f"{label}\n\n{fh.read().rstrip()}")
-            except OSError as exc:
-                logger.info(
-                    "[patch_reconcile] failed to read %s: %s", path, exc,
-                )
-
-    # Lightweight tree summary so the planner sees what already exists.
-    # Capped at a depth + entry count so a sprawling workspace doesn't
-    # blow the system prompt.
-    tree_lines: list[str] = []
-    try:
-        from harness.deploy import scan_workspace_telemetry
-        telemetry = scan_workspace_telemetry(workspace_path)
-        src_dirs = telemetry.get("source_dirs") or []
-        manifests = telemetry.get("manifests_found") or {}
-        if src_dirs:
-            tree_lines.append("Top-level source directories: " + ", ".join(src_dirs[:10]))
-        if manifests:
-            for lang, files in list(manifests.items())[:6]:
-                tree_lines.append(f"{lang}: {', '.join(files[:4])}")
-    except Exception as exc:  # noqa: BLE001 — telemetry is best-effort
-        logger.info("[patch_reconcile] telemetry skipped: %s", exc)
-
-    tree_block = "\n".join(tree_lines) if tree_lines else "(workspace telemetry unavailable)"
-    spec_block = "\n\n".join(spec_excerpts) if spec_excerpts else "(no SPEC_* docs found in docs/)"
-
-    preamble = (
-        "## Patch-mode reconcile preamble\n\n"
-        "An existing implementation lives at the workspace root. The "
-        "approved spec documents below describe the intended behaviour. "
-        "Reconcile the implementation against the spec and the user's "
-        "request: change only what has drifted, what the user is asking "
-        "for, or what the spec now requires. Leave conformant code "
-        "untouched. Justify each modification in your plan.\n\n"
-        "## Workspace shape\n\n"
-        f"{tree_block}\n\n"
-        f"{spec_block}\n"
-    )
-
-    messages = list(state.get("messages", []))
-    messages.append({"role": "user", "content": preamble})
-    logger.info(
-        "[patch_reconcile] Reconcile preamble appended "
-        "(%d spec chars, %d tree lines).",
-        sum(len(x) for x in spec_excerpts), len(tree_lines),
-    )
-    return {"messages": messages}
+def _story_entry(state: AgentState) -> Literal["story_reopen_node", "decomposition_node"]:
+    """Where the story pipeline starts once the specs are final. A patch on
+    a workspace with at least one DONE story re-classifies those stories
+    against the revised spec FIRST (``story_reopen_node``), then the
+    decomposition node proposes any new stories (augment mode). A build, and
+    a first-pass patch with no stories yet, go straight to decomposition."""
+    if state.get("flow") == FLOW_PATCH and _workspace_has_done_stories(state):
+        return "story_reopen_node"
+    return "decomposition_node"
 
 
 def route_after_start(state: AgentState) -> Literal[
     "requirements_discovery_node",
-    "patching_node",
     "decomposition_node",
-    "story_reopen_node",
     "ingest_change_requests_node",
     "reverse_spec_node",
-    "patch_reconcile_node",
     "deployment_node",
     "test_node",
 ]:
@@ -27768,20 +27458,11 @@ def route_after_start(state: AgentState) -> Literal[
       3. ``change_request_mode`` → ingest_change_requests_node (a populated
          change_requests/ folder always overrides skip_discovery so a
          misconfigured run still goes through the gatekeeper pipeline).
-      4. ``flow == "patch"`` without CRs and without generate_specs →
-         patch_reconcile_node injects the "reconcile against existing
-         tree" preamble before handing off to planning_node.
-      5. ``skip_discovery`` + ``decomposition_enabled`` → enter the agile
-         pipeline at decomposition_node (or story_reopen_node first when
-         a brownfield workspace already has DONE stories). Mirrors the
-         ARCHITECTURE-gate branch in ``route_after_gatekeeper`` —
-         needed because ``--agile=true`` without ``--spec-discovery=true``
-         (the common case: specs were synthesised pre-graph in cmd_run)
-         would otherwise fall through to monolithic patching, silently
-         negating the operator's choice of agile mode.
-      6. ``skip_discovery`` → patching_node (the bare existing-project path
-         from before change-request mode existed; legacy callers / tests).
-      7. Default → requirements_discovery_node (greenfield discovery).
+      4. ``skip_discovery`` → enter the story pipeline at decomposition_node.
+         The common case is specs synthesised pre-graph in cmd_run. (A
+         patch always has change requests: ``teane patch`` refuses to run
+         without them, so a patch is taken by step 2 or 3.)
+      5. Default → requirements_discovery_node (greenfield discovery).
     """
     flow = state.get("flow", FLOW_BUILD)
     if flow == FLOW_TEST:
@@ -27802,39 +27483,11 @@ def route_after_start(state: AgentState) -> Literal[
             "Routing START → ingest_change_requests_node."
         )
         return "ingest_change_requests_node"
-    if flow == FLOW_PATCH:
-        logger.info(
-            "[router] flow=patch (no CRs, no generate_specs). "
-            "Routing START → patch_reconcile_node."
-        )
-        return "patch_reconcile_node"
     if state.get("skip_discovery", False):
-        # Agile mode opt-in: when the operator passed --agile=true, the
-        # graph MUST enter the decomposition → per-batch patching loop
-        # even when discovery is skipped. Without this branch the same
-        # ARCHITECTURE-gate routing that exists in
-        # route_after_gatekeeper is silently bypassed and the run
-        # collapses to monolithic patching despite --agile=true. The
-        # brownfield case (FLOW_PATCH on a workspace that already has
-        # DONE stories) reopens drifted stories first; greenfield goes
-        # straight into decomposition.
-        if state.get("decomposition_enabled", False):
-            if (
-                flow == FLOW_PATCH
-                and _workspace_has_done_stories(state)
-            ):
-                logger.info(
-                    "[router] spec discovery skipped + agile mode + existing "
-                    "DONE stories. Routing START → story_reopen_node."
-                )
-                return "story_reopen_node"
-            logger.info(
-                "[router] spec discovery skipped + agile mode. "
-                "Routing START → decomposition_node."
-            )
-            return "decomposition_node"
-        logger.info("[router] spec discovery skipped. Routing START → patching_node.")
-        return "patching_node"
+        # Specs were synthesised pre-graph: enter the per-batch story
+        # pipeline directly.
+        logger.info("[router] spec discovery skipped. Routing START → decomposition_node.")
+        return "decomposition_node"
     return "requirements_discovery_node"
 
 
@@ -27885,20 +27538,9 @@ async def requirements_discovery_node(state: AgentState) -> dict[str, Any]:
             "{FOCUS_SECTORS_BLOCK}", _render_focus_block(focus_sectors or []),
         )
     else:
-        # Phase 8a: branch the discovery prompt on the agile flag.
-        # Agile mode uses ``requirements_discovery.md`` (current
-        # canonical content: INVEST stories, Given/When/Then ACs)
-        # which downstream produces a SAFe-shaped spec. Waterfall
-        # mode uses ``requirements_discovery_waterfall.md`` which
-        # frames Sector 2 around flat FR-NNN "shall" statements.
-        # Both files live in ``harness/skills/docgen/`` and per-
-        # workspace overrides at ``{workspace}/skills/docgen/*.md``
-        # still win for either name.
-        skill_name = (
-            "requirements_discovery"
-            if state.get("decomposition_enabled")
-            else "requirements_discovery_waterfall"
-        )
+        # Per-workspace overrides at ``{workspace}/skills/docgen/*.md`` still
+        # win over the shipped ``requirements_discovery.md``.
+        skill_name = "requirements_discovery"
         prompt = docgen_prompts.load(
             skill_name, workspace_for_overrides
         )
@@ -28513,7 +28155,10 @@ _REQUIREMENTS_REVISE_RULE = (
     "Spec or the specification's own rules decide it. Otherwise leave that "
     "text as it is: do not invent a decision, a threshold, a limit or a value, "
     "and add no feature, protection or non-functional requirement the "
-    "Original Product Spec does not call for.\n\n"
+    "Original Product Spec does not call for. An endpoint a screen needs in "
+    "order to do what the Original Product Spec asks for is not a new feature, "
+    "even where its endpoint table leaves it out: add it to an interface story "
+    "and correct an assumption that says none is added.\n\n"
     "Keep every epic, feature, story, requirement id, assumption (ASM-...), "
     "acceptance criterion title and section heading, and keep the "
     "'Checked by hand' table as it is. A rewrite that loses any of them is "
@@ -28628,7 +28273,9 @@ def _spec_ids(text: str) -> dict[str, str]:
     return {f"{m[1]}{m[2]}-{int(m[3])}": m[0] for m in _SPEC_ID_RE.finditer(text)}
 
 
-def _rewrite_losses(original: str, revised: str, gate: str) -> list[str]:
+def _rewrite_losses(
+    original: str, revised: str, gate: str, *, regroup: bool = False,
+) -> list[str]:
     """What a review's rewrite of the whole document lost, or ``[]``.
 
     The rewrite regenerates the document, and nothing checked what it kept:
@@ -28640,7 +28287,11 @@ def _rewrite_losses(original: str, revised: str, gate: str) -> list[str]:
     and dropping a copied requirement is what its rewrite is asked to do.
     Deeper sections are compared only through the size. A discovery
     transcript is compared only by its ids and criteria, and the interview
-    answers' section may go."""
+    answers' section may go.
+
+    ``regroup`` is for a rewrite that moves features between epics to layer
+    them (ADR-0019): epic headings and ``EPIC-`` ids are not compared, while
+    every feature, story, criterion and ``Checked by hand`` row still is."""
     from harness import spec_criteria, story_state
     from harness.gateway import DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO
     from harness.spec_reconciler import story_spans
@@ -28659,7 +28310,8 @@ def _rewrite_losses(original: str, revised: str, gate: str) -> list[str]:
             f"(node_throttle.spec_revise_min_size_ratio {ratio})")
 
     def headings(text: str) -> set[str]:
-        return {_fold(h) for h in _H2_RE.findall(text)}
+        return {_fold(h) for h in _H2_RE.findall(text)
+                if not (regroup and re.match(r"(?i)(?:epic:\s*)?epic-\d+", h))}
 
     if not transcript:
         lost_sections = sorted(headings(original) - headings(revised) - {_fold(_ANSWERS_HEADING)})
@@ -28705,7 +28357,8 @@ def _rewrite_losses(original: str, revised: str, gate: str) -> list[str]:
                     losses.append("it drops workspace_layout roots " + ", ".join(gone_roots[:5]))
         return losses
     before_ids, after_ids = _spec_ids(original), _spec_ids(revised)
-    gone = sorted(before_ids[k] for k in set(before_ids) - set(after_ids))
+    gone = sorted(before_ids[k] for k in set(before_ids) - set(after_ids)
+                  if not (regroup and k.startswith("EPIC-")))
     if gone:
         losses.append("it drops " + ", ".join(gone[:8]) + (" …" if len(gone) > 8 else ""))
 
@@ -28962,6 +28615,7 @@ async def review_and_revise_spec(
         "revised": False,
         "stack_violations": [],
         "contract_gaps": [],
+        "layering_gaps": [],
         "review_path": None,
         "critique": None,
         "new_budget_usd": budget_remaining_usd,
@@ -29044,6 +28698,12 @@ async def review_and_revise_spec(
         from harness.contract_check import contract_divergences
         contract_gaps = contract_divergences(
             _req_text, original_spec, _workspace_of_spec(spec_path))
+    # The epics, features and stories not in layers (ADR-0019): found by
+    # reading the document, so certain, and added to the contradictions below.
+    layering_gaps: list[str] = []
+    if gate == "REQUIREMENTS":
+        from harness import layering as _layering
+        layering_gaps = _layering.divergences(original_spec)
     critique_user_prompt = (
         f"## User Goal\n{user_goal}\n\n"
         f"{stack_block}"
@@ -29207,6 +28867,17 @@ async def review_and_revise_spec(
             "[spec_review] The %s spec lacks names the requirements use; the "
             "rewrite must fix: %s", gate, "; ".join(g[:200] for g in contract_gaps),
         )
+    if layering_gaps:
+        _contradictions = critique.get("contradictions")
+        if not isinstance(_contradictions, list):
+            _contradictions = []
+        critique["contradictions"] = (
+            [f"Requirements layering: {g}" for g in layering_gaps] + _contradictions
+        )
+        logger.warning(
+            "[spec_review] The %s spec is not laid out in layers; the rewrite "
+            "must fix: %s", gate, "; ".join(g[:200] for g in layering_gaps),
+        )
     result["critique"] = critique
 
     # Surface dropped-requirement findings prominently — this is the signal
@@ -29265,7 +28936,10 @@ async def review_and_revise_spec(
         # rules; it was given neither (review of cf14b7b).
         revise_prompt = f"{_ARCHITECTURE_REVISE_RULE}{requirements_block}{revise_prompt}"
     else:
-        revise_prompt = f"{_REQUIREMENTS_REVISE_RULE}{revise_prompt}"
+        layer_rules = (
+            f"{_LAYERING_REVISE_RULE}{_layering.instruction()}\n\n"
+            if layering_gaps else "")
+        revise_prompt = f"{_REQUIREMENTS_REVISE_RULE}{layer_rules}{revise_prompt}"
     if stack_block:
         revise_prompt = (
             f"{stack_block}"
@@ -29296,7 +28970,8 @@ async def review_and_revise_spec(
                 )
                 revised_text = ""
         if revised_text:
-            _losses = _rewrite_losses(original_spec, revised_text, gate)
+            _losses = _rewrite_losses(
+                original_spec, revised_text, gate, regroup=bool(layering_gaps))
             if _losses:
                 logger.warning(
                     "[spec_review] The revised %s spec lost content — keeping "
@@ -29328,10 +29003,350 @@ async def review_and_revise_spec(
         )
         result["new_budget_usd"] = new_budget
 
+    if gate == "REQUIREMENTS":
+        # Before the layering passes, which then lay out what this restores.
+        new_budget = await _dropped_passes(
+            spec_path, result, product_spec_block=product_spec_block,
+            gateway=gateway, budget=new_budget,
+            llm_dispatch_config=llm_dispatch_config, review_path=review_path,
+        )
+        new_budget = await _layering_passes(
+            spec_path, result, product_spec_block=product_spec_block,
+            gateway=gateway, budget=new_budget,
+            llm_dispatch_config=llm_dispatch_config, review_path=review_path,
+        )
+        result["new_budget_usd"] = new_budget
+
     # What is on disk now: the rewrite (checked above) or the original.
     result["stack_violations"] = [] if result["revised"] else stack_violations
     result["ok"] = True
     return result
+
+
+#: Added to the requirements rewrite when the document is not in layers: the
+#: rule that keeps every epic gives way, since layering moves features between
+#: epics and puts the foundation in an epic of its own (ADR-0019).
+_LAYERING_REVISE_RULE = (
+    "EXCEPTION to the rules above, for the layering only: the critique lists "
+    "where the epics, features and stories are not laid out in layers. Fix "
+    "them. You MAY create the foundation epic, add the foundation's enabler "
+    "stories and the logging and tracing story (with its assumption), add the "
+    "endpoint a screen needs (with its assumption) and correct an assumption "
+    "that says none is added, move a "
+    "feature to another epic, and renumber or retitle epics. Keep every "
+    "existing feature, story, acceptance criterion and requirement id as it is "
+    "(a new enabler story takes the next free number).\n\n"
+)
+
+
+async def _layering_passes(
+    spec_path: str, result: dict[str, Any], *, product_spec_block: str,
+    gateway: Any, budget: float, llm_dispatch_config: Any, review_path: str,
+) -> float:
+    """Rewrite the requirements again while their layering is wrong
+    (:mod:`harness.layering`), up to ``node_throttle.spec_layering_rewrite_passes``
+    times, and say what is still wrong in ``result["layering_gaps"]``.
+
+    The review's own rewrite is one reading of a long critique; what the
+    document's own text shows is certain, so what it left is asked for alone.
+    A pass is written only when it closes at least one finding without making
+    more than it closed, and loses nothing (:func:`_rewrite_losses` in its
+    regroup mode: features may change epic, nothing else may go)."""
+    from harness import layering
+    from harness.gateway import DEFAULT_SPEC_LAYERING_REWRITE_PASSES
+    from harness.metrics import write_atomic
+
+    passes = int(_review_setting(
+        "spec_layering_rewrite_passes", DEFAULT_SPEC_LAYERING_REWRITE_PASSES))
+    try:
+        with open(spec_path, "r", encoding="utf-8") as fh:
+            current = fh.read()
+    except OSError:
+        return budget
+    for _ in range(max(0, passes)):
+        gaps = layering.divergences(current)
+        if not gaps or budget <= 0:
+            break
+        prompt = (
+            f"{_LAYERING_REVISE_RULE}{product_spec_block}"
+            "## Where the requirements are not laid out in layers\n"
+            + "\n".join(f"- {g}" for g in gaps)
+            + "\n\nRewrite the COMPLETE requirements below so that none of these "
+            "is left. Add only what the layers need (the foundation's enabler "
+            "stories, a `**Uses:**` line, an endpoint a screen cannot work "
+            "without); add no requirement the product notes "
+            "do not call for. Keep everything else as it is.\n\n"
+            f"{layering.instruction()}\n\n## Requirements\n{current}"
+        )
+        text, budget, usage = await _dispatch_rewrite(
+            gateway, [
+                MessageDict(role="system", content="You are a senior specification author. Output clean Markdown only."),
+                MessageDict(role="user", content=prompt),
+            ], "REQUIREMENTS", budget, llm_dispatch_config,
+            label="layering", findings_path=review_path)
+        if usage is not None:
+            result["token_usage_list"].append(usage)
+        if not text:
+            break
+        after = layering.divergences(text)
+        reason = ""
+        # A document with no layers has one finding, which any layered
+        # rewrite closes, leaving the per-story ones it could not see before.
+        structure_fixed = (layering.NO_LAYERS_PREFIX in " ".join(gaps)
+                           and layering.NO_LAYERS_PREFIX not in " ".join(after))
+        if not (set(gaps) - set(after)):
+            reason = "it closes none of the findings"
+        elif len(after) > len(gaps) and not structure_fixed:
+            reason = f"it leaves {len(after)} findings against {len(gaps)}"
+        else:
+            losses = _rewrite_losses(current, text, "REQUIREMENTS", regroup=True)
+            if losses:
+                reason = "it lost content: " + "; ".join(losses)
+        if reason:
+            logger.warning(
+                "[spec_review] A layering rewrite of the requirements was not "
+                "written: %s", reason)
+            break
+        try:
+            write_atomic(spec_path, text)
+        except OSError as exc:
+            logger.warning("[spec_review] Failed to overwrite %s: %s", spec_path, exc)
+            break
+        current = text
+        result["revised"] = True
+    left = layering.divergences(current)
+    result["layering_gaps"] = left
+    if left:
+        logger.warning(
+            "[spec_review] The requirements are still not fully layered: %s",
+            "; ".join(g[:200] for g in left))
+    return budget
+
+
+async def _dropped_passes(
+    spec_path: str, result: dict[str, Any], *, product_spec_block: str,
+    gateway: Any, budget: float, llm_dispatch_config: Any, review_path: str,
+) -> float:
+    """Read the requirements on disk against what the review listed as dropped
+    (:mod:`harness.spec_dropped`), ask for what is still missing up to
+    ``node_throttle.spec_dropped_restore_passes`` times, and record what is
+    missing after that in the review file and
+    ``result["dropped_still_missing"]``. Returns the budget left.
+
+    A restoring rewrite is written only when fewer items are missing after it
+    and it loses nothing (:func:`_rewrite_losses`). Never stops a build: a
+    failed or refused answer leaves the document as it was."""
+    from harness import layering, spec_dropped
+    from harness.gateway import DEFAULT_SPEC_DROPPED_RESTORE_PASSES, NodeRole
+    from harness.metrics import write_atomic
+
+    passes = int(_review_setting(
+        "spec_dropped_restore_passes", DEFAULT_SPEC_DROPPED_RESTORE_PASSES))
+    items = spec_dropped.listed(result.get("dropped_requirements"))
+    # With no product notes there is nothing to restore an item from.
+    if passes <= 0 or not items or not product_spec_block:
+        return budget
+    try:
+        with open(spec_path, "r", encoding="utf-8") as fh:
+            current = fh.read()
+    except OSError:
+        return budget
+
+    async def _check(text: str) -> Optional[dict[int, str]]:
+        nonlocal budget
+        if budget <= 0:
+            return None
+        try:
+            response, budget = await gateway.dispatch(
+                messages=[
+                    MessageDict(role="system", content=(
+                        "You check a requirements specification against a list "
+                        "of items. Output JSON only.")),
+                    MessageDict(role="user", content=spec_dropped.question(
+                        items, product_spec_block, text)),
+                ],
+                role=NodeRole.DOC_REVIEWER,
+                cache_family="doc_reviewer:spec_dropped",
+                budget_remaining_usd=budget,
+            )
+        except Exception as exc:  # noqa: BLE001 — checking never stops a build
+            logger.warning("[spec_review] The dropped-requirement check could not run: %s", exc)
+            return None
+        result["token_usage_list"].append(response.usage)
+        return spec_dropped.parse(response.content, len(items))
+
+    missing = await _check(current)
+    for _ in range(passes):
+        if not missing or budget <= 0:
+            break
+        logger.warning(
+            "[spec_review] %d of %d dropped requirement(s) are still missing "
+            "after the rewrite; asking for them again.", len(missing), len(items))
+        text, budget, usage = await _dispatch_rewrite(
+            gateway, [
+                MessageDict(role="system", content="You are a senior specification author. Output clean Markdown only."),
+                MessageDict(role="user", content=(
+                    f"{_REQUIREMENTS_REVISE_RULE}" + spec_dropped.restore_prompt(
+                        items, missing, product_spec_block, current,
+                        layering.instruction()))),
+            ], "REQUIREMENTS", budget, llm_dispatch_config,
+            label="restore", findings_path=review_path)
+        if usage is not None:
+            result["token_usage_list"].append(usage)
+        if not text:
+            break
+        reason = ""
+        losses = _rewrite_losses(current, text, "REQUIREMENTS")
+        if losses:
+            reason = "it lost content: " + "; ".join(losses)
+        else:
+            after = await _check(text)
+            if after is None:
+                reason = "it could not be checked"
+            elif len(after) >= len(missing):
+                reason = "it restores nothing more"
+        if reason:
+            logger.warning(
+                "[spec_review] A rewrite restoring dropped requirements was not "
+                "written: %s", reason)
+            break
+        try:
+            write_atomic(spec_path, text)
+        except OSError as exc:
+            logger.warning("[spec_review] Failed to overwrite %s: %s", spec_path, exc)
+            break
+        current, missing = text, after
+        result["revised"] = True
+
+    if missing is None:
+        logger.warning(
+            "[spec_review] Whether the %d dropped requirement(s) were restored "
+            "is not known: the check gave no verdict.", len(items))
+    else:
+        result["dropped_still_missing"] = spec_dropped.lines(items, missing)
+        if missing:
+            logger.warning(
+                "[spec_review] Still missing from the requirements after the "
+                "rewrite (%d of %d, listed in %s): %s", len(missing), len(items),
+                review_path,
+                "; ".join(line[2:][:200] for line in result["dropped_still_missing"]))
+        else:
+            logger.info(
+                "[spec_review] All %d dropped requirement(s) are restored.", len(items))
+    if result.get("review_path"):
+        try:
+            with open(result["review_path"], "a", encoding="utf-8") as fh:
+                fh.write(spec_dropped.record(items, missing))
+        except OSError as exc:
+            logger.warning("[spec_review] Failed to write %s: %s", result["review_path"], exc)
+    return budget
+
+
+async def settle_layering(
+    spec_path: str, *, gateway: Any, budget: float,
+    llm_dispatch_config: Optional[dict[str, Any]] = None,
+    original_product_spec: str = "",
+) -> float:
+    """Layer the requirements at ``spec_path`` (:func:`_layering_passes`) with
+    no critique and no reviewer: what is wrong is read off the document, so a
+    run with no reviewer configured, or whose critique failed, is layered too.
+    Returns the budget left."""
+    block = ""
+    if original_product_spec.strip():
+        block = (
+            "## Original Product Spec (SOURCE OF TRUTH)\n"
+            f"{_cap_product_spec_for_review(original_product_spec)}\n\n")
+    result: dict[str, Any] = {"token_usage_list": [], "revised": False}
+    return await _layering_passes(
+        spec_path, result, product_spec_block=block, gateway=gateway,
+        budget=budget, llm_dispatch_config=llm_dispatch_config, review_path="")
+
+
+async def settle_overlap(
+    spec_path: str, *, gateway: Any, budget: float,
+    llm_dispatch_config: Optional[dict[str, Any]] = None,
+    original_product_spec: str = "",
+) -> float:
+    """Remove from the requirements at ``spec_path`` the acceptance criteria a
+    story repeats from another (:mod:`harness.spec_overlap`), up to
+    ``node_throttle.spec_overlap_passes`` times, and write what was done to
+    ``docs/SPEC_OVERLAP.md``. Never stops a build: a failed or refused answer
+    leaves the document as it was. Returns the budget left."""
+    from harness import spec_overlap
+    from harness.gateway import (
+        DEFAULT_SPEC_OVERLAP_PASSES, DEFAULT_SPEC_OVERLAP_SIMILARITY_PERCENT,
+        NodeRole,
+    )
+    from harness.metrics import write_atomic
+
+    passes = int(_review_setting("spec_overlap_passes", DEFAULT_SPEC_OVERLAP_PASSES))
+    percent = int(_review_setting(
+        "spec_overlap_similarity_percent", DEFAULT_SPEC_OVERLAP_SIMILARITY_PERCENT))
+    if passes <= 0:
+        return budget
+    try:
+        with open(spec_path, "r", encoding="utf-8") as fh:
+            current = fh.read()
+    except OSError:
+        return budget
+    product = _cap_product_spec_for_review(original_product_spec) if original_product_spec.strip() else ""
+    all_applied: list[Any] = []
+    all_refused: dict[Any, str] = {}
+    proposed = 0
+    for _ in range(passes):
+        if budget <= 0 or len(spec_overlap.stories(current)) < 2:
+            break
+        try:
+            response, budget = await gateway.dispatch(
+                messages=[
+                    MessageDict(role="system", content=(
+                        "You audit a requirements specification for stories that "
+                        "repeat each other. Output JSON only.")),
+                    MessageDict(role="user", content=spec_overlap.question(
+                        current, percent, product)),
+                ],
+                role=NodeRole.PLANNING,
+                cache_family="planning:spec_overlap",
+                budget_remaining_usd=budget,
+            )
+        except Exception as exc:  # noqa: BLE001 — checking never stops a build
+            logger.warning("[spec_overlap] The overlap check could not run: %s", exc)
+            break
+        proposals = spec_overlap.parse(getattr(response, "content", "") or "")
+        proposed += len(proposals)
+        if not proposals:
+            break
+        text, applied, refused = spec_overlap.apply(current, proposals)
+        all_refused.update(refused)
+        for p, why in refused.items():
+            logger.warning(
+                "[spec_overlap] %s \"%s\" left as it was: %s", p.trim_story, p.criterion, why)
+        if not applied:
+            break
+        try:
+            write_atomic(spec_path, text)
+        except OSError as exc:
+            logger.warning("[spec_overlap] Failed to overwrite %s: %s", spec_path, exc)
+            break
+        current = text
+        all_applied.extend(applied)
+        for p in applied:
+            logger.info(
+                "[spec_overlap] %s: %s \"%s\" — covered by %s \"%s\". %s",
+                p.trim_story, "removed" if p.action == "drop" else "reduced",
+                p.criterion, p.covered_by_story, p.covered_by_criterion, p.why)
+    workspace = _workspace_of_spec(spec_path)
+    if workspace and (all_applied or all_refused):
+        try:
+            write_atomic(
+                os.path.join(workspace, spec_overlap.REPORT_PATH),
+                spec_overlap.report(all_applied, all_refused, proposed))
+        except OSError as exc:
+            logger.debug("[spec_overlap] report not written: %s", exc)
+    logger.info(
+        "[spec_overlap] %d overlap(s) proposed, %d applied, %d left as they were.",
+        proposed, len(all_applied), len(all_refused))
+    return budget
 
 
 def _workspace_of_spec(spec_path: str) -> str:
@@ -29441,7 +29456,13 @@ async def spec_review_node(state: AgentState) -> dict[str, Any]:
     interview went to the gatekeeper and the build with every wrong example
     in it (review of cf14b7b)."""
     delta = await _review_discovery_spec(state)
-    if state.get("current_gate", "REQUIREMENTS") != "REQUIREMENTS":
+    gate = state.get("current_gate", "REQUIREMENTS")
+    if gate in ("REQUIREMENTS", "ARCHITECTURE"):
+        from harness import spec_paths
+
+        spec_paths.settle(str(state.get("workspace_path") or ""),
+                          follow=gate == "ARCHITECTURE")
+    if gate != "REQUIREMENTS":
         return delta
     if delta.get("reviewer_followups") and not state.get("skip_discovery", False):
         return delta  # the interview comes first; checked when it is done
@@ -30849,24 +30870,7 @@ def route_after_gatekeeper(state: AgentState) -> str:
             return "requirements_check_node"
         return "architecture_discovery_node"
     elif gate == "ARCHITECTURE":
-        # Story-mode opt-in: when ``decomposition_enabled``, the approved
-        # architecture spec hands off to the decomposition LLM instead of
-        # going straight into monolithic patching. The decomposition node
-        # then routes back through the STORIES gatekeeper.
-        if state.get("decomposition_enabled", False):
-            # PATCH flow on an agile-managed workspace with at least one
-            # DONE story: re-classify those DONE stories against the
-            # revised spec FIRST (story_reopen_node), then let the
-            # decomposition node propose any new stories (augment mode).
-            # Build flow and first-pass patch (no existing stories) skip
-            # straight to decomposition.
-            if (
-                state.get("flow") == FLOW_PATCH
-                and _workspace_has_done_stories(state)
-            ):
-                return "story_reopen_node"
-            return "decomposition_node"
-        return "patching_node"
+        return _story_entry(state)
     elif gate == "STORIES":
         return "batch_planner_node"
 
@@ -31446,9 +31450,6 @@ def build_graph() -> Any:
         START
           │
           ▼
-    planning_node
-          │
-          ▼
     patching_node
           │
           ▼
@@ -31475,7 +31476,6 @@ def build_graph() -> Any:
     graph = StateGraph(AgentState)
 
     # Register core graph nodes
-    graph.add_node("planning_node", planning_node)
     graph.add_node("patching_node", patching_node)
     graph.add_node("compiler_node", compiler_node)
     graph.add_node("repair_node", repair_node)
@@ -31520,7 +31520,6 @@ def build_graph() -> Any:
 
     # Register exhaustive discovery nodes
     graph.add_node("reverse_spec_node", reverse_spec_node)
-    graph.add_node("patch_reconcile_node", patch_reconcile_node)
     graph.add_node("story_reopen_node", story_reopen_node)
     graph.add_node("requirements_discovery_node", requirements_discovery_node)
     graph.add_node("architecture_discovery_node", architecture_discovery_node)
@@ -31537,10 +31536,7 @@ def build_graph() -> Any:
     graph.add_node("spec_review_node", spec_review_node)
     graph.add_node("code_review_node", code_review_node)
 
-    # Story-mode nodes (Agile decomposition + per-story TDD). Inert when
-    # ``decomposition_enabled`` stays False — every router that branches into
-    # them gates on that flag, so today's monolithic flow keeps running
-    # exactly as it does on main.
+    # Story nodes (decomposition + per-story TDD).
     from harness.decomposition import decomposition_node as _decomposition_node
     from harness.spec_reconciler import (
         spec_reconciler_node as _spec_reconciler_node,
@@ -31635,9 +31631,9 @@ def build_graph() -> Any:
     # =====================================================================
 
     # =====================================================================
-    # START routing: change_request_mode wins (ingest → patching for PR-1;
-    # ingest → discovery delta-mode → gatekeeper → patching in PR-2+).
-    # Otherwise: skip_discovery → patching_node, else → discovery pipeline.
+    # START routing: change_request_mode wins (ingest → discovery delta-mode
+    # → gatekeeper → decomposition). Otherwise: skip_discovery →
+    # decomposition_node, else → discovery pipeline.
     # `route_after_start` is module-level (see below) so tests can call it
     # without building the full graph.
     # =====================================================================
@@ -31646,19 +31642,15 @@ def build_graph() -> Any:
         route_after_start,
         {
             "requirements_discovery_node": "requirements_discovery_node",
-            "patching_node": "patching_node",
-            # Agile mode + skip_discovery: enter the per-batch story
-            # pipeline directly. Mirrors the ARCHITECTURE-gate fan-out
-            # so `--agile=true` engages even when specs were synthesised
-            # pre-graph (the common case in cmd_run).
+            # skip_discovery: enter the per-batch story pipeline directly,
+            # as the ARCHITECTURE gate does (specs were synthesised
+            # pre-graph in cmd_run).
             "decomposition_node": "decomposition_node",
-            "story_reopen_node": "story_reopen_node",
             "ingest_change_requests_node": "ingest_change_requests_node",
             # flow=patch + generate_specs → reverse-engineer specs from
             # the existing codebase, then funnel into the regular
             # requirements/architecture discovery + review chain.
             "reverse_spec_node": "reverse_spec_node",
-            "patch_reconcile_node": "patch_reconcile_node",
             # flow=deploy entry edges: skip discovery / planning / patching
             # entirely and enter the deployment chain directly.
             "deployment_node": "deployment_node",
@@ -31677,12 +31669,6 @@ def build_graph() -> Any:
     # requirements/architecture discovery chain so spec_review_node still
     # vets them and the operator HITL gates still fire.
     graph.add_edge("reverse_spec_node", "requirements_discovery_node")
-
-    # patch_reconcile_node appends the reconcile preamble + spec excerpts
-    # to messages, then hands off to planning_node for the actual blueprint
-    # generation. The planner produces a plan that respects "only change
-    # what's drifted", and the rest of the standard build chain follows.
-    graph.add_edge("patch_reconcile_node", "planning_node")
 
     # ingest_change_requests_node hands off to the one-shot reverse-
     # engineer pass (no-op when SPEC_ARCHITECTURE.md already exists),
@@ -31758,11 +31744,9 @@ def build_graph() -> Any:
             "requirements_discovery_node": "requirements_discovery_node",
             "architecture_discovery_node": "architecture_discovery_node",
             "requirements_check_node": "requirements_check_node",
-            "patching_node": "patching_node",
-            # Story-mode targets — inert when decomposition_enabled=False.
             "decomposition_node": "decomposition_node",
             "batch_planner_node": "batch_planner_node",
-            # PATCH flow + agile + existing DONE stories: classify the
+            # PATCH flow + existing DONE stories: classify the
             # existing stories against the revised spec FIRST, then fall
             # through to decomposition_node in augment mode.
             "story_reopen_node": "story_reopen_node",
@@ -31993,6 +31977,7 @@ def build_graph() -> Any:
         _route_after_batch_commit,
         {
             "batch_planner_node": "batch_planner_node",
+            "traceability_node": "traceability_node",
         },
     )
     graph.add_edge("traceability_node", "security_scan_node")
@@ -32528,7 +32513,6 @@ _CONFIG_STATE_CHANNELS: tuple[str, ...] = (
     "decomposition_config",
     "speculative_config",
     "change_requests_config",
-    "repo_memory_config",
     "repo_index_config",
     "llm_dispatch_config",
     "compiler_config",
@@ -33010,7 +32994,7 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
 
 def _warn_if_commits_will_be_no_ops(
     workspace_path: str,
-    decomposition_enabled: bool,
+    flow: str,
     commit_on_story: bool,
 ) -> None:
     """Warn once at session start when batch commits will be silent no-ops.
@@ -33025,11 +33009,10 @@ def _warn_if_commits_will_be_no_ops(
     session start with an actionable hint — auto-init is too aggressive
     for a linter-style warning path.
 
-    Skipped when ``decomposition_enabled`` is False (single-shot runs
-    don't go through the batch commit path) or ``workspace_path`` is
-    empty (early planning-only invocations).
+    Skipped for flows that do not seal batches (test, deploy) and when
+    ``workspace_path`` is empty (early planning-only invocations).
     """
-    if not (decomposition_enabled and workspace_path):
+    if not workspace_path or flow not in (FLOW_BUILD, FLOW_PATCH):
         return
     is_repo = os.path.isdir(os.path.join(workspace_path, ".git"))
     if not is_repo:
@@ -33091,11 +33074,10 @@ async def run_graph(
     adopt_build_files: bool = False,
     clean_deploy: bool = False,
     install_doc: bool = False,
-    decomposition_enabled: bool = False,
     commit_on_story: bool = False,
     story_batch_size: int = 5,
+    story_foundation_batch_size: int = 2,
     story_repair_cap: int = 3,
-    repo_memory_config: Optional[dict[str, Any]] = None,
     repo_index_config: Optional[dict[str, Any]] = None,
     llm_dispatch_config: Optional[dict[str, Any]] = None,
     flow: str = FLOW_BUILD,
@@ -33129,9 +33111,8 @@ async def run_graph(
     if thread_id is None:
         thread_id = session_id  # Use session_id as thread_id for simplicity
 
-    _warn_if_commits_will_be_no_ops(
-        workspace_path, decomposition_enabled, commit_on_story,
-    )
+    if not is_resume:  # a resume does not know the original run's flow or commit setting
+        _warn_if_commits_will_be_no_ops(workspace_path, flow, commit_on_story)
 
     # Build initial state
     initial_state = create_initial_state(
@@ -33154,12 +33135,12 @@ async def run_graph(
         adopt_build_files=adopt_build_files,
         clean_deploy=clean_deploy,
         install_doc=install_doc,
-        decomposition_enabled=decomposition_enabled,
         # Global state.db now — same path regardless of workspace, with
         # rows scoped by the workspace folder's basename (app name).
-        stories_db_path=_state_db_path() if decomposition_enabled else "",
+        stories_db_path=_state_db_path(),
         commit_on_story=commit_on_story,
         story_batch_size=story_batch_size,
+        story_foundation_batch_size=story_foundation_batch_size,
         story_repair_cap=story_repair_cap,
         flow=flow,
         generate_specs=generate_specs,
@@ -33191,8 +33172,6 @@ async def run_graph(
         initial_state["speculative_config"] = speculative_config
     if change_requests_config is not None:
         initial_state["change_requests_config"] = change_requests_config
-    if repo_memory_config is not None:
-        initial_state["repo_memory_config"] = repo_memory_config
     if repo_index_config is not None:
         initial_state["repo_index_config"] = repo_index_config
     if llm_dispatch_config is not None:

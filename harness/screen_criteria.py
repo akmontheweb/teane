@@ -182,16 +182,22 @@ def sync_checks(
     try:
         stories = story_state.list_stories(conn, app)
         has_screens = app_has_screens(workspace_path, stories)
+        from harness import layering
+
         repeated = _repeated_policy_copies(conn, app, stories)
         for story in stories:
             key = story.get("story_key")
             if wanted is not None and key not in wanted:
                 continue
+            layer = layering.layer_of_story(workspace_path, str(key or ""))
             for ac in story_state.list_acceptance_criteria(conn, app, story["id"]):
                 ac_key = ac["ac_key"]
                 checks = set((declared or {}).get(ac_key) or ())
-                if has_screens:
-                    if names_screen(spec_criteria.statement(
+                if layer in (layering.FOUNDATION, layering.INTERFACE):
+                    # ADR-0019: no screen sits above these stories' criteria.
+                    checks.discard(CHECK_SCREEN)
+                elif has_screens:
+                    if layer == layering.EXPERIENCE or names_screen(spec_criteria.statement(
                             ac.get("text") or "", ac.get("detail") or "")):
                         checks.add(CHECK_SCREEN)
                 else:

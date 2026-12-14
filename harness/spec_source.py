@@ -26,7 +26,7 @@ from typing import Any
 RECORD_PATH = os.path.join("docs", ".spec_source.json")
 
 
-def fingerprint(product_spec: str, config: dict[str, Any], *, agile: bool) -> dict[str, Any]:
+def fingerprint(product_spec: str, config: dict[str, Any]) -> dict[str, Any]:
     """The inputs the documents depend on: the product specification and the
     settings that change what is written from it."""
     from harness.cli import resolve_core_languages
@@ -34,11 +34,13 @@ def fingerprint(product_spec: str, config: dict[str, Any], *, agile: bool) -> di
     cores = resolve_core_languages(config or {})
     return {
         "product_sha": hashlib.sha256((product_spec or "").encode("utf-8")).hexdigest(),
-        "agile": bool(agile),
         "backend": str(cores.get("backend_language", "")),
         "embed_constraint_nfrs": bool(
             ((config or {}).get("planning") or {}).get("embed_constraint_nfrs", False)),
         "architecture": bool(((config or {}).get("architecture") or {}).get("enabled", True)),
+        # Requirements written in layers (ADR-0019). Documents made before it
+        # have no layers, and a default reuse of them would build in the old order.
+        "layers": 1,
     }
 
 
@@ -75,10 +77,10 @@ def stale_reason(workspace_path: str, current: dict[str, Any]) -> str:
         return "the run that wrote them stopped before the architecture was written"
     names = {
         "product_sha": "the product specification changed",
-        "agile": "the stories mode (--agile) changed",
         "backend": "the backend language changed",
         "embed_constraint_nfrs": "planning.embed_constraint_nfrs changed",
         "architecture": "architecture.enabled changed",
+        "layers": "the requirements are written in layers now (ADR-0019)",
     }
     for key, message in names.items():
         if recorded.get(key) != current.get(key):

@@ -26,17 +26,14 @@ def _parse_run_args(extra: list[str]) -> Any:
     return parser.parse_args(["build", "-w", "/tmp/x", "-p", "do a thing", *extra])
 
 
-def test_build_parser_exposes_agile_flag():
-    args = _parse_run_args(["--agile", "true"])
-    assert args.agile is True
-
-
-def test_build_parser_agile_defaults_to_none_sentinel():
-    """Default is the None sentinel — the cmd_build handler resolves it
-    against config["agile"] (and for `patch`, against the workspace's
-    .teane/state.db) before passing it through to the graph."""
-    args = _parse_run_args([])
-    assert args.agile is None
+def test_build_and_patch_parsers_have_no_agile_flag():
+    """Every build is agile, so ``--agile`` is gone: argparse must reject
+    it so a script that still passes it notices."""
+    from harness.cli import build_parser
+    parser = build_parser()
+    for sub in ("build", "patch"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([sub, "-w", "/tmp/x", "-p", "do a thing", "--agile", "true"])
 
 
 def test_build_parser_rejects_legacy_stories_flag():
@@ -56,37 +53,36 @@ def test_build_parser_rejects_legacy_story_tuning_flags():
             _parse_run_args([flag, "5"])
 
 
-def test_resolve_agile_args_pulls_defaults_from_config():
-    """_resolve_agile_args reads agile_defaults from config.json and pins
+def test_resolve_story_args_pulls_defaults_from_config():
+    """_resolve_story_args reads agile_defaults from config.json and pins
     them onto the args namespace so cmd_run threads them into the graph."""
-    from harness.cli import _resolve_agile_args
+    from harness.cli import _resolve_story_args
     import argparse as _argparse
-    args = _argparse.Namespace(agile=True)
-    _resolve_agile_args(args, config={
+    args = _argparse.Namespace()
+    _resolve_story_args(args, config={
         "agile_defaults": {"batch_size": 9, "commit_on_story": True, "repair_cap": 6},
-    }, workspace_path="/tmp/x", flow="build")
-    assert args.decomposition_enabled is True
+    })
     assert args.story_batch_size == 9
     assert args.commit_on_story is True
     assert args.story_repair_cap == 6
+    assert args.story_foundation_batch_size == 2
 
 
-def test_resolve_agile_args_falls_back_to_hard_defaults():
+def test_resolve_story_args_falls_back_to_hard_defaults():
     """When agile_defaults is absent, fall through to (5, False, 3)."""
-    from harness.cli import _resolve_agile_args
+    from harness.cli import _resolve_story_args
     import argparse as _argparse
-    args = _argparse.Namespace(agile=True)
-    _resolve_agile_args(args, config={}, workspace_path="/tmp/x", flow="build")
+    args = _argparse.Namespace()
+    _resolve_story_args(args, config={})
     assert args.story_batch_size == 5
     assert args.commit_on_story is False
     assert args.story_repair_cap == 3
 
 
-def test_cmd_patch_agile_forces_install_doc_true(tmp_path, monkeypatch):
-    """Phase 6c: agile patches must enable installation_doc_node so the
-    end-of-session traceability audit fires. Non-agile patches keep
-    install_doc=False (legacy behavior); an explicit --install-doc=false
-    is respected (operator override)."""
+def test_cmd_patch_enables_install_doc_unless_told_otherwise(tmp_path, monkeypatch):
+    """Phase 6c: patches must enable installation_doc_node so the
+    end-of-session traceability audit fires; an explicit
+    --install-doc=false is respected (operator override)."""
     import argparse as _argparse
     import asyncio
     from harness import cli as cli_mod
@@ -101,42 +97,70 @@ def test_cmd_patch_agile_forces_install_doc_true(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cli_mod, "cmd_run", _fake_run)
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "app.py").write_text("print(1)")
 
-    # Agile patch — install_doc was unset; cmd_patch should force True.
     args = _argparse.Namespace(
-        workspace=str(tmp_path), agile=True, generate_specs=None,
-        install_doc=None,
+        workspace=str(tmp_path), generate_specs=None, install_doc=None,
     )
     asyncio.run(cli_mod.cmd_patch(args))
-    assert captured["args"].decomposition_enabled is True
     assert captured["args"].install_doc is True
 
-    # Non-agile patch — install_doc stays None/False.
     captured.clear()
     args = _argparse.Namespace(
-        workspace=str(tmp_path), agile=False, generate_specs=None,
-        install_doc=None,
+        workspace=str(tmp_path), generate_specs=None, install_doc=False,
     )
     asyncio.run(cli_mod.cmd_patch(args))
-    assert captured["args"].decomposition_enabled is False
-    assert captured["args"].install_doc is None
-
-    # Explicit operator override — agile but install_doc=False must
-    # be respected (no silent upgrade).
-    captured.clear()
-    args = _argparse.Namespace(
-        workspace=str(tmp_path), agile=True, generate_specs=None,
-        install_doc=False,
-    )
-    asyncio.run(cli_mod.cmd_patch(args))
-    assert captured["args"].decomposition_enabled is True
     assert captured["args"].install_doc is False
+
+
+def test_workspace_has_code_ignores_specs_docs_and_dependency_folders(tmp_path):
+    from harness.cli import _workspace_has_code
+
+    assert not _workspace_has_code(str(tmp_path), {})
+    for rel in ("product_spec/notes.md", "docs/SPEC_REQUIREMENTS.md",
+                "change_requests/CR-1.txt", "node_modules/x/index.js",
+                ".venv/lib/a.py", "README.md"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+    assert not _workspace_has_code(str(tmp_path), {})
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "backend" / "main.py").write_text("print(1)")
+    assert _workspace_has_code(str(tmp_path), {})
+
+
+def test_cmd_patch_fails_when_the_workspace_has_no_code(tmp_path, monkeypatch, capsys):
+    """A patch changes an application that exists: with no source in the
+    workspace it stops with an error before any run starts."""
+    import argparse as _argparse
+    import asyncio
+    from harness import cli as cli_mod
+
+    async def _no_run(_a):
+        raise AssertionError("cmd_run must not be reached")
+
+    monkeypatch.setattr(cli_mod, "cmd_run", _no_run)
+    (tmp_path / "change_requests").mkdir()
+    (tmp_path / "change_requests" / "CR-1.txt").write_text("add a thing")
+    args = _argparse.Namespace(
+        workspace=str(tmp_path), generate_specs=None, install_doc=None)
+    assert asyncio.run(cli_mod.cmd_patch(args)) == 2
+    err = capsys.readouterr().err
+    assert "no source code" in err and "teane build" in err
+
+
+def test_a_patch_without_change_requests_is_refused():
+    from harness.cli import _run_requires_pending_change_request
+
+    assert _run_requires_pending_change_request("patch", False, [])
+    assert not _run_requires_pending_change_request("patch", False, ["CR_001.txt"])
+    assert not _run_requires_pending_change_request("build", True, [])
 
 
 def test_cmd_patch_install_doc_default_is_none_through_argparse(tmp_path):
     """Regression for the original Phase 6c BUG: when --install-doc was
     omitted on the actual CLI, argparse defaulted to False (not None),
-    which silently skipped the agile→install_doc=True upgrade in
+    which silently skipped the install_doc=True upgrade in
     cmd_patch. This test drives the real parser, NOT a hand-rolled
     Namespace, so the bug would resurface immediately if anyone
     flipped the default back to False.
@@ -168,13 +192,11 @@ def test_create_initial_state_accepts_story_kwargs(tmp_path: Path):
         workspace_path=str(tmp_path),
         initial_prompt="p",
         build_command="make",
-        decomposition_enabled=True,
         commit_on_story=True,
         story_batch_size=7,
         story_repair_cap=4,
         stories_db_path=str(tmp_path / "state.db"),
     )
-    assert s["decomposition_enabled"] is True
     assert s["commit_on_story"] is True
     assert s["story_batch_size"] == 7
     assert s["story_repair_cap"] == 4
@@ -182,15 +204,13 @@ def test_create_initial_state_accepts_story_kwargs(tmp_path: Path):
 
 
 def test_create_initial_state_safe_defaults(tmp_path: Path):
-    """All story fields default to safe no-ops — the monolithic flow
-    must remain bit-for-bit identical when the caller doesn't opt in."""
+    """All story fields default to safe no-ops before decomposition runs."""
     from harness.graph import create_initial_state
     s = create_initial_state(
         workspace_path=str(tmp_path),
         initial_prompt="p",
         build_command="make",
     )
-    assert s["decomposition_enabled"] is False
     assert s["commit_on_story"] is False
     assert s["current_story_id"] == ""
     assert s["current_batch_id"] == 0
@@ -231,9 +251,9 @@ def _ingest_state(workspace: str, **extra: Any) -> dict[str, Any]:
     return base
 
 
-def test_cr_bridge_creates_one_story_per_cr_when_decomp_enabled(cr_workspace: str):
+def test_cr_bridge_creates_one_story_per_cr(cr_workspace: str):
     from harness.graph import ingest_change_requests_node
-    state = _ingest_state(cr_workspace, decomposition_enabled=True)
+    state = _ingest_state(cr_workspace)
     out = asyncio.run(ingest_change_requests_node(state))
 
     assert out.get("stories_db_path", "").endswith("state.db")
@@ -257,7 +277,7 @@ def test_cr_bridge_is_idempotent(cr_workspace: str):
     """Running ingest twice (resume) must not create duplicate rows —
     existing external_refs are skipped."""
     from harness.graph import ingest_change_requests_node
-    state = _ingest_state(cr_workspace, decomposition_enabled=True)
+    state = _ingest_state(cr_workspace)
 
     asyncio.run(ingest_change_requests_node(state))
     # Re-create archived files so the second ingest finds them again
@@ -277,24 +297,6 @@ def test_cr_bridge_is_idempotent(cr_workspace: str):
     assert len(stories) == 2
 
 
-def test_cr_bridge_skipped_when_decomp_disabled(cr_workspace: str):
-    """Default flow — no story rows for this app, monolithic CR mode runs unchanged."""
-    from harness.graph import ingest_change_requests_node
-    state = _ingest_state(cr_workspace, decomposition_enabled=False)
-    out = asyncio.run(ingest_change_requests_node(state))
-
-    assert "stories_db_path" not in out
-    # The global state.db may or may not exist; the guarantee is that
-    # no rows landed for this app.
-    app = story_state.app_name_for_workspace(cr_workspace)
-    if os.path.isfile(story_state.state_db_path()):
-        conn = story_state.open_story_db()
-        try:
-            assert story_state.list_stories(conn, app) == []
-        finally:
-            conn.close()
-
-
 def test_cr_bridge_creates_synthetic_cr_requirements_and_links(
     cr_workspace: str,
 ):
@@ -303,7 +305,7 @@ def test_cr_bridge_creates_synthetic_cr_requirements_and_links(
     uniformly with spec work (no ``OR build_kind='cr'`` special case
     needed in the SQL audit)."""
     from harness.graph import ingest_change_requests_node
-    state = _ingest_state(cr_workspace, decomposition_enabled=True)
+    state = _ingest_state(cr_workspace)
     asyncio.run(ingest_change_requests_node(state))
 
     app = story_state.app_name_for_workspace(cr_workspace)

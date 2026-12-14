@@ -1,18 +1,7 @@
-"""Phase 8 — agile vs waterfall spec creation.
-
-The discovery interview and the reverse-engineer prompt now branch
-on ``state["decomposition_enabled"]`` so the spec the operator gets
-matches the chosen flow:
-
-- Agile (``decomposition_enabled=True``) — INVEST stories framed
-  through ``harness/skills/docgen/requirements_discovery.md``; the
-  reverse-engineer prompt asks for SAFe ``EPIC / FEAT / STORY``
-  shape.
-- Waterfall (``decomposition_enabled=False``) — flat FR/NFR through
-  ``harness/skills/docgen/requirements_discovery_waterfall.md``; the
-  reverse-engineer prompt asks for ISO-29148 ``FR-NNN`` shape with
-  "shall" language.
-"""
+"""Spec creation is agile only: the discovery interview frames INVEST
+stories through ``harness/skills/docgen/requirements_discovery.md`` and
+the reverse-engineer prompt asks for the SAFe ``EPIC / FEAT / STORY``
+shape."""
 
 from __future__ import annotations
 
@@ -81,27 +70,26 @@ def stub_gateway():
     set_gateway(None)
 
 
-def _build_discovery_state(workspace: str, *, agile: bool) -> dict[str, Any]:
+def _build_discovery_state(workspace: str) -> dict[str, Any]:
     return {
         "workspace_path": workspace,
         "messages": [{"role": "system", "content": "system"}],
         "budget_remaining_usd": 1.5,
-        "decomposition_enabled": agile,
         "node_state": {},
     }
 
 
 # ---------------------------------------------------------------------------
-# Phase 8a — requirements_discovery_node picks the right skill
+# Phase 8a — requirements_discovery_node skill
 # ---------------------------------------------------------------------------
 
-class TestDiscoveryInterviewPromptBranching:
+class TestDiscoveryInterviewPrompt:
 
     @pytest.mark.asyncio
     async def test_agile_loads_INVEST_prompt(self, tmp_path, stub_gateway):
         from harness.graph import requirements_discovery_node
         gw = stub_gateway()
-        state = _build_discovery_state(str(tmp_path), agile=True)
+        state = _build_discovery_state(str(tmp_path))
         await requirements_discovery_node(state)
         # User-role message is the prompt body.
         joined = "\n".join(
@@ -112,33 +100,12 @@ class TestDiscoveryInterviewPromptBranching:
         assert "INVEST" in joined
         assert "FEATURES & USER STORIES" in joined
 
-    @pytest.mark.asyncio
-    async def test_waterfall_loads_shall_prompt(self, tmp_path, stub_gateway):
-        from harness.graph import requirements_discovery_node
-        gw = stub_gateway()
-        state = _build_discovery_state(str(tmp_path), agile=False)
-        await requirements_discovery_node(state)
-        joined = "\n".join(
-            m.get("content", "") for m in gw.dispatched[0]["messages"]
-            if m.get("role") == "user"
-        )
-        # Waterfall variant frames Sector 2 around FRs and "shall".
-        assert "FUNCTIONAL REQUIREMENTS" in joined
-        assert "shall" in joined.lower()
-        # Distinct from agile: the section name is FR not "FEATURES &
-        # USER STORIES" (the agile heading). The word "INVEST" may
-        # appear in the disclaimer ("no INVEST framing") so we don't
-        # assert its absence — instead pin the positive marker for
-        # the waterfall section heading.
-        assert "FEATURES & USER STORIES" not in joined
-        assert "ISO 29148" in joined
-
 
 # ---------------------------------------------------------------------------
-# Phase 8c — reverse_spec_node prompt branches on --agile
+# Phase 8c — reverse_spec_node prompt shape
 # ---------------------------------------------------------------------------
 
-class TestReverseSpecPromptBranching:
+class TestReverseSpecPrompt:
 
     @pytest.mark.asyncio
     async def test_agile_reverse_spec_requests_safe_shape(
@@ -152,7 +119,6 @@ class TestReverseSpecPromptBranching:
             "workspace_path": str(tmp_path),
             "messages": [],
             "budget_remaining_usd": 1.5,
-            "decomposition_enabled": True,
             "generate_specs": True,
             "node_state": {},
         }
@@ -166,30 +132,3 @@ class TestReverseSpecPromptBranching:
         assert "FEAT-NNN" in joined or "Feature:" in joined
         assert "STORY-NNN" in joined or "Story:" in joined
         assert "Given/When/Then" in joined or "agile" in joined.lower()
-
-    @pytest.mark.asyncio
-    async def test_waterfall_reverse_spec_requests_flat_FR_shape(
-        self, tmp_path, stub_gateway,
-    ):
-        from harness.graph import reverse_spec_node
-        gw = stub_gateway(content="<SPEC_REQUIREMENTS>\n# stub\n<SPEC_ARCHITECTURE>\n# stub\n")
-        state = {
-            "workspace_path": str(tmp_path),
-            "messages": [],
-            "budget_remaining_usd": 1.5,
-            "decomposition_enabled": False,
-            "generate_specs": True,
-            "node_state": {},
-        }
-        await reverse_spec_node(state)
-        joined = "\n".join(
-            m.get("content", "") for m in gw.dispatched[0]["messages"]
-            if m.get("role") == "user"
-        )
-        # Waterfall prompt mentions flat FR-NNN + "shall".
-        assert "FR-NNN" in joined
-        assert "shall" in joined.lower()
-        # Includes the negative-shape disclaimer telling the LLM NOT
-        # to use agile vocabulary (the word "Epic" appears in the
-        # disclaimer; check that the prompt explicitly forbids it).
-        assert "Do NOT use agile vocabulary" in joined

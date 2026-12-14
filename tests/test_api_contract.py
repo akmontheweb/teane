@@ -530,3 +530,65 @@ def test_the_retired_mark_is_committed_and_rolled_back_with_the_change(tmp_path)
     ws = _workspace(tmp_path, _architecture())
     api_contract.supersede(ws)
     assert api_contract.SUPERSEDED in cli._git_paths([], ws)
+
+
+# -- Two stories, one response (lumina 01a2682c) -----------------------------------
+
+_UPCOMING_BODY = {"today": [{"id": "uuid"}], "groups": {"this_week": [{"id": "uuid"}]}}
+
+
+def _upcoming(notes=None, body=None):
+    endpoint = {"method": "GET", "path": "/api/v1/birthdays/upcoming",
+                "success": [{"status": 200, "body": body or _UPCOMING_BODY}],
+                "example": {"request": "x"}}
+    if notes:
+        endpoint["notes"] = notes
+    return _architecture([endpoint])
+
+
+def _stories(*bodies):
+    text = "# SRS\n"
+    for n, body in enumerate(bodies, 1):
+        text += (f"\n### Story: STORY-00{n} — S{n}\n\n**Implementation Note:**\n\n"
+                 "- **Contract:** `GET /api/v1/birthdays/upcoming?days=7` → "
+                 f"`200 {body}`.\n- **Output:** items.\n")
+    return text
+
+
+def test_a_story_names_a_response_key_the_contract_lacks():
+    requirements = _stories('{ "groups": { "this_week": [...] } }')
+    assert api_contract.story_bodies(requirements) == [
+        ("STORY-001", "GET", "/api/v1/birthdays/upcoming?days=7", ["groups"])]
+    assert api_contract.unmet(requirements, _upcoming(notes="x")) == {}
+    lacking = _upcoming(notes="x", body={"today": [{"id": "uuid"}]})
+    assert list(api_contract.unmet(requirements, lacking)) == [
+        ("body", "GET", "/api/v1/birthdays/upcoming", "groups")]
+
+
+def test_several_lists_need_notes_saying_what_each_holds():
+    requirements = _stories('{ "today": [ {...} ] }', '{ "groups": {...} }')
+    gaps = api_contract.unmet(requirements, _upcoming())
+    assert list(gaps) == [("notes", "GET /api/v1/birthdays/upcoming")]
+    sentence = next(iter(gaps.values()))
+    assert "STORY-001 gives it {today}" in sentence and "STORY-002 gives it {groups}" in sentence
+    assert api_contract.unmet(requirements, _upcoming(notes="this_week includes today")) == {}
+    # One list: nothing to say.
+    one = api_contract.unmet(requirements, _upcoming(body={"items": [1], "total": 1}))
+    assert not any(key[0] == "notes" for key in one)
+    # An object of lists is one list; two lists side by side at the top are two.
+    nested = api_contract.unmet(requirements, _upcoming(body={"groups": {"a": [1], "b": [2]}}))
+    assert not any(key[0] == "notes" for key in nested)
+    flat = api_contract.unmet(requirements, _upcoming(body={"created": [1], "skipped": [2]}))
+    assert ("notes", "GET /api/v1/birthdays/upcoming") in flat
+
+
+def test_a_body_quoted_in_backticks_after_the_status_is_read():
+    assert api_contract._BODY_START_RE.search('returns 200 `{"a": 1}`')
+
+
+def test_a_rewrite_that_adds_the_notes_closes_the_gap_and_deleting_does_not():
+    requirements = _stories('{ "today": [] }', '{ "groups": {} }')
+    before = _upcoming()
+    assert contract_check.closes_gaps(requirements, before, _upcoming(notes="n"))
+    other = _architecture(_one("/api/other"))
+    assert not contract_check.closes_gaps(requirements, before, other)

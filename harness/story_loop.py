@@ -27,7 +27,7 @@ import os
 import subprocess
 from typing import Any, Optional
 
-from harness import screen_criteria, story_state
+from harness import layering, screen_criteria, story_state
 from harness.batch_sizing import DETERMINISTIC_BATCH_SIZE as DEFAULT_BATCH_SIZE
 from harness.loop_counter_keys import PER_BATCH_CAP_COUNTERS
 from harness.req_ids import STORY_NFR_ID_RE
@@ -128,7 +128,7 @@ def batch_planner_node(state: dict[str, Any]) -> dict[str, Any]:
             logger.error(
                 "[batch_planner] No stories in DB; nothing to plan. "
                 "This is a failure path — decomposition likely never "
-                "ran (non-agile flow misrouted) or its output failed "
+                "ran or its output failed "
                 "validation. Routing to HITL."
             )
             return {
@@ -202,6 +202,10 @@ def batch_planner_node(state: dict[str, Any]) -> dict[str, Any]:
         if any(r.get("feature_id") is None for r in ready):
             feature_order.append(None)
 
+        # ADR-0019: a batch of foundation stories is small
+        # (``agile_defaults.foundation_batch_size``), so the base is verified
+        # in steps before anything is built on it.
+        foundation_size = max(1, int(state.get("story_foundation_batch_size") or 2))
         picked: list[dict[str, Any]] = []
         picked_feature_id: Optional[int] = None
         picked_feature_label: Optional[str] = None
@@ -212,7 +216,11 @@ def batch_planner_node(state: dict[str, Any]) -> dict[str, Any]:
             ]
             if not slice_ready:
                 continue
-            picked = slice_ready[:batch_size]
+            size = batch_size
+            if layering.layer_of_story(
+                    workspace_path, slice_ready[0]["story_key"]) == layering.FOUNDATION:
+                size = min(batch_size, foundation_size)
+            picked = slice_ready[:size]
             picked_feature_id = fid
             if fid is None:
                 picked_feature_label = "(unassigned)"
@@ -1205,7 +1213,22 @@ def batch_commit_node(state: dict[str, Any]) -> dict[str, Any]:
     else:
         next_bgp = {}
 
-    blocked_keys = [k for k, _, st in stories_in_batch if st == "blocked"]
+    # What the seal itself parked (a batch that delivered nothing) counts too.
+    blocked_keys = _blocked_in_batch(workspace_path, batch_id) or [
+        k for k, _, st in stories_in_batch if st == "blocked"]
+    # ADR-0019: nothing is built on a foundation that is not there. A blocked
+    # foundation story stops the run here, not at a planner stall later.
+    foundation_blocked = [
+        k for k in blocked_keys
+        if layering.layer_of_story(workspace_path, k) == layering.FOUNDATION]
+    if foundation_blocked:
+        waiting = _waiting_count(workspace_path)
+        logger.error(
+            "[batch_commit] STOPPING THE RUN: the foundation story(ies) %s are "
+            "blocked, and %d other stor%s are waiting to be built on them. Their "
+            "defects are recorded (see docs/STORIES.md and the defect list); fix "
+            "the cause, then build again.",
+            ", ".join(foundation_blocked), waiting, "y" if waiting == 1 else "ies")
     if blocked_count:
         logger.error(
             "[batch_commit] batch %d sealed with %d blocked story(s): %s. "
@@ -1237,6 +1260,7 @@ def batch_commit_node(state: dict[str, Any]) -> dict[str, Any]:
         "story_modified_baseline": [],
         "batch_modified_files": [],
         "batch_gate_progress": next_bgp,
+        **({"exit_code": 1} if foundation_blocked else {}),
         # Phase E.3 cursor-advance fix: clear the patched-keys cursor so
         # the next batch (if any) starts clean. batch_planner_node also
         # resets this when it plans the next batch — keeping the reset
@@ -1254,10 +1278,43 @@ def batch_commit_node(state: dict[str, Any]) -> dict[str, Any]:
             "blocked_count": blocked_count,
             "blocked_story_keys": blocked_keys,
             "batch_has_blocks": blocked_count > 0,
+            "foundation_blocked_keys": foundation_blocked,
             "committed_sha": committed_sha,
             "batch_files": batch_files,
         },
     }
+
+
+def _blocked_in_batch(workspace_path: str, batch_id: int) -> list[str]:
+    """The batch's stories that are ``blocked`` now, after the seal, or ``[]``
+    when they cannot be read."""
+    try:
+        conn = story_state.open_story_db()
+        try:
+            rows = conn.execute(
+                "SELECT s.story_key FROM batch_stories bs JOIN stories s ON s.id = bs.story_id "
+                "WHERE bs.batch_id = ? AND s.workspace = ? AND s.status = 'blocked' "
+                "ORDER BY bs.sequence",
+                (batch_id, story_state.app_name_for_workspace(workspace_path))).fetchall()
+        finally:
+            conn.close()
+        return [r[0] for r in rows]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _waiting_count(workspace_path: str) -> int:
+    """Stories still ``planned`` or ``reopened``, or 0 when they cannot be read."""
+    try:
+        conn = story_state.open_story_db()
+        try:
+            rows = story_state.list_stories(
+                conn, story_state.app_name_for_workspace(workspace_path))
+        finally:
+            conn.close()
+        return sum(1 for s in rows if s["status"] in ("planned", "reopened"))
+    except Exception:  # noqa: BLE001 - a log line must never raise
+        return 0
 
 
 def route_after_batch_commit(state: dict[str, Any]) -> str:
@@ -1266,7 +1323,11 @@ def route_after_batch_commit(state: dict[str, Any]) -> str:
     ``batch_planner_node`` decides whether more batches are available
     (more planned stories whose deps are now satisfied) or whether
     every story is accounted for, in which case it falls through to
-    ``traceability_node`` and the end-of-session gates."""
+    ``traceability_node`` and the end-of-session gates. A blocked foundation
+    story ends the run instead (ADR-0019): the planner is not asked, so no
+    story is started on a foundation that is not there."""
+    if (state.get("node_state") or {}).get("foundation_blocked_keys"):
+        return "traceability_node"
     return "batch_planner_node"
 
 
@@ -1279,9 +1340,8 @@ def traceability_node(state: dict[str, Any]) -> dict[str, Any]:
     the DB. Idempotent; safe to call at any time. Fires at the end of
     every batch and at the very end of the run.
 
-    When ``state["arch_summary"]`` is populated (by ``decomposition_node``
-    on agile flows, or lazy-loaded by ``patching_node`` on monolithic
-    ones), TRACEABILITY.md picks up an "Architecture coverage"
+    When ``state["arch_summary"]`` is populated (by ``decomposition_node``,
+    or lazy-loaded by ``patching_node``), TRACEABILITY.md picks up an "Architecture coverage"
     section that surfaces gaps between the §11 endpoint / component
     map and the stories implementing them. Empty / missing summary
     keeps the byte-identical pre-existing output.

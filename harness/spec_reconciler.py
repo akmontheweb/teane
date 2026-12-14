@@ -38,11 +38,13 @@ import logging
 import os
 import re
 import sqlite3
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any, Optional
 
 from harness import spec_criteria
 from harness import story_state
+from harness.architecture_inventory import parse_inventory
 from harness.req_ids import canonicalize_req_key
 
 # Unicode HYPHEN variants (U+2010/2011/2012/2043/2212/FE63/FF0D) the synthesis
@@ -662,6 +664,77 @@ def _carried_dependencies(
     return out, dropped
 
 
+@dataclass
+class _Layered:
+    """What :func:`_apply_layers` decided: files given to stories, dependency
+    edges added and dropped."""
+    scope: dict[str, list[str]] = field(default_factory=dict)
+    added: int = 0
+    dropped: int = 0
+
+
+def _apply_layers(
+    parsed: dict[str, Any], spec_text: str, spec_path: str,
+    carried_deps: dict[str, list[str]], matches: dict[str, dict[str, Any]],
+) -> _Layered:
+    """Layer a parsed specification in place (ADR-0019); a no-op when the
+    specification declares no layers.
+
+    Features are sorted by layer (``parsed["features"]``, so their ids ascend
+    in layer order and the planner meets the foundation first). ``carried_deps``
+    gets the dependencies :func:`harness.layering.dependencies` gives, and loses
+    the planner's that point from a lower layer to a higher one: those are the
+    planner's reading of an order the layers have already settled. Files of the
+    architecture no story names go to the story that owns their layer."""
+    from harness import layering
+
+    out = _Layered()
+    structure = layering.parse(spec_text)
+    if not structure.layered:
+        return out
+    layers = layering.story_layers(spec_text)
+    parsed["features"] = layering.sort_features(
+        parsed["features"], layering.feature_layers(spec_text))
+    written = {story_state._canon(s["story_key"]) for s in parsed["stories"]}
+    for key, deps in layering.dependencies(spec_text).items():
+        if key not in written:
+            continue
+        mine = carried_deps.setdefault(key, [])
+        for dep in deps:
+            if dep in written and dep not in mine:
+                mine.append(dep)
+                out.added += 1
+    for key, deps in carried_deps.items():
+        kept = [d for d in deps if not layering.points_up(d, key, layers)]
+        if len(kept) != len(deps):
+            out.dropped += len(deps) - len(kept)
+            logger.warning(
+                "[spec_reconciler] ADR-0019: %s does not wait for %s: a story "
+                "waits only for the layers below its own.", key,
+                ", ".join(d for d in deps if d not in kept))
+            carried_deps[key] = kept
+    arch_path = os.path.join(os.path.dirname(os.path.abspath(spec_path)), "SPEC_ARCHITECTURE.md")
+    try:
+        with open(arch_path, "r", encoding="utf-8") as fh:
+            inventory = [f.path for f in parse_inventory(fh.read()).files]
+    except OSError:
+        inventory = []
+    if inventory:
+        rows = [
+            {"story_key": s["story_key"], "title": s["title"],
+             "description": s.get("description", ""),
+             "acceptance_criteria": s.get("acceptance_criteria") or [],
+             "scope_files": list((matches.get(s["story_key"]) or {}).get("scope_files") or [])}
+            for s in parsed["stories"]]
+        # The files the planner gave each story count as owned too.
+        out.scope = layering.scope_additions(rows, layers, inventory)
+    logger.info(
+        "[spec_reconciler] ADR-0019: stored in layers: %d dependency(ies) from "
+        "the layers, %d upward one(s) dropped, %d file(s) given an owner.",
+        out.added, out.dropped, sum(len(v) for v in out.scope.values()))
+    return out
+
+
 def _insert_acs(
     conn: sqlite3.Connection,
     workspace: str,
@@ -863,6 +936,11 @@ def reconcile_workspace_from_spec(
             f"{len(llm_stories)} stories are stored; the stored stories are kept. "
             "A heading is `### Story: STORY-001 — Title` (a dash or a colon after the key).")
 
+    # ADR-0019: a specification written in layers is stored foundation first,
+    # then interface, then experience, and each story waits for the layers
+    # beneath it, whatever order the text and the planner gave.
+    layered = _apply_layers(parsed, spec_text, spec_path, carried_deps, matches)
+
     now = story_state._utcnow_iso()
     with conn:
         _wipe_workspace(conn, workspace)
@@ -912,7 +990,8 @@ def reconcile_workspace_from_spec(
                 continue
             seen_story_keys.add(spec_key)
             llm_hit = matches.get(spec["story_key"])
-            scope_files = (llm_hit or {}).get("scope_files", []) or []
+            scope_files = list((llm_hit or {}).get("scope_files", []) or [])
+            scope_files += [p for p in layered.scope.get(spec_key, []) if p not in scope_files]
             story_id = _insert_story(
                 conn, workspace,
                 story_key=spec_key,

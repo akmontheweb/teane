@@ -650,3 +650,100 @@ def test_a_suspended_interview_keeps_what_was_answered(tmp_path, monkeypatch):
     assert "Which currency? → GBP" in out["messages"][-1]["content"]
     assert [q["id"] for m in out["discovery_questions"]["modules"]
             for q in m["questions"]] == ["Q2"]
+
+
+class _Scripted:
+    """A gateway that answers each call with the next reply."""
+
+    def __init__(self, *replies):
+        self.replies, self.prompts = list(replies), []
+
+    async def dispatch(self, *, messages, budget_remaining_usd, **_kw):
+        self.prompts.append(messages[-1]["content"])
+        return (SimpleNamespace(content=self.replies.pop(0), usage=None),
+                budget_remaining_usd - 0.1)
+
+
+def _answers(*rows):
+    return json.dumps({"answers": [
+        {"n": n, "answer": a, "basis": "experience"} for n, a in rows]})
+
+
+def _verdicts(*rows):
+    return json.dumps({"verdicts": [
+        {"n": n, "contradicts": c, "quote": q} for n, c, q in rows]})
+
+
+_PRODUCT = "One-click CSV and vCard import/export to avoid vendor lock-in."
+_QUESTION = "Should import/export have a UI story or are API endpoints sufficient?"
+
+
+def _draft(questions, gateway, product_spec=_PRODUCT):
+    return asyncio.run(sq.draft(
+        questions, gateway=gateway, gate="REQUIREMENTS", spec_text="SPEC",
+        product_spec=product_spec, around="", budget=1.0))
+
+
+def test_an_answer_that_defers_what_the_product_spec_asks_for_is_asked_again():
+    """Run 01a269ec: 'the one-click UI can be deferred' was accepted although
+    the product specification asks for one-click import and export."""
+    questions = [sq.Question(_QUESTION)]
+    gateway = _Scripted(
+        _answers((1, "API endpoints are sufficient; the one-click UI is deferred.")),
+        _verdicts((1, True, "One-click CSV and vCard import/export")),
+        _answers((1, "Build the one-click import and export controls in the UI.")),
+        _verdicts((1, False, "")),
+    )
+    left = _draft(questions, gateway)
+    assert questions[0].recommended == "Build the one-click import and export controls in the UI."
+    assert "was refused" in gateway.prompts[2] and "deferred" in gateway.prompts[2]
+    assert left == pytest.approx(0.6)
+
+
+def test_an_answer_that_still_takes_it_away_is_left_open():
+    questions = [sq.Question(_QUESTION)]
+    gateway = _Scripted(
+        _answers((1, "Defer the UI.")),
+        _verdicts((1, True, "One-click")),
+        _answers((1, "Postpone the UI to a later release.")),
+        _verdicts((1, True, "One-click")),
+    )
+    _draft(questions, gateway)
+    assert questions[0].recommended == "" and questions[0].basis == ""
+
+
+def test_an_answer_that_settles_what_is_open_is_not_checked_twice():
+    questions = [sq.Question("Hard or soft delete?")]
+    gateway = _Scripted(_answers((1, "Hard delete.")))
+    _draft(questions, gateway)
+    assert questions[0].recommended == "Hard delete." and len(gateway.prompts) == 1
+
+
+def test_a_deferral_the_product_spec_does_not_contradict_is_kept():
+    questions = [sq.Question("Is search required now?")]
+    gateway = _Scripted(
+        _answers((1, "Defer search to a later release.")),
+        _verdicts((1, False, "")),
+    )
+    _draft(questions, gateway)
+    assert questions[0].recommended == "Defer search to a later release."
+
+
+def test_without_a_product_spec_nothing_is_checked():
+    questions = [sq.Question(_QUESTION)]
+    gateway = _Scripted(_answers((1, "Defer the UI.")))
+    _draft(questions, gateway, product_spec="")
+    assert questions[0].recommended == "Defer the UI." and len(gateway.prompts) == 1
+
+
+def test_a_failed_check_keeps_the_answer():
+    questions = [sq.Question(_QUESTION)]
+    gateway = _Scripted(_answers((1, "Defer the UI.")), "not json")
+    _draft(questions, gateway)
+    assert questions[0].recommended == "Defer the UI."
+
+
+def test_a_persons_earlier_answer_is_not_second_guessed():
+    questions = [sq.Question(_QUESTION, recommended="Defer the UI.", basis=sq.EARLIER)]
+    suspect = [q for q in questions if q.recommended and q.basis != sq.EARLIER]
+    assert suspect == []

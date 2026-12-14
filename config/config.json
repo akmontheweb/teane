@@ -85,6 +85,11 @@
         "spec_review_requirements_chars": 120000,
         "spec_revise_min_size_ratio": 0.8,
         "spec_contract_rewrite_passes": 1,
+        "spec_layering_rewrite_passes": 2,
+        "spec_dropped_restore_passes": 1,
+        "layer_outline_chars": 6000,
+        "spec_overlap_passes": 2,
+        "spec_overlap_similarity_percent": 50,
         "spec_questions_per_call": 20,
         "spec_questions_surroundings_chars": 8000,
         "architecture_stack_fix_attempts": 1,
@@ -106,6 +111,7 @@
         "auto_resume_cap_per_blocker": 9,
         "auto_resume_class_cap_resets_on_progress": true,
         "auto_resume_class_charged_to_first_owner": true,
+        "auto_resume_futile_cap": 1,
         "park_blocker_on_cap": true,
         "max_parked_blockers": 12,
         "max_parked_tests_per_blocker": 60,
@@ -798,9 +804,9 @@
             "legacy_compat_mode": false
         }
     },
-    "agile": true,
     "agile_defaults": {
         "batch_size": 5,
+        "foundation_batch_size": 2,
         "commit_on_story": false,
         "repair_cap": 3
     }

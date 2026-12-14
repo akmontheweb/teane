@@ -1247,3 +1247,69 @@ def rewrite(
         else:
             applied[(story_key, title)] = now
     return text, applied, refused
+
+
+def remove_criterion(spec_text: str, story_key: str, title: str) -> tuple[str, str]:
+    """``(new text, why not)``: the specification without one criterion of one
+    story. The story keeps its other criteria; the last one is never removed
+    (a story with none could not be built or tested), and a criterion whose
+    layout cannot be cut safely (a scenario title outside the fence that holds
+    its steps, a title two criteria share) is refused. The result is read back:
+    it must hold every other criterion exactly as before."""
+    from harness import story_state
+    from harness.spec_reconciler import story_spans
+
+    story_key = story_state._canon(story_key)
+    spans = {story_state._canon(key): (start, end)
+             for key, _title, start, end in story_spans(spec_text)}
+    span = spans.get(story_key)
+    if span is None:
+        return spec_text, "the specification has no such story"
+    body = spec_text[span[0]:span[1]]
+    criteria = parse_criteria(body)
+    same = [c for c in criteria if _norm(c.title) == _norm(title)]
+    if not same:
+        return spec_text, "the specification does not state it"
+    if len(same) > 1:
+        return spec_text, "the story has more than one criterion with this title"
+    if len(criteria) < 2:
+        return spec_text, "it is the story's only criterion"
+    found = same[0]
+    lines = spec_text.split("\n")
+    offset = spec_text.count("\n", 0, span[0])
+    if found.detail:
+        end = offset + found.end
+        head = offset + found.first - 1
+        while head >= offset and not SCENARIO_TITLE_RE.match(
+                _BLOCKQUOTE_PREFIX_RE.sub("", lines[head].rstrip("\r"))):
+            if lines[head].strip() and not re.match(r"^[ \t>]*(?:`{3,}|~{3,})", lines[head]):
+                return spec_text, "its title could not be located"
+            if re.match(r"^[ \t>]*(?:`{3,}|~{3,})", lines[head]):
+                return spec_text, "its title is outside the fence that holds its steps"
+            head -= 1
+        if head < offset:
+            return spec_text, "its title could not be located"
+        stop = end
+    else:
+        head = stop = -1
+        for index in range(offset, offset + body.count("\n") + 1):
+            bare = _BLOCKQUOTE_PREFIX_RE.sub("", lines[index].rstrip("\r"))
+            bullet = _AC_BULLET_RE.match(bare)
+            if bullet and bullet.group("text").strip().strip("*").strip() == found.title:
+                head, stop = index, index + 1
+                break
+        if head < 0:
+            return spec_text, "its line could not be located"
+    # A blank line left between two scenarios stays one.
+    while stop < len(lines) and not lines[stop].strip() and head > 0 and not lines[head - 1].strip():
+        stop += 1
+    new_text = "\n".join(lines[:head] + lines[stop:])
+    wanted = [
+        (key, [(t, d) for t, d in rows
+               if not (key == story_key and _norm(t) == _norm(found.title))])
+        for key, rows in _read_back(spec_text)
+    ]
+    if _read_back(new_text) != wanted:
+        return spec_text, "the edited specification would not read back the same"
+    return new_text, ""
+

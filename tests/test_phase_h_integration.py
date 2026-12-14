@@ -343,7 +343,6 @@ Scenario 1 — greenfield, single batch (3 stories)
     # longer dedicated CLI flags for them.
     teane build --workspace workspace \\
                 --prompt 'Build a small CLI that prints hello.' \\
-                --agile true \\
                 --budget-usd 3.0
 
 Expected log evidence:
@@ -362,7 +361,6 @@ Scenario 2 — greenfield, multi-batch (~8 stories with deps)
 -----------------------------------------------------------
     teane build --workspace workspace \\
                 --prompt 'Build a TODO app with auth, persistence, and a CLI.' \\
-                --agile true \\
                 --budget-usd 8.0
 
 Expected: batch_planner_node fires 3+ times (one per batch); each batch
@@ -373,7 +371,7 @@ Scenario 3 — brownfield change request
 ---------------------------------------
     mkdir change_requests
     echo 'Add a --version flag that prints the build SHA.' > change_requests/CR-1.txt
-    teane patch --workspace existing_project --agile true --budget-usd 2.0
+    teane patch --workspace existing_project --budget-usd 2.0
 
 Expected: ingest_change_requests_node consumes CR-1.txt;
 decomposition writes CR-derived stories; per-batch flow runs as
@@ -386,7 +384,7 @@ Scenario 4 — failure injection
     echo 'def test_fail(): assert False' > workspace/tests/test_fail.py
     teane build --workspace workspace \\
                 --prompt 'Add a docstring to main.py.' \\
-                --agile true --budget-usd 1.5
+                --budget-usd 1.5
 
 Expected:
   - Per-batch test_loop fails → repair_node runs (3 cycles)

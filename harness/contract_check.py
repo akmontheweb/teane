@@ -135,7 +135,8 @@ def closes_gaps(
     # An endpoint short of an example is not completed by deleting it.
     deleted = sum(
         1 for e in listed
-        if ("incomplete", f"{e['method']} {e['path']}") in unmet
+        if any((kind, f"{e['method']} {e['path']}") in unmet
+               for kind in ("incomplete", "notes"))
         and api_contract.counterpart(e, kept, listed) is None)
     return (names_after + deleted + len(api_contract.unmet(requirements, after))
             < names_before + len(unmet))

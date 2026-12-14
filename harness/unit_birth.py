@@ -585,7 +585,7 @@ def _quarantine(
                 continue
             new = ag.quarantine_function(
                 source, f.function,
-                "failed at birth against acceptance-verified code: "
+                "failed at birth against the code acceptance left behind: "
                 + (f.message or f.exc_type or "no detail")[:160],
             )
             if new:
@@ -806,7 +806,7 @@ async def birth_gate(
     if marked:
         logger.warning(
             "[unit_birth] SET ASIDE %d unit test(s) that still failed "
-            "against acceptance-verified code after one rewrite: %s. Each "
+            "against the code acceptance left behind after one rewrite: %s. Each "
             "is an expected failure with a defect on record; none goes to "
             "repair.", len(marked), ", ".join(f.nodeid for f in marked[:8]),
         )

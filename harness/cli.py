@@ -832,16 +832,10 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset({
     # for them. Empty / absent section keeps today's full-questionnaire
     # behaviour. See load_deployment_defaults() in this file.
     "deployment_defaults",
-    # Top-level Agile-mode default. When true (and the operator does not
-    # pass --agile explicitly), build/patch engage story decomposition +
-    # per-story TDD. Defaults to false. See agile_defaults below for the
-    # per-knob tuning that used to live as --story-* CLI flags.
-    "agile",
     # Agile-mode tuning knobs. Replaces the --story-batch-size /
     # --commit-on-story / --story-repair-cap CLI flags which were
     # removed when `teane run` was split into `teane build`/`patch`.
-    # Resolution precedence: hard-coded default < this section. Only
-    # consulted when agile mode is engaged.
+    # Resolution precedence: hard-coded default < this section.
     "agile_defaults",
     # Locked core technology selection. backend_language must be
     # "Python" or "Java"; web_language must be exactly the list
@@ -981,6 +975,15 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "spec_revise_min_size_ratio",
         # Extra architecture rewrites for names the requirements use and it lacks.
         "spec_contract_rewrite_passes",
+        # Extra requirements rewrites for the layering of epics, features, stories.
+        "spec_layering_rewrite_passes",
+        # Rewrites for dropped requirements the review's rewrite left out.
+        "spec_dropped_restore_passes",
+        # Passes of the check for stories that repeat each other's criteria.
+        "spec_overlap_passes",
+        "spec_overlap_similarity_percent",
+        # Characters of already-built files a story's prompts list.
+        "layer_outline_chars",
         "spec_questions_per_call",
         "spec_questions_surroundings_chars",
         # Rewrites the architecture step asks for when its document departs
@@ -1464,6 +1467,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # lumina 01a169ed at 6/6 after it resolved five blockers.
         "auto_resume_class_cap_resets_on_progress",
         "auto_resume_class_charged_to_first_owner",
+        "auto_resume_futile_cap",
         # ADR-0010 Step 1: when a cap is spent and the blocker is a bounded
         # set of failing tests, quarantine them and continue instead of
         # ending the run. See harness/blocker_parking.py.
@@ -1472,11 +1476,10 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
     }),
     # Agile tuning knobs. batch_size = max stories per dependency batch;
     # commit_on_story = git-commit after each green story; repair_cap =
-    # max repair iterations before a story is parked as blocked. Only
-    # consulted when agile mode is engaged. CLI flags were removed when
+    # max repair iterations before a story is parked as blocked. CLI flags were removed when
     # `teane run` was split into build/patch/deploy.
     "agile_defaults": frozenset({
-        "batch_size", "commit_on_story", "repair_cap",
+        "batch_size", "foundation_batch_size", "commit_on_story", "repair_cap",
     }),
     # Locked core technology selection. Allowed values enforced by the
     # validator in this file — backend_language ∈ {"Python", "Java"};
@@ -1557,6 +1560,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "hitl.auto_resume_cap_per_blocker": (int,),
     "hitl.auto_resume_class_cap_resets_on_progress": (bool,),
     "hitl.auto_resume_class_charged_to_first_owner": (bool,),
+    "hitl.auto_resume_futile_cap": (int,),
     "hitl.park_blocker_on_cap": (bool,),
     "hitl.max_parked_blockers": (int,),
     "hitl.max_parked_tests_per_blocker": (int,),
@@ -1598,6 +1602,11 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "node_throttle.spec_review_requirements_chars": (int,),
     "node_throttle.spec_revise_min_size_ratio": (int, float),
     "node_throttle.spec_contract_rewrite_passes": (int,),
+    "node_throttle.spec_layering_rewrite_passes": (int,),
+    "node_throttle.spec_dropped_restore_passes": (int,),
+    "node_throttle.spec_overlap_passes": (int,),
+    "node_throttle.spec_overlap_similarity_percent": (int,),
+    "node_throttle.layer_outline_chars": (int,),
     "node_throttle.spec_questions_per_call": (int,),
     "node_throttle.spec_questions_surroundings_chars": (int,),
     "node_throttle.architecture_stack_fix_attempts": (int,),
@@ -1897,8 +1906,8 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "deployment_defaults.storage": (dict,),
     "deployment_defaults.secrets": (dict,),
     "deployment_defaults.infra_sync": (dict,),
-    "agile": (bool,),
     "agile_defaults.batch_size": (int,),
+    "agile_defaults.foundation_batch_size": (int,),
     "agile_defaults.commit_on_story": (bool,),
     "agile_defaults.repair_cap": (int,),
     "core_languages.backend_language": (str,),
@@ -3199,6 +3208,14 @@ _HITL_AUTO_RESUME_CAP_PER_BLOCKER = 9
 _BLOCKER_SIGNATURE_LOCATIONS = 3
 
 
+#: How many auto-resumes may follow a resume after which no change landed, for
+#: the same blocker. A resume exists to give repair another go; when the last
+#: one produced no real patch, the next starts from the identical state and
+#: repeats it (lumina run 01a269ec: three rounds of "already correct" on a file
+#: that was, then a resume that cleared the counters and began again).
+#: Operators can set ``hitl.auto_resume_futile_cap``; 0 allows none.
+_HITL_AUTO_RESUME_FUTILE_CAP = 1
+
 #: Whether a class budget is refunded when the harness demonstrably made
 #: progress. Operators can set ``hitl.auto_resume_class_cap_resets_on_progress``
 #: false to restore lifetime counting.
@@ -4468,22 +4485,12 @@ def _build_outside_harness_actions(
             "banner — it lists the untraced requirements and untested "
             "acceptance criteria by ID."
         )
-        if state.get("decomposition_enabled"):
-            actions.append(
-                "Untraced requirement: add a story (via `teane patch "
-                "--agile true`) that cites the EPIC-NNN / FEAT-NNN / "
-                "STORY-NNN / STORY-NFR-NNN key in its `requirement_keys`, "
-                "OR revise `docs/SPEC_REQUIREMENTS.md` to remove the "
-                "orphan requirement."
-            )
-        else:
-            actions.append(
-                "Untraced requirement: add a story (via `teane patch "
-                "--agile true`) that cites the FR-NNN / NFR-XXX-NNN / "
-                "US-NN-NN key in its `requirement_keys`, OR revise "
-                "`docs/SPEC_REQUIREMENTS.md` to remove the orphan "
-                "requirement."
-            )
+        actions.append(
+            "Untraced requirement: add a story (via `teane patch`) that "
+            "cites the EPIC-NNN / FEAT-NNN / STORY-NNN / STORY-NFR-NNN key "
+            "in its `requirement_keys`, OR revise "
+            "`docs/SPEC_REQUIREMENTS.md` to remove the orphan requirement."
+        )
         actions.append(
             "Untested acceptance criterion: the build's acceptance run "
             "records API checks and screen tests (ADR-0016); a criterion "
@@ -5487,11 +5494,41 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                 _blocker_cap_hit = bool(_blocker_sig) and (
                     _blocker_taken >= _cap_per_blocker
                 )
+                # A resume after which nothing was changed for this same
+                # blocker is futile: the counters it clears are the only
+                # thing that differs, and the next round starts from the
+                # same files and the same diagnostics.
+                _landed_now = int(_lc_for_cap.get("real_patches_landed", 0) or 0)
+                _last_resume = _lc_for_cap.get("hitl_last_auto_resume")
+                _futile_now = bool(_blocker_sig) and isinstance(_last_resume, dict) and (
+                    _last_resume.get("blocker") == _blocker_sig
+                    and int(_last_resume.get("landed", -1)) == _landed_now
+                )
+                _futile_taken = (
+                    int(_lc_for_cap.get("hitl_futile_resumes", 0) or 0)
+                    if _futile_now else 0
+                )
+                _futile_cap_raw = state.get("hitl_auto_resume_futile_cap")
+                if _futile_cap_raw is None:
+                    _futile_cap_raw = _hitl_config.get("auto_resume_futile_cap")
+                _cap_futile = max(0, int(
+                    _HITL_AUTO_RESUME_FUTILE_CAP if _futile_cap_raw is None
+                    else _futile_cap_raw
+                ))
+                _futile_cap_hit = _futile_now and _futile_taken >= _cap_futile
                 _cap_hit = (
                     _session_cap_hit or _trigger_cap_hit or _blocker_cap_hit
+                    or _futile_cap_hit
                 )
                 _cap_reason = ""
-                if _session_cap_hit:
+                if _futile_cap_hit:
+                    _cap_reason = (
+                        f"no repair changed anything since the last auto-resume "
+                        f"for '{_blocker_sig}' ({_futile_taken}/{_cap_futile} "
+                        "such resumes allowed): another resume would repeat "
+                        "the same failure from the same files"
+                    )
+                elif _session_cap_hit:
                     _cap_reason = f"session cap {_resumes_taken}/{_cap}"
                 elif _trigger_cap_hit:
                     _cap_reason = (
@@ -5606,11 +5643,20 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                         + "  2. Rerun with `--hitl-repair true` to opt "
                         "into interactive repair (still non-blocking\n"
                         + "     for other gates).\n"
-                        + "  3. Raise the appropriate cap via config: "
-                        f"{'`hitl.auto_resume_cap_per_trigger: 6`' if _trigger_cap_hit else '`hitl.auto_resume_cap: 10`'} "
-                        "in config.json.\n"
-                        + "     Higher caps trade budget for recovery "
-                        "slack.\n"
+                        + (
+                            "  3. A higher cap will not help here: repair "
+                            "changed nothing since the last resume. The\n"
+                            "     file it keeps leaving alone may be right "
+                            "and the check that fails it wrong; read the\n"
+                            "     diagnostic at the blocker named above "
+                            "before changing anything.\n"
+                            if _futile_cap_hit else
+                            "  3. Raise the appropriate cap via config: "
+                            f"{'`hitl.auto_resume_cap_per_trigger: 6`' if _trigger_cap_hit else '`hitl.auto_resume_cap: 10`'} "
+                            "in config.json.\n"
+                            "     Higher caps trade budget for recovery "
+                            "slack.\n"
+                        )
                         + "  4. Inspect the workspace at the state "
                         f"above and manually address the '{trigger}'\n"
                         + "     failure, then rerun `teane patch`.\n"
@@ -5641,6 +5687,13 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                     auto_resumed_this_round = True
                     _lc_for_cap["hitl_auto_resumes_taken"] = (
                         _resumes_taken + 1
+                    )
+                    _lc_for_cap["hitl_futile_resumes"] = (
+                        _futile_taken + 1 if _futile_now else 0
+                    )
+                    _lc_for_cap["hitl_last_auto_resume"] = (
+                        {"blocker": _blocker_sig, "landed": _landed_now}
+                        if _blocker_sig else None
                     )
                     _per_trigger[_charged_class] = int(
                         _per_trigger.get(_charged_class, 0) or 0
@@ -5939,15 +5992,12 @@ _REQUIREMENTS_OUTPUT_LANGUAGE_SUFFIX = (
 )
 
 
-def _load_requirements_doc_prompt(*, agile: bool, workspace_path: Optional[str] = None) -> str:
-    """Resolve the requirements_doc system prompt with the agile-mode
-    directive substituted in.
+def _load_requirements_doc_prompt(*, workspace_path: Optional[str] = None) -> str:
+    """Resolve the requirements_doc system prompt.
 
     The shipped prompt lives at ``harness/skills/docgen/requirements_doc.md``;
     a workspace can ship an override at ``{workspace_path}/skills/docgen/
-    requirements_doc.md`` and the loader picks it first. The
-    ``{AGILE_MODE_DIRECTIVE}`` placeholder is replaced based on the
-    ``agile`` flag — see ``docgen_prompts.apply_agile_directive``.
+    requirements_doc.md`` and the loader picks it first.
 
     The English-output directive is appended unconditionally so that
     workspace prompt overrides still enforce it — the trust boundary
@@ -5956,7 +6006,6 @@ def _load_requirements_doc_prompt(*, agile: bool, workspace_path: Optional[str] 
     """
     from harness import docgen_prompts
     body = docgen_prompts.load("requirements_doc", workspace_path)
-    body = docgen_prompts.apply_agile_directive(body, agile=agile)
     return body + _REQUIREMENTS_OUTPUT_LANGUAGE_SUFFIX
 
 
@@ -5990,7 +6039,6 @@ async def synthesize_requirements(
     output_dir: str,
     gateway: Any,
     *,
-    agile: bool = False,
     workspace_path: Optional[str] = None,
     budget_remaining_usd: Optional[float] = None,
 ) -> str:
@@ -6002,12 +6050,6 @@ async def synthesize_requirements(
         manifest_path: Path to the raw notes/text file.
         output_dir: Directory to write SPEC_REQUIREMENTS.md.
         gateway: Initialized LLM Gateway instance.
-        agile: Resolved value of the ``--agile`` CLI flag (mirrored to
-            ``args.decomposition_enabled`` by ``_resolve_agile_args``).
-            True selects **Path A — Agile RSD** in the
-            ``requirements_doc.md`` skill (SAFe Epic → Feature → Story
-            hierarchy with Gherkin AC and INVEST validation). False
-            selects **Path B — Default RSD** (ISO/IEC/IEEE 29148:2018).
         workspace_path: When supplied, a per-workspace prompt override
             at ``{workspace_path}/skills/docgen/requirements_doc.md`` is
             consulted first by the loader. Pass ``None`` (the default)
@@ -6037,12 +6079,12 @@ async def synthesize_requirements(
         raise RuntimeError("Manifest file is empty.")
 
     logger.info(
-        "[requirements] Synthesizing SPEC_REQUIREMENTS.md from %d chars of raw notes (agile=%s)...",
-        len(raw_notes), agile,
+        "[requirements] Synthesizing SPEC_REQUIREMENTS.md from %d chars of raw notes...",
+        len(raw_notes),
     )
 
     from harness.gateway import NodeRole
-    system_prompt = _load_requirements_doc_prompt(agile=agile, workspace_path=workspace_path)
+    system_prompt = _load_requirements_doc_prompt(workspace_path=workspace_path)
     user_prompt = _REQUIREMENTS_USER_TRAILER.format(raw_notes=raw_notes)
     messages = [
         {"role": "system", "content": system_prompt},
@@ -6364,7 +6406,7 @@ async def synthesize_architecture(
         len(requirements),
     )
 
-    from harness import api_contract
+    from harness import api_contract, layering
     from harness.gateway import DEFAULT_ARCHITECTURE_STACK_FIX_ATTEMPTS, NodeRole
     from harness.architecture_inventory import (
         ARCHITECTURE_INVENTORY_INSTRUCTION,
@@ -6385,6 +6427,8 @@ async def synthesize_architecture(
         contract_instruction=(
             api_contract.INSTRUCTION
             + ("\n\n" + api_contract.SEAMS_INSTRUCTION
+               + ("\n\n" + api_contract.OBSERVABILITY_INSTRUCTION
+                  if layering.parse(requirements).layered else "")
                if _configured_backend_language(config).lower() == "python" else "")),
     )
     # The stack rule every planning and coding prompt carries. Without it the
@@ -9311,9 +9355,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     if not change_request_mode and getattr(args, "flow", "build") == "build":
         from harness import spec_source
 
-        _source = spec_source.fingerprint(
-            preloaded_consolidated_spec or "", config,
-            agile=bool(getattr(args, "decomposition_enabled", False)))
+        _source = spec_source.fingerprint(preloaded_consolidated_spec or "", config)
     if _source is not None and getattr(args, "reuse_docs", False):
         _stale = spec_source.stale_reason(workspace_path, _source)
         if _stale and getattr(args, "reuse_specs", None) is True:
@@ -9616,14 +9658,6 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 manifest_path=manifest_path,
                 output_dir=output_dir,
                 gateway=gateway,
-                # `_resolve_agile_args` already collapsed the --agile
-                # tri-state down to a single bool stored on
-                # `decomposition_enabled` (CLI flag > workspace detect >
-                # config["agile"] > False). Forward it so the
-                # `requirements_doc.md` skill switches to Path A (SAFe +
-                # Gherkin) when agile is active and stays on Path B
-                # (ISO 29148) otherwise.
-                agile=bool(getattr(args, "decomposition_enabled", False)),
                 workspace_path=workspace_path,
                 budget_remaining_usd=budget_usd,
             )
@@ -9746,6 +9780,22 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 ask_person=ask_person, budget_floor_usd=low_budget_skip_usd,
                 answered=answered,
             )
+            # ADR-0019: lay the requirements out in layers before the review
+            # reads them. Read off the document, so it runs with no reviewer
+            # configured too; the review's own pass then finds nothing to do.
+            if budget_usd >= low_budget_skip_usd:
+                from harness.graph import settle_layering, settle_overlap
+                budget_usd = await settle_layering(
+                    spec_path, gateway=gateway, budget=budget_usd,
+                    llm_dispatch_config=config.get("llm_dispatch", {}),
+                    original_product_spec=preloaded_consolidated_spec or "")
+                # Then the stories that say the same thing twice: found by what
+                # their criteria assert, so after the layers have settled which
+                # stories there are.
+                budget_usd = await settle_overlap(
+                    spec_path, gateway=gateway, budget=budget_usd,
+                    llm_dispatch_config=config.get("llm_dispatch", {}),
+                    original_product_spec=preloaded_consolidated_spec or "")
             logger.info("[requirements] Specification synthesized. Entering review loop.")
             _raw_reviewed_spec, budget_usd = await _reviewed_and_checked(
                 spec_path, gateway, config, budget_usd,
@@ -9753,6 +9803,11 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 budget_floor_usd=low_budget_skip_usd,
                 ask_person=ask_person, answered=answered,
             )
+            # A file name Python cannot import is renamed before the
+            # architecture is written from it.
+            from harness import spec_paths
+            _raw_reviewed_spec = spec_paths.settle(
+                workspace_path, follow=False).apply(_raw_reviewed_spec)
             spec_override = _slim_spec_for_prompt(_raw_reviewed_spec)
             if _source is not None:
                 # Written first, finished last: a run that stops before the
@@ -9847,6 +9902,29 @@ async def cmd_run(args: argparse.Namespace) -> int:
     # either succeeded or already returned 1 above. The old "fall through with
     # no spec" branch is gone with the product_spec/ folder mandate.
 
+    # ADR-0019: the last look at the requirements' layers before the stories
+    # are planned. What is wrong is left in docs/LAYERING_CHECK.md; a feature
+    # or story with no layer, or a generated document with none, stops the run
+    # here, before the planner is paid for.
+    if not change_request_mode and getattr(args, "flow", "build") == "build":
+        from harness import layering as _layering
+        from harness import spec_paths
+
+        # The architecture is final: every planned Python file can be imported,
+        # and the stories' placements name the files the plan has.
+        _settled = spec_paths.settle(workspace_path)
+        if _settled and spec_override:
+            spec_override = _settled.apply(spec_override)
+
+        _layer_stop = _layering.check(workspace_path, generated=bool(manifest_path))
+        if _layer_stop:
+            logger.error(
+                "[layering] The requirements cannot be built in layers: %s. Nothing "
+                "is built. What is wrong is in docs/LAYERING_CHECK.md; fix the "
+                "requirements, or write them again with --reuse-specs false.",
+                "; ".join(_layer_stop[:8]))
+            return 1
+
     thread_id = args.thread_id if args.thread_id else session_id
 
     logger.info("=" * 60)
@@ -9924,14 +10002,11 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 if getattr(args, "install_doc", None) is not None
                 else getattr(args, "new_build", False)
             ),
-            # Agile mode (opt-in via --agile). When false, every
-            # downstream node check on decomposition_enabled / current_story_id
-            # short-circuits, so the byte-for-byte monolithic flow runs.
-            # `_resolve_agile_args` collapses --agile → decomposition_enabled
-            # plus the three agile_defaults knobs seeded below.
-            decomposition_enabled=getattr(args, "decomposition_enabled", False),
+            # Story knobs from config.json's agile_defaults block, seeded by
+            # `_resolve_story_args`.
             commit_on_story=getattr(args, "commit_on_story", False),
             story_batch_size=getattr(args, "story_batch_size", 5),
+            story_foundation_batch_size=getattr(args, "story_foundation_batch_size", 2),
             story_repair_cap=getattr(args, "story_repair_cap", 3),
             lintgate_config=config.get("lintgate", {}),
             diagnostics_config=config.get("diagnostics", {}),
@@ -9949,7 +10024,6 @@ async def cmd_run(args: argparse.Namespace) -> int:
             change_requests_dir_abs=cr_dir_abs if change_request_mode else "",
             archive_target_dir=archive_target_dir,
             change_requests_config=config.get("change_requests", {}),
-            repo_memory_config=config.get("memory", {}),
             repo_index_config=config.get("repo_index", {}),
             llm_dispatch_config=config.get("llm_dispatch", {}),
             # Which top-level command spawned this run. cmd_build /
@@ -10068,6 +10142,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
     logger.info("  Session ID:     %s", session_id)
     logger.info("=" * 60)
     _report_screen_criteria(
+        final_state, workspace_path, getattr(args, "flow", "build"),
+    )
+    _report_layers(
         final_state, workspace_path, getattr(args, "flow", "build"),
     )
     _report_unwritten_app(
@@ -10237,6 +10314,33 @@ def _report_unwritten_app(
         "[cli] Never written, still the empty starting file: %s — the run is "
         "partial.", ", ".join(unwritten))
     final_state["node_state"] = {**node_state, "app_unwritten": unwritten}
+
+
+def _report_layers(
+    final_state: dict[str, Any], workspace_path: str, flow: str,
+) -> None:
+    """Say which layers of the application were built (ADR-0019): completed
+    (every story done), partial, or not started; mark the run partial when one
+    is not complete. Quiet for a build whose requirements declare no layers."""
+    if flow not in ("build", "patch"):
+        return
+    node_state = final_state.get("node_state") or {}
+    if node_state.get("hitl_abandon"):
+        return
+    from harness import layering
+
+    rows = layering.progress(workspace_path)
+    if not rows:
+        return
+    lines = [f"  {name:<10} {state:<12} {done}/{total} stories"
+             for name, state, done, total in rows]
+    print()
+    print("Layers built:\n" + "\n".join(lines))
+    logger.info("[layering] layers built: %s", "; ".join(
+        f"{name} {state} ({done}/{total})" for name, state, done, total in rows))
+    if any(state != "completed" for _n, state, _d, _t in rows):
+        logger.warning("[cli] Not every layer is complete — the run is partial.")
+        final_state["node_state"] = {**node_state, "layers_incomplete": True}
 
 
 def _report_screen_criteria(
@@ -10425,7 +10529,7 @@ def _resolve_cli_exit_code(
     if any(node_state.get(f) for f in infra_flags):
         return EXIT_INFRASTRUCTURE_FAILURE
     if (node_state.get("traceability_blocked") or node_state.get("screen_unverified")
-            or node_state.get("screens_broken")
+            or node_state.get("screens_broken") or node_state.get("layers_incomplete")
             or node_state.get("app_unwritten")
             or node_state.get("spec_contradictions_open")):
         return EXIT_PARTIAL_SUCCESS
@@ -10436,35 +10540,15 @@ def _resolve_cli_exit_code(
     return EXIT_CLEAN
 
 
-def _resolve_agile_args(args: argparse.Namespace, *, config: dict[str, Any], workspace_path: str, flow: str) -> None:
-    """Resolve the `--agile` tri-state on build/patch and seed the legacy
-    `decomposition_enabled` / `story_*` args that ``cmd_run`` reads.
-
-    Resolution precedence:
-      build: CLI flag > config["agile"] > False.
-      patch: CLI flag > workspace_is_agile_managed(...) > config["agile"] > False.
-
-    The agile_defaults block in config.json supplies the per-knob tuning
-    (batch_size, commit_on_story, repair_cap) — moved out of the CLI when
-    the three --story-* flags were removed.
+def _resolve_story_args(args: argparse.Namespace, *, config: dict[str, Any]) -> None:
+    """Seed the ``story_*`` and ``commit_on_story`` args that ``cmd_run``
+    reads from config.json's ``agile_defaults`` block (batch_size,
+    foundation_batch_size, commit_on_story, repair_cap). Every build and
+    patch decomposes into stories; there is no other mode.
     """
-    cli_val = getattr(args, "agile", None)
-    if cli_val is None:
-        if flow == "patch":
-            try:
-                from harness.story_state import workspace_is_agile_managed
-                detected = workspace_is_agile_managed(workspace_path)
-            except Exception:  # noqa: BLE001
-                detected = False
-            if detected:
-                cli_val = True
-                logger.info("[cli] agile workspace detected (.teane/state.db non-empty).")
-        if cli_val is None:
-            cli_val = bool(config.get("agile", False))
-
-    args.decomposition_enabled = bool(cli_val)
     defaults = config.get("agile_defaults") or {}
     args.story_batch_size = int(defaults.get("batch_size", 5))
+    args.story_foundation_batch_size = max(1, min(20, int(defaults.get("foundation_batch_size") or 2)))
     args.commit_on_story = bool(defaults.get("commit_on_story", False))
     args.story_repair_cap = int(defaults.get("repair_cap", 3))
 
@@ -10577,7 +10661,6 @@ async def cmd_build(args: argparse.Namespace) -> int:
     args.deploy_dev = False
     args.install_doc = True  # build always writes initial INSTALLATION.md
     args.generate_specs = False
-    # Resolve --agile from CLI/config; load config first so we can read it.
     workspace_path = os.path.abspath(getattr(args, "workspace", None) or os.getcwd())
 
     # Wipe-collision guard for --log target and shell-redirected stdout.
@@ -10601,7 +10684,7 @@ async def cmd_build(args: argparse.Namespace) -> int:
         config = _strip_comments(load_raw_config())
     except Exception:  # noqa: BLE001 — cmd_run will re-load + error properly
         config = {}
-    _resolve_agile_args(args, config=config, workspace_path=workspace_path, flow="build")
+    _resolve_story_args(args, config=config)
     # Ask (or infer, when non-interactive) whether to preserve docs/
     # and skip the pre-graph spec synthesis. This gates BOTH the reset's
     # preserved-set (via preserve_docs) AND the manifest/synthesis
@@ -10616,11 +10699,38 @@ async def cmd_build(args: argparse.Namespace) -> int:
     return await cmd_run(args)
 
 
+_CODE_SUFFIXES = frozenset({
+    ".py", ".java", ".kt", ".js", ".jsx", ".mjs", ".ts", ".tsx", ".vue", ".svelte",
+    ".go", ".rs", ".rb", ".php", ".cs", ".swift", ".c", ".h", ".cc", ".cpp", ".hpp",
+    ".html", ".css", ".scss", ".sql",
+})
+_NOT_CODE_DIRS = frozenset({
+    "node_modules", "venv", ".venv", "__pycache__", "dist", "build", "target", "site-packages",
+})
+
+
+def _workspace_has_code(workspace_path: str, config: dict[str, Any]) -> bool:
+    """True when the workspace holds source files of an application: any file
+    with a source suffix outside hidden folders, dependency and build folders,
+    ``docs/`` and the folders that hold the product specification and change
+    requests."""
+    skip = set(_NOT_CODE_DIRS) | {"docs"}
+    for key, default in (("product_spec_dir", "product_spec"),
+                         ("change_requests_dir", _DEFAULT_CHANGE_REQUESTS_DIR)):
+        name = str(config.get(key) or default).strip().strip("/")
+        if name and "/" not in name:
+            skip.add(name)
+    for root, dirs, files in os.walk(workspace_path):
+        dirs[:] = [d for d in dirs if d not in skip and not d.startswith(".")]
+        if any(os.path.splitext(f)[1].lower() in _CODE_SUFFIXES for f in files):
+            return True
+    return False
+
+
 async def cmd_patch(args: argparse.Namespace) -> int:
     """`teane patch` — brownfield reconcile.
 
-    Resolves --generate-specs (auto/true/false) and --agile (auto/true/false),
-    pins args.flow="patch" and args.new_build=False, then delegates to
+    Resolves --generate-specs (auto/true/false), pins args.flow="patch" and args.new_build=False, then delegates to
     cmd_run.
     """
     args.flow = "patch"
@@ -10632,19 +10742,25 @@ async def cmd_patch(args: argparse.Namespace) -> int:
         config = _strip_comments(load_raw_config())
     except Exception:  # noqa: BLE001
         config = {}
+    # A patch changes an application that exists: with no code in the
+    # workspace there is nothing to patch (a new application is `teane build`).
+    if not _workspace_has_code(workspace_path, config):
+        print(
+            f"error: `teane patch` changes an existing application, and {workspace_path} "
+            "holds no source code. Run `teane build` to create the application first, "
+            "or point --workspace at the application to change.",
+            file=sys.stderr,
+        )
+        return 2
     err = _resolve_generate_specs(args, workspace_path=workspace_path)
     if err is not None:
         return err
-    _resolve_agile_args(args, config=config, workspace_path=workspace_path, flow="patch")
-    # v5 Phase 6c: agile patches MUST run installation_doc_node so the
+    _resolve_story_args(args, config=config)
+    # v5 Phase 6c: patches MUST run installation_doc_node so the
     # end-of-session traceability audit fires (the audit block lives
-    # inside that node, see harness/graph.py:12111-12153). Non-agile
-    # patch keeps install_doc=False so legacy operators see no change.
-    # The user can still opt out explicitly with --install-doc false.
-    if (
-        getattr(args, "decomposition_enabled", False)
-        and getattr(args, "install_doc", None) is None
-    ):
+    # inside that node). The user can still opt out explicitly with
+    # --install-doc false.
+    if getattr(args, "install_doc", None) is None:
         args.install_doc = True
     return await cmd_run(args)
 
@@ -10663,9 +10779,9 @@ async def cmd_deploy(args: argparse.Namespace) -> int:
     args.assume_yes = False
     args.spec_discovery = False
     args.generate_specs = False
-    args.decomposition_enabled = False
     args.commit_on_story = False
     args.story_batch_size = 5
+    args.story_foundation_batch_size = 2
     args.story_repair_cap = 3
     # Deploy-specific HITL gates: only --hitl-deployment is exposed; the
     # build/patch gates are pinned to false here so cmd_run's resolver
@@ -10703,9 +10819,9 @@ async def cmd_test(args: argparse.Namespace) -> int:
     args.assume_yes = False
     args.spec_discovery = False
     args.generate_specs = False
-    args.decomposition_enabled = False
     args.commit_on_story = False
     args.story_batch_size = 5
+    args.story_foundation_batch_size = 2
     args.story_repair_cap = 3
     # Test-specific HITL gates: none are exposed; pin to false so cmd_run's
     # resolver doesn't surprise an operator. The test target is a pure
@@ -11149,6 +11265,9 @@ async def cmd_resume(args: argparse.Namespace) -> int:
 
     logger.info("[resume] Session '%s' completed with exit code %d.", args.session_id, exit_code)
     _report_screen_criteria(
+        final_state, workspace_path, str(final_state.get("flow") or ""),
+    )
+    _report_layers(
         final_state, workspace_path, str(final_state.get("flow") or ""),
     )
     _report_unwritten_app(
@@ -14738,19 +14857,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     build_parser.add_argument(
-        "--agile",
-        type=_bool_choice,
-        default=None,
-        metavar="true|false",
-        dest="agile",
-        help=(
-            "Engage Agile-style story decomposition + per-story TDD. "
-            "Falls back to config.json's top-level `agile` key, then to false. "
-            "Per-knob tuning (batch_size, commit_on_story, repair_cap) lives "
-            "in config.json's agile_defaults block."
-        ),
-    )
-    build_parser.add_argument(
         "--best-of",
         type=int,
         default=None,
@@ -14826,20 +14932,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     patch_parser.add_argument(
-        "--agile",
-        type=_bool_choice,
-        default=None,
-        metavar="true|false",
-        dest="agile",
-        help=(
-            "Engage Agile-style story decomposition + per-story TDD. "
-            "Default (unset) = auto-detect from .teane/state.db (non-empty "
-            "→ agile). true = force agile (decomposes into first story set "
-            "on a flat workspace). false = force flat (logs a gap-marker "
-            "row in state.db on agile workspaces)."
-        ),
-    )
-    patch_parser.add_argument(
         "--best-of",
         type=int,
         default=None,
@@ -14859,10 +14951,8 @@ def build_parser() -> argparse.ArgumentParser:
         dest="install_doc",
         help=(
             "Update INSTALLATION.md at the end of a successful patch. "
-            "Defaults: agile patches auto-enable so the end-of-session "
-            "traceability audit runs; non-agile patches default to false "
-            "(incremental changes rarely affect install steps). Pass "
-            "true/false explicitly to override either default."
+            "Defaults to true so the end-of-session traceability audit "
+            "runs. Pass false to skip it."
         ),
     )
     _add_hitl_buildpatch(patch_parser)

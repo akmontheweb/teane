@@ -837,10 +837,9 @@ def workspace_is_agile_managed(workspace_path: str) -> bool:
     ``stories`` table of the global state DB — i.e. a prior ``teane
     build`` (or ``patch``) engaged Agile mode on this workspace.
 
-    Used by ``cmd_patch`` as the default for the ``--agile`` tri-state
-    flag. Soft-fails to False on any error (missing DB, locked file,
-    invalid workspace path) — the operator can always force agile mode
-    with ``--agile true`` regardless.
+    Used to tell a workspace this harness built from one it did not
+    (test-data and dashboard labels). Soft-fails to False on any error
+    (missing DB, locked file, invalid workspace path).
     """
     try:
         app = app_name_for_workspace(workspace_path)

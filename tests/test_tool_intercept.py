@@ -1,4 +1,4 @@
-"""Regression tests for the graph's tool-block interceptor (planning_node).
+"""Regression tests for the graph's tool-block interceptor (_run_tool_loop).
 
 Covers:
     - ``_run_tool_loop`` returns input unchanged when no tool blocks are

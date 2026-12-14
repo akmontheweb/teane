@@ -53,7 +53,7 @@ class TestReconstructArgv:
         ) == ["teane", "build"]
 
     def test_leaves_other_args(self):
-        argv = ["teane", "patch", "--agile", "true"]
+        argv = ["teane", "patch", "--budget-usd", "2"]
         assert R.reconstruct_child_argv(argv) == argv
 
 

@@ -518,7 +518,11 @@ This block is parsed by the harness and cross-checked against the \
 planning manifest. Use workspace-relative paths. Include every artifact \
 the operator will see — HTML, CSS, TypeScript, configuration, README, \
 Makefile. \
-Do NOT list `node_modules/`, generated build output, or test fixtures.
+Do NOT list `node_modules/`, generated build output, or test fixtures. \
+Where a story's `Module placement` names a file, list that file at that path, \
+unless a file required elsewhere in these instructions does the same job. \
+Name no Python file that cannot be imported: no keyword (`import.py`), \
+hyphen or leading digit in a module name.
 
 **Required: workspace layout block.** Immediately after the file \
 inventory, include a SECOND fenced ```json block declaring the workspace \

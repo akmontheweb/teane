@@ -16,30 +16,27 @@ from harness.graph import build_graph, route_after_gatekeeper
 
 
 def _gate_state(
-    gate: str, action: str, *, decomposition_enabled: bool = False,
-    current_story_id: str = "",
+    gate: str, action: str, *, current_story_id: str = "",
 ) -> dict[str, Any]:
     return {
         "current_gate": gate,
-        "decomposition_enabled": decomposition_enabled,
         "current_story_id": current_story_id,
         "node_state": {"gatekeeper_action": action},
     }
 
 
 # ---------------------------------------------------------------------------
-# route_after_gatekeeper — backward compatibility (monolithic flow)
+# route_after_gatekeeper — requirements and architecture gates
 # ---------------------------------------------------------------------------
 
-def test_gatekeeper_architecture_approve_routes_to_patching_when_decomp_off():
-    """Today's behavior — must not regress."""
+def test_gatekeeper_architecture_approve_routes_to_decomposition():
     out = route_after_gatekeeper(_gate_state("ARCHITECTURE", "approve"))
-    assert out == "patching_node"
+    assert out == "decomposition_node"
 
 
-def test_gatekeeper_architecture_manual_routes_to_patching_when_decomp_off():
+def test_gatekeeper_architecture_manual_routes_to_decomposition():
     out = route_after_gatekeeper(_gate_state("ARCHITECTURE", "manual"))
-    assert out == "patching_node"
+    assert out == "decomposition_node"
 
 
 def test_gatekeeper_requirements_approve_routes_to_architecture_discovery():
@@ -119,33 +116,26 @@ def test_gatekeeper_suspend_always_ends():
 
 
 # ---------------------------------------------------------------------------
-# route_after_gatekeeper — story-mode opt-in
+# route_after_gatekeeper — the stories gate
 # ---------------------------------------------------------------------------
-
-def test_gatekeeper_architecture_approve_routes_to_decomposition_when_enabled():
-    out = route_after_gatekeeper(
-        _gate_state("ARCHITECTURE", "approve", decomposition_enabled=True)
-    )
-    assert out == "decomposition_node"
-
 
 def test_gatekeeper_stories_approve_routes_to_batch_planner():
     out = route_after_gatekeeper(
-        _gate_state("STORIES", "approve", decomposition_enabled=True)
+        _gate_state("STORIES", "approve")
     )
     assert out == "batch_planner_node"
 
 
 def test_gatekeeper_stories_manual_routes_to_batch_planner():
     out = route_after_gatekeeper(
-        _gate_state("STORIES", "manual", decomposition_enabled=True)
+        _gate_state("STORIES", "manual")
     )
     assert out == "batch_planner_node"
 
 
 def test_gatekeeper_stories_refine_routes_back_to_decomposition():
     out = route_after_gatekeeper(
-        _gate_state("STORIES", "refine", decomposition_enabled=True)
+        _gate_state("STORIES", "refine")
     )
     assert out == "decomposition_node"
 

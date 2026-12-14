@@ -2847,6 +2847,22 @@ DEFAULT_SPEC_REVISE_MIN_SIZE_RATIO = 0.8
 # differs from the requirements, in names or in its API contract
 # (``node_throttle.spec_contract_rewrite_passes``).
 DEFAULT_SPEC_CONTRACT_REWRITE_PASSES = 1
+# Extra requirements rewrites asked for while the layering of the stories is
+# still wrong (ADR-0019; ``node_throttle.spec_layering_rewrite_passes``), and
+# the characters of "Already built" a story's prompts carry
+# (``node_throttle.layer_outline_chars``).
+DEFAULT_SPEC_LAYERING_REWRITE_PASSES = 2
+# Times the requirements are asked again for what the review listed as dropped
+# and its rewrite did not restore
+# (``node_throttle.spec_dropped_restore_passes``; 0 turns the check off).
+DEFAULT_SPEC_DROPPED_RESTORE_PASSES = 1
+DEFAULT_LAYER_OUTLINE_CHARS = 6000
+# Questions asked about stories that repeat each other's criteria
+# (``node_throttle.spec_overlap_passes``; 0 turns the check off), and how alike
+# in words two criteria must read for the question to name them first
+# (``spec_overlap_similarity_percent``).
+DEFAULT_SPEC_OVERLAP_PASSES = 2
+DEFAULT_SPEC_OVERLAP_SIMILARITY_PERCENT = 50
 # Open questions about one specification drafted in one planning call
 # (``node_throttle.spec_questions_per_call``), and how much of the workspace the
 # harness reads to draft the answers (``spec_questions_surroundings_chars``).
@@ -3398,6 +3414,25 @@ class GatewayConfig:
     # still lacks error codes, settings, fields or values the requirements
     # name. 0 only reports them. Clamped [0, 3].
     spec_contract_rewrite_passes: int = DEFAULT_SPEC_CONTRACT_REWRITE_PASSES
+    # Extra rewrites of the requirements, after the review's own, while the
+    # epics, features and stories are not layered foundation, interface,
+    # experience (ADR-0019). 0 only reports. Clamped [0, 3].
+    spec_layering_rewrite_passes: int = DEFAULT_SPEC_LAYERING_REWRITE_PASSES
+    # Rewrites of the requirements asked for while something the review listed
+    # as dropped is still missing after its own rewrite. 0 does not check.
+    # Clamped [0, 3].
+    spec_dropped_restore_passes: int = DEFAULT_SPEC_DROPPED_RESTORE_PASSES
+    # Characters of the files already built that a story's prompts list, so it
+    # edits them instead of writing a second copy. 0 lists none. Clamped
+    # [0, 60000].
+    layer_outline_chars: int = DEFAULT_LAYER_OUTLINE_CHARS
+    # Passes of the check for stories that repeat each other's acceptance
+    # criteria, run on the requirements before they are reviewed and built
+    # from. 0 turns it off. Clamped [0, 3].
+    spec_overlap_passes: int = DEFAULT_SPEC_OVERLAP_PASSES
+    # How much of two criteria's wording must be the same (percent of the words
+    # either states) for the check to name the pair first. Clamped [0, 100].
+    spec_overlap_similarity_percent: int = DEFAULT_SPEC_OVERLAP_SIMILARITY_PERCENT
     # Questions about one specification answered before it is final (by the
     # harness, or by a person with --spec-discovery true). 0 turns it off.
     # Clamped [0, 60].
@@ -6325,6 +6360,43 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             name="node_throttle.spec_contract_rewrite_passes",
             default=DEFAULT_SPEC_CONTRACT_REWRITE_PASSES,
             floor=0, ceiling=3,
+        ),
+        spec_layering_rewrite_passes=_clamp_positive_int(
+            node_throttle.get(
+                "spec_layering_rewrite_passes", DEFAULT_SPEC_LAYERING_REWRITE_PASSES,
+            ),
+            name="node_throttle.spec_layering_rewrite_passes",
+            default=DEFAULT_SPEC_LAYERING_REWRITE_PASSES,
+            floor=0, ceiling=3,
+        ),
+        spec_dropped_restore_passes=_clamp_positive_int(
+            node_throttle.get(
+                "spec_dropped_restore_passes", DEFAULT_SPEC_DROPPED_RESTORE_PASSES,
+            ),
+            name="node_throttle.spec_dropped_restore_passes",
+            default=DEFAULT_SPEC_DROPPED_RESTORE_PASSES,
+            floor=0, ceiling=3,
+        ),
+        layer_outline_chars=_clamp_positive_int(
+            node_throttle.get("layer_outline_chars", DEFAULT_LAYER_OUTLINE_CHARS),
+            name="node_throttle.layer_outline_chars",
+            default=DEFAULT_LAYER_OUTLINE_CHARS,
+            floor=0, ceiling=60000,
+        ),
+        spec_overlap_passes=_clamp_positive_int(
+            node_throttle.get("spec_overlap_passes", DEFAULT_SPEC_OVERLAP_PASSES),
+            name="node_throttle.spec_overlap_passes",
+            default=DEFAULT_SPEC_OVERLAP_PASSES,
+            floor=0, ceiling=3,
+        ),
+        spec_overlap_similarity_percent=_clamp_positive_int(
+            node_throttle.get(
+                "spec_overlap_similarity_percent",
+                DEFAULT_SPEC_OVERLAP_SIMILARITY_PERCENT,
+            ),
+            name="node_throttle.spec_overlap_similarity_percent",
+            default=DEFAULT_SPEC_OVERLAP_SIMILARITY_PERCENT,
+            floor=0, ceiling=100,
         ),
         diff_approval_required=bool(
             (config_dict.get("security", {}) or {}).get("diff_approval_required", False)),

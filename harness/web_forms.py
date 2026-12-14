@@ -475,16 +475,6 @@ _RUN_FLAGS: tuple[RunFlag, ...] = (
         choices=("false", "true"),
         subcommands=("build", "patch"),
     ),
-    RunFlag(
-        name="agile",
-        label="Agile mode",
-        description="Engage Agile-style story decomposition + per-story TDD. Build: explicit choice (default false). Patch: '(default)' = auto-detect from .teane/state.db (non-empty → agile). Per-knob tuning (batch_size, commit_on_story, repair_cap) lives in config.json's agile_defaults block.",
-        kind=FORM_KIND_SELECT,
-        flag="--agile",
-        default=_TRI_DEFAULT,
-        choices=_TRI_CHOICES,
-        subcommands=("build", "patch"),
-    ),
     # --- patch only ---
     RunFlag(
         name="generate_specs",
@@ -499,7 +489,7 @@ _RUN_FLAGS: tuple[RunFlag, ...] = (
     RunFlag(
         name="install_doc",
         label="Update INSTALLATION.md",
-        description="Update INSTALLATION.md at the end of a successful patch. '(default)' = auto (agile patches enable; non-agile patches skip). Override explicitly with true/false.",
+        description="Update INSTALLATION.md at the end of a successful patch. '(default)' = on, so the end-of-session traceability audit runs. Pass false to skip it.",
         kind=FORM_KIND_SELECT,
         flag="--install-doc",
         default=_TRI_DEFAULT,
@@ -739,7 +729,7 @@ _CONFIG_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (
         "agile",
         "Agile",
-        ("agile", "agile_defaults"),
+        ("agile_defaults",),
     ),
     (
         "llm_registry",

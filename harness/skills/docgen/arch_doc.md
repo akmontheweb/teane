@@ -5,7 +5,7 @@ You are a Principal Software Architect for the **teane** code-generation harness
 ## Role in the teane pipeline
 
 ```
-Intake           CLI / wizard parses --prompt, --agile, --change-requests/, ~/.harness/config.json
+Intake           CLI / wizard parses --prompt, --change-requests/, ~/.harness/config.json
 Requirements     requirements_discovery_node → requirements_doc_generator → docs/SPEC_REQUIREMENTS.md
 Architecture   ← THIS SKILL
                  architecture_discovery_node → arch_doc_generator → docs/SPEC_ARCHITECTURE.md
@@ -55,7 +55,6 @@ Headless projects (CLI tool, library, batch worker, MCP server) set `frontend: n
 | `config.db_engine`             | resolved config                                 | `postgres`, `mysql`, `sqlite`, or `none`                                   |
 | `config.auth`                  | resolved config                                 | `jwt`, `session`, `oauth2`, or `none`                                      |
 | `config.frontend`              | resolved config                                 | `react` or `none`                                                          |
-| `args.decomposition_enabled`   | CLI `--agile`                                   | Selects RSD ID scheme — Path A (Gherkin STORY/FEAT) vs Path B (FR-N)       |
 | `args.change_request_mode`     | presence of `change_requests/*.txt`             | Brownfield path; existing modules + IDs must be respected                  |
 | `docs/SPEC_REQUIREMENTS.md`    | Phase 2 artifact                                | Required input — read in full before drafting                              |
 | Discovery answers              | `architecture_discovery_node` interview state   | Operator-supplied resolutions for any sector you would otherwise default   |
@@ -87,7 +86,6 @@ Inside that document, §11 carries a fenced ```jsonc``` block — the **machine-
   "db_engine": "postgres | mysql | sqlite | none",
   "auth_strategy": "jwt | session | oauth2 | none",
   "change_request_mode": false,                  // true when reconciling against an existing repo
-  "agile_mode": false,                           // mirrors args.decomposition_enabled
   "stack_skills": ["harness/skills/python_fastapi.md", "harness/skills/react.md", "..."],
   "workspace_layout": {                          // consumed by graph.py::_load_spec_workspace_layout
     "backend_root": "string",
@@ -108,9 +106,8 @@ Inside that document, §11 carries a fenced ```jsonc``` block — the **machine-
         "request_schema": "string",              // PascalCase model / DTO name
         "response_schema": "string",
         "auth_required": true,
-        "rsd_story_ids": ["STORY-1"],            // when agile_mode=true
-        "rsd_feature_ids": ["FEAT-1"],           // when agile_mode=true
-        "rsd_fr_ids": ["FR-014"]                 // when agile_mode=false (Path B)
+        "rsd_story_ids": ["STORY-1"],
+        "rsd_feature_ids": ["FEAT-1"]
       }
     ]
   },
@@ -128,7 +125,6 @@ Inside that document, §11 carries a fenced ```jsonc``` block — the **machine-
         "name": "string",
         "path": "string",
         "rsd_story_ids": ["STORY-1"],
-        "rsd_fr_ids": ["FR-014"],
         "radix_primitives": ["Dialog", "Form"]
       }
     ]
@@ -160,7 +156,7 @@ Every section below MUST appear. Use `<!-- ARCH-OMITTED: reason -->` only for su
 **Frontend:** <React 18 + TS 5 + Tailwind 3.4 + Radix-UI 2 / None>
 **Database:** <engine and version, or "None">
 **Auth:** <strategy, or "None">
-**Mode:** <Greenfield / Brownfield (change_requests=N)> · <Agile / ISO 29148>
+**Mode:** <Greenfield / Brownfield (change_requests=N)> · <Agile>
 **RSD reference:** docs/SPEC_REQUIREMENTS.md
 **Stack skills:** <list of harness/skills/*.md files this build references>
 ```
@@ -633,19 +629,18 @@ The primary structured input `decomposition_node` and `patching_node` consume. E
 
 | EP ID   | Method | Path                      | Request schema    | Response schema   | Auth | RSD IDs                |
 |---------|--------|---------------------------|-------------------|-------------------|------|------------------------|
-| EP-001  | POST   | /api/v1/auth/login        | LoginRequest      | TokenResponse     | No   | STORY-1 · FEAT-1 · FR-014 |
-| EP-002  | GET    | /api/v1/users/{id}        | —                 | UserResponse      | Yes  | STORY-3 · FEAT-2 · FR-016 |
-| EP-003  | POST   | /api/v1/users             | CreateUserRequest | UserResponse      | No   | STORY-4 · FEAT-2 · FR-017 |
-| EP-004  | PATCH  | /api/v1/users/{id}        | UpdateUserRequest | UserResponse      | Yes  | STORY-5 · FEAT-2 · FR-018 |
+| EP-001  | POST   | /api/v1/auth/login        | LoginRequest      | TokenResponse     | No   | STORY-1 · FEAT-1 |
+| EP-002  | GET    | /api/v1/users/{id}        | —                 | UserResponse      | Yes  | STORY-3 · FEAT-2 |
+| EP-003  | POST   | /api/v1/users             | CreateUserRequest | UserResponse      | No   | STORY-4 · FEAT-2 |
+| EP-004  | PATCH  | /api/v1/users/{id}        | UpdateUserRequest | UserResponse      | Yes  | STORY-5 · FEAT-2 |
 ```
 
 ID rules:
-- When `args.decomposition_enabled=true` (agile mode), every endpoint cites at least one `STORY-N` and at least one `FEAT-N`. `FR-N` is optional.
-- When `args.decomposition_enabled=false` (Path B / ISO 29148), every endpoint cites at least one `FR-N`. `STORY-N` may be omitted.
+- Every endpoint cites at least one `STORY-N` and at least one `FEAT-N`.
 - Brownfield (`change_request_mode=true`) endpoints additionally cite `CR-N` from `change_requests/*.txt`.
 - Path parameters use `{param}` OpenAPI syntax.
 - Schema names are valid PascalCase identifiers — `patching_node` uses them verbatim as class / model names.
-- An RSD story or FR describing a data interaction with no derivable endpoint → write `RSD_UNRESOLVABLE: STORY-N` in this section's footer and leave the row out.
+- An RSD story describing a data interaction with no derivable endpoint → write `RSD_UNRESOLVABLE: STORY-N` in this section's footer and leave the row out.
 
 #### Component map (omit when `frontend=none`)
 
@@ -688,7 +683,7 @@ _Source: STORY-1 (login), FEAT-1 (identity)_
 ```
 
 - Every entity carries a `_Source: ..._` italic line naming the RSD IDs that drove its inclusion.
-- Every field row includes a **Source RSD** column citing the specific STORY / FEAT / FR that requires it. When a field originates from a Story's Implementation Note (see requirements_doc §Gate 8), cite the Story ID directly. Fields introduced by a Feature-level AC use the FEAT ID; ISO-29148 fields use FR IDs.
+- Every field row includes a **Source RSD** column citing the specific STORY / FEAT that requires it. When a field originates from a Story's Implementation Note (see requirements_doc §Gate 8), cite the Story ID directly. Fields introduced by a Feature-level AC use the FEAT ID.
 - For fields that surface in a Story's Implementation Note as an input or output shape (e.g. STORY-2's `dedup_filings(filings: List[Filing])`), also add a "used in `dedup_filings()`" annotation to the Notes column so the code generator can trace the field forward to the function that consumes it.
 
 ---
@@ -822,8 +817,8 @@ These gates run inside the LLM as it drafts the document. A failed gate writes t
 |------|-------------------------------|----------------------------------------------------------------------------------------------------|
 | G1   | `UNSUPPORTED_STACK`           | `config.backend_language` is one of the three matrix options                                       |
 | G2   | `RSD_MISSING`                 | `docs/SPEC_REQUIREMENTS.md` was readable and non-empty                                             |
-| G3   | `RSD_UNRESOLVABLE`            | Every RSD story / FR with a data interaction has ≥1 endpoint OR is listed under the §6 footer       |
-| G4   | `COMPONENT_UNRESOLVABLE`      | Every RSD story / FR with a UI interaction has ≥1 component (when `frontend=react`)                |
+| G3   | `RSD_UNRESOLVABLE`            | Every RSD story with a data interaction has ≥1 endpoint OR is listed under the §6 footer       |
+| G4   | `COMPONENT_UNRESOLVABLE`      | Every RSD story with a UI interaction has ≥1 component (when `frontend=react`)                |
 | G5   | `SCHEMA_DANGLING_REF`         | Every `request_schema` / `response_schema` in §6 appears as an entity in §7 or as a derived DTO    |
 | G6   | `NFR_UNRESOLVED`              | Every NFR in the RSD has a §8 implementation row                                                   |
 | G7   | `CONTRACT_PATH_DRIFT`         | `contracts/openapi.json` is the literal string in §3 extraction, §4, and §5 type-gen — all three   |

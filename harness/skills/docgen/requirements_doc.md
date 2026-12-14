@@ -1,7 +1,5 @@
 # SKILL: Requirements Specification
 
-{AGILE_MODE_DIRECTIVE}
-
 ## Output language
 
 **All generated content MUST be written in English.** Do not translate section
@@ -19,7 +17,7 @@ harness produces a complete application across several phases; this skill fires
 once after intake and before architecture / code generation:
 
 ```
-Step 1 — Intake          (CLI args, --agile flag, product notes from --prompt or spec dir)
+Step 1 — Intake          (CLI args, product notes from --prompt or spec dir)
 Step 2 — Requirements    ← THIS SKILL  (writes docs/SPEC_REQUIREMENTS.md)
 Step 3 — Architecture    (synthesize_architecture reads SPEC_REQUIREMENTS.md)
 Step 4 — Code generation (scaffold + patch source files against the spec)
@@ -27,8 +25,8 @@ Step 5 — Validation      (build, tests, optional spec_review reviewer pass)
 Step 6 — Deployment      (optional, via the deploy flow)
 ```
 
-The `--agile` flag changes the FORMAT of the document this skill emits; it does
-not skip or short-circuit any other phase.
+Every build is agile: this skill emits the SAFe Epic → Feature → Story format
+below, which `harness/decomposition.py` slices into stories.
 
 ---
 
@@ -40,7 +38,6 @@ fields the harness has not provided:
 | Field                | Source                                  | How it arrives                                                                                   |
 |----------------------|-----------------------------------------|--------------------------------------------------------------------------------------------------|
 | Product notes        | `--prompt` arg / spec-dir manifest      | Verbatim in the user message under `## Raw Product Notes`.                                       |
-| Agile mode           | `--agile` (resolved tri-state)          | Substituted at the top of this prompt as `{AGILE_MODE_DIRECTIVE}` (`AGILE` or `DEFAULT`).        |
 | Prior spec context   | `docs/SPEC_REQUIREMENTS.md` (when present in change-request mode) | Prepended to the user message by `_build_change_request_preamble`. |
 | Change-request files | `change_requests/CR-N.txt`              | Listed and inlined by the change-request preamble when `change_request_mode` is active.          |
 
@@ -61,7 +58,7 @@ This skill writes a single Markdown artifact:
 
 The artifact must contain, at minimum:
 
-- A requirements block (format depends on Path A or Path B below).
+- A requirements block in the format below.
 - An NFR for each quality the product notes ask for, and no others (see
   Gate 6).
 - A traceability matrix linking every requirement to a test hook stub ID
@@ -74,9 +71,8 @@ for what the system must do.
 
 ---
 
-## Path A — Agile RSD (`--agile` active)
+## Agile RSD
 
-Follow this path only when the EXECUTION MODE banner above says **AGILE**.
 Format follows SAFe hierarchy aligned to Scrum execution, with Gherkin
 acceptance criteria and INVEST validation. This is also the format
 `harness/decomposition.py` expects when the agile story planner reads the spec
@@ -104,6 +100,7 @@ Epic  (business outcome boundary)
 **Priority:** [Must Have | Should Have | Could Have | Won't Have]
 **Estimated size:** [XS | S | M | L | XL]
 **Dependencies:** <Other epics or external systems, or "None">
+**Layer:** <foundation — ONLY on the foundation epic; leave the line out of an outcome epic>
 ```
 
 ### Feature template
@@ -111,6 +108,7 @@ Epic  (business outcome boundary)
 ```markdown
 ### Feature: <FEAT-NNN> — <Short title>
 **Parent epic:** EPIC-NNN
+**Layer:** <foundation | interface | experience — see "Layers" below>
 **Description:** <2–3 sentences. What capability and to whom?>
 **Benefit hypothesis:** As a result of <feature>, <persona> will be able to
   <outcome>, which will achieve <measurable benefit>.
@@ -125,6 +123,7 @@ Epic  (business outcome boundary)
 ````markdown
 #### Story: <STORY-NNN> — <Short imperative title>
 **Parent feature:** FEAT-NNN
+**Uses:** <experience Stories only: STORY-NNN, STORY-NNN — the interface or foundation Stories it builds on — or `none`>
 
 **As a** <specific named role — NOT "user">
 **I want** <one concrete action or capability>
@@ -146,7 +145,7 @@ Scenario: <Negative or edge-case title>
 ```
 
 **INVEST check** — verify all six before writing output:
-- [ ] Independent: buildable and testable without another unfinished story
+- [ ] Independent: buildable and testable without another unfinished story of its own layer (it builds on the layers below it, which are built first)
 - [ ] Negotiable: scope adjustable without losing core value
 - [ ] Valuable: delivers standalone value to user or business
 - [ ] Estimable: sizeable within ±1 Fibonacci point
@@ -171,7 +170,7 @@ OMIT for pure-UI or reporting-only Stories.)*
 - **Input:** <field-level types + constraints; cite a concrete example if the product notes provide one>
 - **Output:** <return shape or response schema; specify what "success" looks like on the wire>
 - **Error paths:** <at least one — e.g. "period_end_date is NULL → log and skip", "Redis unavailable → raise EdgarClientException; fall back to local limit">
-- **Module placement:** <path hint from the standard layering (see below); if the product notes don't specify, default it and mark ASM-NNN>
+- **Module placement:** <path hint from the standard layering (see below); if the product notes don't specify, default it and mark ASM-NNN. Every Python file must be importable: no keyword (`import.py`), hyphen or leading digit in a module name>
 
 Standard layering (default when product notes are silent): API router
 → service → repository/parser → model. For this stack the code
@@ -180,6 +179,58 @@ generator expects:
 (business logic) → `server/app/repositories/<domain>_repository.py`
 (persistence) → `server/app/models/<domain>.py` (schema).
 ````
+
+### Layers — the order the product is built in
+
+The Epics, Features and Stories are written in the order the application is
+built: what every other part needs first, then what other programs call, then
+what people use. Each Feature declares ONE layer and a Story is in its
+Feature's layer. The harness builds foundation Stories first, then interface
+Stories, then experience Stories, and each layer is tested for what it adds, so
+what you put in a layer decides where it is built and how it is checked.
+
+- **foundation** — what the other parts stand on: the database interface
+  (session, models, repositories), configuration, errors, logging and tracing,
+  the clock, and the plumbing the front end shares (an API client, types).
+  Write it as enabler Stories. Put the foundation in ONE Epic of its own with
+  `**Layer:** foundation`, listed FIRST: its vision is "what every other part
+  needs" and its success metrics are "None" (do not invent KPIs). Derive its
+  Stories from what the notes need (the tables the data model describes, the
+  clock a time-zone rule needs). Two to four Features, not one per component.
+- **interface** — what other programs call: HTTP endpoints, commands, library
+  functions, import and export. An interface Story owns the full behaviour of
+  what it exposes (validation, statuses, error codes) and its criteria are
+  written at that level. A table of endpoints in the notes is where interface
+  Stories come from; it is NOT a Feature of Stories that repeat the screens'
+  Stories. Each endpoint belongs to exactly ONE Story: put its Contract in
+  that Story's Implementation Note and nowhere else.
+- **A screen reaches the server only through an endpoint.** An application with
+  HTTP endpoints runs its screens in a separate client, which cannot call a
+  server function. Whatever a screen needs from the server (saving a setting, a
+  file upload, a download) has an endpoint: an interface Story owns it, and its
+  Contract names the server function behind it. The notes' endpoint table is
+  the baseline, not the limit: where it lacks one a required screen needs, add
+  it in its simplest form and record an `ASM-NNN` assumption. Never write that
+  a screen calls a service or repository function.
+- **experience** — what people see and do: screens and their interaction. An
+  experience Story says what the person sees and does; it writes no endpoint
+  Contract, and its criteria assert no HTTP status, error code or validation
+  rule (the interface Story owns them). It says what it builds on in
+  `**Uses:** STORY-NNN, STORY-NNN` (interface or foundation Stories), or
+  `**Uses:** none`.
+
+A product has the layers its notes call for. A service with no screen has no
+experience Feature; a page that keeps its data in the browser has no interface
+Feature; a command-line tool has foundation and interface. Never add a layer
+the notes do not call for. Inside an outcome Epic list the interface Features
+before the experience Features. Every Story, enabler Stories included, has a
+`**Parent feature:**`.
+
+When the application runs a server process, the foundation includes ONE
+enabler Story for logging and tracing: structured log lines that carry a
+request id, and the id returned in a response header. No distributed tracing,
+no exporters. Record it as an `ASM-NNN` assumption ("the harness's standard,
+not in the product notes").
 
 ### Definition of Done — appended once per Feature
 
@@ -196,10 +247,11 @@ generator expects:
 - [ ] Feature demo recorded
 ```
 
-### NFRs in agile mode — modelled as Enabler Stories
+### NFRs — modelled as Enabler Stories
 
 ````markdown
 #### Enabler Story: <STORY-NFR-NNN> — <Short title>
+**Parent feature:** FEAT-NNN   (every Story has one, enablers included)
 **Type:** [Architecture | Infrastructure | Technical Debt | Research]
 **Description:** <What technical capability or constraint this addresses>
 **Acceptance Criteria:**
@@ -213,7 +265,7 @@ Scenario: NFR threshold met
 **Test hook ID:** TEST-NFR-<NNN>
 ````
 
-### Traceability matrix — agile mode
+### Traceability matrix
 
 ```markdown
 ## Traceability matrix
@@ -226,98 +278,20 @@ Scenario: NFR threshold met
 
 ---
 
-## Path B — Default RSD (`--agile` inactive)
-
-Follow this path only when the EXECUTION MODE banner above says **DEFAULT**.
-Format follows ISO/IEC/IEEE 29148:2018. Generate only sections relevant to the
-product notes; omit empty sections silently rather than emitting a stub.
-
-### Document structure
-
-```markdown
-# Software Requirements Specification
-
-## 1. Introduction
-### 1.1 Purpose
-### 1.2 Scope
-### 1.3 Definitions, acronyms, abbreviations
-### 1.4 References
-### 1.5 Document overview
-
-## 2. Overall description
-### 2.1 Product perspective
-### 2.2 Product functions  (summary only — detail in §3)
-### 2.3 User classes and characteristics
-### 2.4 Operating environment
-### 2.5 Design and implementation constraints
-### 2.6 Assumptions and dependencies
-
-## 3. System features (Functional Requirements)
-### 3.N <Feature name>
-#### 3.N.1 Description and priority
-#### 3.N.2 Stimulus / response sequences
-#### 3.N.3 Functional requirements
-  FR-<ID>: <Requirement using "shall">
-
-## 4. External interface requirements
-### 4.1 User interfaces
-### 4.2 Hardware interfaces
-### 4.3 Software interfaces
-### 4.4 Communication interfaces
-
-## 5. Non-functional requirements
-  NFR-PERF-NNN:  <Performance — must include measurable threshold>
-  NFR-SEC-NNN:   <Security>
-  NFR-AVAIL-NNN: <Availability>
-  NFR-SCALE-NNN: <Scalability>
-  NFR-MAINT-NNN: <Maintainability>
-  NFR-COMP-NNN:  <Compliance / regulatory>
-
-## 6. Use cases
-  UC-NNN: Actor, preconditions, main flow, alternate flows, postconditions
-
-## 7. Constraints
-  (Legal, regulatory, hardware, platform, third-party API limits)
-
-## 8. Requirements traceability matrix (RTM)
-
-| Req ID       | Description summary   | Source      | Priority | Test hook | Status |
-|--------------|-----------------------|-------------|----------|-----------|--------|
-| FR-001       | ...                   | Stakeholder | High     | TEST-001  | Draft  |
-| NFR-PERF-001 | ...                   | Architecture| High     | TEST-P-001| Draft  |
-```
-
-### Requirement statement rules — default path
-
-- Use **"shall"** for mandatory requirements, **"should"** for recommendations.
-- Each requirement is atomic: one condition, one outcome, one ID.
-- No ambiguous qualifiers: never use "fast", "user-friendly", "flexible",
-  "robust", "appropriate", "as needed". Replace with quantified thresholds and
-  measurement methods.
-- Every NFR must specify: threshold value, measurement method, target
-  environment.
-  - WRONG: "The system shall be fast."
-  - RIGHT: "NFR-PERF-001: The /search endpoint shall return HTTP 200 with
-    results in < 200 ms at P95 under 500 concurrent users measured in the
-    staging environment."
-
----
-
-## Quality gates — both paths
+## Quality gates
 
 Resolve each gate before emitting output. A gate that cannot be satisfied from
 the product notes must surface as a NOTE in the document, not a silent pass.
 
 ### Gate 1 — Completeness
-- Agile: every Story has ≥1 happy-path Gherkin scenario AND ≥1 negative /
+- Every Story has ≥1 happy-path Gherkin scenario AND ≥1 negative /
   edge-case scenario.
-- Default: every FR has a corresponding entry in the RTM and a test hook stub.
 
 ### Gate 2 — Measurability
-No AC, FR, or NFR may use vague qualifiers. Every condition must be binary
+No AC or NFR may use vague qualifiers. Every condition must be binary
 pass/fail.
 
-### Gate 3 — INVEST (agile path only)
+### Gate 3 — INVEST
 All six INVEST criteria must pass for every Story.
 - Fails "Small" → split the story before emitting. Each resulting piece MUST
   get its own fresh `STORY-NNN` from the next-available integer in the
@@ -326,9 +300,10 @@ All six INVEST criteria must pass for every Story.
   convention" below.
 - Fails "Testable" → rewrite AC until each scenario has a binary outcome.
 - Fails "Independent" → identify the blocking dependency and add it as a
-  separate story with a `blocks:` annotation.
+  separate story with a `blocks:` annotation. A Story may build on the layers
+  below its own (see "Layers"); that is not a failure.
 
-### Gate 4 — Persona specificity (agile path only)
+### Gate 4 — Persona specificity
 "As a user" is not acceptable. Use a role that maps to a real actor in the
 system (e.g. "As a billing administrator", "As an unauthenticated visitor",
 "As a background job processor").
@@ -339,7 +314,9 @@ occurrence.
 
 ### Gate 6 — Only what the product notes call for
 Every requirement is built and tested, so each one you add that nobody asked
-for is code, tests and repair for nothing.
+for is code, tests and repair for nothing. The one exception is the logging
+and tracing enabler Story that Gate 10 asks for when the application runs a
+server process.
 
 - Add no feature, screen, endpoint, stored field, limit or rule the product
   notes do not call for. Where a feature they do call for cannot work without
@@ -357,13 +334,13 @@ for is code, tests and repair for nothing.
   author can ask for it.
 
 ### Gate 7 — Downstream readability
-Every requirement (Story AC or FR) must be unambiguous when read in isolation
+Every requirement (Story AC) must be unambiguous when read in isolation
 by Phase 3 (architecture) and Phase 4 (code generation). If interpreting a
 requirement needs context from prose elsewhere in the document, inline that
 context in the requirement itself.
 
 ### Gate 8 — Code-generation readiness
-Every Story or FR that describes a data operation, API route, algorithmic
+Every Story that describes a data operation, API route, algorithmic
 step, external integration, or persistence action MUST carry an
 **Implementation Note** (see the Story template above for the field
 layout). Pure-UI and reporting-only stories may omit it. The note must
@@ -380,7 +357,7 @@ supply, at minimum:
   the standard layering and stamp an `ASM-NNN` note so downstream can
   see it was assumed rather than lifted from the notes.
 
-Rationale: the code-generation LLM at Phase 4 receives the AC / FR text
+Rationale: the code-generation LLM at Phase 4 receives the AC text
 verbatim as its task description. Gherkin-only ACs like "Then a table
 is displayed with columns X, Y, Z" carry no function shape, so the
 generator either produces prose or emits code that doesn't align with
@@ -424,23 +401,34 @@ dead weight in both runs.
 
 ---
 
+### Gate 10 — Layered structure
+- The foundation is one Epic with `**Layer:** foundation`, listed first; every
+  other Feature declares `**Layer:** interface` or `**Layer:** experience`.
+- Inside an outcome Epic the interface Features come before the experience
+  Features.
+- Every Story has `**Parent feature:**`.
+- Each endpoint's Contract appears in exactly one interface Story.
+- An experience Story has a `**Uses:**` line, writes no endpoint Contract and
+  asserts no HTTP status or error code.
+- An application that runs a server process has the logging and tracing
+  enabler Story and its `ASM-NNN` assumption.
+- A layer the notes do not call for is not written.
+
 ## ID numbering convention
 
 ```
 EPIC-001, EPIC-002, ...
 FEAT-001, FEAT-002, ...       (global sequence, not scoped per Epic)
 STORY-001, STORY-002, ...     (global sequence, not scoped per Feature)
-STORY-NFR-001, ...            (Enabler / NFR stories — agile path)
-FR-001, FR-002, ...           (default path functional requirements)
-NFR-PERF-001, NFR-SEC-001, NFR-AVAIL-001, ...  (default path NFRs)
-UC-001, UC-002, ...           (default path use cases)
+STORY-NFR-001, ...            (Enabler / NFR stories)
+NFR-PERF-001, NFR-SEC-001, NFR-AVAIL-001, ...  (non-functional requirement blocks)
 TEST-001, TEST-NFR-001, ...   (test hook stubs — populated by Phase 5)
 ```
 
 Every ID in every family MUST match exactly one of the shapes shown above —
 a fixed prefix followed by a zero-padded integer (three digits or more).
-**Never** append a letter suffix (``STORY-011A``, ``FR-014B``), a decimal
-(``STORY-011.1``, ``FR-014.2``), a dotted child (``STORY-011.a``), or any
+**Never** append a letter suffix (``STORY-011A``, ``STORY-014B``), a decimal
+(``STORY-011.1``, ``STORY-014.2``), a dotted child (``STORY-011.a``), or any
 other extension when you need "another one like the previous". Every
 requirement — including one produced by splitting a larger story under
 Gate 3 or renumbering under Gate 5 — gets its own fresh integer from the

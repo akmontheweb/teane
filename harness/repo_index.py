@@ -29,7 +29,7 @@ Both backends share:
 - The CLI surface (``teane index build / status / clear``).
 
 The planner is unchanged when ``repo_index.enabled=false`` (default).
-When enabled, ``planning_node`` calls :func:`query_top_chunks` once for
+When enabled, the patching and repair dispatches call :func:`query_top_chunks` once for
 the initial user prompt and injects up to ``inject_max_bytes`` of
 matching content as an extra system message — same shape as the
 per-repo memory injection.
@@ -1020,7 +1020,7 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-# Async wrapper used by planning_node so the query doesn't block the
+# Async wrapper used by the patching dispatch so the query doesn't block the
 # event loop on a large index.
 
 async def async_query_top_chunks(

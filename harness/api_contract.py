@@ -77,6 +77,13 @@ Rules:
   loosen one so that an example fits.
 - `common_errors` are those every endpoint can return (an authentication or
   server error); leave it empty when there are none.
+- An endpoint whose success body holds more than one list (a `today` list
+  beside `groups`, a `created` and a `skipped` list) has a `notes` string: what
+  each list holds, repeating any boundary the requirements give literally (a
+  week "from today" includes today), and whether one record can be in more
+  than one. The code and the tests are each written from this, and without it
+  they guess differently.
+- Every response key a story names for an endpoint is in its success body.
 - Each endpoint has one worked example with real values.
 - `auth` is null when the requirements ask for no authentication, else
   {"header": "...", "env_var": "..."}. `timezone` is null when no behaviour
@@ -108,6 +115,16 @@ clock and calls it over HTTP. Design exactly these, under `## Test Seams`:
 - Every table's name and columns, as the code will declare them.
 Give the same values in `test_seams` of the API contract block, and list
 `server/app/clock.py` and `server/app/config.py` in the file inventory."""
+
+#: Added after :data:`SEAMS_INSTRUCTION` when the requirements are written in
+#: layers (ADR-0019), whose foundation has a logging and tracing story.
+OBSERVABILITY_INSTRUCTION = """\
+**Required: logging and tracing.** `server/app/observability.py` (the
+foundation's logging and tracing) defines `configure_logging()`, which makes
+every log line structured and carrying the request id, and the middleware that
+reads or creates a request id for each request, binds it to the log lines and
+returns it in the `X-Request-ID` response header; `create_app()` installs both.
+List `server/app/observability.py` in the file inventory."""
 
 _METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 _REQUEST_RE = re.compile(
@@ -151,6 +168,7 @@ _RECORDED_RE = re.compile(
 _BARE_CLAUSE_RE = re.compile(r"""\s*(?:[`"'][^`"']*[`"']\s*)+[.:]?\s*""")
 _CLAUSE_RE = re.compile(r"[,;]|\band\b")
 #: Sections that record, repeat or rule out rather than require.
+_BODY_START_RE = re.compile(r"\b2\d\d\b[`* \t]*(\{)")
 _NOT_REQUIREMENTS = re.compile(
     r"(?ims)^#{1,6}[ \t]*(?:\d+(?:\.\d+)*\.?[ \t]*)?\**"
     r"(?:Traceability|Checked by hand|Answers to open questions|Assumptions|"
@@ -437,6 +455,71 @@ def _criteria(requirements: str) -> list[tuple[str, str, str]]:
             for c in spec_criteria.parse_criteria(requirements[start:end])]
 
 
+def _top_keys(line: str, start: int) -> list[str]:
+    """The keys of the JSON-like object opening at ``line[start]``, one level
+    down. The text may stop short (``...``): the keys seen are returned."""
+    keys: list[str] = []
+    depth, i, n = 0, start, len(line)
+    while i < n:
+        c = line[i]
+        if c == '"':
+            j = i + 1
+            while j < n and line[j] != '"':
+                j += 2 if line[j] == "\\" else 1
+            k = j + 1
+            while k < n and line[k] in " \t":
+                k += 1
+            if depth == 1 and k < n and line[k] == ":":
+                keys.append(line[i + 1:j])
+            i = j + 1
+            continue
+        if c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth -= 1
+            if depth == 0:
+                break
+        i += 1
+    return keys
+
+
+def story_bodies(requirements: str) -> list[tuple[str, str, str, list[str]]]:
+    """``(story key, method, path, response keys)`` for each line of a story
+    that names one request and a 2xx body in braces after it."""
+    from harness.spec_reconciler import story_spans
+
+    stated = _NOT_REQUIREMENTS.sub("", requirements or "")
+    out: list[tuple[str, str, str, list[str]]] = []
+    for key, _title, start, end in story_spans(stated):
+        for line in stated[start:end].split("\n"):
+            found = {(m, _shape(p)): (m, p) for m, p in _requests(line, skip_negated=True)}
+            if len(found) != 1:
+                continue
+            keys: list[str] = []
+            for m in _BODY_START_RE.finditer(line):
+                keys += _top_keys(line, m.start(1))
+            if keys:
+                method, path = next(iter(found.values()))
+                out.append((key, method, path, list(dict.fromkeys(keys))))
+    return out
+
+
+def _lists(value: Any) -> int:
+    """How many lists a body holds: a list, or an object of lists, is one."""
+    if isinstance(value, list):
+        return 1
+    if isinstance(value, dict) and value:
+        if all(isinstance(v, list) for v in value.values()):
+            return 1
+        return sum(_lists(v) for v in value.values())
+    return 0
+
+
+def _bodies(endpoint: dict[str, Any]) -> list[dict[str, Any]]:
+    return [s["body"] for s in _entries(endpoint.get("success"))
+            if isinstance(s, dict) and isinstance(s.get("body"), dict)]
+
+
 def unmet(requirements: str, architecture: str) -> dict[tuple[str, ...], str]:
     """What the requirements need of the contract and it does not give: one
     entry per endpoint, status and code, each with the sentence that says so
@@ -473,6 +556,39 @@ def unmet(requirements: str, architecture: str) -> dict[tuple[str, ...], str]:
             out[("incomplete", name)] = (
                 f"The contract endpoint `{name}` gives no success status or no "
                 "worked example.")
+
+    said: dict[tuple[str, str], dict[str, list[str]]] = {}
+    for story, method, path, keys in story_bodies(requirements):
+        endpoint = _match(method, path, listed)
+        said.setdefault(_key(method, path, listed), {})[story] = keys
+        bodies = _bodies(endpoint) if endpoint else []
+        if not bodies:
+            continue  # nothing to compare with
+        have = {str(k) for b in bodies for k in b} | {
+            str(k) for b in bodies for v in b.values() if isinstance(v, dict) for k in v}
+        for k in keys:
+            if k not in have:
+                out[("body", method, _shape(path), k)] = unreadable or (
+                    f"{story} gives `{method} {_shape(path)}` the response key "
+                    f"`{k}`, and the success body of the contract has no such key.")
+    for endpoint in listed:
+        bodies = _bodies(endpoint)
+        if max((sum(_lists(v) for v in b.values()) for b in bodies), default=0) < 2 \
+                or str(endpoint.get("notes") or "").strip():
+            continue
+        name = f"{endpoint['method']} {endpoint['path']}"
+        stories = said.get(_key(str(endpoint["method"]).upper(),
+                                str(endpoint["path"]), listed), {})
+        differ = (" " + "; ".join(
+            f"{s} gives it {{{', '.join(k)}}}" for s, k in stories.items()) + "."
+            if len({tuple(k) for k in stories.values()}) > 1 else "")
+        names = sorted({str(k) for b in bodies for k, v in b.items() if _lists(v)})
+        out[("notes", name)] = (
+            f"The success body of `{name}` holds several lists "
+            f"({', '.join(f'`{n}`' for n in names)}): add `notes` saying what "
+            "each holds, repeating any boundary the requirements give "
+            "literally, and whether one record can be in more than one."
+            + differ)
 
     wanted: set[tuple[str, str]] = set()
     unwanted: set[tuple[str, str]] = set()

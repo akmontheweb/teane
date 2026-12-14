@@ -103,6 +103,8 @@ class StoryAcceptanceContext:
     architecture_excerpt: str = ""
     #: The architecture's API contract block, whole (:mod:`harness.api_contract`).
     api_contract: str = ""
+    #: What the story's layer asks of its tests (ADR-0019), or ``""``.
+    layer_note: str = ""
     criteria_as_specified: str = ""
     """The story's criteria AS WRITTEN in the specification — the full
     Given/When/Then, not the one-line titles the DB stores.
@@ -452,6 +454,8 @@ def build_user_prompt(ctx: StoryAcceptanceContext, *, max_scenarios: int) -> str
         "",
         f"## Stack\n{stack_desc}",
     ]
+    if ctx.layer_note:
+        parts += ["", "## Layer", ctx.layer_note]
     if ctx.response_models:
         # The response body's ACTUAL keys. Without this the model invents them
         # from the criterion prose while the unit-test generator reads the real
@@ -552,7 +556,9 @@ def build_user_prompt(ctx: StoryAcceptanceContext, *, max_scenarios: int) -> str
             "The application is built to this. A status or error code a criterion "
             "states comes first; take from the contract what the criterion leaves "
             "open (paths, the error body, field names). Where a schema read from "
-            "the code differs from it, the contract is right. Where a criterion's "
+            "the code differs from it, the contract is right. An endpoint's "
+            "`notes` say what each list in its response holds: arrange data and "
+            "assert by them. Where a criterion's "
             "example "
             "value is not of the declared type (an id such as `missing-id` where "
             "a uuid is declared) and the criterion is not about rejecting it, "
@@ -3620,7 +3626,11 @@ def gather_story_acceptance_context(
             pass
 
     _routes = discover_routes(workspace_path)
+    from harness import layering
+
     return StoryAcceptanceContext(
+        layer_note=layering.acceptance_note(
+            layering.layer_of_story(workspace_path, story_key)),
         story_key=story_key,
         title=story.get("title", story_key),
         description=story.get("description", "") or "",

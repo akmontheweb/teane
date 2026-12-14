@@ -182,7 +182,6 @@ harness/
 │   └── check_context_window() # 85% threshold truncation
 ├── graph.py              # LangGraph StateGraph topology, AgentState schema, and the core planning / patching / compiler / repair / HITL / discovery / spec-review / code-review / deployment-spec / install-doc nodes; story-loop, acceptance, test-generation, diagnostics, lintgate, security-scan, decomposition and deployment nodes live in their own modules and are wired in build_graph()
 │   ├── AgentState        # TypedDict state schema
-│   ├── planning_node()   # LLM: generate implementation blueprint
 │   ├── patching_node()   # LLM: generate SEARCH/REPLACE patches (CR-N markers in change-request mode)
 │   ├── compiler_node()   # Deterministic: run build in sandbox
 │   ├── repair_node()     # LLM: analyze errors and fix code or tests (test edits pass _review_test_edits; run_tests experiment tool), escalate to fallback model
@@ -192,7 +191,7 @@ harness/
 │   ├── ingest_change_requests_node() # Parse change_requests/*.txt, assign CR-N IDs (FR-045)
 │   ├── reverse_engineer_architecture_node() # One-shot SPEC_ARCHITECTURE.md synthesis on first contact (FR-046)
 │   ├── write_spec_node() # Serialize discovery to .md files (delta-merge in CR sessions)
-│   ├── route_after_start()       # Conditional (8 ordered outcomes): deploy chain / reverse_spec / ingest_change_requests / patch_reconcile / decomposition / patching / requirements_discovery
+│   ├── route_after_start()       # Conditional (6 ordered outcomes): deploy chain / reverse_spec / ingest_change_requests / decomposition (skip_discovery) / requirements_discovery
 │   ├── route_after_compiler()    # Conditional: green → acceptance_node (the legacy "security_scan_node" key is remapped) ; red → repair / HITL (budget, env_misconfig, llm_silent, zero-patch and repair caps) / test_generation (no tests collected)
 │   ├── route_after_discovery()   # Conditional: write_spec / discovery loop (capped at max_discovery_iterations, FR-043)
 │   ├── route_after_gatekeeper()  # Conditional: next phase / refinement loop
@@ -205,7 +204,6 @@ harness/
 │   ├── build_graph()             # Assemble full StateGraph
 │   ├── route_after_diagnostics() # Conditional: repair (new non-baseline diagnostics only) / compiler; never escalates to HITL
 │   ├── reverse_spec_node()       # LLM: reverse-engineer SPEC_* drafts for an existing codebase (flow=patch + generate_specs)
-│   ├── patch_reconcile_node()    # Append the patch-flow "reconcile against existing tree" preamble, hand off to planning
 │   ├── story_reopen_node()       # LLM: reclassify DONE stories after a patch-flow spec revision (unaffected / reopen / new)
 │   ├── spec_review_node()        # Independent doc-reviewer critique + revise of the freshly written spec (no-op if doc_reviewer_primary empty)
 │   ├── code_review_node()        # Independent code-reviewer critique + patcher revise after a green compile (no-op if code_reviewer_primary empty)
@@ -292,6 +290,7 @@ harness/
 │   └── list_all_sessions()
 ├── api_contract.py       # The architecture's one API contract block, and the criteria checked against it (FR-104, §5.120, ADR-0018)
 ├── app_shell.py          # An empty app that builds and starts before any story; its placeholders count as unwritten (FR-106, §5.121)
+├── layering.py           # The layers of a specification (foundation, interface, experience): findings, dependencies, file owners, layer notes, the already-built outline (FR-107, §5.122, ADR-0019)
 ├── appbuild.py           # Harness-owned build files for the frozen stack: templates, ownership, toolchain merge, hashed locks (FR-095, ADR-0015)
 │   ├── BuildConfig / configure()        # `build.*`: images by digest, timeouts, environments
 │   ├── detect_shape / sync_build_files  # server/ + client/ shape; render owned files
@@ -750,7 +749,7 @@ harness/
 │   ├── render_workspace_traceability_page()  # Standalone /workspaces/<app>/traceability page (wraps render_traceability_card)
 │   ├── workspace_file_payload()       # Path-traversal-safe server for /api/workspace-file (CR-DEFECT attachments only)
 │   └── list_cr_defects()              # CR-DEFECT-* directory names under <ws>/change_requests/
-├── decomposition.py      # decomposition_node: approved SPEC_REQUIREMENTS.md -> features + stories in state.db (Agile entry point)
+├── decomposition.py      # decomposition_node: approved SPEC_REQUIREMENTS.md -> features + stories in state.db (entry point of the story pipeline)
 │   ├── decomposition_node()      # Read spec, ingest requirements, prompt planner, validate, persist, regenerate STORIES.md
 │   ├── _ingest_requirements()    # Parse spec headings (req_ids) and UPSERT the requirements table before the planner runs
 │   ├── _build_decomposition_prompt() / _build_decomposition_augment_prompt()  # From-scratch vs delta-only (change-request) planner prompts
@@ -778,7 +777,6 @@ harness/
 │   └── looks_binary()            # NUL-byte-in-first-1024 heuristic -> "Binary file" placeholder
 ├── docgen_prompts.py     # Cached loader for documentation-generation system prompts stored as markdown
 │   ├── load()                    # Verbatim body of harness/skills/docgen/<name>.md; missing file raises FileNotFoundError (no stub fallback)
-│   ├── apply_agile_directive()   # Substitute {AGILE_MODE_DIRECTIVE} (Path A agile RSD vs Path B ISO 29148) in requirements_doc
 │   └── clear_cache()             # For tests that edit the files
 ├── error_explain.py      # Plain-English "why did this session end" cards for the dashboard
 │   ├── ErrorExplanation  # Frozen dataclass: status, headline, cause, suggested_action
@@ -830,7 +828,7 @@ harness/
 │       ├── _on_exception_handled() / _start_swallow_recorder()  # sys.monitoring EXCEPTION_HANDLED recorder for exceptions swallowed by a broad except in workspace production code
 │       └── debug mode (TEANE_DIAGNOSTICS_MODE=debug)  # pre-call locals snapshot, httpx/requests body cache, asyncio task-exception capture ([teane-debug] lines)
 ├── req_ids.py            # Shared requirement-identifier regexes, canonicaliser and spec parser
-│   ├── FR_ID_RE / US_ID_RE / NFR_ID_RE / EPIC_ID_RE / FEAT_ID_RE / STORY_ID_RE / STORY_NFR_ID_RE  # Seven ID families (waterfall + agile/SAFe)
+│   ├── FR_ID_RE / US_ID_RE / NFR_ID_RE / EPIC_ID_RE / FEAT_ID_RE / STORY_ID_RE / STORY_NFR_ID_RE  # Seven ID families (FR/US/NFR, still parsed, and EPIC/FEAT/STORY/STORY-NFR)
 │   ├── normalize_dashes()        # Fold Unicode hyphen/dash variants to ASCII before any ID regex runs
 │   ├── canonicalize_req_key() / canonicalize_story_key()  # Zero-pad to family width (STORY-1 == STORY-001)
 │   ├── canonicalize_ac_key()     # STORY-1.AC-01 -> STORY-001.AC-1
@@ -873,7 +871,7 @@ harness/
 │   └── semantic_coverage_review_node()  # Advisory (log + event); with traceability.semantic_review_enforce sets exit_code=1
 ├── skills/               # Markdown prompt content injected into LLM system prompts (harness defaults; per-project override dirs mirror the layout)
 │   ├── *.md (19 files)          # Stack skills with `applies_to:` frontmatter (build_files_owned — harness-owned build files, contract_auth / contract_database / contract_time / contract_app_shape — the app-contract conventions, python_native_dependencies — optional native-wheel dependencies, python_fastapi, python_django, react, makefile_*, unit_tests_*, postgresql_redis_mysql, java_spring_boot, web-app-assets); agent-standards.md and deployment.md have no frontmatter
-│   └── docgen/                  # 7 doc-generation / discovery prompts (requirements_doc, arch_doc, requirements_discovery[_followup|_waterfall], architecture_discovery[_followup])
+│   └── docgen/                  # 7 doc-generation / discovery prompts (requirements_doc, arch_doc, requirements_discovery[_followup], architecture_discovery[_followup])
 ├── spec_constraints.py   # Carry documented field-length constraints from the spec data model into generated models
 │   ├── parse_documented_lengths()  # Data-model table rows with numeric ranges -> min_length / max_length
 │   ├── unconstrained_fields()      # Pydantic request-model str fields the spec bounds but the model leaves undeclared
@@ -916,7 +914,7 @@ harness/
 │   ├── plan_findings()            # certain / opinion / advisory tiers: what fails the build, what skips the sandbox, what has expired
 │   ├── _undefined_name_diagnostics()  # One `ruff --isolated --select F821` run -> STATIC_UNDEFINED_NAME (skips files using dynamic-name markers)
 │   └── _module_level_assert_diagnostics()  # Bare module-scope `assert` in production code -> MODULE_LEVEL_ASSERT_IN_PRODUCTION
-├── story_loop.py         # Per-batch orchestration nodes for the Agile path (state of record: state.db)
+├── story_loop.py         # Per-batch orchestration nodes (state of record: state.db)
 │   ├── batch_planner_node()      # Feature-first batch selection; no LLM; empty story DB routes to HITL
 │   ├── story_loop_node()         # Cursor to next story; zero-patch auto-advance; batch_complete when exhausted
 │   ├── _next_story_in_batch()    # in_progress first, then bs.sequence; skips patched stories and stories with unmet intra-batch deps
@@ -962,7 +960,7 @@ harness/
 │   ├── is_raises_call()           # Shared pytest.raises predicate (also used by contract_tests)
 │   └── immutable_patch_reason()   # `patch()` targets on immutable built-in types (datetime.date, builtins.str ...) can never run
 ├── test_data_gen.py      # Synthetic seed-data generator for `teane test`
-│   ├── detect_flow_kind()         # "agile" or "waterfall" via story_state.workspace_is_agile_managed; defaults to waterfall on error
+│   ├── detect_flow_kind()         # "agile" when the harness built the workspace (story_state.workspace_is_agile_managed), else "waterfall" (a workspace it did not build); defaults to waterfall on error
 │   ├── SchemaContext / gather_schema_context()  # Spec files verbatim plus, for agile workspaces, per-story acceptance criteria
 │   ├── compute_cache_key()        # sha256 of the normalised context (workspace_path excluded)
 │   ├── generate_seed_data() / fallback_seed()   # Pluggable generator, shape-validated; offline fallback emits a single meta table
@@ -1040,9 +1038,9 @@ harness/
 
 **Startup (every flow).** User prompt + workspace → CLI; config load and strict validation; `GitGuardian` stashes a dirty tree and creates the patch branch (a no-op stub with `--git false`); the `SecretScanner` registers the global redactor; the Gateway is built from the model registry; `run_graph()` calls `create_initial_state()` and enters the graph.
 
-**One graph.** `build_graph()` in `harness/graph.py` is the only `StateGraph` construction. It registers **39 nodes** (41 vertices counting START and END), 16 fixed edges and 24 conditional-edge sources (including START). The flows (`build`, `patch`, `deploy`, `test`) and the modes (agile vs monolithic, acceptance on/off, discovery on/off, change-request mode) do not build different graphs: `route_after_start` picks the entry node, and conditional routers plus self-guarding nodes (config flags) decide what runs. A node that is a no-op unless a flag is on is marked PASS-THROUGH in §3.3.
+**One graph.** `build_graph()` in `harness/graph.py` is the only `StateGraph` construction. It registers **37 nodes** (39 vertices counting START and END), 15 fixed edges and 24 conditional-edge sources (including START). The flows (`build`, `patch`, `deploy`, `test`) and the modes (acceptance on/off, discovery on/off, change-request mode) do not build different graphs: `route_after_start` picks the entry node, and conditional routers plus self-guarding nodes (config flags) decide what runs. A node that is a no-op unless a flag is on is marked PASS-THROUGH in §3.3.
 
-#### Flow entry, discovery and the monolithic spine
+#### Flow entry, discovery and the verification spine
 
 ```
 route_after_start (START, first match wins)
@@ -1050,10 +1048,7 @@ route_after_start (START, first match wins)
   flow=deploy ............................. deployment_node ─► installation_doc_node ─► END
   flow=patch + generate_specs ............. reverse_spec_node ────────┐│
   change_request_mode ..................... ingest_change_requests ──┐││
-  flow=patch (no CR, specs exist) ......... patch_reconcile_node     │││
-                                              └─► planning_node ► END│││  (dead end: no outgoing edge)
-  skip_discovery + agile .................. decomposition_node ──────┼┼┼─┐
-  skip_discovery .......................... patching_node ───────────┼┼┼─┼─┐
+  skip_discovery .......................... decomposition_node ──────┼┼┼─┐
   default (build) ......................... requirements_discovery ◄──┴┴┘ │ │
                                                   │                      │ │
    ┌─ DISCOVERY (REQUIREMENTS → ARCHITECTURE) ──────────────── ─────────┐  │ │
@@ -1066,11 +1061,10 @@ route_after_start (START, first match wins)
    │      refine → *_discovery (or decomposition)                            │ │
    └──────────────────────────────────────────────────────────────────────┘ │
      approve: REQ → architecture_discovery                                  │ │
-              ARCH → agile? [story_reopen →] decomposition_node ────────────┘ │
-                     else  patching_node ◄──────────────────────────────────────┘
+              ARCH → [story_reopen →] decomposition_node ───────────────────┘
               STORIES → batch_planner_node
 
- monolithic spine (non-agile):
+ verification spine (run once per batch, entered from story_loop_node):
  patching_node → speculative_node(pass-through unless enabled) → test_generation_node
    → lintgate_node → diagnostics_node → compiler_node ─exit 0─► acceptance_node (no-op, no batch)
    → code_review_node(no-op w/o reviewer) → security_scan_node ─clean─►
@@ -1080,7 +1074,7 @@ route_after_start (START, first match wins)
  HITL (human_intervention_node) → compiler_node | END | decomposition_node | traceability_node
 ```
 
-#### Agile batch topology, decomposition through end-of-session
+#### Batch topology, decomposition through end-of-session
 
 ```
 decomposition_node ──fail──► human_intervention_node
@@ -1145,7 +1139,6 @@ Fixed edges (`add_edge`):
 ```
 test_node                           -> END
 reverse_spec_node                   -> requirements_discovery_node
-patch_reconcile_node                -> planning_node
 ingest_change_requests_node         -> reverse_engineer_architecture_node
 reverse_engineer_architecture_node  -> requirements_discovery_node
 requirements_discovery_node         -> discovery_interview_loop
@@ -1157,7 +1150,6 @@ traceability_node                   -> security_scan_node
 speculative_node                    -> test_generation_node
 lintgate_node                       -> diagnostics_node
 repair_node                         -> diagnostics_node          (never directly to compiler_node)
-planning_node                       -> (none declared) => implicit END   [dead end]
 ```
 
 Conditional edges (router → target: condition):
@@ -1168,11 +1160,9 @@ Conditional edges (router → target: condition):
 2. `flow == deploy` -> `deployment_node`
 3. `flow == patch` and `generate_specs` -> `reverse_spec_node`
 4. `change_request_mode` -> `ingest_change_requests_node`
-5. `flow == patch` (no CRs, no generate_specs) -> `patch_reconcile_node` (then `planning_node`, then END)
-6. `skip_discovery` and `decomposition_enabled` -> `decomposition_node` (the `story_reopen_node` sub-branch `flow==patch and DONE stories` is UNREACHABLE: step 5 already returned for every patch flow)
-7. `skip_discovery` -> `patching_node`
-8. default -> `requirements_discovery_node`
-(Target dict also lists `story_reopen_node`; it is only reachable via the gatekeeper, below.)
+5. `skip_discovery` -> `decomposition_node` (a patch never reaches this step: `teane patch` refuses to start without change requests, so a patch is taken by step 3 or 4)
+6. default -> `requirements_discovery_node`
+(`story_reopen_node` is not a START target; it is reached through the gatekeeper below.)
 
 **discovery_interview_loop** — `route_after_discovery`
 - `hitl_suspend` -> END
@@ -1186,7 +1176,7 @@ Conditional edges (router → target: condition):
 **human_gatekeeper_node** — `route_after_gatekeeper` (by `current_gate` x `gatekeeper_action`)
 - `suspend` -> END
 - `refine`: REQUIREMENTS -> `requirements_discovery_node`; ARCHITECTURE -> `architecture_discovery_node`; STORIES -> `decomposition_node`
-- approve/manual: REQUIREMENTS -> `architecture_discovery_node`; ARCHITECTURE -> (`decomposition_enabled`: `story_reopen_node` if flow==patch and DONE stories exist, else `decomposition_node`; not agile: `patching_node`); STORIES -> `batch_planner_node`; anything else -> END
+- approve/manual: REQUIREMENTS -> `architecture_discovery_node`; ARCHITECTURE -> `story_reopen_node` if flow==patch and DONE stories exist, else `decomposition_node`; STORIES -> `batch_planner_node`; anything else -> END
 
 **decomposition_node** — `route_after_decomposition`: `decomposition_failed` -> `human_intervention_node`; else -> `spec_reconciler_node`.
 
@@ -1244,16 +1234,16 @@ Conditional edges (router → target: condition):
 
 Edges present only in some modes/flows:
 - Discovery chain (`requirements_discovery_node`, `architecture_discovery_node`, `write_spec_node`, `spec_review_node`, `human_gatekeeper_node` REQUIREMENTS/ARCHITECTURE): build flow without `skip_discovery`; patch flow with `generate_specs` (after `reverse_spec_node`); CR mode (after `ingest_change_requests_node`).
-- Agile spine (`decomposition_node` ... `traceability_node`): only when `decomposition_enabled` (`--agile`); entered from the ARCHITECTURE gate or directly from START when `skip_discovery`.
-- `story_reopen_node`: only via the gatekeeper ARCHITECTURE approve, flow=patch, agile, DONE stories exist.
+- Story spine (`decomposition_node` ... `traceability_node`): every build and patch; entered from the ARCHITECTURE gate or directly from START when `skip_discovery`.
+- `story_reopen_node`: only via the gatekeeper ARCHITECTURE approve, flow=patch, DONE stories exist.
 - `requirement_gap_fill_node`, `semantic_coverage_review_node`: gated by `traceability.gap_fill` / `traceability.semantic_review`. `decomposition_quality_review_node`: routed to only when `decomposition.quality_review` (node also self-guards).
-- `acceptance_node` is on the compile-green edge in EVERY mode, but does real work only in batch mode with `acceptance.enabled`; monolithic runs pass straight through to `code_review_node`.
+- `acceptance_node` is on the compile-green edge in EVERY mode, but does real work only in batch mode with `acceptance.enabled`; deploy and test runs (no batch) pass straight through to `code_review_node`.
 - `test_generation_node` re-entry from `acceptance_node`: only batch mode + `acceptance.enabled` + `test_generation.characterization_unit_tier`.
 - `story_complete_node`: legacy; reached only if `current_batch_id == 0` and `current_story_id` set.
 - Deploy flow: START -> `deployment_node` -> `installation_doc_node` -> END; application failures branch to `repair_node` -> `diagnostics_node` -> `compiler_node` -> ... which re-enters the post-compile tail, ending in `deployment_node` again.
 - Test flow: START -> `test_node` -> END (nothing else).
 
-> **As wired:** `planning_node` has no outgoing edge. It is reachable only via `patch_reconcile_node` (flow=patch, no change requests, specs present), so such a run ends after the plan. This was confirmed by compiling the graph; whether that is the intended end state of a patch run has not been confirmed with the maintainers. The `story_reopen_node` branch inside `route_after_start` step 6 is unreachable as written (step 5 already returned for every patch flow); the node is reached through the gatekeeper's ARCHITECTURE approval.
+> **Patch preconditions:** `teane patch` stops with an error (exit 2) when the workspace holds no source code, and (exit 1) when `change_requests/` holds no pending file, before any run starts.
 
 ### 3.3 State Mutation per Node
 
@@ -1266,9 +1256,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | `ingest_change_requests_node` | graph.ingest_change_requests_node | Reads `change_requests/` folder, replaces seed prompt with consolidated CR text | `messages`, `change_request_files`, `skip_discovery` (forced False), `stories_db_path`, `exit_code` (error path only) |
 | `reverse_engineer_architecture_node` | graph.reverse_engineer_architecture_node | One-shot synthesis of SPEC_ARCHITECTURE.md for a repo that lacks one (CR mode). PASS-THROUGH (file-stat only) when `docs/SPEC_ARCHITECTURE.md` already exists; budget-gated by `change_requests.reverse_engineer_budget_usd` | `spec_architecture_path`, `budget_remaining_usd` |
 | `reverse_spec_node` | graph.reverse_spec_node | flow=patch + `generate_specs`: reverse-engineer SPEC drafts from the codebase and the product specification folder (`spec_files.read_product_spec`) via planning LLM; appended to messages as a system note, NOT written to disk | `messages`, `budget_remaining_usd`, ns{error} |
-| `patch_reconcile_node` | graph.patch_reconcile_node | flow=patch without CRs and without generate_specs: appends the "reconcile against existing tree" preamble (spec excerpts + workspace shape). Deterministic, no LLM | `messages` |
-| `planning_node` | graph.planning_node | Planning LLM produces an implementation blueprint. **Reachable ONLY via `patch_reconcile_node`; has no outgoing edge (implicit END)** | `messages`, `token_tracker`, `budget_remaining_usd`, lc{planning}, ns{current_node, plan_complete, inventory_diag_count, budget_exhausted, error} |
-| `story_reopen_node` | graph.story_reopen_node | Agile-patch: LLM re-classifies existing DONE stories (unaffected / reopen / new) against the revised spec; flips DONE→REOPENED in the DB | `budget_remaining_usd`, ns{story_reopen_verdicts, story_reopen_reopened} |
+| `story_reopen_node` | graph.story_reopen_node | Patch: LLM re-classifies existing DONE stories (unaffected / reopen / new) against the revised spec; flips DONE→REOPENED in the DB | `budget_remaining_usd`, ns{story_reopen_verdicts, story_reopen_reopened} |
 | `test_node` | test_target.test_node | flow=test entry: checks prereqs (`flow_state.check_test_prereqs`), runs `test_runtime.run_test_pipeline` (scenario gen + run + CR emission), self-reports AC coverage, then END | `exit_code`, ns{test: {skipped, reason, passed, failed, cluster_count, cr_paths, base_url, scope, infra_reason, ac_coverage_pct, ac_verified, ac_total, uncovered_acs}} |
 
 ### Discovery / spec / gate nodes
@@ -1279,10 +1267,10 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | `architecture_discovery_node` | graph.architecture_discovery_node | Same, for architecture (8 sectors) | same keys, `current_gate`="ARCHITECTURE" |
 | `discovery_interview_loop` | cli.discovery_interview_loop | Interactive stdin Q&A (Enter accepts suggested answer; /done, /skip, /suspend). Self-loops via router | `messages`, ns{discovery_complete, user_done_with_critical, discovery_critical_remaining, hitl_suspend/suspended_from on /suspend} |
 | `write_spec_node` | graph.write_spec_node | Serialises the Q&A transcript to `docs/SPEC_REQUIREMENTS.md` / `SPEC_ARCHITECTURE.md` by `current_gate`; once the review has revised that document (`review_spec:<gate>`), adds the answers given since the last write (`spec_written_messages:<gate>`) under "Answers from the discovery interview" instead of replacing it (a later round joins that section); written atomically | `current_gate`, ONE of `spec_requirements_path` / `spec_architecture_path` (chosen by gate), ns{current_node, spec_written, spec_write_error} |
-| `spec_review_node` | graph.spec_review_node | Doc-reviewer LLM critiques the spec, planning model revises. For REQUIREMENTS both are also given the product specification (every `.txt`/`.md`/`.pdf` in `product_spec_dir`, cut at `node_throttle.spec_review_product_spec_chars`) to find and restore dropped requirements (FR-101). For ARCHITECTURE the reviewer (`_ARCHITECTURE_REVIEW_SYSTEM_PROMPT`) asks for `structural_gaps` instead: behaviour in SPEC_REQUIREMENTS.md that no component, endpoint, field, job or screen would own, never restated wording and never the controls, state or handlers inside a named component; contradictions are only the architecture disagreeing with a stated requirements rule, and a disagreement inside the requirements is marked `REQUIREMENTS-INTERNAL`. The rewrite (`_ARCHITECTURE_REVISE_RULE`) names the story by id, copies no requirement text, closes each gap with the smallest addition, leaves other sections as they are, follows the requirements' rules and never changes a rule to fit an example; the size before and after is logged. A cut-off rewrite is continued by whole lines (`_continue_on_length(document=True)` + `_join_document_chunks`, on `continue_on_length.planning`); one still incomplete is not written. Review of cf14b7b: the architecture review and rewrite read the requirements through `_requirements_for_review` (cut at `node_throttle.spec_review_requirements_chars`, assumptions and the `Checked by hand` table always kept); the requirements rewrite gets `_REQUIREMENTS_REVISE_RULE` (correct the example, never the rule; invent no decision); neither rewrite is given `followup_questions`, and the architecture's only `structural_gaps` and non-`REQUIREMENTS-INTERNAL` contradictions (`_critique_for_rewrite`); a rewrite that `_rewrite_losses` finds smaller than `node_throttle.spec_revise_min_size_ratio` of the original, or missing a section heading, or (requirements) an id outside the traceability matrix, a criterion title or a hand-check row, each compared after `_fold`, is not written (`rewrite_refused`); the rewrite call is `_dispatch_rewrite` (continuation, cut-off refusal); the write is atomic; the JSON repair asks for the review's own keys. Review cycles are counted per document (`review_spec:<gate>`, `loop_counter_keys.SPEC_REVIEW_COUNTERS`). Once the cycles are spent, answers left under "Answers from the discovery interview" are worked in by `_work_in_answers`. A review that fails still charges what it spent. For REQUIREMENTS, once no follow-up questions remain, the node runs the specification check (ADR-0017) before the human gate. PASS-THROUGH when `doc_reviewer_primary` is unset; DEPLOYMENT gate always short-circuits; only REQUIREMENTS/ARCHITECTURE reviewed | `reviewer_comments_requirements`, `reviewer_followups`, `discovery_questions`, `messages`, `token_tracker`, `budget_remaining_usd`, lc{review_spec, review_spec:<gate>}, ns{current_node, skipped} |
+| `spec_review_node` | graph.spec_review_node | Doc-reviewer LLM critiques the spec, planning model revises. For REQUIREMENTS both are also given the product specification (every `.txt`/`.md`/`.pdf` in `product_spec_dir`, cut at `node_throttle.spec_review_product_spec_chars`) to find and restore dropped requirements (FR-101). After the rewrite, `_dropped_passes` (`harness/spec_dropped.py`) has the reviewer model say what of each listed item the document still does not state, sends only that back to the planning model up to `node_throttle.spec_dropped_restore_passes` times (written only when fewer items are missing and `_rewrite_losses` finds nothing), and appends what is left to the review file (`dropped_still_missing`); it runs before the layering passes, which then lay out what it added. File paths are then settled by reading the two documents (`harness/spec_paths.py`, FR-101): a planned Python file no `import` can name is renamed, and each story's `Module placement` follows the architecture's file inventory; `cmd_run` does the same before the architecture is written (names only) and before stories are planned. For ARCHITECTURE the reviewer (`_ARCHITECTURE_REVIEW_SYSTEM_PROMPT`) asks for `structural_gaps` instead: behaviour in SPEC_REQUIREMENTS.md that no component, endpoint, field, job or screen would own, never restated wording and never the controls, state or handlers inside a named component; contradictions are only the architecture disagreeing with a stated requirements rule, and a disagreement inside the requirements is marked `REQUIREMENTS-INTERNAL`. The rewrite (`_ARCHITECTURE_REVISE_RULE`) names the story by id, copies no requirement text, closes each gap with the smallest addition, leaves other sections as they are, follows the requirements' rules and never changes a rule to fit an example; the size before and after is logged. A cut-off rewrite is continued by whole lines (`_continue_on_length(document=True)` + `_join_document_chunks`, on `continue_on_length.planning`); one still incomplete is not written. Review of cf14b7b: the architecture review and rewrite read the requirements through `_requirements_for_review` (cut at `node_throttle.spec_review_requirements_chars`, assumptions and the `Checked by hand` table always kept); the requirements rewrite gets `_REQUIREMENTS_REVISE_RULE` (correct the example, never the rule; invent no decision); neither rewrite is given `followup_questions`, and the architecture's only `structural_gaps` and non-`REQUIREMENTS-INTERNAL` contradictions (`_critique_for_rewrite`); a rewrite that `_rewrite_losses` finds smaller than `node_throttle.spec_revise_min_size_ratio` of the original, or missing a section heading, or (requirements) an id outside the traceability matrix, a criterion title or a hand-check row, each compared after `_fold`, is not written (`rewrite_refused`); the rewrite call is `_dispatch_rewrite` (continuation, cut-off refusal); the write is atomic; the JSON repair asks for the review's own keys. Review cycles are counted per document (`review_spec:<gate>`, `loop_counter_keys.SPEC_REVIEW_COUNTERS`). Once the cycles are spent, answers left under "Answers from the discovery interview" are worked in by `_work_in_answers`. A review that fails still charges what it spent. For REQUIREMENTS, once no follow-up questions remain, the node runs the specification check (ADR-0017) before the human gate. PASS-THROUGH when `doc_reviewer_primary` is unset; DEPLOYMENT gate always short-circuits; only REQUIREMENTS/ARCHITECTURE reviewed | `reviewer_comments_requirements`, `reviewer_followups`, `discovery_questions`, `messages`, `token_tracker`, `budget_remaining_usd`, lc{review_spec, review_spec:<gate>}, ns{current_node, skipped} |
 | `human_gatekeeper_node` | cli.human_gatekeeper_node | Per-gate HITL review menu (REQUIREMENTS / ARCHITECTURE / STORIES / DEPLOYMENT): approve / refine / manual / suspend | `messages` (refine feedback), `loop_counter` (resets patching/repair/compiler/total_repairs), `current_gate`, ns{gatekeeper_action, hitl_suspend, suspended_from} |
 
-### Agile decomposition / story / batch nodes
+### Decomposition / story / batch nodes
 
 | node | function | responsibility | state keys written |
 |---|---|---|---|
@@ -1319,9 +1307,9 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | node | function | responsibility | state keys written |
 |---|---|---|---|
 | `deployment_node` | deploy.deployment_node | No model. Sync owned files → locks → build image → verify as a throwaway stack → (if `dev_deployment`) approval → promote (FR-095) | `compiler_errors` (application failures only), `messages`, lc{deployment}, ns{deployment:{success|skipped, phase, image, evidence, blueprint,...}} |
-| `installation_doc_node` | graph.installation_doc_node | Synthesises `docs/INSTALLATION.md`; then runs the v5 traceability audit and sets `traceability_blocked`. **PASS-THROUGH (`{}`) unless `state["install_doc"]` is true** (= `--install-doc`, else `--new-build`, forced on for agile `teane patch`). NB the traceability audit lives inside this node, so it is skipped too when `install_doc` is false | `installation_doc_path`, `budget_remaining_usd`, `exit_code` (on audit block), `loop_counter`{traceability_block_cycles}, ns{traceability_blocked, ...} |
+| `installation_doc_node` | graph.installation_doc_node | Synthesises `docs/INSTALLATION.md`; then runs the v5 traceability audit and sets `traceability_blocked`. **PASS-THROUGH (`{}`) unless `state["install_doc"]` is true** (= `--install-doc`, else `--new-build`; `teane patch` defaults it on). NB the traceability audit lives inside this node, so it is skipped too when `install_doc` is false | `installation_doc_path`, `budget_remaining_usd`, `exit_code` (on audit block), `loop_counter`{traceability_block_cycles}, ns{traceability_blocked, ...} |
 
-**Fields not tied to one node.** `run_graph()` / `create_initial_state()` seed the configuration snapshots (`sandbox_config`, `lintgate_config`, `deployment_config`, `diagnostics_config`, `post_mortem_config`, `test_generation_config`, `acceptance_config`, `decomposition_config`, `speculative_config`, `compiler_config`, `repo_memory_config`, `repo_index_config`, `llm_dispatch_config`, `harness_config`, `full_config`, `change_requests_config`, `deployment_defaults`) and the run flags (`flow`, `generate_specs`, `decomposition_enabled`, `commit_on_story`, `story_batch_size`, `story_repair_cap`, `dev_deployment`, `change_request_mode`, `change_requests_dir_abs`, `archive_target_dir`, `install_doc`). `compiler_node` also overwrites `build_command`, `sandbox_config` and `allow_network` when it adapts the toolchain or image. `loop_counter` is written by most nodes (not by `lintgate_node`, `speculative_node`, `decomposition_node`, `spec_reconciler_node`, `traceability_node`, `batch_planner_node`, the discovery nodes or `test_node`); `node_state` by nearly all.
+**Fields not tied to one node.** `run_graph()` / `create_initial_state()` seed the configuration snapshots (`sandbox_config`, `lintgate_config`, `deployment_config`, `diagnostics_config`, `post_mortem_config`, `test_generation_config`, `acceptance_config`, `decomposition_config`, `speculative_config`, `compiler_config`, `repo_index_config`, `llm_dispatch_config`, `harness_config`, `full_config`, `change_requests_config`, `deployment_defaults`) and the run flags (`flow`, `generate_specs`, `commit_on_story`, `story_batch_size`, `story_repair_cap`, `dev_deployment`, `change_request_mode`, `change_requests_dir_abs`, `archive_target_dir`, `install_doc`). `compiler_node` also overwrites `build_command`, `sandbox_config` and `allow_network` when it adapts the toolchain or image. `loop_counter` is written by most nodes (not by `lintgate_node`, `speculative_node`, `decomposition_node`, `spec_reconciler_node`, `traceability_node`, `batch_planner_node`, the discovery nodes or `test_node`); `node_state` by nearly all.
 
 **Declared-key caveat.** LangGraph silently drops a returned key that is not declared on the `AgentState` TypedDict. Several keys that nodes return or read are not declared (see §6.1), so they do not persist across nodes.
 
@@ -1416,7 +1404,7 @@ Package data shipped in the wheel (`[tool.setuptools.package-data]`): `model_pri
 
 **Trade-off**: Adds significant pre-generation latency and LLM token cost. The interview runs only where there is no pre-flight specification (change-request mode): `create_initial_state` skips it whenever `cmd_run` synthesised or reused one.
 
-**Open questions on a build from `product_spec/`** (`harness/spec_questions.py`, `cli._answer_spec_questions`): the reviewer's `followup_questions` and lines marked open are answered after the review and before the specification check; the contradictions the check left (`open-contradiction` rows) after it, followed by another check. With the flag the check leaves every contradiction it confirms as a row for the person (`ask_conflicts`, stamped `decide=ask`), including those between two rules, and one found after their answers is asked once more (`cli._settle_contradictions`, also after an edit at the requirements gate). An answered contradiction's row is removed before the rewrite, and put back if the rewrite is refused. One planning call drafts an answer to each from the product specification (for the architecture, the requirements), the workspace and stack, or experience, preferring the simplest. `--spec-discovery true` asks a person to confirm or replace each draft on the HITL channel (the check then leaves contradictions for them) and refuses to start when nobody can be asked; otherwise the drafts are applied and stated as assumptions. `graph._work_in_answers` folds them into the document, losing nothing (else they stay in an "Answers to open questions" section), and `docs/SPEC_QUESTIONS.md` records each. The record is added to, not replaced; a rebuild, which deletes `docs/`, carries a person's answers over (`spec_questions.person_answers` / `restart`), and they are given to later drafts. A `--reuse-specs` run asks only with the flag, about what is still open in the reused requirements and architecture. In the graph's interview (change requests, generated specifications) the same flag decides who answers (`cli.discovery_interview_node`, state `harness_answers_discovery`).
+**Open questions on a build from `product_spec/`** (`harness/spec_questions.py`, `cli._answer_spec_questions`): the reviewer's `followup_questions` and lines marked open are answered after the review and before the specification check; the contradictions the check left (`open-contradiction` rows) after it, followed by another check. With the flag the check leaves every contradiction it confirms as a row for the person (`ask_conflicts`, stamped `decide=ask`), including those between two rules, and one found after their answers is asked once more (`cli._settle_contradictions`, also after an edit at the requirements gate). An answered contradiction's row is removed before the rewrite, and put back if the rewrite is refused. One planning call drafts an answer to each from the product specification (for the architecture, the requirements), the workspace and stack, or experience, preferring the simplest. A draft that defers, postpones or drops something the product specification asks for is refused: a draft with such wording is checked against the product specification by one more call, asked again once with the reason, and left open if the second answer still takes it away (`spec_questions._keep_what_the_product_spec_asks`; a person's own earlier answer is not second-guessed). `--spec-discovery true` asks a person to confirm or replace each draft on the HITL channel (the check then leaves contradictions for them) and refuses to start when nobody can be asked; otherwise the drafts are applied and stated as assumptions. `graph._work_in_answers` folds them into the document, losing nothing (else they stay in an "Answers to open questions" section), and `docs/SPEC_QUESTIONS.md` records each. The record is added to, not replaced; a rebuild, which deletes `docs/`, carries a person's answers over (`spec_questions.person_answers` / `restart`), and they are given to later drafts. A `--reuse-specs` run asks only with the flag, about what is still open in the reused requirements and architecture. In the graph's interview (change requests, generated specifications) the same flag decides who answers (`cli.discovery_interview_node`, state `harness_answers_discovery`).
 
 A run stopped at a question records the answers given as `person, to apply` and the rest as `*(open)*` in `docs/SPEC_QUESTIONS.md`; the next run that reuses the documents applies and answers them (`spec_questions.pending`), and requirement answers given then are worked into the kept architecture too. A question is recognised across runs by its text, or for a contradiction by its story and criterion (the two rules, in either order). A person's answer stands while the product specification is the one it was given for. Drafting takes `node_throttle.spec_questions_per_call` questions per call. With the flag, the graph's two requirements checks (after the review, and after a hand edit at the gate) also leave contradictions to the person (`graph._check_for_gate`).
 
@@ -1703,7 +1691,7 @@ A run stopped at a question records the answers given as `person, to apply` and 
 
 ### 5.41 Repository Semantic Retrieval (FR-056)
 
-**Decision**: `harness/repo_index.py` ships two backends behind an `IndexBackend` ABC: `TfidfBackend` (default, zero-dep, deterministic, identifier-aware tokenisation that splits CamelCase / snake_case into sub-tokens) and `OpenAIEmbeddingsBackend` (opt-in via `OPENAI_API_KEY`; falls back to TF-IDF on missing key). Index storage: SQLite at `~/.harness/repo_index/repo_index.db` with `(workspace_id, file_path, chunk_index, file_sha, content, vector_json)`. `planning_node` calls `async_query_top_chunks` once per dispatch and injects the top-K chunks as a system message capped at `inject_max_bytes`. CLI: `teane index {build, status, clear}`.
+**Decision**: `harness/repo_index.py` ships two backends behind an `IndexBackend` ABC: `TfidfBackend` (default, zero-dep, deterministic, identifier-aware tokenisation that splits CamelCase / snake_case into sub-tokens) and `OpenAIEmbeddingsBackend` (opt-in via `OPENAI_API_KEY`; falls back to TF-IDF on missing key). Index storage: SQLite at `~/.harness/repo_index/repo_index.db` with `(workspace_id, file_path, chunk_index, file_sha, content, vector_json)`. The patching and repair dispatches call `async_query_top_chunks` (`_inject_repo_index_grounding`) once per dispatch and injects the top-K chunks as a system message capped at `inject_max_bytes`. CLI: `teane index {build, status, clear}`.
 
 **Rationale**: `harness/impact.py` is AST-only ("which symbols reference this function"); semantic retrieval complements it with "which other code chunks are semantically similar to the prompt". TF-IDF is the right default — deterministic, no API cost, no model download, identifier-aware tokenisation works surprisingly well on code. OpenAI embeddings is the upgrade path; both backends share the same storage schema so swapping is config-only.
 
@@ -1711,7 +1699,7 @@ A run stopped at a question records the answers given as `person, to apply` and 
 
 ### 5.42 Per-Repository Session Memory (FR-057)
 
-**Decision**: `harness/repo_memory.py` writes a flat markdown log per repository at `~/.harness/memory/<repo_id>.md`, where `repo_id` is the first 16 hex chars of `sha256(git remote get-url origin)` (or the workspace path when no remote). Each session ends with an append (prompt summary, modified files, exit code) atomically via `tempfile + os.replace`. Read happens at `planning_node` start; recent entries inject as an extra system message. FIFO trim by `## Session` boundary keeps the file under `memory.max_bytes`.
+**Decision**: `harness/repo_memory.py` writes a flat markdown log per repository at `~/.harness/memory/<repo_id>.md`, where `repo_id` is the first 16 hex chars of `sha256(git remote get-url origin)` (or the workspace path when no remote). Each session ends with an append (prompt summary, modified files, exit code) atomically via `tempfile + os.replace`. `teane chat` reads it into its session as an extra system message and the post-mortem rules read it; the build and patch prompts do not. FIFO trim by `## Session` boundary keeps the file under `memory.max_bytes`.
 
 **Rationale**: LangGraph checkpoints resume one thread only — there's no per-repo "what we learned last time". A small markdown log gives the planner continuity across sessions for free. The `git remote get-url origin` identity makes the log portable across clones of the same repo so cross-machine continuity works without operator config.
 
@@ -1798,7 +1786,7 @@ batch_planner_node
 
 A new `batch_modified_files: list[str]` state field is populated by `patching_node` / `repair_node` returns. Consumer nodes (`code_review_node`, `test_generation_node`, `lintgate_node`) read their inputs through `_scope_files_for_consumer(state)` which returns `batch_modified_files` when `current_batch_id > 0` and the list is non-empty, else falls back to the cumulative `modified_files`. The session-wide list stays the source of truth for git staging and traceability.
 
-**Rationale**: A 3-story batch dropped from running the verification chain 3 times to running it once. Per-story file scoping eliminates the "batch-2 review re-reads files batch-1 already reviewed" redundancy. The pre-batch monolithic flow (when no batch is active) is preserved bit-for-bit — every helper degrades to the historical behaviour when `current_batch_id == 0`.
+**Rationale**: A 3-story batch dropped from running the verification chain 3 times to running it once. Per-story file scoping eliminates the "batch-2 review re-reads files batch-1 already reviewed" redundancy. The no-batch behaviour (deploy and test runs, or before a batch is planned) is preserved bit-for-bit — every helper degrades to the historical behaviour when `current_batch_id == 0`.
 
 **Trade-off**: Failure attribution at compile/review time is now batch-level rather than story-level. The harness compensates by stamping `file_links.batch_id` at apply time (schema v2 migration) so a per-batch repair can still join compile errors back to the owning story via `story_state.files_for_batch(batch_id)`.
 
@@ -1891,9 +1879,9 @@ A crash during acceptance or the unit tier therefore resumes at `code_review_nod
 
 ### 5.60 Four-Target CLI + Closed-Loop E2E Testing (FR-072 / FR-073)
 
-**Decision**: The legacy `run` verb is split into four targets that pin `args.flow` before delegating to the shared engine: `build` (greenfield reset), `patch` (brownfield reconcile; `--agile` optional on the same flow), `deploy` (compose synthesis + health checks), `test` (Playwright e2e against the deployed stack, prereq-gated on a prior clean tracked flow via `flow_state`). E2e failures emit `CR-DEFECT-*` change-request files, making `build → deploy → test → patch` a closed loop with no operator authorship in between. `_resolve_cli_exit_code` maps outcomes to deterministic exit codes (0/1/2/3/4) for CI chaining.
+**Decision**: The legacy `run` verb is split into four targets that pin `args.flow` before delegating to the shared engine: `build` (greenfield reset), `patch` (brownfield reconcile; story decomposition on the same flow), `deploy` (compose synthesis + health checks), `test` (Playwright e2e against the deployed stack, prereq-gated on a prior clean tracked flow via `flow_state`). E2e failures emit `CR-DEFECT-*` change-request files, making `build → deploy → test → patch` a closed loop with no operator authorship in between. `_resolve_cli_exit_code` maps outcomes to deterministic exit codes (0/1/2/3/4) for CI chaining.
 
-**Rationale**: `flow` is now the single dimension the harness branches on for target-specific behavior (deployment edges, test prereqs, brownfield-only subsystems like the LSP pool) — orthogonal to agile/waterfall, which toggles story decomposition within a flow.
+**Rationale**: `flow` is now the single dimension the harness branches on for target-specific behavior (deployment edges, test prereqs, brownfield-only subsystems like the LSP pool) — every flow that builds decomposes into stories.
 
 **Trade-off**: Four entry points share one engine (`cmd_run`), so target-specific pinning must happen before delegation — a new target must pin `flow` first or inherit build semantics.
 
@@ -2209,7 +2197,7 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 **Decision**: `compiler_node` records every red full-suite pytest run of a batch (`loop_counter["verified_states"]`: the failing tests, read from the unfiltered short summary and only when its rows match the closing counts), and `repair_node` records what it overwrites afterwards. `park_blocker` restores the recorded state whose failures are all among those failing now (fewest first, latest of equals), then parks only the tests failing in it; a park that marks nothing is rolled back. Only files repair patched are restored; nothing is restored over one of them that something else has since changed. States are dropped by a run whose tests all pass, by a park, and by a manual-edit resume. Targeted-tests-first (`compiler.targeted_tests_first`) now takes its selectors from the same complete list (`node_state["pytest_failing_nodeids"]`) instead of the diagnostics, which keep one failure per file and error type, and runs the full suite as soon as any selector passes. **Rationale**: lumina 01a23d2a rewrote one service for nine minutes to satisfy two impossible tests; only those two were re-run, three others broke unseen, and parking sealed in the damaged code. **Trade-off**: edits made while chasing are lost even if one was an improvement no test shows. A fix proved by a passing test is kept, because progress triggers a full run. States live in the checkpoint, sized by the files repair touched.
 
 ### 5.114 A Headless Gate Is Not a Developer
-**Decision**: When nobody can be asked (`--hitl-repair=false`, `CI`, `HARNESS_AUTO_APPROVE` or no TTY), `hitl_menu_loop` prints no menu; it logs what the menu would have said as one record. Every stop the harness then makes by itself (out of budget, a spent auto-resume cap, an invalid decomposition) is a **suspend** (`cli._stop_headless_run`): nothing is rolled back, and `hitl_abandon` is set only by a developer choosing `[q]`. A budget stop still gives exit code 3. `node_state["hitl_terminated_reason"]` names the stop, so `route_after_hitl` and the log do not credit it to a developer; resume clears it and `budget_terminated`, and after a cap stop also clears the per-file stuck trackers. **Rationale**: the budget path picked `[q]`, whose confirmation is answered "no" with nobody to ask, so it re-entered the gate forever. Out of money is not a decision to discard the work. **Trade-off**: a resumed session keeps its checkpointed budget of zero; spending more needs a new run with a higher `token_budget.hard_cap_usd`. The auto-resume counts also stay spent, so a resume after a cap stop gets one more repair attempt. Under `--git true` the unfinished work stays on the session's patch branch.
+**Decision**: When nobody can be asked (`--hitl-repair=false`, `CI`, `HARNESS_AUTO_APPROVE` or no TTY), `hitl_menu_loop` prints no menu; it logs what the menu would have said as one record. An auto-resume that follows a resume after which no repair patch landed, for the same blocker, is refused beyond `hitl.auto_resume_futile_cap` (default 1): it would start from the same files and diagnostics (`loop_counter.real_patches_landed`, `hitl_last_auto_resume`; the banner says so and offers no cap to raise). The judge's must-modify list leaves out a file the judge only mentions in its text when repair has already answered it with a no-op (`graph._effective_judge_named_files(already_correct=)`). Every stop the harness then makes by itself (out of budget, a spent auto-resume cap, an invalid decomposition) is a **suspend** (`cli._stop_headless_run`): nothing is rolled back, and `hitl_abandon` is set only by a developer choosing `[q]`. A budget stop still gives exit code 3. `node_state["hitl_terminated_reason"]` names the stop, so `route_after_hitl` and the log do not credit it to a developer; resume clears it and `budget_terminated`, and after a cap stop also clears the per-file stuck trackers. **Rationale**: the budget path picked `[q]`, whose confirmation is answered "no" with nobody to ask, so it re-entered the gate forever. Out of money is not a decision to discard the work. **Trade-off**: a resumed session keeps its checkpointed budget of zero; spending more needs a new run with a higher `token_budget.hard_cap_usd`. The auto-resume counts also stay spent, so a resume after a cap stop gets one more repair attempt. Under `--git true` the unfinished work stays on the session's patch branch.
 
 ### 5.115 A Screen Criterion Is Not Verified by an API Test (FR-096, ADR-0016 phase 1)
 
@@ -2325,7 +2313,6 @@ AgentState                            (TypedDict, total=False — 80 fields)
 ├── decomposition_config: dict[str, Any]     # config["decomposition"] (ADR-0007)
 ├── speculative_config: dict[str, Any]       # config["speculative"]
 ├── llm_dispatch_config: dict[str, Any]      # config["llm_dispatch"] (e.g. continue_on_length per role)
-├── repo_memory_config: dict[str, Any]       # config["memory"] — per-repo session memory
 ├── repo_index_config: dict[str, Any]        # config["repo_index"] — semantic retrieval
 ├── retrieval_tools_config: dict[str, Any]   # config["retrieval_tools"] — native tool-loop search tools
 ├── change_requests_config: dict[str, Any]   # config["change_requests"] (reverse_engineer_budget_usd)
@@ -2356,11 +2343,10 @@ AgentState                            (TypedDict, total=False — 80 fields)
 ├── change_request_files: list[dict] # [{cr_id: int, original_name: str, abs_path: str}], sorted by cr_id
 ├── archive_target_dir: str          # change_requests/applied/<session-id>/
 │
-│  ── Agile story mode (decomposition + per-batch verification; see §6.7) ──
-├── decomposition_enabled: bool      # Route ARCHITECTURE gate → decomposition_node instead of patching_node
+│  ── Stories (decomposition + per-batch verification; see §6.7) ──
 ├── stories_db_path: str             # Absolute path of the shared story DB (= story_state.state_db_path(), ~/.harness/state.db or $TEANE_STATE_DB)
 ├── current_story_id: str            # Story key being patched ("" outside story mode)
-├── current_batch_id: int            # batches.id of the active batch; 0 = monolithic/non-batch mode
+├── current_batch_id: int            # batches.id of the active batch; 0 = no batch planned yet
 ├── story_defects_open: int
 ├── story_scope_files: list[str]
 ├── story_modified_baseline: list[str]       # modified_files snapshot when story_loop picked the story (file attribution)
@@ -2547,9 +2533,9 @@ schedule.db
 
 ### 6.7 Story State Store (`~/.harness/state.db`)
 
-The Agile/story pipeline (decomposition, batches, per-batch verification, traceability, acceptance verification) persists to a single **harness-global, multi-workspace** SQLite file, `harness/story_state.py`. Path resolution (`story_state.state_db_path()`): `$TEANE_STATE_DB` if set (tests redirect it per `tmp_path`; an operator may point it at a shared mount), else `~/.harness/state.db`. It is opened with the stdlib `sqlite3` module, WAL, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`. The LLM never composes SQL; all access goes through typed helpers that take the workspace identifier explicitly. `AgentState.stories_db_path` carries the resolved path.
+The story pipeline (decomposition, batches, per-batch verification, traceability, acceptance verification) persists to a single **harness-global, multi-workspace** SQLite file, `harness/story_state.py`. Path resolution (`story_state.state_db_path()`): `$TEANE_STATE_DB` if set (tests redirect it per `tmp_path`; an operator may point it at a shared mount), else `~/.harness/state.db`. It is opened with the stdlib `sqlite3` module, WAL, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`. The LLM never composes SQL; all access goes through typed helpers that take the workspace identifier explicitly. `AgentState.stories_db_path` carries the resolved path.
 
-**Workspace scoping.** Every top-level table carries `workspace TEXT NOT NULL`, whose value is the workspace folder's **basename** ("app name", `app_name_for_workspace`; `""`, `.`, `..` raise). The DB is shared by every workspace teane has touched, and the basename is assumed unique machine-wide: two workspaces with the same folder name WILL share rows. Natural keys are unique per workspace (`UNIQUE(workspace, story_key)`, `UNIQUE(workspace, feature_key)`, `UNIQUE(workspace, req_key)`). Child/link tables without their own `workspace` column are scoped through their FK to a scoped parent. `--new-build` calls `purge_state_db(workspace)` (rows for that app only); `teane purge --all` calls `purge_state_db_all()` (every row, schema kept). `workspace_is_agile_managed()` (any `stories` row for the app) is the default for `teane patch --agile`.
+**Workspace scoping.** Every top-level table carries `workspace TEXT NOT NULL`, whose value is the workspace folder's **basename** ("app name", `app_name_for_workspace`; `""`, `.`, `..` raise). The DB is shared by every workspace teane has touched, and the basename is assumed unique machine-wide: two workspaces with the same folder name WILL share rows. Natural keys are unique per workspace (`UNIQUE(workspace, story_key)`, `UNIQUE(workspace, feature_key)`, `UNIQUE(workspace, req_key)`). Child/link tables without their own `workspace` column are scoped through their FK to a scoped parent. `--new-build` calls `purge_state_db(workspace)` (rows for that app only); `teane purge --all` calls `purge_state_db_all()` (every row, schema kept). `workspace_is_agile_managed()` (any `stories` row for the app) tells a workspace this harness built from one it did not (test-data and dashboard labels only).
 
 **Key canonicalisation.** Story keys and requirement keys are stored zero-padded canonical (`STORY-001`, `FR-007`, `NFR-SEC-001`, `STORY-NFR-003`); AC keys as `<canonical story>.AC-<n>` (`STORY-003.AC-2`, tail not padded). `_canon` / `_canon_ac` (wrapping `harness.req_ids`) fold either spelling at every public helper boundary.
 
@@ -2773,7 +2759,7 @@ Relationship summary: `features 1─* stories`; `features 1─* batches`; `batch
 | `traceability` | End-of-run traceability gate (`enforce`, `enforce_reqs`, `enforce_acs`, gap-fill, semantic review) |
 | `planning` | `embed_constraint_nfrs` (ADR-0004), `scoped_spec_context` (ADR-0008) |
 | `fanout` | Parallel-agent fan-out defaults |
-| `compiler` | Prod-import smoke check, route check, targeted-tests-first (§5.113), advisory exit codes |
+| `compiler` | Prod-import smoke check (it skips scripts that only run inside a host tool, such as Alembic's `env.py`: `graph._is_tool_hosted_script`), route check, targeted-tests-first (§5.113), advisory exit codes |
 | `patcher` | Read-before-edit invariant, structured tool-use, root files |
 | `coverage`* | Generated-app coverage gate (`min_pct`, `enforce`) |
 | `impact`*, `languages`* | Accepted by the validator; no consumer reading these exact keys was found (see CAVEATS) |
@@ -2788,8 +2774,7 @@ Relationship summary: `features 1─* stories`; `features 1─* batches`; `batch
 | `deployment`* | `enabled`, `compose_file`, health-check interval/timeout |
 | `deployment_defaults` | Optional org-wide deployment policy (`network`/`storage`/`secrets`/`infra_sync`) treated as resolved by discovery (FR-048) |
 | `change_requests`* | `reverse_engineer_budget_usd` (default $0.50) (FR-046) |
-| `agile` | Top-level default for engaging story decomposition + per-batch TDD (shipped `true`) |
-| `agile_defaults` | `batch_size`, `commit_on_story`, `repair_cap` (the old `--story-*` flags were removed) |
+| `agile_defaults` | `batch_size`, `foundation_batch_size`, `commit_on_story`, `repair_cap` |
 
 The `build_command` key was removed (the build command is auto-wired from workspace markers).
 
@@ -2875,7 +2860,7 @@ Note: `~/.harness/runs/` and `~/.harness/snapshots/` may exist on a machine but 
 
 ### 5.120 One API Contract, Agreed Before the Code (FR-104, FR-105, ADR-0018)
 
-**Decision**: `harness/api_contract.py` owns one fenced JSON block in SPEC_ARCHITECTURE.md (`api_contract` with `endpoints`, `common_errors`, `error_body`; `test_seams`). The synthesis prompt asks for it (`INSTRUCTION`, and `SEAMS_INSTRUCTION` for a Python backend). `unmet` lists, one entry per endpoint, status, code and parameter: no block while the requirements name requests (the application's own: not another host, a wildcard, `/`, or one ruled out in assumptions or out-of-scope text); an unreadable block; an endpoint with no success status or example; a request with no endpoint; and, for a criterion whose When step names one endpoint, the first status of its Then step, the error codes with it and, for a success, an undeclared query parameter; a 401 while `test_seams.auth` is null. `contract_check.contract_divergences` includes these, so the review and `_contract_passes` close them. A contract pass is written only when `closes_gaps` (fewer unmet entries and missing names, or a block that can now be read) and `loosened` finds no declared type opened up to any text; a rewrite that drops most endpoints or `test_seams` is refused. Example values not of their declared type (`misfits`) are never given to a rewrite. What is left is written to `docs/API_CONTRACT_CHECK.md`. The acceptance-test writer gets the block whole (`StoryAcceptanceContext.api_contract`), outside the capped architecture excerpt. A `teane patch` run changes code the block no longer describes, so `patching_node` retires it (`api_contract.supersede`, `.teane/contract_superseded`, committed or rolled back with the change) and the test writer is no longer given it; a new build wipes `.teane/`. Once the workspace has code, no block is asked for where there is none.
+**Decision**: `harness/api_contract.py` owns one fenced JSON block in SPEC_ARCHITECTURE.md (`api_contract` with `endpoints`, `common_errors`, `error_body`; `test_seams`). The synthesis prompt asks for it (`INSTRUCTION`, and `SEAMS_INSTRUCTION` for a Python backend). `unmet` lists, one entry per endpoint, status, code and parameter: no block while the requirements name requests (the application's own: not another host, a wildcard, `/`, or one ruled out in assumptions or out-of-scope text); an unreadable block; an endpoint with no success status or example; a request with no endpoint; and, for a criterion whose When step names one endpoint, the first status of its Then step, the error codes with it and, for a success, an undeclared query parameter; a 401 while `test_seams.auth` is null. `contract_check.contract_divergences` includes these, so the review and `_contract_passes` close them. A contract pass is written only when `closes_gaps` (fewer unmet entries and missing names, or a block that can now be read) and `loosened` finds no declared type opened up to any text; a rewrite that drops most endpoints or `test_seams` is refused. Example values not of their declared type (`misfits`) are never given to a rewrite. What is left is written to `docs/API_CONTRACT_CHECK.md`. The acceptance-test writer gets the block whole (`StoryAcceptanceContext.api_contract`), outside the capped architecture excerpt. A `teane patch` run changes code the block no longer describes, so `patching_node` retires it (`api_contract.supersede`, `.teane/contract_superseded`, committed or rolled back with the change) and the test writer is no longer given it; a new build wipes `.teane/`. Once the workspace has code, no block is asked for where there is none. Two further `unmet` items read the response: a response key a story names for an endpoint (`story_bodies`: a requirements line naming one request and a 2xx body in braces) that the contract's success body lacks (`body`), and an endpoint whose success body holds more than one list and has no `notes` saying what each holds and whether a record is in more than one (`notes`). The second exists because code and tests were each written from a different reading of `today` beside `groups` (lumina 01a2682c); the acceptance prompt tells the test writer to arrange data and assert by `notes`.
 
 **Trade-off**: request bodies and response fields are not compared, a criterion with a code block between its steps is not read past it, and a leftover difference does not stop the build.
 
@@ -2884,3 +2869,9 @@ Note: `~/.harness/runs/` and `~/.harness/snapshots/` may exist on a machine but 
 **Decision**: At the start of `patching_node` in a new build, `app_shell.seed` writes an empty application for each half whose entry file the inventory names (`server/app/main.py`, `client/src/App.tsx`) and which has no source, records what it wrote in `.teane/shell.json`, and `graph._ensure_app_shell` locks, installs, calls `create_app()` and builds the client. A failure is logged and the build goes on. While a shell file is unchanged (the client entry files the sync seeds included) `CREATE_FILE` replaces it. Wherever the harness asks whether work exists (source-file checks, batch recovery, test generation, screen checks) a file it owns or an unchanged shell file does not count (`app_shell.scaffold`). The story scope check first sets aside what the story has nothing to do to (`app_shell.nothing_to_write`: harness files and the shell's complete files: `__init__.py`, `clock.py`, `main.tsx`, `index.css`, `index.html`); a story whose scope is only those is not judged. While `main.py` or `App.tsx` is unchanged it is shown to the patching model, the inventory check reports it as missing, `_client_build_gate` fails a frontend that has components but an empty `App.tsx` (`APP_NOT_MOUNTED`), and a run that ends so is partial (`app_unwritten`). "Unchanged" ignores spacing, semicolons, quotes and trailing commas, so a formatter does not write a file. The shell's files are committed and rolled back with the run's (`cli._git_paths`) but kept out of `modified_files`, so the story that first writes one has it in its batch. `GitGuardian` leaves ignored paths out of `git add`, which fails when one is named. `build.app_shell` (default true) turns it off.
 
 **Trade-off**: it proves the toolchain, not the stories' code.
+
+### 5.122 Specify and Build in Layers (FR-107, ADR-0019)
+
+**Decision**: `harness/layering.py` reads the requirements' layers: the foundation as one epic (`**Layer:** foundation`, listed first), each feature of the other epics declaring `interface` or `experience`, every story taking its feature's layer, an experience story naming what it builds on (`**Uses:**`). `divergences` lists, certain because read from the text, what is wrong (no layer, wrong epic or order, an experience story that owns an endpoint contract or asserts an HTTP status, two owners of an endpoint, a missing `Uses`, no logging-and-tracing enabler for an application with endpoints). `review_and_revise_spec` adds them to the requirements critique (its rewrite is given the Layers instructions and may regroup epics), and `_layering_passes` rewrites again (also called before the review by `graph.settle_layering`, so a run with no reviewer, or whose critique failed, is still layered; a rewrite of an unlayered document is written when it fixes the structure even if per-story findings remain), up to `node_throttle.spec_layering_rewrite_passes` times, each pass written only when it closes at least one finding without making more, and loses nothing (`_rewrite_losses(regroup=True)`: epics may change; features, stories, criteria and hand-check rows may not). `layering.check` runs after the requirements stage's other rewrites, writes what is left to `docs/LAYERING_CHECK.md`, and stops the run (before the planner) only when a feature or story has no layer or a generated document declares none. `spec_reconciler._apply_layers` stores features sorted by layer, writes each story's dependencies from the layers (`layering.dependencies`; the planner's upward edges are dropped), and gives every unowned file of the architecture inventory to the story that owns its layer (`scope_additions`). `batch_planner_node` takes at most `agile_defaults.foundation_batch_size` stories for a foundation batch; `batch_commit_node` stops the run at the seal that blocks a foundation story (`foundation_blocked_keys`, `route_after_batch_commit` to `traceability_node`, exit code 1). `_build_story_preamble` gives each story its layer note and an "Already built" outline (`node_throttle.layer_outline_chars`), so it edits a file rather than writes a second copy. Foundation criteria get no acceptance scenario (`deferred:not-runtime`, "foundation: covered by unit tests", decided by layer in `acceptance_node`); interface criteria get HTTP scenarios and experience criteria screen tests (`screen_criteria.sync_checks` adds `screen` to every experience criterion and to none below it); each layer's unit tests are for its own files. `cli._report_layers` ends the run with what was completed, partial or not started. `spec_source` records `layers: 1`, so older documents are regenerated. **Overlapping stories (ADR-0021)**: after layering, `graph.settle_overlap` (`harness/spec_overlap.py`) shows one planning call every story's criteria and the pairs that read alike (`node_throttle.spec_overlap_similarity_percent`), and applies the criteria it proposes to remove or cut down when both criteria exist, the covering one stays, neither is an `[NFR:...]` copy, a story keeps at least one criterion and a reduction states no new value (`spec_criteria.remove_criterion`, `spec_criteria.rewrite`); no story is removed. `node_throttle.spec_overlap_passes` (default 2, 0 = off); the record is `docs/SPEC_OVERLAP.md`. **Reachability**: in an application with endpoints, a screen story that needs a server function no endpoint story names is a layering finding (`layering.unreachable`), so the rewrite adds the endpoint and records the assumption; contracts are read from `**Contract:**` lines and `**Contracts:**` lists.
+
+**Trade-off**: the strict order puts the first screen late (the empty app is built and started first, FR-106); a blocked foundation story ends the run; the foundation's unit tests describe the code as written (the unit tier is characterisation, ADR-0010); a document with no layer is built as before only when it was not generated in this run.

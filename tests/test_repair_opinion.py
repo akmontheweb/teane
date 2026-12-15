@@ -190,3 +190,11 @@ def test_a_proved_contradiction_shows_both_sides_and_the_criteria():
 def test_half_a_proof_is_no_proof(junk):
     assert ro.describe_contradiction(junk) == ""
     assert notice(contradiction=junk) == ""
+
+
+@pytest.mark.parametrize("raw", [
+    "", "no json here", '{"real_blocker": "a", }', '{"real_blocker": ', "}{",
+    '{"real_blocker": ["a"]}', '{"recommendation": "edit a.py"}',
+])
+def test_an_answer_that_names_no_readable_cause_is_no_opinion(raw):
+    assert ro.parse(raw) is None

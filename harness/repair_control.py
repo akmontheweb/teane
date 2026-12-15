@@ -20,6 +20,13 @@ A rebuild moved the episode forward when a failure is gone **for the first
 time**, or fewer failures are left than ever before. A failure that went, came
 back and went again is the loop going round, not forward.
 
+One fault can hide the rest: a module that does not import shows one error in
+place of forty failing tests. When everything that was failing gives way to
+fewer, other failures, what it gave way to is followed as a stretch of its own
+and the tally before it is set aside (``behind``). If any of the old failures
+show again they were hidden, not fixed, and that tally is taken up where it
+was left.
+
 An episode begins with the first failing build after a green one and ends with
 the next green build, a sealed or parked batch, or a person resuming the run.
 """
@@ -34,6 +41,9 @@ KEY = "repair_history"
 #: ``{file: times its content returned to an earlier state}``, kept by
 #: ``graph._detect_state_reverts`` and passed to :func:`decide` as ``cycling``.
 CYCLES_KEY = "file_revert_counts"
+#: The second opinion on the episode's failure (``harness.repair_opinion``),
+#: also read by the post-mortem and the test author.
+OPINION_KEY = "last_reflection_verdict"
 
 # How a repair round ended (see :func:`record`).
 LANDED = "landed"        # at least one edit changed a file
@@ -52,8 +62,8 @@ class Limits:
 
     #: Rebuilds in a row without progress before the run stops.
     stall_rounds: int = 5
-    #: Rounds that did not bring the failures to a new low before it stops,
-    #: however much each of them seemed to move.
+    #: Rounds, in all, that brought the failures to no new low before it
+    #: stops, however much each of them seemed to move.
     ceiling_rounds: int = 20
     #: Rebuilds without progress before the model is asked to think. 0 = never.
     think_after: int = 2
@@ -111,7 +121,8 @@ def _history(raw: Any) -> dict[str, Any]:
         "count": 0,            # failures at the last rebuild
         "lowest": None,        # fewest failures so far
         "stalled": 0,          # rebuilds in a row without progress
-        "not_lower": 0,        # rounds that reached no new low
+        "not_lower": 0,        # rounds, in all, that reached no new low
+        "behind": [],          # tallies set aside (see "hide" above)
         "pending": 0,          # rounds taken since the last rebuild
         "pending_free": 0,     # ... of which cost no model call
         "unlanded": 0,         # rounds in a row that changed nothing
@@ -123,6 +134,24 @@ def _history(raw: Any) -> dict[str, Any]:
     return base
 
 
+#: What is set aside while other failures may be hiding the old ones.
+_TALLY = ("failing", "count", "lowest", "stalled")
+
+
+def _uncover(h: dict[str, Any], now: set[str]) -> None:
+    """Take up the tally set aside for failures that show again."""
+    for i, tally in enumerate(h["behind"]):
+        if now & set(tally["failing"]):
+            # What hid them, and anything set aside since, has gone. That is
+            # no credit: fixing it only brings back what was there.
+            seen = set(h["failing"]).union(
+                *(t["failing"] for t in h["behind"][i + 1:]))
+            h["went"] = sorted(set(h["went"]) | (seen - now))
+            h.update(tally)
+            h["behind"] = h["behind"][:i]
+            return
+
+
 def _id(failure: str) -> str:
     return hashlib.sha1(failure.encode("utf-8", "replace")).hexdigest()[:12]
 
@@ -130,34 +159,39 @@ def _id(failure: str) -> str:
 def observe(raw: Any, failures: Iterable[str], count: int) -> dict[str, Any]:
     """The history after a failing rebuild.
 
-    ``failures`` identifies what is failing without line numbers
-    (``graph._failure_identity``); ``count`` is how many diagnostics there are.
+    ``failures`` identifies what is failing (``graph._failure_identity``);
+    ``count`` is how many failures there are (``graph._failure_count``).
     Called again on the same rebuild it changes nothing further.
     """
     h = _history(raw)
     now = {_id(f) for f in failures} or {_UNLOCATED}
     count = max(1, int(count or 0))
-    before, went = h["failing"], set(h["went"])
-    new_low = h["lowest"] is None or count < h["lowest"]
+    if h["failing"] is None:
+        return {**h, "failing": sorted(now), "count": count, "lowest": count}
+    if now != set(h["failing"]):
+        _uncover(h, now)
 
-    if before is not None:
-        gone = set(before) - now
-        progress = bool(gone - went) or new_low
+    before, went = set(h["failing"]), set(h["went"])
+    gone = before - now
+    replaced = gone == before
+    hides = replaced and count < h["count"]
+    new_low = count < h["lowest"]
+    if hides:
+        h["behind"] = [*h["behind"], {k: h[k] for k in _TALLY}]
+        h["stalled"] = 0
+    else:
         if h["pending"]:
             # Rebuilds, not rounds: the type checker can ask for several
             # rounds before one rebuild, and only a rebuild tests the failure.
-            h["stalled"] = 0 if progress else h["stalled"] + 1
-            if not new_low:
-                h["not_lower"] += h["pending"] - h["pending_free"]
-        # Everything that was failing is gone and nothing here was seen
-        # before: one fault was hiding these. Count down from the new total.
-        if gone == set(before) and not now & went:
-            new_low = True
+            h["stalled"] = 0 if new_low or gone - went else h["stalled"] + 1
         h["went"] = sorted(went | gone)
-
-    h["failing"], h["count"] = sorted(now), count
-    if new_low:
+    if not new_low:
+        h["not_lower"] += h["pending"] - h["pending_free"]
+    # Where everything failing was replaced by failures not seen before, one
+    # fault was hiding the other: count down from the new total.
+    if new_low or hides or (replaced and not now & went):
         h["lowest"] = count
+    h["failing"], h["count"] = sorted(now), count
     h["pending"] = h["pending_free"] = 0
     return h
 
@@ -235,13 +269,33 @@ def decide(
     return Decision(think=think, rewrite=rewrite, stalled=stalled)
 
 
+def _recorded(loop_counter: Any, name: str) -> int:
+    raw = loop_counter.get(KEY) if isinstance(loop_counter, Mapping) else None
+    return int(_history(raw)[name])
+
+
 def stalled_rounds(loop_counter: Any) -> int:
     """Rebuilds in a row without progress, as last recorded."""
-    raw = loop_counter.get(KEY) if isinstance(loop_counter, Mapping) else None
-    return int(_history(raw)["stalled"])
+    return _recorded(loop_counter, "stalled")
+
+
+def rounds_since_rebuild(loop_counter: Any) -> int:
+    """Repair rounds begun since the last rebuild, as last recorded."""
+    return _recorded(loop_counter, "pending")
+
+
+def rounds_without_a_change(loop_counter: Any) -> int:
+    """Repair rounds in a row that changed no file, as last recorded."""
+    return _recorded(loop_counter, "unlanded")
+
+
+def asked_whole(raw: Any) -> frozenset[str]:
+    """Files asked for whole whose edits still do not fit."""
+    return frozenset(_history(raw)["rewrite_asked"])
 
 
 def reset(loop_counter: dict[str, Any]) -> None:
     """Begin a new episode: the next failing build starts from nothing."""
     loop_counter.pop(KEY, None)
     loop_counter.pop(CYCLES_KEY, None)
+    loop_counter.pop(OPINION_KEY, None)

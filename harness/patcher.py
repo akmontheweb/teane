@@ -2252,7 +2252,7 @@ class TextPatcher(BasePatcher):
                     "  3) Only if neither holds: the file really is correct "
                     "and the bug is somewhere ELSE (a caller, an import "
                     "site, a test expectation, a config/manifest). Re-read "
-                    "the judge's real_blocker and pick a different target.\n"
+                    "the failure and pick a different target.\n"
                     "Do NOT re-emit this block unchanged — it will be "
                     "rejected as a no-op again. Either change the target "
                     "file, change the `replace` content, or READ_FILE first."

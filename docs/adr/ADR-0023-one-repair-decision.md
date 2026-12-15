@@ -13,8 +13,9 @@ They worked against each other. On run 01a27566 the distraction gate stopped the
 ## Decision
 
 1. **One history, one decision.** `harness/repair_control.py` keeps a small history per failure episode (`loop_counter["repair_history"]`) and `decide()` answers: another round (ordinary, a file whole, thinking) or stop, and why. The router, the stop's label and `repair_node` all ask it. The module is pure.
-2. **Progress is measured on the build.** A rebuild made progress when a failure is gone for the first time, or fewer are left than ever before. A failure that went, came back and went again is not progress. Rebuilds are counted, not rounds: the type checker can ask for rounds of its own in between.
-3. **The steps come in order.** Ordinary; a file whole, once, when edits to it miss `stuck_target_limit` times; thinking after `repair_thinking_after_rounds` rebuilds without progress, or rounds that changed nothing, or when a file keeps returning to earlier content; stop after `max_patch_repair_iterations` rebuilds without progress, `max_outside_allowlist_rounds` rounds of edits outside the layout, or, however much seemed to move, that many rounds times `total_hard_cap_multiplier` without a new low.
+2. **Progress is measured on the build.** A rebuild made progress when a failure is gone for the first time, or fewer are left than ever before. A failure that went, came back and went again is not progress. Rebuilds are counted, not rounds: the type checker can ask for rounds of its own in between, one per rebuild once the build is not moving. An error in code is the same one by file, code and message; in a test, by its line, since the assertion stays put while the value it got changes.
+   One fault can hide the rest (a module that does not import shows one error in place of forty failing tests). When everything failing gives way to fewer, other failures, the tally so far is set aside, and taken up again if any of the old ones show: they were hidden, not fixed.
+3. **The steps come in order.** Ordinary; a file whole, once, when edits to it miss `stuck_target_limit` times; thinking after `repair_thinking_after_rounds` rebuilds without progress, or rounds that changed nothing, or when a file keeps returning to earlier content; stop after `max_patch_repair_iterations` rebuilds without progress, `max_outside_allowlist_rounds` rounds of edits outside the layout, or, however much seemed to move, once that many rounds times `total_hard_cap_multiplier`, in all, brought no new low. That last count is not started over by a new low, or failures that keep changing could go on for ever.
 4. **The judge advises.** `harness/repair_opinion.py` asks a cheap model for the cause and the fix once a rebuild made no progress, and shows the answer to repair as advice that the code overrules. It gives no verdict and stops nothing.
 5. **An episode ends** with a green build, a landed review patch, a sealed or parked batch, or a resume.
 6. **Headless, a stopped repair is not resumed.** It had every step, so its failing tests are parked, or the run is suspended with the work kept. Other stops are resumed up to `hitl.auto_resume_cap`, but not twice at the same failures (or, with none to compare, the same kind of stop in the same batch).
@@ -34,6 +35,12 @@ They worked against each other. On run 01a27566 the distraction gate stopped the
 | 523e86a7, 7c30bce2 | long repairs that were converging | a new low resets the count |
 | 22471c0c | every resume stopped again in 20 seconds | a resume begins a new episode |
 | 01a27566 | 22 plain attempts at one import error | the third rebuild asks for thinking |
+
+## Found in review
+
+An independent review of the first version (`c6a6aba`) found what these rules now cover: a dependency lock that kept failing was read as the type checker's findings and never counted, so nothing but the budget ended the loop; one build that hid the failing tests made every later fix count as none; and a test that got another wrong value each round counted as progress. Also, a file repair had moved on from kept asking for thinking.
+
+A second pass over failure handling, speed and coverage added: failures are counted from the list of failing tests (the diagnostics keep one per file and error type, so nine could count as one); a round for the type checker is an ordinary one, without thinking or a second opinion; a thinking call that fails for any reason is answered by the ordinary model; a second opinion that breaks is left out; the opinion ends with its episode.
 
 ## Consequences
 

@@ -88,6 +88,9 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given five rebuilds in a row that left the same failure, human_intervention_node is triggered, whether or not edits landed.
   - Given two failures that replace each other, their return is not progress, and the loop stops.
   - Given rounds the type checker asked for between two rebuilds, they are not counted as rebuilds.
+  - Given a build whose one import error hides the failing tests, and a later build that shows fewer of those tests, the later build is progress.
+  - Given a dependency lock that fails on every build, repair stops after the same number of rebuilds as for any other failure.
+  - Given one assertion that fails with another value each round, its failure has not changed; given the next assertion of that test, it has.
   - Given edits to one file that missed twice in a row, the next round asks for that file whole, once.
   - Given the stop, its label is the reason the router stopped for.
   - Given `budget_remaining_usd <= 0`, all LLM calls are refused.
@@ -97,7 +100,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given a configured `repair_fallback` model and two rounds that left the same failure (line numbers aside), the 3rd attempt uses the fallback model in `repair_fallback_mode`, including when it is the same model in another mode.
-  - Given an escalated call that returns nothing, the round is answered by the primary model instead of stopping the run.
+  - Given an escalated call that fails or returns nothing, the round is answered by the primary model instead of stopping the run.
   - Given an error on a line of a file, the model asked for a second opinion is shown that file (or the part around the line, within `node_throttle.judge_source_chars`), and repair gets its answer as advice, to be set aside where the code contradicts it; it never stops the loop.
   - Given an import error caused by a method named after a builtin that a later annotation in the same class uses, it is fixed with no model call.
   - Given no fallback model configured, the primary model is reused for all attempts.

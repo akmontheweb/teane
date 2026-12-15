@@ -8,6 +8,8 @@ went through, with what the loop has to do about each.
 from __future__ import annotations
 
 import copy
+import json
+import random
 
 import pytest
 
@@ -123,6 +125,79 @@ def test_one_fixed_by_luck_after_four_flat_rounds_starts_over():
     assert [d.stalled for d in decisions] == [0, 1, 2, 3, 4, 0]
 
 
+# --- one fault hiding the rest ------------------------------------------------
+
+
+@pytest.mark.parametrize("hidden_by", [["smoke"], []])
+def test_a_build_that_hides_the_tests_costs_nothing_learnt(hidden_by):
+    """Nine failing tests, one module that does not import, then eight, seven
+    ... Read as nine fixed and eight returned, every real fix after it counted
+    as none and the run stopped in the middle of converging."""
+    names = [f"t{i}" for i in range(9)]
+    decisions, history = play(
+        [(names, rc.LANDED), (hidden_by, rc.LANDED)]
+        + [(names[i:], rc.LANDED) for i in range(1, 9)])
+    assert len(decisions) == 10
+    assert not any(d.stop or d.think or d.stalled for d in decisions)
+    assert history["behind"] == []
+
+
+def test_hidden_again_and_again_between_real_fixes():
+    names = [f"t{i}" for i in range(9)]
+    rounds = []
+    for i in range(8):
+        rounds += [(names[i:], rc.LANDED), (["smoke"], rc.LANDED)]
+    decisions, _ = play(rounds)
+    assert not any(d.stop for d in decisions)
+
+
+def test_two_faults_in_turn_hide_the_same_tests():
+    names = [f"t{i}" for i in range(9)]
+    decisions, history = play([
+        (names, rc.LANDED), (["smoke", "lock"], rc.LANDED),
+        (["syntax"], rc.LANDED), (names[1:], rc.LANDED)])
+    assert decisions[-1].stalled == 0 and history["behind"] == []
+
+
+def test_hiding_the_tests_is_not_a_way_to_go_on_forever():
+    """The same nine come back after every fault that hid them, each new."""
+    names = [f"t{i}" for i in range(9)]
+    rounds = []
+    for i in range(40):
+        rounds += [(names, rc.LANDED), ([f"fault{i}"], rc.LANDED)]
+    decisions, _ = play(rounds)
+    assert decisions[-1].stop == "no_progress_repairs:5/5"
+    assert len(decisions) == 11
+
+
+def test_the_fault_that_hides_them_is_given_up_on_like_any_other():
+    decisions, _ = play(
+        [([f"t{i}" for i in range(9)], rc.LANDED)] * 4
+        + [(["smoke"], rc.LANDED)] * 20)
+    # A failure of its own: it does not inherit the three flat rebuilds.
+    assert [d.stalled for d in decisions[3:]] == [3, 0, 1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("seed", range(200))
+def test_every_run_of_paid_rounds_comes_to_an_end(seed):
+    rnd = random.Random(seed)
+    pool = [f"e{i}" for i in range(rnd.randint(1, 12))]
+    history, rounds = None, 0
+    while True:
+        failures = rnd.choice([
+            rnd.sample(pool, rnd.randint(0, len(pool))),
+            [f"new{rounds}-{i}" for i in range(rnd.randint(1, 9))]])
+        history = rc.observe(history, failures, len(failures))
+        assert rc.observe(history, failures, len(failures)) == history
+        assert json.loads(json.dumps(history)) == history
+        if rc.decide(history, LIMITS).stop:
+            return
+        for _ in range(rnd.randint(1, 3)):
+            history = rc.record(history, rc.LANDED)
+            rounds += 1
+        assert rounds < 100
+
+
 # --- edits that do not fit the file ------------------------------------------
 
 
@@ -219,7 +294,8 @@ def test_22471c0c_a_resume_begins_again():
     """Every resume stopped again in twenty seconds, before any repair."""
     _, stopped = play([(["a"], rc.LANDED)] * 9)
     assert rc.decide(stopped, LIMITS).stop
-    counters = {rc.KEY: stopped, rc.CYCLES_KEY: {"a.py": 4}, "total_repairs": 9}
+    counters = {rc.KEY: stopped, rc.CYCLES_KEY: {"a.py": 4}, "total_repairs": 9,
+                rc.OPINION_KEY: {"real_blocker": "a.py"}}
     rc.reset(counters)
     assert counters == {"total_repairs": 9}
     assert not rc.decide(rc.observe(None, ["a"], 1), LIMITS).stop

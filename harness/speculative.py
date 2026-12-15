@@ -1737,7 +1737,12 @@ def repair_fanout_should_engage(
     """
     if not cfg.repair_fanout:
         return False
-    return repair_control.stalled_rounds(loop_counter) == cfg.repair_fanout_after_rounds
+    # The type checker can ask for more rounds before the next rebuild; the
+    # streak stands still through those.
+    return (
+        repair_control.stalled_rounds(loop_counter) == cfg.repair_fanout_after_rounds
+        and repair_control.rounds_since_rebuild(loop_counter) <= 1
+    )
 
 
 def _seed_worktree_from_workspace(workspace_path: str, worktree_path: str) -> int:

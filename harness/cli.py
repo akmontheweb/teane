@@ -4431,7 +4431,7 @@ def _build_outside_harness_actions(
         )
 
     # ---- hard_iteration_ceiling:<n>/<cap> ----------------------------
-    # Rounds kept moving the failures without ever leaving fewer of them.
+    # Rounds kept moving the failures and too rarely left fewer of them.
     elif trigger.startswith("hard_iteration_ceiling"):
         actions.append(
             "The repair loop kept trading one failure for another: that many "

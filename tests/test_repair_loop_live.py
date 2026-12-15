@@ -281,3 +281,221 @@ async def test_a_deterministic_fix_counts_though_the_models_edits_did_not_fit(
     assert harness.prompts and "debug=True" not in (
         tmp_path / "app.py").read_text()
     assert out["loop_counter"][repair_control.KEY]["unlanded"] == 0
+
+
+# --- what a second review found -------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_lock_that_keeps_failing_ends_the_run(
+    tmp_path, harness, monkeypatch,
+):
+    """The lock is made before the build starts. Its failure kept the type
+    checker's count, read as the type checker's findings, and repair went on
+    for as long as there was money."""
+    async def locked(state):
+        return [{"file": "requirements.txt", "line": 0, "severity": "error",
+                 "error_code": "DEPENDENCY_LOCK_FAILED", "message": "no match"}]
+
+    monkeypatch.setattr(graph, "_prepare_build_files", locked)
+    state = _state(tmp_path)
+    for built in range(1, 12):
+        # The type checker had found something in the last edits.
+        state["loop_counter"]["diagnostics_rounds_since_compile"] = 1
+        state = {**state, **await graph.compiler_node(state)}
+        assert state["loop_counter"]["diagnostics_rounds_since_compile"] == 0
+        if graph.route_after_compiler(state) == "human_intervention_node":
+            break
+        state["loop_counter"][repair_control.KEY] = repair_control.record(
+            graph._repair_history(state), repair_control.LANDED)
+    assert built == 6
+    assert graph._infer_hitl_trigger(state) == "no_progress_repairs:5/5"
+
+
+def _failing(line=12, message="assert 3 == 2", file="tests/test_a.py"):
+    return {"exit_code": 1, "loop_counter": {}, "compiler_errors": [{
+        "file": file, "line": line, "severity": "error",
+        "error_code": "AssertionError", "message": message,
+        "pytest_nodeid": "tests/test_a.py::test_x"}],
+        "node_state": {"pytest_failing_nodeids": ["tests/test_a.py::test_x"]}}
+
+
+def test_an_assertion_that_gets_another_wrong_value_is_the_same_failure():
+    same = graph._failure_identity(_failing())
+    assert graph._failure_identity(_failing(message="assert 4 == 2")) == same
+    # The next assertion of the same test means the first one holds now.
+    assert graph._failure_identity(_failing(line=15)) != same
+
+
+def test_an_error_in_the_code_is_the_same_wherever_the_edits_moved_it():
+    same = graph._failure_identity(_failing(file="app/a.py"))
+    assert graph._failure_identity(
+        _failing(file="app/a.py", line=40, message="assert 7 == 2")) == same
+    assert graph._failure_identity(
+        _failing(file="app/a.py", message="no such table")) != same
+
+
+def test_only_a_file_the_last_round_put_back_is_going_round():
+    counts = {repair_control.CYCLES_KEY: {"a.py": 3, "b.py": 2}}
+    assert graph._cycling_files({**counts, "files_reverted_last": ["a.py"]}) == [
+        "a.py"]
+    assert graph._cycling_files({**counts, "files_reverted_last": []}) == []
+
+
+@pytest.mark.parametrize("touched, misses", [(False, {}), (True, {TARGET: 4})])
+@pytest.mark.asyncio
+async def test_a_stuck_file_the_model_moved_on_from_is_let_go(
+    tmp_path, harness, touched, misses,
+):
+    """Kept, it had every later round of a repair that was converging think,
+    and gave its name to a stop it had no part in."""
+    state = _state(tmp_path)
+    history = repair_control.record(
+        graph._repair_history(state), repair_control.UNLANDED,
+        rewrite=[TARGET], missing=[TARGET])
+    state["loop_counter"] = {
+        "replace_block_misses_per_file": {TARGET: 3},
+        repair_control.KEY: history,
+    }
+    harness.answer = (
+        "<<<CREATE_FILE>>>\nfile: app/other.py\ncontent:\nx = 2\n"
+        "<<<END_CREATE_FILE>>>\n"
+        + (MISSING_SEARCH if touched else ""))
+    out = await graph.repair_node(state)
+    assert (tmp_path / "app" / "other.py").read_text().strip() == "x = 2"
+    assert out["loop_counter"]["replace_block_misses_per_file"] == misses
+
+
+@pytest.mark.parametrize("stalled, rounds, goes_to", [
+    (0, 2, "repair_node"), (0, 3, "compiler_node"),
+    (1, 1, "repair_node"), (1, 2, "compiler_node"),
+])
+def test_a_build_that_does_not_move_gets_one_round_for_the_type_checker(
+    stalled, rounds, goes_to,
+):
+    assert graph.route_after_diagnostics({
+        "node_state": {"diagnostics": {"status": "ok", "new": 2}},
+        "loop_counter": {"diagnostics_rounds_since_compile": rounds,
+                         repair_control.KEY: {"stalled": stalled}},
+        "budget_remaining_usd": 1.0, "diagnostics_config": {"max_rounds": 2},
+    }) == goes_to
+
+
+def test_the_stop_summary_is_told_what_repair_counted():
+    state = _failing()
+    state["loop_counter"] = {
+        repair_control.KEY: {"stalled": 5, "unlanded": 3}}
+    prompt = graph._build_hitl_escalation_summary_prompt(
+        state, "no_progress_repairs:5/5")
+    assert "Rebuilds in a row without progress: 5" in prompt
+    assert "Repair rounds in a row that changed no file: 3" in prompt
+
+
+def test_fan_out_engages_once_per_rebuild():
+    from harness.speculative import SpeculativeConfig, repair_fanout_should_engage
+
+    cfg = SpeculativeConfig.normalize(
+        {"repair_fanout": True, "repair_fanout_after_rounds": 2})
+    assert [repair_fanout_should_engage(
+        cfg, {repair_control.KEY: {"stalled": 2, "pending": n}})
+        for n in (1, 2, 3)] == [True, False, False]
+
+
+def _build(failing_tests, fault=""):
+    """What compiler_node reports: one diagnostic per file and error type,
+    and every failing test by name."""
+    if fault:
+        errors = [{"file": "app/a.py", "line": 1, "severity": "error",
+                   "error_code": "PROD_IMPORT_SMOKE", "message": fault}]
+    else:
+        errors = [{"file": "tests/test_a.py", "line": 10 * failing_tests[0],
+                   "severity": "error", "error_code": "AssertionError",
+                   "message": "assert 1 == 2",
+                   "pytest_nodeid": f"tests/test_a.py::t{failing_tests[0]}"}]
+    return {"exit_code": 1, "compiler_errors": errors, "node_state": {
+        "pytest_failing_nodeids": [
+            f"tests/test_a.py::t{i}" for i in failing_tests if not fault]}}
+
+
+def test_one_file_of_tests_hidden_by_a_fault_is_still_converging():
+    loop: dict = {}
+    builds = [_build(range(9)), _build([], fault="cannot import name x")]
+    builds += [_build(range(i, 9)) for i in range(1, 9)]
+    for build in builds:
+        state = {**build, "loop_counter": loop, "budget_remaining_usd": 1.0}
+        assert graph.route_after_compiler(state) == "repair_node"
+        history = graph._repair_history(state)
+        assert history["stalled"] == 0
+        loop = {repair_control.KEY: repair_control.record(
+            history, repair_control.LANDED)}
+
+
+def test_failures_are_counted_by_test_and_other_errors_by_themselves():
+    state = _build(range(9))
+    state["compiler_errors"].append(
+        {"file": "app/a.py", "severity": "error", "message": "no"})
+    state["compiler_errors"].append(
+        {"file": "app/a.py", "severity": "warning", "message": "old"})
+    assert graph._failure_count(state) == 10
+    state["node_state"] = {}
+    assert graph._failure_count(state) == 2
+
+
+@pytest.mark.parametrize("line", [None, "", "12-14", 0, "x"])
+def test_a_line_that_is_no_number_does_not_stop_the_router(line):
+    state = {**_failing(line=line), "budget_remaining_usd": 1.0}
+    assert graph.route_after_compiler(state) == "repair_node"
+
+
+def _stalled_state(tmp_path, stalled=2, **loop):
+    state = _state(tmp_path)
+    history = {**graph._repair_history(state), "stalled": stalled, "pending": 0}
+    state["loop_counter"] = {repair_control.KEY: history, **loop}
+    return state
+
+
+@pytest.mark.asyncio
+async def test_a_second_opinion_that_breaks_does_not_stop_repair(
+    tmp_path, harness, monkeypatch,
+):
+    def broken(*args, **kwargs):
+        raise ValueError("unreadable evidence")
+
+    monkeypatch.setattr(graph, "_reflection_failing_code", broken)
+    out = await graph.repair_node(_stalled_state(tmp_path))
+    assert harness.prompts and harness.opinions == []
+    assert "error" not in out["node_state"]
+
+
+@pytest.mark.asyncio
+async def test_a_thinking_model_that_fails_is_stood_in_for(
+    tmp_path, harness, monkeypatch,
+):
+    """Every failure but an empty reply used to lose the round, and the
+    rounds after it, since each asked the same model again."""
+    plain = harness.dispatch
+
+    async def dispatch(**kwargs):
+        if kwargs.get("model_override") == "p:thinking":
+            raise ValueError("400: thinking rejects this request")
+        return await plain(**kwargs)
+
+    monkeypatch.setattr(harness, "dispatch", dispatch)
+    out = await graph.repair_node(_stalled_state(tmp_path))
+    assert harness.models and set(harness.models) == {None}
+    assert "error" not in out["node_state"]
+
+
+@pytest.mark.parametrize("gate, models, opinions", [
+    (0, {"p:thinking"}, 1), (1, {None}, 0)])
+@pytest.mark.asyncio
+async def test_a_round_for_the_type_checker_is_an_ordinary_one(
+    tmp_path, harness, gate, models, opinions,
+):
+    """It repairs what the last edits broke. Thinking, and an opinion on the
+    failure that has not moved, cost minutes and answer something else."""
+    await graph.repair_node(_stalled_state(
+        tmp_path, diagnostics_rounds_since_compile=gate))
+    assert set(harness.models) == models
+    assert len(harness.opinions) == opinions
+    assert any("What has been tried" in p for p in harness.prompts) == (not gate)

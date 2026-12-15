@@ -563,8 +563,8 @@ def _judge_diagnosis(state: dict[str, Any], rel: str) -> str:
     leaving the author to re-derive from a bare assertion line. It could
     not, and re-emitted the same file three times.
 
-    Only an opinion that names this file is used: ``last_reflection_verdict``
-    is not expired, so it may describe an earlier round.
+    Only an opinion that names this file is used: it is kept for the whole
+    repair episode, so it may describe an earlier round.
     """
     verdict = (state.get("loop_counter", {}) or {}).get(
         "last_reflection_verdict"

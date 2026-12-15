@@ -123,7 +123,7 @@ _TRIGGER_ADVICE: dict[str, str] = {
         "wrong file or the wrong layer"
     ),
     "hard_iteration_ceiling": (
-        "repair kept trading one failure for another without ever leaving "
+        "repair kept trading one failure for another and too rarely left "
         "fewer of them. The batch is too broad for one repair loop to finish "
         "— split the story or narrow the batch so each verification chain "
         "has fewer failures to converge on"

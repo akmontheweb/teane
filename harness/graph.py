@@ -15157,6 +15157,11 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     # ADR-0015 — bring the harness-owned build files and dependency locks up
     # to date before anything is installed or built.
     lock_diags = await _prepare_build_files(state)
+    # Whatever this node reports from here on is a rebuild, and ends a cycle
+    # of the diagnostics gate: the next round gets fresh gate rounds. Left for
+    # later, a lock that kept failing read as the gate's findings, which the
+    # repair history does not count, and repair went on without end.
+    loop_counter["diagnostics_rounds_since_compile"] = 0
     if lock_diags:
         node_state = dict(state.get("node_state", {}) or {})
         node_state["current_node"] = "compiler"
@@ -15179,9 +15184,6 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
         recover_interrupted_trial(state.get("workspace_path", os.getcwd()))
     except Exception as exc:  # noqa: BLE001 — never block the build on this
         logger.warning("[compiler_node] trial recovery failed: %s", exc)
-    # A compile marks the end of a diagnostics-gate cycle — reset the
-    # per-cycle bound so the next patch round gets fresh gate rounds.
-    loop_counter["diagnostics_rounds_since_compile"] = 0
     # Audit #18 — when the router sent us back here purely to re-verify
     # post-green mutations (no failure to repair, just defence-in-depth),
     # record that this final-verify slot has now been spent. The router
@@ -16616,7 +16618,6 @@ def _reset_stall_tripwires_on_progress(loop_counter: dict[str, Any]) -> None:
     repair_control.reset(loop_counter)
 
 
-
 async def _second_opinion(
     state: AgentState,
     loop_counter: dict[str, Any],
@@ -16626,7 +16627,7 @@ async def _second_opinion(
 
     The notice is what the harness recorded about the rounds so far. The
     opinion is a cheap model's reading of the failing code, kept under
-    ``loop_counter["last_reflection_verdict"]`` for the next round, the test
+    ``loop_counter[repair_control.OPINION_KEY]`` for the next round, the test
     author and the post-mortem. Both are empty while repair is making progress.
     """
     budget = float(state.get("budget_remaining_usd", 0.0) or 0.0)
@@ -16692,7 +16693,7 @@ async def _second_opinion(
         unresolved_source_dir=source_dir or "",
         install_failure=_diagnostics_look_like_install_failure(errors),
         # The first stalled round has no earlier opinion about this failure.
-        previous=loop_counter.get("last_reflection_verdict")
+        previous=loop_counter.get(repair_control.OPINION_KEY)
         if decision.stalled >= 2 else None,
     )
     answer, left = await _maybe_judgment_llm(
@@ -16705,7 +16706,7 @@ async def _second_opinion(
     if opinion is None:
         logger.info("[repair_node] The second opinion named no cause.")
         return None, notice, budget
-    loop_counter["last_reflection_verdict"] = opinion
+    loop_counter[repair_control.OPINION_KEY] = opinion
     logger.info(
         "[repair_node] Second opinion: %s", opinion["real_blocker"][:200])
     try:
@@ -16718,7 +16719,6 @@ async def _second_opinion(
     except Exception:  # noqa: BLE001 — telemetry must not block
         pass
     return opinion, notice, budget
-
 
 
 async def repair_node(state: AgentState) -> dict[str, Any]:
@@ -16752,11 +16752,23 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
     # ended, it counts as one that changed nothing.
     history = _repair_history(state)
     decision = _repair_decision(state, history)
+    if _in_gate_round(loop_counter):
+        # The last edits' type errors, not the failure that has not moved:
+        # neither thinking nor a second opinion on that one helps here.
+        decision = repair_control.Decision(rewrite=decision.rewrite)
     loop_counter[repair_control.KEY] = repair_control.record(
         history, repair_control.UNLANDED)
 
-    opinion, stuck_text, _budget_left = await _second_opinion(
-        state, loop_counter, decision)
+    opinion: Optional[dict[str, str]] = None
+    stuck_text = ""
+    _budget_left = state.get("budget_remaining_usd", 0.0)
+    try:
+        opinion, stuck_text, _budget_left = await _second_opinion(
+            state, loop_counter, decision)
+    except Exception:  # noqa: BLE001 — advice; repair goes on without it
+        logger.warning(
+            "[repair_node] The second opinion failed; repairing without it.",
+            exc_info=True)
     if _budget_left != state.get("budget_remaining_usd", 0.0):
         state = cast(AgentState, dict(state))
         state["budget_remaining_usd"] = _budget_left
@@ -18055,8 +18067,6 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                         _emit_sl("spec_context_scoped", **_slice_tel)
                     except Exception:  # noqa: BLE001 — telemetry must not block
                         pass
-            from harness.gateway import EmptyLLMResponseError
-
             async def _call(_override: Optional[str]) -> tuple[Any, float]:
                 if _repair_use_tools:
                     return await _dispatch_tools_as_dsl(
@@ -18076,13 +18086,9 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                         # changed it. With "required" the model cannot answer in
                         # commentary instead of a patch; structure stops being a
                         # request. The thinking/forced-choice conflict this model
-                        # has does NOT apply: deepseek-v4-pro is configured
-                        # supports_thinking=false, so repair never asks for
-                        # thinking, and resolve_tool_choice_for_thinking only
-                        # downgrades a compelled choice when thinking is ON. The
-                        # gateway downgrades rather than raises anyway, so a model
-                        # that refuses forcing degrades to "auto" instead of
-                        # failing the round.
+                        # has applies only to the escalated call, which thinks:
+                        # resolve_tool_choice_for_thinking makes the choice
+                        # "auto" there instead of failing the round.
                         tool_choice=_resolve_repair_tool_choice(state),
                         model_override=_override,
                         experiment_log=_round_experiments,
@@ -18105,13 +18111,18 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             _override = escalation_model if (use_escalation and escalation_model) else None
             try:
                 return await _call(_override)
-            except EmptyLLMResponseError as exc:
+            except Exception as exc:
                 # A named model gets no automatic fallback from the gateway.
+                # Whatever it failed on (an empty reply, a refused request, a
+                # price the budget does not cover), the ordinary model may
+                # still answer, and says so itself when it cannot. An outage
+                # is a BaseException and passes through.
                 if not _override:
                     raise
                 logger.warning(
-                    "[repair_node] Escalated call returned nothing (%s); asking "
-                    "the ordinary repair model instead.", exc,
+                    "[repair_node] The escalated call failed (%s: %s); asking "
+                    "the ordinary repair model instead.",
+                    type(exc).__name__, exc,
                 )
                 return await _call(None)
 
@@ -18926,6 +18937,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                     state.get("compiler_errors", []) or []
                 ),
             )
+            loop_counter["files_reverted_last"] = _reverted
             if _reverted:
                 _revert_streak = max(
                     int((loop_counter.get("file_revert_counts") or {}).get(f, 0))
@@ -19230,6 +19242,11 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         for f in _missed_now:
             if f not in _matched_now:
                 rb_misses[f] = rb_misses.get(f, 0) + 1
+        # A file asked for whole that the model then left alone, while its
+        # edits elsewhere landed, is no longer what repair is stuck on.
+        if real_success_count > 0:
+            for f in repair_control.asked_whole(history) - _missed_now:
+                rb_misses.pop(f, None)
         loop_counter["replace_block_misses_per_file"] = rb_misses
         loop_counter["rewrite_file_no_ops_per_file"] = rw_noops
 
@@ -19859,7 +19876,8 @@ def _build_hitl_escalation_summary_prompt(
         f"{test_assertion_hint_block}"
         f"Trigger: {trigger_reason}\n"
         f"Repair iterations spent: {loop_counter.get('total_repairs', 0)}\n"
-        f"Consecutive zero-patch rounds: {loop_counter.get('consecutive_zero_patch_rounds', 0)}\n"
+        f"Rebuilds in a row without progress: {repair_control.stalled_rounds(loop_counter)}\n"
+        f"Repair rounds in a row that changed no file: {repair_control.rounds_without_a_change(loop_counter)}\n"
         f"Build exit code: {state.get('exit_code', -1)}\n\n"
         f"Recent compiler errors:\n{err_block}\n\n"
         f"Recently rejected patch paths (allowlist): {rej_block}\n\n"
@@ -20236,14 +20254,31 @@ def _diagnostic_fingerprint(err: Any) -> str:
     return f"{code}::{msg}"
 
 
+def _error_identity(err: Any) -> str:
+    """One error, by what stays the same while it is not fixed.
+
+    In code that is the file, code and normalised message: an edit that fixes
+    nothing still moves the line. In a test it is the line: the assertion
+    stays put while the value it got changes from round to round
+    (``assert 3 == 2``, then ``assert 4 == 2``), and one further down means
+    the first now holds.
+    """
+    path = str(err.get("file") or "")
+    line = str(err.get("line") or "")
+    if line.strip("0") and _is_test_artifact(path):
+        return f"{path}|{err.get('error_code', 'UNKNOWN')}|{line}"
+    found = _diagnostic_fingerprint(err)
+    if err.get("pytest_nodeid"):
+        found = re.sub(r"\d+", "#", found)
+    return f"{path}|{found}"
+
+
 def _failure_identity(state: Any) -> list[str]:
-    """What is failing, told apart from where in a file it is reported: each
-    error's file, code and normalised message, and the failing tests. Line
-    numbers are left out, since an edit that fixes nothing still moves them.
-    The repair decision and the headless auto-resume both ask whether this
-    stayed the same."""
+    """What is failing: each error (:func:`_error_identity`) and the failing
+    tests. The repair decision and the headless auto-resume both ask whether
+    this stayed the same."""
     failing = {
-        f"{err.get('file') or ''}|{_diagnostic_fingerprint(err)}"
+        _error_identity(err)
         for err in state.get("compiler_errors") or []
         if isinstance(err, dict)
         and str(err.get("severity", "error")).lower() != "warning"
@@ -20252,19 +20287,36 @@ def _failure_identity(state: Any) -> list[str]:
     return sorted(failing) + sorted(str(t) for t in tests)
 
 
+def _failure_count(state: Any) -> int:
+    """How many failures the build showed. The diagnostics keep one failing
+    test per file and error type, so tests are counted from their own list."""
+    errors = [
+        err for err in state.get("compiler_errors") or []
+        if isinstance(err, dict)
+        and str(err.get("severity", "error")).lower() != "warning"
+    ]
+    tests = (state.get("node_state") or {}).get("pytest_failing_nodeids") or []
+    if not tests:
+        return len(errors)
+    return len(set(tests)) + sum(1 for e in errors if not e.get("pytest_nodeid"))
+
+
+def _in_gate_round(loop_counter: Any) -> bool:
+    """Whether what is being repaired are the type checker's findings, made
+    since the last rebuild, and not the build's failure."""
+    return int((loop_counter or {}).get(
+        "diagnostics_rounds_since_compile") or 0) > 0
+
+
 def _repair_history(state: Any) -> Any:
     """The repair episode's history with the latest build folded in. The lint
     gate's findings are not a rebuild, so they are left out."""
     loop_counter = state.get("loop_counter") or {}
     raw = loop_counter.get(repair_control.KEY)
-    if int(loop_counter.get("diagnostics_rounds_since_compile") or 0):
+    if _in_gate_round(loop_counter):
         return raw
-    count = sum(
-        1 for err in state.get("compiler_errors") or []
-        if isinstance(err, dict)
-        and str(err.get("severity", "error")).lower() != "warning"
-    )
-    return repair_control.observe(raw, _failure_identity(state), count)
+    return repair_control.observe(
+        raw, _failure_identity(state), _failure_count(state))
 
 
 def _missing_dependency(state: Any) -> str:
@@ -20277,11 +20329,13 @@ def _missing_dependency(state: Any) -> str:
 
 
 def _cycling_files(loop_counter: Any) -> list[str]:
-    """Files whose content returned to an earlier state twice in a row."""
+    """Files the last round returned to an earlier state, not for the first
+    time in a row. One the model has since left alone is not going round."""
     counts = (loop_counter or {}).get("file_revert_counts")
     if not isinstance(counts, dict):
         return []
-    return sorted(f for f, n in counts.items() if int(n or 0) >= 2)
+    last = (loop_counter or {}).get("files_reverted_last") or []
+    return sorted(f for f, n in counts.items() if int(n or 0) >= 2 and f in last)
 
 
 def _repair_decision(
@@ -20320,7 +20374,7 @@ def _explain_repair_stop(state: Any, stop: str) -> str:
             "the edits do not match the file on disk, and asking for it whole "
             "did not help.",
         "hard_iteration_ceiling":
-            "the failures keep changing but never get fewer.",
+            "too many rounds, in all, brought the failures to no new low.",
     }.get(reason, "the failures have not moved.")
 
 
@@ -21206,6 +21260,10 @@ def route_after_diagnostics(state: AgentState) -> Literal["repair_node", "compil
 
     diag_cfg: dict[str, Any] = state.get("diagnostics_config", {}) or {}
     max_rounds = int(diag_cfg.get("max_rounds", 2))
+    # While the build is not moving, its failure is what repair is paid to
+    # work on: one round for what the last edits broke, then the rebuild.
+    if repair_control.stalled_rounds(loop_counter):
+        max_rounds = min(max_rounds, 1)
     if int(loop_counter.get("diagnostics_rounds_since_compile") or 0) > max_rounds:
         logger.warning(
             "[router] Diagnostics gate hit max_rounds=%d without converging "

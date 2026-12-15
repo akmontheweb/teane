@@ -952,6 +952,8 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "max_patch_repair_iterations",
         # Consecutive-DISTRACTION circuit breaker for the repair loop.
         "max_consecutive_distraction_rounds",
+        "repair_thinking_after_rounds",
+        "judge_source_chars",
         "max_consecutive_patcher_blocked_rounds",
         # Bug B (2026-07-04) — consecutive-low-signal-verdict circuit
         # breaker for the repair loop.
@@ -1594,6 +1596,8 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "token_budget.retry_charge": (dict,),
     "node_throttle.max_patch_repair_iterations": (int,),
     "node_throttle.max_consecutive_distraction_rounds": (int,),
+    "node_throttle.repair_thinking_after_rounds": (int,),
+    "node_throttle.judge_source_chars": (int,),
     "node_throttle.max_consecutive_patcher_blocked_rounds": (int,),
     "node_throttle.max_consecutive_low_signal_rounds": (int,),
     "node_throttle.max_related_evidence_files": (int,),
@@ -3208,13 +3212,13 @@ _HITL_AUTO_RESUME_CAP_PER_BLOCKER = 9
 _BLOCKER_SIGNATURE_LOCATIONS = 3
 
 
-#: How many auto-resumes may follow a resume after which no change landed, for
-#: the same blocker. A resume exists to give repair another go; when the last
-#: one produced no real patch, the next starts from the identical state and
-#: repeats it (lumina run 01a269ec: three rounds of "already correct" on a file
-#: that was, then a resume that cleared the counters and began again).
+#: How many further auto-resumes may follow a resume that left exactly the
+#: same failures. A resume exists to give repair another go; when that go ends
+#: where it began, the next one repeats it. Whether an edit landed says nothing:
+#: lumina run 01a27566 landed edit after edit that added methods below the
+#: fault and resumed into the same import error.
 #: Operators can set ``hitl.auto_resume_futile_cap``; 0 allows none.
-_HITL_AUTO_RESUME_FUTILE_CAP = 1
+_HITL_AUTO_RESUME_FUTILE_CAP = 0
 
 #: Whether a class budget is refunded when the harness demonstrably made
 #: progress. Operators can set ``hitl.auto_resume_class_cap_resets_on_progress``
@@ -5494,15 +5498,13 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                 _blocker_cap_hit = bool(_blocker_sig) and (
                     _blocker_taken >= _cap_per_blocker
                 )
-                # A resume after which nothing was changed for this same
-                # blocker is futile: the counters it clears are the only
-                # thing that differs, and the next round starts from the
-                # same files and the same diagnostics.
-                _landed_now = int(_lc_for_cap.get("real_patches_landed", 0) or 0)
+                # A resume that left exactly the same failures was futile:
+                # another would repeat it, whatever was edited meanwhile.
+                from harness.graph import _failure_identity
+                _failing_now = _failure_identity(state)
                 _last_resume = _lc_for_cap.get("hitl_last_auto_resume")
-                _futile_now = bool(_blocker_sig) and isinstance(_last_resume, dict) and (
-                    _last_resume.get("blocker") == _blocker_sig
-                    and int(_last_resume.get("landed", -1)) == _landed_now
+                _futile_now = bool(_failing_now) and isinstance(_last_resume, dict) and (
+                    _last_resume.get("failures") == _failing_now
                 )
                 _futile_taken = (
                     int(_lc_for_cap.get("hitl_futile_resumes", 0) or 0)
@@ -5523,10 +5525,9 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                 _cap_reason = ""
                 if _futile_cap_hit:
                     _cap_reason = (
-                        f"no repair changed anything since the last auto-resume "
-                        f"for '{_blocker_sig}' ({_futile_taken}/{_cap_futile} "
-                        "such resumes allowed): another resume would repeat "
-                        "the same failure from the same files"
+                        f"the last auto-resume left the same failure at "
+                        f"'{_blocker_sig}' ({_futile_taken}/{_cap_futile} "
+                        "further resumes allowed): another would repeat it"
                     )
                 elif _session_cap_hit:
                     _cap_reason = f"session cap {_resumes_taken}/{_cap}"
@@ -5644,12 +5645,11 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                         "into interactive repair (still non-blocking\n"
                         + "     for other gates).\n"
                         + (
-                            "  3. A higher cap will not help here: repair "
-                            "changed nothing since the last resume. The\n"
-                            "     file it keeps leaving alone may be right "
-                            "and the check that fails it wrong; read the\n"
-                            "     diagnostic at the blocker named above "
-                            "before changing anything.\n"
+                            "  3. A higher cap will not help here: the same "
+                            "failure survived the last resume. Read the\n"
+                            "     diagnostic at the blocker named above: the "
+                            "cause may be elsewhere in that file, or\n"
+                            "     the check that fails it may be wrong.\n"
                             if _futile_cap_hit else
                             "  3. Raise the appropriate cap via config: "
                             f"{'`hitl.auto_resume_cap_per_trigger: 6`' if _trigger_cap_hit else '`hitl.auto_resume_cap: 10`'} "
@@ -5692,8 +5692,7 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                         _futile_taken + 1 if _futile_now else 0
                     )
                     _lc_for_cap["hitl_last_auto_resume"] = (
-                        {"blocker": _blocker_sig, "landed": _landed_now}
-                        if _blocker_sig else None
+                        {"failures": _failing_now} if _failing_now else None
                     )
                     _per_trigger[_charged_class] = int(
                         _per_trigger.get(_charged_class, 0) or 0

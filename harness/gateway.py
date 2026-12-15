@@ -3025,6 +3025,13 @@ class GatewayConfig:
     # repair LLM isn't touching the real blocker N rounds in a row,
     # the router escalates to HITL. Clamped to [1, 10] at config load.
     max_consecutive_distraction_rounds: int = 3
+    # Wired from node_throttle.repair_thinking_after_rounds: repair rounds the
+    # same failure may outlive before repair_fallback (and its mode) is used.
+    # 0 leaves only the cheap-shot count.
+    repair_thinking_after_rounds: int = 2
+    # Wired from node_throttle.judge_source_chars: how much of the failing
+    # files the repair reflection judge is shown. 0 shows none.
+    judge_source_chars: int = 16000
     # How many RELATED FILES the repair reflection prompt may name as
     # grounded-but-undiagnosed (``graph._related_files_evidence``).
     #
@@ -4523,10 +4530,15 @@ class Gateway:
             model_key = model_override
         else:
             model_key = self.select_model(role, force_local=force_local)
-        thinking = (
-            _thinking_override if _thinking_override is not None
-            else self.should_use_thinking(role)
-        )
+        _fb_key, _fb_thinks = self._role_fallback(role)
+        if _thinking_override is not None:
+            thinking = _thinking_override
+        elif model_override and not force_local and model_override == _fb_key:
+            # Asking for the role's fallback model means asking for it the way
+            # it is configured, thinking mode included.
+            thinking = bool(_fb_thinks)
+        else:
+            thinking = self.should_use_thinking(role)
 
         # If budget is low and not forcing local, fall back to ollama to preserve budget
         if budget_remaining_usd < self.config.force_local_below_usd and not force_local and not self.config.force_local_only:
@@ -5996,6 +6008,22 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
         # Soft ceiling — anything above 100k is almost certainly a typo.
         return min(value, 100000)
 
+    def _clamp_judge_source(raw: Any) -> int:
+        """Clamp ``node_throttle.judge_source_chars`` to [0, 200000]."""
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return 16000
+        return max(0, min(value, 200000))
+
+    def _clamp_thinking_after(raw: Any) -> int:
+        """Clamp ``node_throttle.repair_thinking_after_rounds`` to [0, 10]."""
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return 2
+        return max(0, min(value, 10))
+
     def _clamp_repair_iterations(raw: Any) -> int:
         """Clamp ``node_throttle.max_patch_repair_iterations`` to [1, 10].
 
@@ -6305,6 +6333,12 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
         ),
         max_patch_repair_iterations=_clamp_repair_iterations(
             node_throttle.get("max_patch_repair_iterations", 5)
+        ),
+        judge_source_chars=_clamp_judge_source(
+            node_throttle.get("judge_source_chars", 16000)
+        ),
+        repair_thinking_after_rounds=_clamp_thinking_after(
+            node_throttle.get("repair_thinking_after_rounds", 2)
         ),
         max_consecutive_distraction_rounds=_clamp_distraction_rounds(
             node_throttle.get("max_consecutive_distraction_rounds", 3)

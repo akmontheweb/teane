@@ -89,10 +89,13 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given `budget_remaining_usd <= 0`, all LLM calls are refused.
 
 ### FR-008: Cross-Model Repair Escalation
-- **Description:** Repair attempts 1-2 MUST use the cheap primary model. Repair attempt 3 MUST escalate to the expensive fallback reasoning model.
+- **Description:** Repair MUST use the cheap primary model for the first attempts and MUST escalate to `repair_fallback`, in its configured mode, on the last of `max_patch_repair_iterations` or once the same failure has outlived `node_throttle.repair_thinking_after_rounds` rounds (ADR-0022).
 - **Priority:** Should Have
 - **Acceptance Criteria:**
-  - Given a configured `repair_fallback` model and 2 prior failures, the 3rd repair attempt uses the fallback model.
+  - Given a configured `repair_fallback` model and two rounds that left the same failure (line numbers aside), the 3rd attempt uses the fallback model in `repair_fallback_mode`, including when it is the same model in another mode.
+  - Given an escalated call that returns nothing, the round is answered by the primary model instead of stopping the run.
+  - Given an error on a line of a file, the reflection judge is shown that file (or the part around the line, within `node_throttle.judge_source_chars`), and repair is told to go by the code where the verdict contradicts it.
+  - Given an import error caused by a method named after a builtin that a later annotation in the same class uses, it is fixed with no model call.
   - Given no fallback model configured, the primary model is reused for all attempts.
 
 ### FR-009: Human-in-the-Loop Intervention
@@ -670,7 +673,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a headless session hitting the auto-resume cap, the run stops with `hitl_gate_blocked` logged, without an interactive confirm round-trip and without rolling anything back.
   - Given an application with HTTP endpoints and a screen that needs a server function no endpoint exposes, the requirements stage asks for the endpoint (with its assumption) before the stories are planned, even where the product notes' endpoint table lacks it (ADR-0019 addendum).
   - Given two stories whose criteria assert the same outcome for the same state and trigger, the requirements stage removes or cuts down one of them, never removes a story or a story's last criterion, and records what it did in `docs/SPEC_OVERLAP.md` (ADR-0021).
-  - Given a headless blocker whose auto-resume was followed by no landed repair patch, a further auto-resume beyond `hitl.auto_resume_futile_cap` is refused and the run stops with a banner naming that reason.
+  - Given a headless auto-resume that left exactly the same failures, a further auto-resume beyond `hitl.auto_resume_futile_cap` is refused, whether or not edits landed, and the run stops with a banner naming that reason.
   - Given the judge mentions a file in its text that repair has already answered with a no-op, that file is not added to the files to modify; a file named by the diagnostics stays.
   - Given a fourth surgical edit to the same file in one turn, the screen rejects it with `[screen:over-cap]` before the patcher runs.
   - Given a `REPLACE_BLOCK` against an empty file, the patch is rejected with a Guard-4 error instead of a silent no-op loop.

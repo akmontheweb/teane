@@ -2985,9 +2985,14 @@ async def _maybe_judgment_llm(
         from harness.gateway import NodeRole
         messages = [{"role": "user", "content": prompt}]
         _role = NodeRole.REPAIR if escalate_to_reasoning else NodeRole.JUDGMENT
+        # Naming the fallback model is what runs it in its configured mode;
+        # the REPAIR role alone uses repair_mode.
+        _fallback = str(getattr(gw.config, "repair_fallback", "") or "") \
+            if escalate_to_reasoning else ""
         response, new_budget = await gw.dispatch(
             messages=messages,
             role=_role,
+            **({"model_override": _fallback} if _fallback else {}),
             # Keep judgment prompts in their OWN cache family even when
             # ``escalate_to_reasoning`` borrows the REPAIR role for its
             # thinking setting. Without this the family defaults to
@@ -13663,6 +13668,91 @@ def _reflection_test_source_evidence(
     return "".join(parts)
 
 
+def _reflection_failing_code(
+    diagnostics: list[Any],
+    workspace_path: str,
+    max_chars: int,
+    skip: str = "",
+) -> str:
+    """The source of the files the diagnostics point at, for the reflection
+    judge. It used to see messages and file names only, and repair is told to
+    act on its verdict: on lumina run 01a27566 the fault was a method named
+    ``list`` nineteen lines above the line reported, and the judge invented a
+    function call on that line.
+
+    A file that fits in what is left of ``max_chars`` is shown whole, else the
+    top-level blocks holding the reported lines, else the lines around them.
+    """
+    if not workspace_path or max_chars <= 0:
+        return ""
+    wanted: dict[str, list[int]] = {}
+    for err in diagnostics or []:
+        if str(err.get("severity", "error")).lower() == "warning":
+            continue
+        raw = str(err.get("file") or "").strip()
+        if not raw or raw.startswith("<"):
+            continue
+        rel = _normalize_ws_path(raw, workspace_path) or raw
+        if (rel == skip or os.path.isabs(rel) or rel.startswith("..")
+                or os.path.basename(rel).startswith(".")):
+            continue
+        try:
+            line = int(err.get("line") or 0)
+        except (TypeError, ValueError):
+            line = 0
+        lines = wanted.setdefault(rel, [])
+        if line > 0 and line not in lines:
+            lines.append(line)
+
+    parts: list[str] = []
+    left = max_chars
+    for rel, reported in wanted.items():
+        try:
+            with open(os.path.join(workspace_path, rel), "r",
+                      encoding="utf-8", errors="replace") as fh:
+                source = fh.read()
+        except OSError:
+            continue
+        rows = source.splitlines()
+        if not rows or left <= 0:
+            continue
+
+        def numbered(spans: list[tuple[int, int]]) -> str:
+            return "  ...\n".join(
+                "".join(f"{n:>5}  {rows[n - 1]}\n" for n in range(a, b + 1))
+                for a, b in spans)
+
+        text = numbered([(1, len(rows))])
+        if len(text) > left:
+            blocks: list[tuple[int, int]] = []
+            try:
+                import ast as _ast
+                for node in _ast.parse(source).body:
+                    start = min([node.lineno] + [
+                        d.lineno for d in getattr(node, "decorator_list", [])])
+                    end = node.end_lineno or node.lineno
+                    if any(start <= n <= end for n in reported):
+                        blocks.append((start, end))
+            except (SyntaxError, ValueError):
+                pass
+            text = numbered(blocks) if blocks else ""
+        if not text or len(text) > left:
+            text = numbered([
+                (max(1, n - 40), min(len(rows), n + 20))
+                for n in sorted(reported) if n <= len(rows)
+            ] or [(1, len(rows))])
+        if len(text) > left:
+            text = text[:left] + "\n… (truncated)\n"
+        left -= len(text)
+        parts.append(f"# {rel}\n---\n{text}---\n")
+    if not parts:
+        return ""
+    return (
+        "FAILING CODE (the files the errors point at, with line numbers):\n"
+        + "".join(parts) + "\n"
+    )
+
+
 def _summarize_round_patches(patch_results: list[Any]) -> list[dict[str, Any]]:
     """What a repair round actually changed, as fact rather than inference.
 
@@ -13771,6 +13861,8 @@ def _build_repair_reflection_prompt(
     prior_reflection_verdict: Optional[dict[str, str]] = None,
     prior_round_patches: Optional[list[dict[str, Any]]] = None,
     workspace_path: str = "",
+    current_diagnostics: Optional[list[Any]] = None,
+    source_chars: int = 0,
 ) -> str:
     """Compose the prompt for the per-round repair-reflection judgment
     (Phase 2.2).
@@ -14440,6 +14532,14 @@ def _build_repair_reflection_prompt(
             top_persisted_diagnostics, workspace_path,
         )
 
+    failing_code_block = _reflection_failing_code(
+        list(top_persisted_diagnostics or []) + list(current_diagnostics or []),
+        workspace_path, source_chars,
+        # Already shown above, as the failing test.
+        skip=str((top_persisted_diagnostics or [{}])[0].get("file", "") or "")
+        if source_evidence_block else "",
+    )
+
     # Cache-stable layout: the instruction preamble (task + verdict
     # definitions + grounding rules) is byte-identical every round, so it
     # leads the prompt and the auto-cache reuses it across the session's judge
@@ -14466,8 +14566,12 @@ def _build_repair_reflection_prompt(
         "exist before, and the original blocker is also unchanged.\n\n"
         "GROUNDING RULES — read carefully, this is where prior versions "
         "of this prompt failed:\n"
-        "  - Your answer must be grounded ONLY in the diagnostic data in "
-        "the EVIDENCE section below. The file:line locations shown there "
+        "  - Where FAILING CODE is shown, read it before naming a cause. "
+        "The line reported is often only where the fault surfaced, and the "
+        "cause can be elsewhere in that file. Say nothing about what a line "
+        "does that the source does not show.\n"
+        "  - Your answer must be grounded ONLY in the diagnostics and source "
+        "in the EVIDENCE section below. The file:line locations shown there "
         "are the ONLY files you may name, TOGETHER WITH any file listed "
         "in the RELATED FILES section when one is present. Do NOT invent "
         "file paths, symbol names, or call-site guesses that appear in "
@@ -14529,6 +14633,7 @@ def _build_repair_reflection_prompt(
         f"Top persistent errors (with file:line):\n{top_block}\n\n"
         f"{tail_block}"
         f"{source_evidence_block}"
+        f"{failing_code_block}"
         f"{patches_block}"
         f"{prior_verdict_block}"
         f"{contradiction_block}"
@@ -18951,6 +19056,8 @@ def _reset_stall_tripwires_on_progress(loop_counter: dict[str, Any]) -> None:
     reset sites (compiler + code_review) share the same key list and
     rationale and future tripwire additions land in exactly one place.
 
+    The same-failure count goes too: progress ends the stretch it measured.
+
     ``cheap_shots_taken`` reset here is the "one-and-done cost fix"
     (audit finding #7): the counter otherwise accumulates across the
     whole session, so a session that spent 4 cheap rounds on failure
@@ -18961,6 +19068,8 @@ def _reset_stall_tripwires_on_progress(loop_counter: dict[str, Any]) -> None:
     """
     for key in _STALL_TRIPWIRE_KEYS:
         loop_counter[key] = 0
+    loop_counter.pop("repair_failure_identity", None)
+    loop_counter.pop("repair_same_failure_rounds", None)
 
 
 def _repair_budget_warning(total_repairs: int, cap: int) -> Optional[str]:
@@ -19395,6 +19504,10 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
                 persisted_fingerprints=persisted,
                 new_fingerprints=new_fps,
                 top_persisted_diagnostics=top_persisted_diagnostics,
+                current_diagnostics=state.get("compiler_errors") or [],
+                source_chars=int(getattr(
+                    getattr(gw_for_reflection, "config", None),
+                    "judge_source_chars", 16000)),
                 install_failure_likely=install_failure_likely,
                 path_wiring_module=path_wiring_module,
                 build_output_tail=str(
@@ -21000,7 +21113,24 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
         # so the cheap model gets ``max_repair_attempts - 1`` fresh
         # shots every HITL cycle, not one-and-done.
         cheap_shots_taken = int(loop_counter.get("cheap_shots_taken", 0) or 0)
-        use_escalation = cheap_shots_taken >= max(1, max_repair_attempts - 1)
+        # The other sign that the ordinary attempts have had their chance: the
+        # same failure has outlived several of them. The shot count alone never
+        # got there on lumina run 01a27566 — the distraction gate fires first
+        # and the auto-resume clears the count — so 22 calls in a row answered
+        # one import error without thinking. Kept across a resume on purpose.
+        _identity = _failure_identity(state)
+        _same_rounds = (
+            int(loop_counter.get("repair_same_failure_rounds", 0) or 0) + 1
+            if _identity and _identity == loop_counter.get("repair_failure_identity")
+            else 0
+        )
+        loop_counter["repair_failure_identity"] = _identity
+        loop_counter["repair_same_failure_rounds"] = _same_rounds
+        _think_after = int(getattr(gateway.config, "repair_thinking_after_rounds", 2))
+        use_escalation = (
+            cheap_shots_taken >= max(1, max_repair_attempts - 1)
+            or (_think_after > 0 and _same_rounds >= _think_after)
+        )
         # Phase J: at end-of-session repair, jump straight to the
         # reasoning model. The failing tests at this gate ran after
         # security-scan repairs, so a one-shot diagnosis benefits
@@ -21034,32 +21164,23 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
             # iteration index instead, which grew unbounded across the
             # escalation-only rounds and made the log read as "cheap
             # failed 10 times" when the cheap model had only run twice.
-            cheap_cap = max(1, max_repair_attempts - 1)
-            if escalation_model and escalation_model != primary_model:
+            # The same model asked in another mode is still an escalation.
+            _fallback_mode = str(getattr(gateway.config, "repair_fallback_mode", ""))
+            _other_mode = _fallback_mode.startswith("thinking") != str(
+                getattr(gateway.config, "repair_mode", "")).startswith("thinking")
+            if escalation_model and (escalation_model != primary_model or _other_mode):
                 logger.warning(
-                    "[repair_node] Cheap model exhausted (%d/%d shots this HITL cycle). Escalating to reasoning model: %s",
-                    cheap_shots_taken, cheap_cap,
-                    escalation_model,
+                    "[repair_node] Escalating after %d cheap shot(s), %d round(s) "
+                    "on the same failure: %s (%s).",
+                    cheap_shots_taken, _same_rounds, escalation_model,
+                    _fallback_mode or "mode unset",
                 )
-                # Escalated repair will use NodeRole.REPAIR with thinking mode enabled
-            elif escalation_model:
-                # Operator configured the same model for primary AND fallback
-                # — "escalating" would just re-run the same model. Skip the
-                # model swap so the misleading "Escalating to <same model>"
-                # banner never fires; thinking mode is already enabled for
-                # the repair role via repair_mode config.
-                logger.info(
-                    "[repair_node] %d cheap-model shot(s) taken this HITL cycle (cap %d); "
-                    "repair_fallback==repair_primary (%s), so re-running same "
-                    "model with role=repair (thinking mode honors repair_mode).",
-                    cheap_shots_taken, cheap_cap, primary_model,
-                )
-                use_escalation = False
             else:
                 logger.warning(
-                    "[repair_node] Cheap model exhausted (%d/%d shots this HITL cycle), but no escalation model configured. "
-                    "Continuing with primary repair model.",
-                    cheap_shots_taken, cheap_cap,
+                    "[repair_node] The ordinary attempts have not moved this "
+                    "failure and model_routing.repair_fallback names nothing "
+                    "different (%r). Continuing with %s.",
+                    escalation_model, primary_model,
                 )
                 use_escalation = False
         else:
@@ -21365,15 +21486,15 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
             # chars of banner in-cache regardless of how the verdict
             # oscillates.
             reflection_banner_lines = [
-                "=== JUDGE'S VERDICT — READ THIS FIRST AND OBEY ===",
+                "=== JUDGE'S VERDICT — READ THIS FIRST ===",
                 (
                     "The reflection judge audited the previous repair round "
-                    "and issues the authoritative directive below. Treat it "
-                    "as course-correction: apply the required action to your "
-                    "next patch set exactly as written. If the directive "
-                    "seems to disagree with the failing diagnostics you see, "
-                    "assume your reading of the diagnostics is what's wrong "
-                    "— the judge saw the delta between rounds; you did not."
+                    "and gives the directive below. Treat it as course "
+                    "correction: it compared this round with the last, which "
+                    "you did not. It can still be wrong about the code. Where "
+                    "it contradicts what you can read in the code and the "
+                    "diagnostics, go by the code and say in one line which "
+                    "part you set aside."
                 ),
                 "----- directive -----",
                 f"Real blocker: {reflection_verdict['real_blocker']}",
@@ -22010,50 +22131,65 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                         _emit_sl("spec_context_scoped", **_slice_tel)
                     except Exception:  # noqa: BLE001 — telemetry must not block
                         pass
-            _override = escalation_model if (use_escalation and escalation_model) else None
-            if _repair_use_tools:
-                return await _dispatch_tools_as_dsl(
-                    gateway=gateway,
-                    messages=cur_messages,
-                    budget=cur_budget,
-                    role=NodeRole.REPAIR,
-                    cache_family=_repair_cache_family,
-                    tools=_repair_tools_for_state(state),
-                    workspace=state.get("workspace_path", os.getcwd()),
-                    state=state,
-                    node_label="repair_node",
-                    # Compel a tool call. lumina run 13 spent eight rounds
-                    # emitting 123,000 characters of prose with ZERO tool
-                    # calls — 303 seconds and $0.036 apiece, no patch — and
-                    # no amount of "no prose outside blocks" in the prompt
-                    # changed it. With "required" the model cannot answer in
-                    # commentary instead of a patch; structure stops being a
-                    # request. The thinking/forced-choice conflict this model
-                    # has does NOT apply: deepseek-v4-pro is configured
-                    # supports_thinking=false, so repair never asks for
-                    # thinking, and resolve_tool_choice_for_thinking only
-                    # downgrades a compelled choice when thinking is ON. The
-                    # gateway downgrades rather than raises anyway, so a model
-                    # that refuses forcing degrades to "auto" instead of
-                    # failing the round.
-                    tool_choice=_resolve_repair_tool_choice(state),
-                    model_override=_override,
-                    experiment_log=_round_experiments,
-                )
-            if _override:
+            from harness.gateway import EmptyLLMResponseError
+
+            async def _call(_override: Optional[str]) -> tuple[Any, float]:
+                if _repair_use_tools:
+                    return await _dispatch_tools_as_dsl(
+                        gateway=gateway,
+                        messages=cur_messages,
+                        budget=cur_budget,
+                        role=NodeRole.REPAIR,
+                        cache_family=_repair_cache_family,
+                        tools=_repair_tools_for_state(state),
+                        workspace=state.get("workspace_path", os.getcwd()),
+                        state=state,
+                        node_label="repair_node",
+                        # Compel a tool call. lumina run 13 spent eight rounds
+                        # emitting 123,000 characters of prose with ZERO tool
+                        # calls — 303 seconds and $0.036 apiece, no patch — and
+                        # no amount of "no prose outside blocks" in the prompt
+                        # changed it. With "required" the model cannot answer in
+                        # commentary instead of a patch; structure stops being a
+                        # request. The thinking/forced-choice conflict this model
+                        # has does NOT apply: deepseek-v4-pro is configured
+                        # supports_thinking=false, so repair never asks for
+                        # thinking, and resolve_tool_choice_for_thinking only
+                        # downgrades a compelled choice when thinking is ON. The
+                        # gateway downgrades rather than raises anyway, so a model
+                        # that refuses forcing degrades to "auto" instead of
+                        # failing the round.
+                        tool_choice=_resolve_repair_tool_choice(state),
+                        model_override=_override,
+                        experiment_log=_round_experiments,
+                    )
+                if _override:
+                    return await gateway.dispatch(
+                        messages=list(cur_messages),
+                        role=NodeRole.REPAIR,
+                        budget_remaining_usd=cur_budget,
+                        model_override=_override,
+                        cache_family=_repair_cache_family,
+                    )
                 return await gateway.dispatch(
                     messages=list(cur_messages),
                     role=NodeRole.REPAIR,
                     budget_remaining_usd=cur_budget,
-                    model_override=_override,
                     cache_family=_repair_cache_family,
                 )
-            return await gateway.dispatch(
-                messages=list(cur_messages),
-                role=NodeRole.REPAIR,
-                budget_remaining_usd=cur_budget,
-                cache_family=_repair_cache_family,
-            )
+
+            _override = escalation_model if (use_escalation and escalation_model) else None
+            try:
+                return await _call(_override)
+            except EmptyLLMResponseError as exc:
+                # A named model gets no automatic fallback from the gateway.
+                if not _override:
+                    raise
+                logger.warning(
+                    "[repair_node] Escalated call returned nothing (%s); asking "
+                    "the ordinary repair model instead.", exc,
+                )
+                return await _call(None)
 
         workspace = state.get("workspace_path", os.getcwd())
 
@@ -23385,17 +23521,6 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             loop_counter["judge_ignored_streak"] = 0
             loop_counter.pop("judge_disagreement_history", None)
 
-        # Every change that actually landed, counted for the whole session:
-        # the headless auto-resume compares it with the count at the last
-        # resume to tell a resume that followed real work from one that
-        # follows none, which only repeats the same failure.
-        loop_counter["real_patches_landed"] = int(
-            loop_counter.get("real_patches_landed", 0) or 0
-        ) + sum(
-            1 for r in patch_results
-            if getattr(r, "success", False) and not getattr(r, "no_op", False)
-        )
-
         # Per-file modification history — surfaces into the repair
         # prompt via ``_format_workspace_context_for_files`` so the LLM
         # sees "you already tried REWRITE_FILE on ``models/__init__.py``
@@ -24671,6 +24796,22 @@ def _diagnostic_fingerprint(err: Any) -> str:
     code = str(err.get("error_code", "UNKNOWN"))
     msg = _normalize_diagnostic_message(str(err.get("message", "No message")))
     return f"{code}::{msg}"
+
+
+def _failure_identity(state: Any) -> list[str]:
+    """What is failing, told apart from where in a file it is reported: each
+    error's file, code and normalised message, and the failing tests. Line
+    numbers are left out, since an edit that fixes nothing still moves them.
+    Repair's thinking escalation and the headless auto-resume both ask whether
+    this stayed the same."""
+    failing = {
+        f"{err.get('file') or ''}|{_diagnostic_fingerprint(err)}"
+        for err in state.get("compiler_errors") or []
+        if isinstance(err, dict)
+        and str(err.get("severity", "error")).lower() != "warning"
+    }
+    tests = (state.get("node_state") or {}).get("pytest_failing_nodeids") or []
+    return sorted(failing) + sorted(str(t) for t in tests)
 
 
 def _rotate_diag_fingerprints_delta(

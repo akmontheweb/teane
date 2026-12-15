@@ -1,9 +1,8 @@
-"""A headless auto-resume that follows a resume after which nothing was
-changed only repeats the failure (lumina run 01a269ec: repair answered
-"already correct" about ``server/app/db.py`` for three rounds while the
-blocker sat in ``server/migrations/env.py``, then auto-resumed into the same
-three rounds).  And a file the judge only MENTIONS, as the one that does not
-matter, must not become the file to modify."""
+"""A headless auto-resume that leaves the same failure only repeats it (lumina
+run 01a269ec: repair answered "already correct" for three rounds, then
+auto-resumed into the same three; run 01a27566: edit after edit landed and the
+same import kept failing).  And a file the judge only MENTIONS, as the one that
+does not matter, must not become the file to modify."""
 
 from __future__ import annotations
 
@@ -51,63 +50,58 @@ def _trip_again(state):
     return state
 
 
-def test_the_first_resume_for_a_blocker_is_allowed(tmp_path, monkeypatch):
+def test_the_first_resume_for_a_failure_is_allowed(tmp_path, monkeypatch):
     _headless(monkeypatch)
-    out = cli.hitl_menu_loop(_state(tmp_path, real_patches_landed=2))
+    out = cli.hitl_menu_loop(_state(tmp_path))
     assert out["node_state"].get("hitl_resolved") is True
     assert not out["node_state"].get("hitl_suspend")
-    assert out["loop_counter"]["hitl_last_auto_resume"] == {
-        "blocker": "server/migrations/env.py:13", "landed": 2}
+    assert out["loop_counter"]["hitl_last_auto_resume"]["failures"]
 
 
-def test_a_resume_after_one_that_changed_nothing_ends_the_run(
-    tmp_path, monkeypatch, capsys,
-):
+def test_the_same_failure_after_a_resume_ends_the_run(tmp_path, monkeypatch, capsys):
     _headless(monkeypatch)
-    state = cli.hitl_menu_loop(_state(tmp_path, real_patches_landed=2))
-    # One more is allowed by default (cap 1) ...
-    state = cli.hitl_menu_loop(_trip_again(state))
-    assert state["node_state"].get("hitl_resolved") is True
-    assert state["loop_counter"]["hitl_futile_resumes"] == 1
-    # ... and the next, with still no patch landed, ends the run.
-    state = cli.hitl_menu_loop(_trip_again(state))
+    state = cli.hitl_menu_loop(_state(tmp_path))
+    state = _trip_again(state)
+    # An edit that moved the line and fixed nothing is not progress.
+    state["compiler_errors"] = [dict(ENV, line=ENV["line"] + 7)]
+    state = cli.hitl_menu_loop(state)
     assert state["node_state"].get("hitl_suspend") is True
     err = capsys.readouterr().err
-    assert "no repair changed anything since the last auto-resume" in err
+    assert "the last auto-resume left the same failure" in err
     assert "A higher cap will not help here" in err
 
 
-def test_a_patch_that_landed_between_resumes_is_progress(tmp_path, monkeypatch):
+@pytest.mark.parametrize("change", [
+    {"file": "server/app/db.py"},
+    {"message": "No module named 'server.app.db'"},
+])
+def test_a_different_failure_is_progress(tmp_path, monkeypatch, change):
     _headless(monkeypatch)
-    state = cli.hitl_menu_loop(_state(tmp_path, real_patches_landed=2))
-    for landed in (3, 4):
-        state["loop_counter"]["real_patches_landed"] = landed
-        state = cli.hitl_menu_loop(_trip_again(state))
-        assert state["node_state"].get("hitl_resolved") is True
-        assert not state["node_state"].get("hitl_suspend")
+    state = _trip_again(cli.hitl_menu_loop(_state(tmp_path)))
+    state["compiler_errors"] = [dict(ENV, **change)]
+    state = cli.hitl_menu_loop(state)
+    assert state["node_state"].get("hitl_resolved") is True
     assert state["loop_counter"]["hitl_futile_resumes"] == 0
 
 
-def test_a_different_blocker_is_not_futile(tmp_path, monkeypatch):
+def test_a_different_failing_test_is_progress(tmp_path, monkeypatch):
     _headless(monkeypatch)
-    state = cli.hitl_menu_loop(_state(tmp_path, real_patches_landed=2))
+    state = _state(tmp_path)
+    state["node_state"]["pytest_failing_nodeids"] = ["t.py::a"]
+    state = _trip_again(cli.hitl_menu_loop(state))
+    state["node_state"]["pytest_failing_nodeids"] = ["t.py::b"]
+    state = cli.hitl_menu_loop(state)
+    assert not state["node_state"].get("hitl_suspend")
+
+
+def test_the_cap_is_configurable(tmp_path, monkeypatch):
+    _headless(monkeypatch)
+    state = _state(tmp_path)
+    state["hitl_auto_resume_futile_cap"] = 1
+    state = cli.hitl_menu_loop(state)
     state = cli.hitl_menu_loop(_trip_again(state))
-    state = _trip_again(state)
-    state["compiler_errors"] = [dict(ENV, file="server/app/db.py", line=4)]
-    state = cli.hitl_menu_loop(state)
     assert state["node_state"].get("hitl_resolved") is True
-    assert state["loop_counter"]["hitl_futile_resumes"] == 0
-
-
-def test_the_cap_is_configurable_and_zero_refuses_the_second_resume(
-    tmp_path, monkeypatch,
-):
-    _headless(monkeypatch)
-    state = _state(tmp_path, real_patches_landed=2)
-    state["harness_config"] = {"hitl": {"auto_resume_futile_cap": 0}}
-    state["hitl_auto_resume_futile_cap"] = 0
-    state = cli.hitl_menu_loop(state)
-    assert state["node_state"].get("hitl_resolved") is True
+    assert state["loop_counter"]["hitl_futile_resumes"] == 1
     state = cli.hitl_menu_loop(_trip_again(state))
     assert state["node_state"].get("hitl_suspend") is True
 

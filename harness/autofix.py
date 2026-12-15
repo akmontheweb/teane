@@ -51,6 +51,8 @@ The deliberate exclusions (R3):
 
 from __future__ import annotations
 
+import ast
+import builtins
 import json
 import logging
 import os
@@ -147,6 +149,10 @@ async def apply_autofixes(
             candidate = _try_security_autofix(diag, workspace_path, mutated_files=mutated_files)
             if candidate is not None:
                 fix_kind = "security"
+        if candidate is None:
+            candidate = _try_shadowed_annotation(diag, workspace_path)
+            if candidate is not None:
+                fix_kind = "annotations"
         if candidate is None:
             candidate = _try_missing_dep(diag, workspace_path)
             if candidate is not None:
@@ -673,6 +679,83 @@ def _try_missing_import(
         anchor=first_line,
         placement=Placement.BEFORE,
         content=import_stmt,
+    )
+
+
+#: What Python says when a class member's name stands where an annotation
+#: means the built-in: ``list[int]`` or ``type | None``.
+_SHADOWED_RE = re.compile(
+    r"'(?:function|property|classmethod|staticmethod)' object is not subscriptable"
+    r"|unsupported operand type\(s\) for \|: '(?:function|property|classmethod|staticmethod)'"
+)
+_POSTPONED = "from __future__ import annotations"
+
+
+def _shadows_in_annotation(tree: ast.Module) -> Optional[tuple[str, str]]:
+    """``(class, name)`` for a class whose method named like a built-in is
+    what a later annotation in the same class body reaches instead."""
+    for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+        taken: set[str] = set()
+        for member in cls.body:
+            annotations: list[Optional[ast.expr]] = []
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                a = member.args
+                annotations = [
+                    arg.annotation for arg in
+                    (*a.posonlyargs, *a.args, a.vararg, *a.kwonlyargs, a.kwarg) if arg
+                ] + [member.returns]
+            elif isinstance(member, ast.AnnAssign):
+                annotations = [member.annotation]
+            for annotation in (x for x in annotations if x is not None):
+                for node in ast.walk(annotation):
+                    if isinstance(node, ast.Name) and node.id in taken:
+                        return cls.name, node.id
+            if (isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and hasattr(builtins, member.name)):
+                taken.add(member.name)
+    return None
+
+
+def _try_shadowed_annotation(
+    diag: dict[str, Any], workspace_path: str,
+) -> Optional[PatchBlock]:
+    """Postpone a module's annotations when a method named like a built-in
+    (``def list``) hides it from the annotations written after it.
+
+    Python before 3.14 evaluates them as the class is made, so the module
+    cannot be imported, and the error points at the annotation rather than at
+    the method (lumina 01a27566: twelve checks in a row, never diagnosed)."""
+    rel_file = _relative_to_workspace(str(diag.get("file", "") or ""), workspace_path)
+    if not rel_file or not rel_file.endswith(".py"):
+        return None
+    if not _SHADOWED_RE.search(str(diag.get("message", "") or "")):
+        return None
+    try:
+        with open(os.path.join(workspace_path, rel_file), "r", encoding="utf-8") as fh:
+            source = fh.read()
+        tree = ast.parse(source)
+    except (OSError, ValueError, SyntaxError):
+        return None
+    if _POSTPONED in source:
+        return None
+    found = _shadows_in_annotation(tree)
+    if not found or not tree.body:
+        return None
+    # A ``__future__`` import follows the docstring and precedes all else.
+    first = tree.body[0]
+    has_doc = (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
+               and isinstance(first.value.value, str))
+    line = (first.end_lineno or first.lineno) + 1 if has_doc else first.lineno
+    logger.info(
+        "[autofix] %s: method `%s.%s` hides the built-in `%s` from a later "
+        "annotation; postponing the module's annotations.",
+        rel_file, found[0], found[1], found[1],
+    )
+    return PatchBlock(
+        operation=OperationType.INSERT_AT_LINE,
+        file=rel_file,
+        line=line,
+        content=("\n" if has_doc else "") + _POSTPONED + ("" if has_doc else "\n"),
     )
 
 

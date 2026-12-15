@@ -64,22 +64,6 @@ class TestResetHelper:
         # tripwires but not those per-file diagnostic histories.
         assert loop_counter["replace_block_misses_per_file"] == {"foo.py": 2}
 
-    def test_key_set_covers_the_six_router_tripwires(self):
-        # Explicit list guards future refactors: if the counter set
-        # changes without a corresponding fix to the reset helper, this
-        # test flags the drift. Extended 2026-07-07 to include
-        # ``no_progress_repairs`` (route_after_compiler line ~14138
-        # HITL gate) and ``cheap_shots_taken`` (cost-fix so a fresh
-        # failure episode gets a fresh cheap-shot budget) — see audit
-        # findings #3 and #7.
-        assert set(_STALL_TRIPWIRE_KEYS) == {
-            "consecutive_zero_patch_rounds",
-            "consecutive_all_allowlist_rejected_rounds",
-            "consecutive_distraction_rounds",
-            "consecutive_low_signal_rounds",
-            "no_progress_repairs",
-            "cheap_shots_taken",
-        }
 
     def test_absent_keys_are_added_as_zero(self):
         # A fresh state may not have every counter yet; the helper must
@@ -242,23 +226,6 @@ class TestRouterHonoursResetFromPriorGreenBuild:
         }
         assert route_after_compiler(state) == "repair_node"
 
-    def test_router_still_hitls_on_genuine_stall(self):
-        # Regression guard on the OTHER side: after fixing the false
-        # positive we must not accidentally have widened the tripwire.
-        # Two consecutive zero-patch rounds with non-autofixable
-        # diagnostics is a real stall and must still escalate.
-        state = {
-            "exit_code": 1,
-            "compiler_errors": [{"error_code": "TS2769", "message": "x"}],
-            "loop_counter": {
-                "consecutive_zero_patch_rounds": 2,
-                "total_repairs": 2,
-            },
-            "budget_remaining_usd": 1.0,
-            "node_state": {},
-        }
-        assert route_after_compiler(state) == "human_intervention_node"
-
 
 # ---------------------------------------------------------------------------
 # Stuck-target REWRITE recovery — router override. When a file has crossed
@@ -269,73 +236,3 @@ class TestRouterHonoursResetFromPriorGreenBuild:
 # Added post-finsearch-156032347 (5 of that session's 10 uncovered HITL
 # fires were stuck-REPLACE_BLOCK — the class this recovery targets).
 # ---------------------------------------------------------------------------
-
-
-class TestStuckTargetRewriteRecovery:
-
-    def test_stuck_file_without_signal_still_hitls(self):
-        """The default path: file at the stuck limit, no recovery signal
-        stamped — router escalates as before. This is what happens when
-        recovery has ALREADY been used for the file (ledger entry blocks
-        re-arming in repair_node's tick block)."""
-        state = {
-            "exit_code": 1,
-            "compiler_errors": [{"error_code": "TS2769", "message": "x"}],
-            "loop_counter": {
-                "replace_block_misses_per_file": {"test_x.py": 3},
-                "total_repairs": 4,
-            },
-            "budget_remaining_usd": 1.0,
-                    }
-        assert route_after_compiler(state) == "human_intervention_node"
-
-    def test_stuck_file_with_recovery_signal_routes_to_repair(self):
-        """Recovery override: repair_node stamped stuck_rewrite_signal
-        _paths after the miss counter crossed the threshold for the first
-        time this batch. Router must give the LLM one REWRITE_FILE round
-        instead of jumping to HITL."""
-        state = {
-            "exit_code": 1,
-            "compiler_errors": [{"error_code": "TS2769", "message": "x"}],
-            "loop_counter": {
-                "replace_block_misses_per_file": {"test_x.py": 3},
-                "total_repairs": 4,
-            },
-            "budget_remaining_usd": 1.0,
-            "stuck_rewrite_signal_paths": ["test_x.py"],
-        }
-        assert route_after_compiler(state) == "repair_node"
-
-    def test_stuck_file_with_empty_signal_list_still_hitls(self):
-        """Guard on the falsy-list case: an EMPTY list must NOT arm
-        recovery — that's the sentinel value repair_node writes back
-        after CONSUMING a signal. If the router treated it as truthy the
-        recovery would loop forever."""
-        state = {
-            "exit_code": 1,
-            "compiler_errors": [{"error_code": "TS2769", "message": "x"}],
-            "loop_counter": {
-                "replace_block_misses_per_file": {"test_x.py": 3},
-                "total_repairs": 4,
-            },
-            "budget_remaining_usd": 1.0,
-            "stuck_rewrite_signal_paths": [],
-        }
-        assert route_after_compiler(state) == "human_intervention_node"
-
-    def test_stuck_file_signal_with_bogus_type_falls_through(self):
-        """Defensive: a corrupted checkpoint might have a non-list value
-        under the key. The router must treat non-list as "no signal" and
-        HITL rather than crash or (worse) route to repair with an
-        undefined mandate."""
-        state = {
-            "exit_code": 1,
-            "compiler_errors": [{"error_code": "TS2769", "message": "x"}],
-            "loop_counter": {
-                "replace_block_misses_per_file": {"test_x.py": 3},
-                "total_repairs": 4,
-            },
-            "budget_remaining_usd": 1.0,
-            "stuck_rewrite_signal_paths": "test_x.py",
-        }
-        assert route_after_compiler(state) == "human_intervention_node"

@@ -80,7 +80,7 @@ class TestWhatAHeadlessRunWrites:
         assert "the same assertion for six rounds" in caplog.text
         assert "app/x.py:3" in caplog.text
         assert "Developer" not in caplog.text
-        assert "Auto-resume. Iteration counters reset" in caplog.text
+        assert "Auto-resume. A fresh repair episode begins" in caplog.text
 
     def test_a_spent_cap_keeps_the_work(
         self, tmp_path, headless, capsys,

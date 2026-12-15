@@ -110,16 +110,6 @@ class TestTheFixtureAndTheWiring:
     def test_the_fixture_is_not_degenerate_by_repetition(self):
         _assert_not_degenerate()
 
-    def test_the_distraction_rebuild_trims_the_prior_turn(self):
-        """Testing the helper proves nothing if the call site ignores it —
-        both of my first-cut tests passed with the wiring removed."""
-        import pathlib
-
-        src = (
-            pathlib.Path(__file__).parent.parent / "harness" / "graph.py"
-        ).read_text()
-        assert "_focused.append(_trimmed_prior_turn(_last_assistant_msg))" in src
-        assert "_focused.append(_last_assistant_msg)" not in src
 
     def test_the_continuation_gate_is_live(self):
         import pathlib

@@ -2,6 +2,7 @@
 
 **Status:** Implemented in the working tree 2026-12-14 on the author's instruction ("make those four fixes and resume the run"). One live call confirmed that thinking mode works with repair's tools over two turns; not proven by a build.
 **Date:** 2026-12-14
+**Superseded in part by:** [[ADR-0023]] (2026-12-15): when to think (point 2), the judge (point 4) and the resume limit (point 5). The autofix and the thinking model entry stand.
 **Related:** [[ADR-0005]] (reflection judge), [[ADR-0010]] (experiment tool, test-edit review)
 
 ## Context

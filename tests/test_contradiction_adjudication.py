@@ -20,7 +20,6 @@ criterion became a test that read CI files from disk).
 
 from __future__ import annotations
 
-import json
 import os
 
 import pytest
@@ -120,34 +119,6 @@ class TestTheSidesAreNamed:
         assert a["criteria"] == {"STORY-003.AC-2": SPEC["STORY-003.AC-2"]}
         assert b["tests"] == [f"{SN04}::test_rate_limit_blocks_mutation_endpoints"]
         assert "returns 429" in b["criteria"]["STORY-NFR-004.AC-1"]
-
-    def test_the_judge_sees_them_and_may_name_the_wrong_test(self, ws):
-        _, con = _proved(ws)
-        prompt = g._build_repair_reflection_prompt(
-            prior_diagnostics_count=2, current_diagnostics_count=2,
-            resolved_fingerprints=[], persisted_fingerprints=[FP_A],
-            new_fingerprints=[], top_persisted_diagnostics=[],
-            oscillation_contradiction=con,
-        )
-        assert "Given the database contains 250 employee records" in prompt
-        assert "more than 30 mutation requests" in prompt
-        assert "test_large_directory_paginates_100_per_page" in prompt
-        assert '"wrong_test"' in prompt
-
-    def test_wrong_test_is_only_asked_for_with_a_proof(self):
-        prompt = g._build_repair_reflection_prompt(
-            prior_diagnostics_count=1, current_diagnostics_count=1,
-            resolved_fingerprints=[], persisted_fingerprints=[FP_A],
-            new_fingerprints=[], top_persisted_diagnostics=[],
-        )
-        assert '"wrong_test"' not in prompt
-
-    def test_the_parser_keeps_the_file_part(self):
-        v = g._parse_repair_reflection_verdict(json.dumps({
-            "verdict": "DISTRACTION", "real_blocker": "STORY-003 seeds via the API",
-            "recommendation": "", "wrong_test": f"{S003}::test_large",
-        }))
-        assert v["wrong_test"] == S003
 
 
 class TestSplice:

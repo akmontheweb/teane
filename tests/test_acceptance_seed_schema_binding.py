@@ -212,38 +212,6 @@ class TestPythonSideDefaultsAreReportedAsSuch:
         assert "PYTHON-DEFAULT" not in by_name["made"]
 
 
-class TestUnauthorableTestBlockerIsTerminal:
-    """A blocker only a human can edit must not spend auto-resumes."""
-
-
-
-    def test_without_the_flag_nothing_changes(self):
-        from harness.graph import _infer_hitl_trigger
-
-        state = {"node_state": {}, "exit_code": 1, "budget_remaining_usd": 9.0}
-        assert _infer_hitl_trigger(state, max_repair=3) == (
-            "persistent_build_failure"
-        )
-
-
-    def test_stuck_false_does_not_trigger_it(self):
-        """The node writes the key even when it is NOT stuck, so a falsy
-        value must read as 'fine', not as the dead end."""
-        from harness.graph import _infer_hitl_trigger
-
-        state = {
-            "node_state": {"test_regen_stuck": False},
-            "exit_code": 1,
-            "budget_remaining_usd": 9.0,
-        }
-        assert _infer_hitl_trigger(state, max_repair=3) == (
-            "persistent_build_failure"
-        )
-
-
-
-
-
 class TestDateDeterminismGuidance:
     """The generator produced a seasonal flake because nothing told it not
     to: seeded May 10 + Dec 25, asserted a literal sort order without

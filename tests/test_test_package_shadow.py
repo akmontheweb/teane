@@ -29,7 +29,6 @@ import sys
 
 from harness.graph import (
     _ensure_test_package_init_chain,
-    _test_dir_shadows_source_package,
 )
 
 
@@ -119,25 +118,3 @@ class TestEnsureTestPackageInitChain:
             f"pytest still failed after fix. stdout=\n{post.stdout}\n"
             f"stderr=\n{post.stderr}"
         )
-
-
-class TestTestDirShadowsSourcePackage:
-    def test_detects_shadow_directory(self, tmp_path):
-        (tmp_path / "backend").mkdir()
-        (tmp_path / "tests" / "unit" / "backend").mkdir(parents=True)
-        assert _test_dir_shadows_source_package(str(tmp_path), "backend") == (
-            "tests/unit/backend"
-        )
-
-    def test_returns_none_when_no_shadow(self, tmp_path):
-        (tmp_path / "backend").mkdir()
-        (tmp_path / "tests" / "unit").mkdir(parents=True)
-        assert _test_dir_shadows_source_package(str(tmp_path), "backend") is None
-
-    def test_returns_none_when_no_tests_dir(self, tmp_path):
-        (tmp_path / "backend").mkdir()
-        assert _test_dir_shadows_source_package(str(tmp_path), "backend") is None
-
-    def test_returns_none_on_empty_inputs(self, tmp_path):
-        assert _test_dir_shadows_source_package(str(tmp_path), "") is None
-        assert _test_dir_shadows_source_package("", "backend") is None

@@ -35,12 +35,8 @@ from harness.graph import (
     _prove_oscillation_contradiction,
     _detect_state_reverts,
     _workspace_imports_of,
-    _build_repair_reflection_prompt,
     _diagnostics_look_like_install_failure,
     _missing_module_matches_workspace_source,
-    _parse_repair_reflection_verdict,
-    _patches_touched_judge_files,
-    _reflection_verdict_is_low_signal,
 )
 from harness.patcher import (
     TextPatcher,
@@ -216,157 +212,6 @@ def test_install_failure_heuristic_flags_pytest_asyncio_missing():
 # ---------------------------------------------------------------------------
 
 
-def test_reflection_prompt_omits_file_placeholder_when_no_locations():
-    """Empty ``top_persisted_diagnostics`` → the fallback rule MUST tell
-    the LLM to emit the plain ``no diagnostic locations available``
-    string and MUST NOT tell it to emit the ``<file>`` template. Without
-    this branch the LLM parrots the template placeholder verbatim (the
-    session-116667f5 failure)."""
-    prompt = _build_repair_reflection_prompt(
-        prior_diagnostics_count=1,
-        current_diagnostics_count=4,
-        resolved_fingerprints=["SyntaxError::invalid syntax"],
-        persisted_fingerprints=[],
-        new_fingerprints=[
-            "AssertionError::async def functions are not natively supported",
-            "OperationalError::OperationalError",
-        ],
-        top_persisted_diagnostics=[],  # this is the trigger condition
-        install_failure_likely=False,
-        path_wiring_module=None,
-    )
-    # Plain fallback is prescribed …
-    assert "no diagnostic locations available" in prompt
-    # … and the LLM is explicitly told NOT to emit the placeholder.
-    assert "do not emit the placeholder" in prompt.lower()
-    # The old placeholder template must NOT appear as an instruction — a
-    # readback of the placeholder in the fallback rule would defeat the
-    # gate. The only allowed mention of ``<file>`` in this branch of the
-    # prompt is the negative one above ("do NOT emit").
-    fallback_section = prompt.split("No diagnostic in the failing set", 1)[1]
-    assert "investigate <file>'s data flow" not in fallback_section
-
-
-def test_reflection_prompt_keeps_file_placeholder_when_locations_exist():
-    """Symmetric to the above: when at least one persistent diagnostic
-    carries a real file:line, the ``<file>``-substitution branch stays
-    active — but the LLM is now told explicitly to substitute an actual
-    path (belt-and-suspenders for the parser guard)."""
-    prompt = _build_repair_reflection_prompt(
-        prior_diagnostics_count=2,
-        current_diagnostics_count=2,
-        resolved_fingerprints=[],
-        persisted_fingerprints=["AssertionError::assert x == y"],
-        new_fingerprints=[],
-        top_persisted_diagnostics=[{
-            "error_code": "AssertionError",
-            "message": "assert 3 == 2",
-            "file": "tests/test_math.py", "line": 42,
-        }],
-        install_failure_likely=False,
-        path_wiring_module=None,
-    )
-    # The <file>-substitution branch is the one we render.
-    assert "investigate <file>'s data flow" in prompt
-    # And the substitute-with-a-real-path safeguard is present.
-    assert "REPLACED by an actual path" in prompt
-    # The no-locations branch's plain fallback string must NOT appear.
-    assert "no diagnostic locations available" not in prompt
-
-
-def test_reflection_prompt_mentions_async_def_in_install_exception():
-    """The grounding-rules EXCEPTION list must name the pytest-asyncio
-    signature so the LLM can classify it as manifest-class even when
-    the outer install-failure hint isn't fired (e.g. a mixed set with
-    only one such error)."""
-    prompt = _build_repair_reflection_prompt(
-        prior_diagnostics_count=1,
-        current_diagnostics_count=1,
-        resolved_fingerprints=[],
-        persisted_fingerprints=["AssertionError::async def"],
-        new_fingerprints=[],
-        top_persisted_diagnostics=[{
-            "error_code": "AssertionError",
-            "message": "async def functions are not natively supported",
-            "file": "tests/test_a.py", "line": 10,
-        }],
-        install_failure_likely=False,
-        path_wiring_module=None,
-    )
-    assert "async def functions are not natively supported" in prompt
-    assert "pytest-asyncio" in prompt
-
-
-def test_parse_reflection_verdict_strips_leftover_file_placeholder():
-    """Defence-in-depth for the prompt gate. Even if a future LLM ships
-    the literal ``<file>`` template back — because it inherited an old
-    prompt cache prefix, or because it ignored the rule — the parser
-    MUST rewrite ``real_blocker`` to the plain fallback so no downstream
-    consumer (system-message injection, logs, events) sees a template
-    placeholder."""
-    raw = json.dumps({
-        "verdict": "PROGRESS",
-        "real_blocker": (
-            "insufficient data — investigate <file>'s data flow into "
-            "the assertion"
-        ),
-        # Actionable filler: the placeholder guard is what this test is
-        # about, and an edit-shaped recommendation keeps it isolated from
-        # the separate actionability guard (see
-        # test_reflection_judge_grounding.py), which would blank an
-        # "Investigate …" recommendation before we could assert on it.
-        "recommendation": "Edit src/math_utils.py:42 to return a float.",
-    })
-    v = _parse_repair_reflection_verdict(raw)
-    assert v is not None
-    assert v["verdict"] == "PROGRESS"
-    assert "<file>" not in v["real_blocker"]
-    assert v["real_blocker"] == (
-        "insufficient data — no diagnostic locations available"
-    )
-    # An actionable recommendation is left alone — the placeholder guard
-    # only touches real_blocker.
-    assert v["recommendation"] == "Edit src/math_utils.py:42 to return a float."
-
-
-def test_parse_reflection_verdict_strips_no_location_marker():
-    """The harness renders diagnostics without a file field as the
-    literal ``<no location>`` marker. If the LLM copies that verbatim
-    into ``real_blocker`` (session cf3fcd27-style behaviour), the same
-    guard rewrites it — a marker is just as unhelpful as ``<file>``."""
-    raw = json.dumps({
-        "verdict": "REGRESSION",
-        "real_blocker": "The assertion at <no location> is broken",
-        "recommendation": "Read the traceback.",
-    })
-    v = _parse_repair_reflection_verdict(raw)
-    assert v is not None
-    assert v["verdict"] == "REGRESSION"
-    assert v["real_blocker"] == (
-        "insufficient data — no diagnostic locations available"
-    )
-
-
-def test_parse_reflection_verdict_leaves_substituted_blocker_alone():
-    """A well-formed verdict where the LLM correctly substituted a real
-    path MUST pass through untouched — the guard fires only on the
-    unresolved placeholder, not on any string mentioning ``file``."""
-    raw = json.dumps({
-        "verdict": "PROGRESS",
-        "real_blocker": (
-            "insufficient data — investigate tests/test_math.py's data "
-            "flow into the assertion"
-        ),
-        "recommendation": "Read tests/test_math.py:42.",
-    })
-    v = _parse_repair_reflection_verdict(raw)
-    assert v is not None
-    assert "tests/test_math.py" in v["real_blocker"]
-    assert "<file>" not in v["real_blocker"]
-    # No rewrite happened — the original sentence is preserved verbatim.
-    assert v["real_blocker"].startswith("insufficient data — investigate tests/")
-
-
 # ---------------------------------------------------------------------------
 # Tier 1C — path-wiring vs install-failure disambiguation. Session
 # 3193a24f: pytest ran with CWD=`server/` (subdir detector's fault) and
@@ -430,57 +275,6 @@ def test_missing_module_handles_ts2307(tmp_path):
         "message": "Cannot find module 'client'",
     }]
     assert _missing_module_matches_workspace_source(diags, str(tmp_path)) == "client"
-
-
-def test_reflection_prompt_emits_wiring_hint_and_suppresses_install_hint():
-    """When path_wiring_module is set, the prompt MUST carry the
-    wiring-hint block and MUST NOT carry the install-failure block —
-    even if the caller also passed install_failure_likely=True. Without
-    this override the judge sees both hints and still steers toward the
-    manifest (session 3193a24f actual behaviour)."""
-    prompt = _build_repair_reflection_prompt(
-        prior_diagnostics_count=1,
-        current_diagnostics_count=1,
-        resolved_fingerprints=[],
-        persisted_fingerprints=["ModuleNotFoundError::server"],
-        new_fingerprints=[],
-        top_persisted_diagnostics=[{
-            "error_code": "ModuleNotFoundError",
-            "message": "No module named 'server'",
-            "file": "tests/conftest.py", "line": 16,
-        }],
-        install_failure_likely=True,
-        path_wiring_module="server",
-    )
-    assert "PATH/WIRING FAILURE HINT" in prompt
-    assert "``server``" in prompt
-    # Install-failure hint MUST be absent — it would send the LLM to
-    # requirements.txt for a source-dir name.
-    assert "ENVIRONMENT-FAILURE HINT" not in prompt
-    # And the prompt must tell the judge NOT to name the manifest.
-    assert "DO NOT recommend editing requirements.txt" in prompt
-
-
-def test_reflection_prompt_falls_back_to_install_hint_when_no_wiring():
-    """path_wiring_module=None → the existing install-failure hint is
-    the only environment hint — proves the override is scoped correctly
-    and doesn't accidentally suppress the install-failure path."""
-    prompt = _build_repair_reflection_prompt(
-        prior_diagnostics_count=1,
-        current_diagnostics_count=1,
-        resolved_fingerprints=[],
-        persisted_fingerprints=["ModuleNotFoundError::fastapi"],
-        new_fingerprints=[],
-        top_persisted_diagnostics=[{
-            "error_code": "ModuleNotFoundError",
-            "message": "No module named 'fastapi'",
-            "file": "server/app/main.py", "line": 1,
-        }],
-        install_failure_likely=True,
-        path_wiring_module=None,
-    )
-    assert "ENVIRONMENT-FAILURE HINT" in prompt
-    assert "PATH/WIRING FAILURE HINT" not in prompt
 
 
 # ---------------------------------------------------------------------------
@@ -569,58 +363,6 @@ class _StubResult:
         self.no_op = no_op
 
 
-def test_patches_touched_judge_files_success_only_baseline():
-    """Default (success-only) mode: a SUCCESS on the judge-named file
-    returns True; a FAILED attempt does not."""
-    results = [_StubResult("client/src/App.tsx", success=False)]
-    assert _patches_touched_judge_files(results, ["src/App.tsx"]) is False
-
-
-def test_patches_touched_judge_files_include_attempts_counts_failures():
-    """include_attempts mode (Tier 3A): a FAILED attempt on the judge-
-    named file ALSO counts as touched — the LLM tried to comply but
-    the REPLACE_BLOCK search missed for mechanical reasons."""
-    results = [_StubResult("client/src/App.tsx", success=False)]
-    assert _patches_touched_judge_files(
-        results, ["src/App.tsx"], include_attempts=True,
-    ) is True
-
-
-def test_patches_touched_judge_files_counts_no_ops_in_attempt_mode():
-    """A no-op on a judge-named file IS engagement with the target.
-
-    Reversed 2026-09-14. The previous contract ("neither successes nor
-    failed attempts") conflated "no change resulted" with "no attempt
-    made", and the difference matters: an identity REPLACE_BLOCK returns
-    ``success=False, no_op=True`` and means the model looked at the
-    judge's file and found nothing to change.
-
-    lumina-fresh-20260911-1107: forced onto ``birthday_service.py`` by the
-    Fix G MUST-MODIFY promotion, the model emitted search == replace four
-    rounds running because ``list_upcoming()`` was in fact correct — the
-    real defect was a test posting future-dated births that the app's own
-    validator rejects. Each of those rounds incremented
-    ``judge_ignored_streak`` and escalated the banner to push harder at
-    the same correct file. The model was right and was penalised for it.
-    """
-    for success in (True, False):
-        results = [
-            _StubResult("client/src/App.tsx", success=success, no_op=True),
-        ]
-        assert _patches_touched_judge_files(
-            results, ["src/App.tsx"], include_attempts=True,
-        ) is True
-
-
-def test_patches_touched_judge_files_still_excludes_no_ops_by_default():
-    """Default mode is progress accounting, not engagement accounting —
-    a no-op changed nothing and must not read as a landed patch."""
-    results = [_StubResult("client/src/App.tsx", success=True, no_op=True)]
-    assert _patches_touched_judge_files(
-        results, ["src/App.tsx"],
-    ) is False
-
-
 # ---------------------------------------------------------------------------
 # Tier 3C — patcher failure-reason classifier
 # ---------------------------------------------------------------------------
@@ -661,69 +403,6 @@ def test_classify_patch_failure_falls_back_for_unknown():
 # signal verdicts widens the repair prompt with the raw build-output
 # tail without polluting the distraction circuit-breaker.
 # ---------------------------------------------------------------------------
-
-
-def test_reflection_verdict_low_signal_matches_sentinel():
-    """The insufficient-data sentence in ``real_blocker`` must be
-    recognised regardless of which fallback form the judge picked
-    (per-file substitution OR the no-locations plain string)."""
-    assert _reflection_verdict_is_low_signal({
-        "verdict": "DISTRACTION",
-        "real_blocker": (
-            "insufficient data — investigate tests/test_db_base.py's "
-            "data flow into the assertion"
-        ),
-        "recommendation": "Focus on the AssertionError.",
-    })
-    assert _reflection_verdict_is_low_signal({
-        "verdict": "REGRESSION",
-        "real_blocker": "insufficient data — no diagnostic locations available",
-        "recommendation": "Look at the raw build output.",
-    })
-    # Leading whitespace and mixed case must still trip the check —
-    # LLM outputs sometimes drift and the sentinel check is our only
-    # signal that the verdict is content-free.
-    assert _reflection_verdict_is_low_signal({
-        "verdict": "DISTRACTION",
-        "real_blocker": "  Insufficient Data — nothing to localise",
-        "recommendation": "",
-    })
-
-
-def test_reflection_verdict_low_signal_rejects_grounded_blocker():
-    """A grounded blocker that names a real file:line must NOT be
-    treated as low-signal — that would silence a legitimately actionable
-    verdict and let the distraction counter drift forever."""
-    assert not _reflection_verdict_is_low_signal({
-        "verdict": "DISTRACTION",
-        "real_blocker": (
-            "tests/test_math.py:42 asserts 3 == 2 because reduce() "
-            "adds instead of multiplying"
-        ),
-        "recommendation": "Change '+' to '*' in reduce().",
-    })
-    assert not _reflection_verdict_is_low_signal({
-        "verdict": "PROGRESS",
-        "real_blocker": "",
-        "recommendation": "",
-    })
-
-
-def test_low_signal_counter_included_in_resume_gate_keys():
-    """The resume path zeros the counters that gate the repair loop so
-    a resumed session doesn't immediately re-trip HITL. The new
-    ``consecutive_low_signal_rounds`` counter must join that reset list
-    or resume-then-fail-again would come back with the escalation
-    already primed — attaching the raw tail on iteration 1 before the
-    judge has weighed in on the fresh diagnostics."""
-    import inspect
-
-    from harness.graph import _reset_stale_gate_counters_on_resume
-    src = inspect.getsource(_reset_stale_gate_counters_on_resume)
-    assert "consecutive_low_signal_rounds" in src, (
-        "resume-reset must zero consecutive_low_signal_rounds so a "
-        "resumed session gets a fresh escalation budget"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -972,56 +651,6 @@ class TestRevertDetection:
         assert _detect_state_reverts(str(tmp_path), ["", None], {}) == []
 
 
-class TestRevertBlockRendering:
-
-    def _kwargs(self):
-        return {
-            "prior_diagnostics_count": 3,
-            "current_diagnostics_count": 3,
-            "resolved_fingerprints": [],
-            "persisted_fingerprints": ["a", "b", "c"],
-            "new_fingerprints": [],
-            "top_persisted_diagnostics": [
-                {"error_code": "AssertionError",
-                 "file": "server/tests/test_birthday_model.py",
-                 "line": 37, "message": "assert None == 1"},
-            ],
-        }
-
-    def test_absent_by_default(self):
-        from harness.graph import _build_repair_reflection_prompt
-        assert "YOUR GUIDANCE IS CYCLING" not in \
-            _build_repair_reflection_prompt(**self._kwargs())
-
-    def test_single_revert_is_noise(self):
-        from harness.graph import _build_repair_reflection_prompt
-        assert "YOUR GUIDANCE IS CYCLING" not in _build_repair_reflection_prompt(
-            **self._kwargs(), file_revert_streak=1,
-            file_revert_files=["server/app/models/birthday.py"],
-        )
-
-    def test_renders_at_two_and_forbids_the_alternatives(self):
-        from harness.graph import _build_repair_reflection_prompt
-        prompt = _build_repair_reflection_prompt(
-            **self._kwargs(), file_revert_streak=2,
-            file_revert_files=["server/app/models/birthday.py"],
-        )
-        assert "YOUR GUIDANCE IS CYCLING" in prompt
-        assert "birthday.py" in prompt
-        # It must tell the judge BOTH alternatives are wrong — telling the
-        # model to try harder is what produced the loop.
-        assert "are therefore wrong" in prompt
-        assert "Do NOT recommend either of them again" in prompt
-        # And offer the way out.
-        assert "cannot localise it" in prompt
-
-    def test_no_files_means_no_block(self):
-        from harness.graph import _build_repair_reflection_prompt
-        assert "YOUR GUIDANCE IS CYCLING" not in _build_repair_reflection_prompt(
-            **self._kwargs(), file_revert_streak=5, file_revert_files=[],
-        )
-
-
 class TestWorkspaceImportResolution:
     """`_workspace_imports_of` is the downstream half of the widened
     evidence: the modules a failing file imports, which is where the wiring
@@ -1124,47 +753,6 @@ class TestJudgeNamedPathExtraction:
         assert _RE_WS_SOURCE_PATH.findall("at a/b/c.py:66 the call fails") == [
             "a/b/c.py",
         ]
-
-
-class TestRevertStreakSurvivesNoopRounds:
-    """A no-op round must HOLD the oscillation signal, not clear it.
-
-    lumina-run6-20260914-1230: config.py reverted on three consecutive
-    rounds (streak 1, 2, 3), then a no-op round on the judge's own target
-    reset it to zero — so the reflection prompt built next never carried
-    the cycling block, despite the loop still oscillating. "No revert this
-    round" is not the same as "the oscillation stopped": a no-op has
-    nothing to revert, and is itself evidence of being stuck.
-    """
-
-    class _R:
-        def __init__(self, success=True, no_op=False, file="a.py"):
-            self.success, self.no_op, self.file = success, no_op, file
-
-    def _reset_branch(self, patch_results, streak_before):
-        """Mirror of the reset rule in repair_node's revert block."""
-        lc = {"file_revert_streak": streak_before, "file_revert_files": ["a.py"]}
-        forward = any(r.success and not r.no_op for r in patch_results)
-        if forward:
-            lc["file_revert_streak"] = 0
-            lc["file_revert_files"] = []
-        return lc
-
-    def test_a_noop_round_holds_the_streak(self):
-        lc = self._reset_branch([self._R(success=False, no_op=True)], 3)
-        assert lc["file_revert_streak"] == 3
-
-    def test_a_round_with_no_patches_at_all_holds_the_streak(self):
-        assert self._reset_branch([], 3)["file_revert_streak"] == 3
-
-    def test_genuine_forward_progress_clears_it(self):
-        lc = self._reset_branch([self._R(success=True, no_op=False)], 3)
-        assert lc["file_revert_streak"] == 0
-        assert lc["file_revert_files"] == []
-
-    def test_an_idempotency_noop_alongside_nothing_else_holds(self):
-        lc = self._reset_branch([self._R(success=True, no_op=True)], 2)
-        assert lc["file_revert_streak"] == 2
 
 
 class TestPerFileRevertCounts:
@@ -1289,67 +877,3 @@ class TestProveOscillationContradiction:
         for lc in ({}, {"file_state_history": "nope"},
                    {"file_state_diags": None, "file_state_history": {}}):
             assert _prove_oscillation_contradiction(lc, ["config.py"]) is None
-
-
-class TestContradictionBlockRendering:
-
-    def _kwargs(self):
-        return {
-            "prior_diagnostics_count": 2, "current_diagnostics_count": 2,
-            "resolved_fingerprints": [], "persisted_fingerprints": ["a"],
-            "new_fingerprints": [],
-            "top_persisted_diagnostics": [
-                {"error_code": "RuntimeError", "file": "server/app/config.py",
-                 "line": 42, "message": "MANAGEMENT_KEY required"},
-            ],
-        }
-
-    def _con(self):
-        return {
-            "file": "server/app/config.py",
-            "only_a": ["PROD_IMPORT_SMOKE::MANAGEMENT_KEY required at import"],
-            "only_b": ["AssertionError::test_config expects RuntimeError"],
-        }
-
-    def test_names_both_requirement_sets(self):
-        from harness.graph import _build_repair_reflection_prompt
-        prompt = _build_repair_reflection_prompt(
-            **self._kwargs(), oscillation_contradiction=self._con(),
-        )
-        assert "PROVED CONTRADICTION" in prompt
-        assert "PROD_IMPORT_SMOKE" in prompt
-        assert "test_config expects RuntimeError" in prompt
-
-    def test_invites_naming_a_wrong_test(self):
-        """The exit this unlocks: saying a test expectation is incorrect.
-        Without it the judge has no legal move left."""
-        from harness.graph import _build_repair_reflection_prompt
-        prompt = _build_repair_reflection_prompt(
-            **self._kwargs(), oscillation_contradiction=self._con(),
-        )
-        assert "which of the two requirements is wrong" in prompt
-        assert "valid and expected answer" in prompt
-
-    def test_supersedes_the_generic_cycling_notice(self):
-        """Both would be true; showing both dilutes the specific one."""
-        from harness.graph import _build_repair_reflection_prompt
-        prompt = _build_repair_reflection_prompt(
-            **self._kwargs(), oscillation_contradiction=self._con(),
-            file_revert_streak=4, file_revert_files=["server/app/config.py"],
-        )
-        assert "PROVED CONTRADICTION" in prompt
-        assert "YOUR GUIDANCE IS CYCLING" not in prompt
-
-    def test_cycling_notice_still_renders_without_a_proof(self):
-        from harness.graph import _build_repair_reflection_prompt
-        prompt = _build_repair_reflection_prompt(
-            **self._kwargs(), file_revert_streak=2,
-            file_revert_files=["server/app/config.py"],
-        )
-        assert "YOUR GUIDANCE IS CYCLING" in prompt
-
-    def test_absent_by_default(self):
-        from harness.graph import _build_repair_reflection_prompt
-        assert "PROVED CONTRADICTION" not in _build_repair_reflection_prompt(
-            **self._kwargs()
-        )

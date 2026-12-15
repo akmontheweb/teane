@@ -94,14 +94,6 @@ _TRIGGER_ADVICE: dict[str, str] = {
         "security-scan findings persisted past the fix cap. Address the "
         "flagged patterns at design time rather than post-hoc"
     ),
-    "reflection_distraction_loop": (
-        "repair rounds kept drifting to unrelated edits. Fix only the "
-        "diagnostics listed in the error summary"
-    ),
-    "low_signal_verdict_loop": (
-        "repeated rounds produced low-signal verdicts. Prefer decisive, "
-        "minimal patches over exploratory edits"
-    ),
     "traceability_block": (
         "patches could not be traced to spec requirements. Keep changes "
         "mapped to SPEC_REQUIREMENTS.md IDs"
@@ -119,28 +111,22 @@ _TRIGGER_ADVICE: dict[str, str] = {
     # through to _GENERIC_ADVICE, defeating the labeling work in
     # _infer_hitl_trigger.
     "replace_block_stuck": (
-        "a single file racked up three consecutive REPLACE_BLOCK misses "
-        "even after the automatic REWRITE_FILE recovery round. The LLM's "
-        "mental model of that file has drifted beyond surgical repair. "
-        "Emit a fresh READ_FILE against the file before any subsequent "
-        "edit — the drift signals the previous SEARCH windows have gone "
-        "stale"
+        "edits to one file kept missing what is on disk, and asking for it "
+        "whole did not help. Emit a fresh READ_FILE against the file before "
+        "any subsequent edit: the SEARCH windows had gone stale"
     ),
     "no_progress_repairs": (
-        "the repair loop hit its per-cap non-progress budget — enough "
-        "consecutive rounds shrunk neither the fingerprint set nor the "
-        "raw diagnostic count that the harness declared the loop stalled. "
-        "Fix the dominant error class in a single early patch rather than "
-        "iterating; when a diagnostic won't shrink on plausible edits, "
-        "the LLM is patching the wrong file or the wrong layer"
+        "repair stopped: several rebuilds in a row neither fixed a failure "
+        "for the first time nor left fewer of them. Fix the dominant error "
+        "class in a single early patch rather than iterating; when a "
+        "diagnostic won't shrink on plausible edits, the LLM is patching the "
+        "wrong file or the wrong layer"
     ),
     "hard_iteration_ceiling": (
-        "the repair loop ran to the hard total-iteration ceiling "
-        "(max_patch_repair_iterations × total_hard_cap_multiplier) while "
-        "still showing per-round progress signals. The batch is too broad "
-        "for one repair loop to finish — split the story or narrow the "
-        "batch so each verification chain has fewer failing fingerprints "
-        "to converge on"
+        "repair kept trading one failure for another without ever leaving "
+        "fewer of them. The batch is too broad for one repair loop to finish "
+        "— split the story or narrow the batch so each verification chain "
+        "has fewer failures to converge on"
     ),
     "same_missing_dep": (
         "the same missing dependency recurred past the autofix bypass "
@@ -396,20 +382,17 @@ def _build_post_mortem_prompt(
             for e in errs
         ]
         parts.append("Top diagnostics:\n" + "\n".join(lines))
-    # The reflection judge's read of the blocker. This is the richest
+    # The repair loop's second opinion on the blocker. This is the richest
     # interpreted signal available — strictly better grounding than the raw
     # assertion text above, which says "assert 0 == 2" without saying why.
     verdict = (state.get("loop_counter") or {}).get("last_reflection_verdict")
     if isinstance(verdict, Mapping):
         blocker = str(verdict.get("real_blocker") or "").strip()
         if blocker:
-            vlines = [
-                f"Reflection verdict: {verdict.get('verdict') or 'unknown'}",
-                f"Judge's stated blocker: {blocker[:400]}",
-            ]
+            vlines = [f"Second opinion on the blocker: {blocker[:400]}"]
             rec = str(verdict.get("recommendation") or "").strip()
             if rec:
-                vlines.append(f"Judge's recommendation: {rec[:400]}")
+                vlines.append(f"Its recommendation: {rec[:400]}")
             parts.append("\n".join(vlines))
     rejections = node_state.get("allowlist_rejections") or []
     if rejections:

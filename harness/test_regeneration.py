@@ -552,7 +552,7 @@ def _failing_output(state: dict[str, Any], rel: str, workspace: str) -> str:
 
 
 def _judge_diagnosis(state: dict[str, Any], rel: str) -> str:
-    """The repair judge's verdict on ``rel``, when it named that file.
+    """Repair's second opinion on ``rel``, when it named that file.
 
     The judge routinely works out the exact defect — lumina-run10:
     "Edit server/tests/test_birthday_service.py:43 to call
@@ -563,9 +563,8 @@ def _judge_diagnosis(state: dict[str, Any], rel: str) -> str:
     leaving the author to re-derive from a bare assertion line. It could
     not, and re-emitted the same file three times.
 
-    Only a verdict that names this file is used: ``last_reflection_verdict``
-    is deliberately not expired (the judge's own anti-repetition check needs
-    the stale value), so it may describe an earlier round.
+    Only an opinion that names this file is used: ``last_reflection_verdict``
+    is not expired, so it may describe an earlier round.
     """
     verdict = (state.get("loop_counter", {}) or {}).get(
         "last_reflection_verdict"

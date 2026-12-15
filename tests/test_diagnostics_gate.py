@@ -354,8 +354,6 @@ def test_route_partial_status_with_new_still_repairs():
     {"node_state": {"diagnostics": {"status": "disabled"}}},
     {"node_state": {}},
     {"budget_remaining_usd": 0.0},
-    {"loop_counter": {"total_repairs": 99,
-                      "diagnostics_rounds_since_compile": 1}},
     {"loop_counter": {"total_repairs": 0,
                       "diagnostics_rounds_since_compile": 3}},
 ])

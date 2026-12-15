@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 import harness.speculative as spec
+from harness import repair_control
 from harness.speculative import (
     SpeculativeConfig,
     _seed_worktree_from_workspace,
@@ -27,6 +28,15 @@ from harness.speculative import (
 def _cfg(**over):
     raw = {"repair_fanout": True, **over}
     return SpeculativeConfig.normalize(raw)
+
+
+def _stalled(rounds):
+    """The loop counters after that many rebuilds without progress."""
+    history = repair_control.observe(None, ["x"], 1)
+    for _ in range(rounds):
+        history = repair_control.observe(
+            repair_control.record(history, repair_control.LANDED), ["x"], 1)
+    return {repair_control.KEY: history}
 
 
 class TestConfig:
@@ -93,16 +103,16 @@ class TestStrictValidatorTypes:
 class TestEngage:
     def test_disabled_never_engages(self):
         assert not repair_fanout_should_engage(
-            SpeculativeConfig.normalize({}), {"no_progress_repairs": 2},
+            SpeculativeConfig.normalize({}), _stalled(2),
         )
 
     def test_engages_exactly_at_threshold(self):
         cfg = _cfg(repair_fanout_after_rounds=2)
-        assert not repair_fanout_should_engage(cfg, {"no_progress_repairs": 1})
-        assert repair_fanout_should_engage(cfg, {"no_progress_repairs": 2})
+        assert not repair_fanout_should_engage(cfg, _stalled(1))
+        assert repair_fanout_should_engage(cfg, _stalled(2))
         # Above the threshold means a fanout already ran this climb and
         # failed — don't burn N more dispatches every remaining round.
-        assert not repair_fanout_should_engage(cfg, {"no_progress_repairs": 3})
+        assert not repair_fanout_should_engage(cfg, _stalled(3))
 
     def test_missing_counter_is_zero(self):
         assert not repair_fanout_should_engage(_cfg(), {})
@@ -207,7 +217,7 @@ class TestFanout:
         out = _run(maybe_run_repair_fanout(
             state=state, messages=[], dispatch=dispatch,
             workspace_path=str(git_workspace), budget=1.0,
-            loop_counter={"no_progress_repairs": 2},  # trigger WOULD be met
+            loop_counter=_stalled(2),  # trigger WOULD be met
         ))
         assert out is None
         assert calls == []
@@ -221,7 +231,7 @@ class TestFanout:
         out = _run(maybe_run_repair_fanout(
             state={"workspace_path": str(git_workspace)}, messages=[],
             dispatch=dispatch, workspace_path=str(git_workspace), budget=1.0,
-            loop_counter={"no_progress_repairs": 2},
+            loop_counter=_stalled(2),
         ))
         assert out is None
 
@@ -235,7 +245,7 @@ class TestFanout:
         out = _run(maybe_run_repair_fanout(
             state=_state(git_workspace), messages=[], dispatch=dispatch,
             workspace_path=str(git_workspace), budget=1.0,
-            loop_counter={"no_progress_repairs": 1},
+            loop_counter=_stalled(1),
         ))
         assert out is None
         assert calls == []
@@ -256,7 +266,7 @@ class TestFanout:
         out = _run(maybe_run_repair_fanout(
             state=_state(git_workspace), messages=[{"role": "user", "content": "fix"}],
             dispatch=dispatch, workspace_path=str(git_workspace), budget=1.0,
-            loop_counter={"no_progress_repairs": 2},
+            loop_counter=_stalled(2),
             compile_variant=compile_variant,
         ))
         assert out is not None and out.won is True
@@ -295,7 +305,7 @@ class TestFanout:
         out = _run(maybe_run_repair_fanout(
             state=_state(git_workspace), messages=[], dispatch=dispatch,
             workspace_path=str(git_workspace), budget=1.0,
-            loop_counter={"no_progress_repairs": 2},
+            loop_counter=_stalled(2),
             compile_variant=compile_variant,
         ))
         assert out is not None
@@ -331,7 +341,7 @@ class TestFanout:
         out = _run(maybe_run_repair_fanout(
             state=_state(git_workspace), messages=[], dispatch=dispatch,
             workspace_path=str(git_workspace), budget=1.0,
-            loop_counter={"no_progress_repairs": 2},
+            loop_counter=_stalled(2),
             compile_variant=compile_variant,
         ))
         assert out is not None, "paid dispatches were dropped"
@@ -352,7 +362,7 @@ class TestFanout:
         out = _run(maybe_run_repair_fanout(
             state=_state(git_workspace), messages=[], dispatch=dispatch,
             workspace_path=str(git_workspace), budget=1.0,
-            loop_counter={"no_progress_repairs": 2},
+            loop_counter=_stalled(2),
             compile_variant=compile_variant,
         ))
         assert out is not None and out.won is False
@@ -365,7 +375,7 @@ class TestFanout:
         out = _run(maybe_run_repair_fanout(
             state=_state(git_workspace), messages=[], dispatch=dispatch,
             workspace_path=str(git_workspace), budget=1.0,
-            loop_counter={"no_progress_repairs": 2},
+            loop_counter=_stalled(2),
         ))
         assert out is None
 
@@ -380,7 +390,7 @@ class TestFanout:
         out = _run(maybe_run_repair_fanout(
             state=_state(ws), messages=[], dispatch=dispatch,
             workspace_path=str(ws), budget=1.0,
-            loop_counter={"no_progress_repairs": 2},
+            loop_counter=_stalled(2),
         ))
         assert out is None
 
@@ -395,7 +405,7 @@ class TestFanout:
         out = _run(maybe_run_repair_fanout(
             state=_state(git_workspace), messages=[], dispatch=dispatch,
             workspace_path=str(git_workspace), budget=1.0,
-            loop_counter={"no_progress_repairs": 2},
+            loop_counter=_stalled(2),
         ))
         # Worktree failures poison every variant -> no winner, best-effort
         # response still returned (never an exception).

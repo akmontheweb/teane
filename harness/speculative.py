@@ -27,7 +27,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from harness import _platform
+from harness import _platform, repair_control
 from harness.gateway import NodeRole
 from harness.patcher import process_llm_patch_output, PatchResult
 from harness.sandbox import BUILDER_IMAGE
@@ -1737,8 +1737,7 @@ def repair_fanout_should_engage(
     """
     if not cfg.repair_fanout:
         return False
-    streak = int(loop_counter.get("no_progress_repairs", 0) or 0)
-    return streak == cfg.repair_fanout_after_rounds
+    return repair_control.stalled_rounds(loop_counter) == cfg.repair_fanout_after_rounds
 
 
 def _seed_worktree_from_workspace(workspace_path: str, worktree_path: str) -> int:
@@ -1837,7 +1836,7 @@ async def maybe_run_repair_fanout(
             "[repair_fanout] Engaging: %d consecutive no-progress repair "
             "round(s) reached the configured threshold — sampling %d "
             "repair variant(s).",
-            loop_counter.get("no_progress_repairs", 0), n,
+            repair_control.stalled_rounds(loop_counter), n,
         )
 
         # --- Dispatch N variants (sequential: budget threads through) ---

@@ -26,6 +26,7 @@ import textwrap
 import pytest
 
 from harness import blocker_parking as bp
+from harness import repair_control
 from harness import story_state
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -371,21 +372,15 @@ class TestParkingABlocker:
         assert st["modified_files"] == [T001]
 
     def test_no_auto_resume_counter_is_touched(self, ws):
-        # The class budget is refunded by the existing progress rule when
-        # the parked blocker is gone. If the park did NOT work these caps
-        # must still be spent, so the next trip ends the run instead of
-        # buying another six resumes.
+        # If the park did NOT work the cap must still be spent, so the next
+        # trip ends the run.
         st = _state(ws, _diag(RATE))
         st["loop_counter"].update({
             "hitl_auto_resumes_taken": 18,
-            "hitl_auto_resumes_per_trigger": {"unsatisfiable_test": 6},
-            "hitl_auto_resumes_per_blocker": {"sig": 9},
         })
         self._park(st)
         lc = st["loop_counter"]
         assert lc["hitl_auto_resumes_taken"] == 18
-        assert lc["hitl_auto_resumes_per_trigger"] == {"unsatisfiable_test": 6}
-        assert lc["hitl_auto_resumes_per_blocker"] == {"sig": 9}
 
     def test_a_second_trip_on_the_same_blocker_terminates(self, ws):
         st = _state(ws, _diag(RATE))
@@ -685,13 +680,6 @@ class TestTheHitlLoopParksBeforeItTerminates:
         # now edit any test, under review.
         assert self.SRC.count("_park_blocker_at_cap(") == 2  # def + 1 call
 
-    def test_the_park_precedes_the_cap_termination(self):
-        park = self.SRC.index("_parked = _park_blocker_at_cap(")
-        banner = self.SRC.index("TERMINATED — HITL auto-resume cap exhausted")
-        assert park < banner
-        # ...and the termination is the ELSE of a successful park, not a
-        # sibling that also runs.
-        assert "elif _cap_hit:" in self.SRC[park:banner]
 
     def test_a_fault_in_parking_degrades_to_termination(self, monkeypatch):
         # Parking improves on termination; it is never a precondition for
@@ -756,10 +744,26 @@ class TestASpentCapNoLongerEndsTheRun:
         assert ns.get("hitl_resolved") is True
         assert ns.get("hitl_active") is False
         assert "teane-quarantine" in (ws / T001).read_text()
-        assert "TERMINATED" not in capsys.readouterr().err
+        assert "STOPPED" not in capsys.readouterr().err
         # The park is not an auto-resume and is not charged as one.
         assert result["loop_counter"]["hitl_auto_resumes_taken"] == 3
         assert len(result["loop_counter"][bp.LC_PARKED_BLOCKERS]) == 1
+
+    def test_a_repair_stop_is_parked_at_once(self, ws, monkeypatch, capsys):
+        # ADR-0023: no resume first. Repair had every step it has.
+        from harness import cli
+
+        _force_headless(monkeypatch)
+        st = _capped_state(ws, _diag(RATE))
+        st["loop_counter"]["hitl_auto_resumes_taken"] = 0
+        st["loop_counter"][repair_control.KEY] = {"stalled": 5}
+        st["node_state"]["hitl_trigger"] = "no_progress_repairs:5/5"
+        out = cli.hitl_menu_loop(st)
+        assert out["node_state"].get("hitl_resolved") is True
+        assert len(out["loop_counter"][bp.LC_PARKED_BLOCKERS]) == 1
+        # What fails next is a new episode.
+        assert repair_control.KEY not in out["loop_counter"]
+        assert "STOPPED" not in capsys.readouterr().err
 
     def test_an_unparkable_blocker_terminates_exactly_as_before(
         self, ws, monkeypatch, capsys,
@@ -775,9 +779,7 @@ class TestASpentCapNoLongerEndsTheRun:
         ns = result["node_state"]
         assert ns.get("hitl_suspend") is True
         assert ns.get("hitl_auto_resume_cap_hit") is True
-        assert "TERMINATED — HITL auto-resume cap exhausted" in (
-            capsys.readouterr().err
-        )
+        assert "STOPPED — repair needs a person" in capsys.readouterr().err
         assert (ws / T001).read_text() == before
 
     def test_the_same_blocker_twice_terminates_on_the_second_trip(
@@ -809,4 +811,3 @@ class TestASpentCapNoLongerEndsTheRun:
         result = cli.hitl_menu_loop(st)
         assert result["node_state"].get("hitl_suspend") is True
         assert "teane-quarantine" not in (ws / T001).read_text()
-

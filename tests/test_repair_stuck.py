@@ -2,7 +2,7 @@
 ``list`` broke the annotation nineteen lines below it and 22 repair calls in a
 row missed it: the one-line fix needs no model; a failure that outlives the
 ordinary attempts is answered by the fallback model in its own mode (thinking);
-and the reflection judge, whose verdict repair acts on, sees the code."""
+and the second opinion repair is given comes from a model that sees the code."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import pathlib
 
 import pytest
 
-from harness import autofix, cli, graph
+from harness import autofix, cli, graph, repair_control
 from harness.gateway import (
     EmptyLLMResponseError,
     Gateway,
@@ -112,6 +112,8 @@ class _Stub:
         })()
 
     async def dispatch(self, *, messages, role, budget_remaining_usd, **kwargs):
+        if role is not NodeRole.REPAIR:
+            return _Reply(), budget_remaining_usd
         override = kwargs.get("model_override")
         self.asked.append(override)
         if override and self.empty_override:
@@ -122,7 +124,7 @@ class _Stub:
         return tracker or {}
 
 
-async def _rounds(tmp_path, gateway, diagnostics, loop):
+async def _rounds(tmp_path, gateway, diagnostics, loop, landed=False):
     graph.set_gateway(gateway)
     try:
         for diagnostic in diagnostics:
@@ -135,6 +137,9 @@ async def _rounds(tmp_path, gateway, diagnostics, loop):
             # The node hands back its own copy of the counters.
             loop.clear()
             loop.update(out["loop_counter"])
+            if landed:
+                loop[repair_control.KEY] = {
+                    **loop[repair_control.KEY], "unlanded": 0}
     finally:
         graph.set_gateway(None)
 
@@ -160,7 +165,7 @@ async def test_a_failure_that_changes_is_answered_cheaply(tmp_path):
     gateway, loop = _Stub(), {}
     await _rounds(tmp_path, gateway, [
         dict(STUCK, message=f"thing number {word} broke")
-        for word in ("one", "two", "three")], loop)
+        for word in ("one", "two", "three")], loop, landed=True)
     assert gateway.asked == [None, None, None]
 
 
@@ -174,16 +179,16 @@ async def test_progress_ends_the_stretch(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_headless_resume_does_not_forget_the_count(tmp_path):
+async def test_a_resume_begins_with_the_ordinary_model_again(tmp_path):
     gateway, loop = _Stub(), {}
     await _rounds(tmp_path, gateway, [STUCK, STUCK], loop)
-    cli._reset_hitl_trip_counters(loop)
+    loop = cli._reset_iteration_counters(loop)
     await _rounds(tmp_path, gateway, [STUCK], loop)
-    assert gateway.asked[-1] == "p:pro-thinking"
+    assert gateway.asked == [None, None, None]
 
 
 @pytest.mark.asyncio
-async def test_zero_rounds_leaves_only_the_shot_count(tmp_path):
+async def test_zero_rounds_never_thinks(tmp_path):
     gateway, loop = _Stub(repair_thinking_after_rounds=0), {}
     await _rounds(tmp_path, gateway, [STUCK] * 3, loop)
     assert gateway.asked == [None, None, None]
@@ -254,33 +259,7 @@ def test_the_shipped_fallback_can_actually_think():
     assert routing["repair_fallback"] not in others.values()
 
 
-@pytest.mark.asyncio
-async def test_an_escalated_judgment_asks_for_the_fallback_model():
-    gateway = _Stub()
-    graph.set_gateway(gateway)
-    try:
-        for escalate in (False, True):
-            await graph._maybe_judgment_llm(
-                prompt="p", budget_remaining_usd=1.0, purpose="repair_reflection",
-                enabled=True, escalate_to_reasoning=escalate)
-    finally:
-        graph.set_gateway(None)
-    assert gateway.asked == [None, "p:pro-thinking"]
-
-
-# --- the judge sees the code -------------------------------------------------
-
-
-def test_the_judge_is_shown_the_failing_file(tmp_path):
-    (tmp_path / "repo.py").write_text(SHADOWED)
-    prompt = graph._build_repair_reflection_prompt(
-        prior_diagnostics_count=1, current_diagnostics_count=1,
-        resolved_fingerprints=[], persisted_fingerprints=["x"],
-        new_fingerprints=[], top_persisted_diagnostics=[_diag()],
-        workspace_path=str(tmp_path), current_diagnostics=[_diag()],
-        source_chars=4000)
-    assert "    7      def list(self):" in prompt
-    assert prompt.count("# repo.py\n---") == 1
+# --- the second opinion sees the code -------------------------------------------------
 
 
 def test_a_long_file_is_cut_to_the_block_that_holds_the_line(tmp_path):

@@ -1,9 +1,8 @@
 """Regression guard for ``PER_BATCH_CAP_COUNTERS``.
 
-Three sites are responsible for zeroing per-batch HITL cap counters:
+Two sites are responsible for zeroing per-batch HITL cap counters:
   1. ``story_loop._batch_commit_node``       — batch-boundary reset
-  2. ``cli._reset_iteration_counters``       — Save & Quit / [r] resume
-  3. ``cli._reset_hitl_trip_counters``       — headless auto-resume
+  2. ``cli._reset_iteration_counters``       — every resume
 
 Each site historically maintained its own hand-rolled tuple of keys.
 That was drift bait: a new capped counter added elsewhere (e.g.
@@ -17,7 +16,7 @@ exhausted, run terminated).
 
 The class fix is a single canonical tuple in
 ``harness.loop_counter_keys`` and this test, which seeds every key to
-a sentinel non-zero value and asserts each of the three reset paths
+a sentinel non-zero value and asserts each of the reset paths
 zeros them. Any counter added to the tuple that a reset site forgets
 about fails here — the failing test names the offending site.
 """
@@ -29,7 +28,10 @@ from pathlib import Path
 
 import pytest
 
-from harness.cli import _reset_hitl_trip_counters, _reset_iteration_counters
+from harness import repair_control
+from harness.cli import (
+    _reset_iteration_counters,
+)
 from harness.loop_counter_keys import (
     PER_BATCH_CAP_COUNTERS,
     STALL_TRIPWIRE_KEYS,
@@ -53,28 +55,13 @@ def test_reset_iteration_counters_zeros_every_registered_key():
     reset. If a key survives it, the resumed batch enters the graph
     with a pre-tripped cap."""
     seeded = _seeded_loop_counter()
-    result = _reset_iteration_counters(seeded, total_repairs=0)
+    result = _reset_iteration_counters(seeded)
     for key in PER_BATCH_CAP_COUNTERS:
         assert result.get(key) == 0, (
             f"_reset_iteration_counters left {key!r} at "
             f"{result.get(key)!r}. Add it to the site's reset loop "
             f"(harness/cli.py) or drop it from PER_BATCH_CAP_COUNTERS "
             f"if it should NOT reset on resume."
-        )
-
-
-def test_reset_hitl_trip_counters_zeros_every_registered_key():
-    """``_reset_hitl_trip_counters`` is the headless auto-resume path.
-    A key that survives it re-trips the same HITL trigger on the very
-    next router pass and the session ping-pongs to the auto-resume
-    session cap (finsearch 156032347)."""
-    seeded = _seeded_loop_counter()
-    _reset_hitl_trip_counters(seeded)
-    for key in PER_BATCH_CAP_COUNTERS:
-        assert seeded.get(key) == 0, (
-            f"_reset_hitl_trip_counters left {key!r} at "
-            f"{seeded.get(key)!r}. Add it to the site's reset loop "
-            f"(harness/cli.py)."
         )
 
 
@@ -130,11 +117,8 @@ def test_every_registered_key_survives_a_round_trip(key: str):
     """Explicit per-key coverage so a failure surfaces which counter
     regressed, not just 'the tuple did'."""
     seeded = {key: SENTINEL}
-    result = _reset_iteration_counters(dict(seeded), total_repairs=0)
+    result = _reset_iteration_counters(dict(seeded))
     assert result[key] == 0
-    live = dict(seeded)
-    _reset_hitl_trip_counters(live)
-    assert live[key] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -152,41 +136,35 @@ def test_every_registered_key_survives_a_round_trip(key: str):
 
 
 @pytest.mark.parametrize("key", list(STALL_TRIPWIRE_KEYS))
-def test_stall_tripwire_steps_below_trip_on_human_resume(key: str):
-    """[r]/[e] resume: a counter at its cap must come back below it —
-    but only by one, so streak-keyed directives (reasoning-judge
-    escalation at distraction >= 2, "use a different operation") stay
-    armed and the trigger re-fires after a single fruitless round."""
-    result = _reset_iteration_counters({key: 3}, total_repairs=2)
-    assert result[key] == 2, (
-        f"_reset_iteration_counters left stall tripwire {key!r} at "
-        f"{result.get(key)!r}; a value at the trip cap re-fires the "
-        f"same HITL trigger off the resume compile before repair_node "
-        f"ever runs (session 22471c0c dead end)."
-    )
+def test_stall_tripwire_zeroed_on_resume(key: str):
+    """Session 22471c0c: the stop that ended the run fired again twenty
+    seconds after every resume, with no repair round in between."""
+    assert _reset_iteration_counters({key: 3})[key] == 0
 
 
-@pytest.mark.parametrize("key", list(STALL_TRIPWIRE_KEYS))
-def test_stall_tripwire_zeroed_on_auto_resume(key: str):
-    live = {key: 3}
-    _reset_hitl_trip_counters(live)
-    assert live[key] == 0
+def test_resume_begins_a_new_repair_episode():
+    """...and the same for repair's own history, while what the model needs
+    to know about a file it keeps missing is kept."""
+    out = _reset_iteration_counters({
+        repair_control.KEY: {"stalled": 5},
+        "replace_block_misses_per_file": {"a.py": 3},
+        "total_repairs": 7,
+    })
+    assert repair_control.KEY not in out
+    assert out["replace_block_misses_per_file"] == {"a.py": 3}
+    assert out["total_repairs"] == 7
 
 
 @pytest.mark.parametrize("key", list(STALL_TRIPWIRE_KEYS))
 def test_stall_tripwire_reset_is_present_only(key: str):
-    """A legacy checkpoint without the key must not gain it (mirrors
-    the ``cheap_shots_taken`` contract in test_cheap_shots_escalation)."""
-    result = _reset_iteration_counters({}, total_repairs=0)
+    """A legacy checkpoint without the key must not gain it ."""
+    result = _reset_iteration_counters({})
     assert key not in result
-    live: dict[str, int] = {}
-    _reset_hitl_trip_counters(live)
-    assert key not in live
 
 
 def test_stall_tripwire_never_goes_negative():
     result = _reset_iteration_counters(
-        {key: 0 for key in STALL_TRIPWIRE_KEYS}, total_repairs=0,
+        {key: 0 for key in STALL_TRIPWIRE_KEYS},
     )
     for key in STALL_TRIPWIRE_KEYS:
         assert result[key] == 0

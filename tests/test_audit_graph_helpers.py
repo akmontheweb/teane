@@ -147,14 +147,6 @@ def _make_router_state(consecutive_zero: int, total_repairs: int = 4) -> dict:
     }
 
 
-def test_route_after_compiler_escalates_on_generic_no_progress():
-    """5 consecutive zero-real-patch rounds escalate to HITL even with
-    autofixable diagnostics in play — closes the alternating MISSING_DEP
-    cycle bypass."""
-    decision = gr.route_after_compiler(_make_router_state(consecutive_zero=5))
-    assert "human_intervention_node" in str(decision)
-
-
 def test_route_after_compiler_continues_under_threshold():
     """4 consecutive zero rounds with autofixable diagnostics still
     proceeds to repair_node — the new gate doesn't false-positive."""

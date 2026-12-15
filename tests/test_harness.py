@@ -14,6 +14,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pytest
 
+from harness import repair_control
+
 
 # ===========================================================================
 # PATCHER TESTS
@@ -4007,21 +4009,6 @@ class TestAgentState:
             state["budget_remaining_usd"] = 1.0
             assert route_after_compiler(state) == "repair_node"
 
-    def test_route_after_compiler_max_repairs_hitl(self):
-        from harness.graph import route_after_compiler
-        with tempfile.TemporaryDirectory() as tmpdir:
-            state = _make_state(tmpdir)
-            state["exit_code"] = 1
-            # Phase 1.1 — HITL gate is now keyed on no_progress_repairs,
-            # not total_repairs. A session that has spent 5 rounds but
-            # made progress every round shouldn't HITL — only one where
-            # the no_progress counter has hit the cap. Default cap is 5
-            # (node_throttle.max_patch_repair_iterations). Setting
-            # total_repairs=5 alone is no longer sufficient.
-            state["loop_counter"]["total_repairs"] = 5
-            state["loop_counter"]["no_progress_repairs"] = 5
-            state["budget_remaining_usd"] = 1.0
-            assert route_after_compiler(state) == "human_intervention_node"
 
     def test_route_after_compiler_total_repairs_without_no_progress_continues(self):
         """Phase 1.1 — high total_repairs without no_progress signal means
@@ -4041,45 +4028,6 @@ class TestAgentState:
             state["budget_remaining_usd"] = 1.0
             assert route_after_compiler(state) == "repair_node"
 
-    def test_route_after_compiler_consecutive_distraction_escalates(self):
-        """Consecutive-DISTRACTION circuit breaker. When the reflection
-        LLM has verdicted DISTRACTION (or REGRESSION) N rounds in a row
-        — N = ``max_consecutive_distraction_rounds`` (default 3) — the
-        router must escalate to HITL even though the fingerprint set
-        may be oscillating (which keeps no_progress_repairs at 0)."""
-        from harness.graph import route_after_compiler
-        with tempfile.TemporaryDirectory() as tmpdir:
-            state = _make_state(tmpdir)
-            state["exit_code"] = 1
-            # Simulate the oscillating-fingerprint case: total_repairs has
-            # accumulated but no_progress_repairs keeps getting reset
-            # because some shrinkage happens each round. The new
-            # circuit breaker doesn't depend on either of those —
-            # it reads consecutive_distraction_rounds directly.
-            state["loop_counter"]["total_repairs"] = 6
-            state["loop_counter"]["no_progress_repairs"] = 0
-            state["loop_counter"]["consecutive_distraction_rounds"] = 3
-            state["compiler_errors"] = [
-                {"error_code": "AssertionError", "message": "assert 3 == 2"}
-            ]
-            state["budget_remaining_usd"] = 1.0
-            assert route_after_compiler(state) == "human_intervention_node"
-
-    def test_route_after_compiler_below_distraction_cap_continues(self):
-        """Below the cap, the gate must not fire. Two DISTRACTION rounds
-        in a row (default cap is 3) should keep routing to repair."""
-        from harness.graph import route_after_compiler
-        with tempfile.TemporaryDirectory() as tmpdir:
-            state = _make_state(tmpdir)
-            state["exit_code"] = 1
-            state["loop_counter"]["total_repairs"] = 2
-            state["loop_counter"]["no_progress_repairs"] = 0
-            state["loop_counter"]["consecutive_distraction_rounds"] = 2
-            state["compiler_errors"] = [
-                {"error_code": "AssertionError", "message": "assert 3 == 2"}
-            ]
-            state["budget_remaining_usd"] = 1.0
-            assert route_after_compiler(state) == "repair_node"
 
     def test_route_after_compiler_budget_exhausted(self):
         from harness.graph import route_after_compiler
@@ -4089,33 +4037,6 @@ class TestAgentState:
             state["budget_remaining_usd"] = 0.0
             assert route_after_compiler(state) == "human_intervention_node"
 
-    def test_route_after_compiler_missing_dep_recurrence_escalates_to_hitl(self):
-        # Bug #1 fix: the deterministic-autofix bypass should NOT keep
-        # re-entering repair_node when the same missing_symbol recurs
-        # repeatedly — the manifest can't install something like `pip`
-        # itself, and looping forever just burns budget (session 083770ac
-        # reached 21+ attempts on missing 'pip' against
-        # buildpack-deps:bookworm). Past the SAME_MISSING_DEP_LIMIT of 3,
-        # route to HITL with a "fix the image" message.
-        from harness.graph import route_after_compiler
-        with tempfile.TemporaryDirectory() as tmpdir:
-            state = _make_state(tmpdir)
-            state["exit_code"] = 2
-            state["budget_remaining_usd"] = 1.0
-            state["compiler_errors"] = [{
-                "file": "<sandbox>",
-                "error_code": "MISSING_DEP",
-                "missing_symbol": "pip",
-                "message": "Missing 'pip'",
-            }]
-            # Even with iterations still available, the recurrence counter
-            # at the threshold MUST escalate to HITL.
-            state["loop_counter"] = {
-                "total_repairs": 5,
-                "missing_dep_consecutive_same": 3,
-                "missing_dep_last_symbol": "pip",
-            }
-            assert route_after_compiler(state) == "human_intervention_node"
 
     def test_route_after_compiler_missing_dep_first_time_still_bypasses(self):
         # The same-symbol tripwire must NOT fire on the FIRST recurrence
@@ -4218,21 +4139,20 @@ class TestAgentState:
             "replace_block_misses_per_file": {"foo.py": 2},
             "consecutive_zero_patch_rounds": 2,
         }
-        after = _reset_iteration_counters(before, total_repairs=2)
+        after = _reset_iteration_counters(before)
         # Iteration counters reset.
         assert after["patching"] == 0
         assert after["repair"] == 0
         assert after["compiler"] == 0
-        assert after["total_repairs"] == 2
+        # What was spent is not.
+        assert after["total_repairs"] == 4
         # MISSING_DEP trackers reset — this is the new behaviour.
         assert after["missing_dep_consecutive_same"] == 0
         assert after["missing_dep_last_symbol"] == ""
         # Diagnostic trackers preserved (unchanged from prior fix).
         assert after["replace_block_misses_per_file"] == {"foo.py": 2}
-        # Stall tripwires step one below their trip value (session
-        # 22471c0c: preserved-at-cap counters made [r] a dead end) —
-        # NOT zeroed, so streak-keyed directives stay armed.
-        assert after["consecutive_zero_patch_rounds"] == 1
+        # Session 22471c0c: kept, this made [r] a dead end.
+        assert after["consecutive_zero_patch_rounds"] == 0
 
     def test_refresh_session_config_into_state_picks_up_image_change(
         self, monkeypatch, tmp_path,
@@ -4381,6 +4301,7 @@ class TestAgentState:
         fake_state.next = ()  # at END
         fake_state.values = {
             "node_state": {"hitl_suspend": True, "hitl_active": False},
+            "loop_counter": {repair_control.KEY: {"stalled": 5}},
         }
         compiled = MagicMock()
         compiled.aget_state = AsyncMock(return_value=fake_state)
@@ -4400,8 +4321,8 @@ class TestAgentState:
         assert kwargs.get("as_node") == "human_intervention_node"
         assert updates["node_state"]["hitl_suspend"] is False
         assert updates["node_state"]["hitl_resolved"] is True
-        # Loop counter is reset so one more repair cycle is allowed.
-        assert updates["loop_counter"]["total_repairs"] >= 1
+        # A fresh repair episode.
+        assert repair_control.KEY not in updates["loop_counter"]
         assert updates["loop_counter"]["repair"] == 0
 
     @pytest.mark.asyncio
@@ -4444,8 +4365,7 @@ class TestAgentState:
         """Resume reset: when loop_counter has accumulated gate-tripping
         counters from a prior session, the helper zeros them so the
         operator's explicit resume doesn't HITL immediately on stale
-        values. total_repairs is preserved (hard ceiling still bounds
-        runaway across resumes)."""
+        values."""
         from harness.graph import _reset_stale_gate_counters_on_resume
         from unittest.mock import AsyncMock, MagicMock
 
@@ -4453,8 +4373,8 @@ class TestAgentState:
         fake_state.values = {
             "loop_counter": {
                 "consecutive_zero_patch_rounds": 2,
-                "no_progress_repairs": 4,
-                "consecutive_distraction_rounds": 3,
+                repair_control.KEY: {"stalled": 5},
+                "hitl_last_auto_resume": {"trigger": "zero_patch_loop"},
                 "missing_dep_consecutive_same": 0,
                 "total_repairs": 7,
                 "batch_index": 4,  # unrelated counter must survive
@@ -4474,8 +4394,8 @@ class TestAgentState:
         updates = kwargs.get("values", args[1] if len(args) > 1 else {})
         lc = updates["loop_counter"]
         assert lc["consecutive_zero_patch_rounds"] == 0
-        assert lc["no_progress_repairs"] == 0
-        assert lc["consecutive_distraction_rounds"] == 0
+        assert repair_control.KEY not in lc
+        assert "hitl_last_auto_resume" not in lc
         assert lc["missing_dep_consecutive_same"] == 0
         # total_repairs and unrelated counters preserved
         assert lc["total_repairs"] == 7
@@ -4496,11 +4416,7 @@ class TestAgentState:
                 "test_generation": 7,
                 "test_generation_zero_emit": 2,
                 "hitl_auto_resumes_taken": 3,
-                "hitl_auto_resumes_per_trigger": {
-                    "llm_behavior:test_generation_max_iterations": 1,
-                    "zero_patch_loop:2": 2,
-                },
-                "total_repairs": 12,  # preserved — hard ceiling
+                "total_repairs": 12,  # preserved — telemetry
             }
         }
         compiled = MagicMock()
@@ -4518,40 +4434,8 @@ class TestAgentState:
         assert lc["test_generation"] == 0
         assert lc["test_generation_zero_emit"] == 0
         assert lc["hitl_auto_resumes_taken"] == 0
-        # Per-trigger dict cleared too — one exhausted trigger from the
-        # prior run must not carry into the fresh budget.
-        assert lc["hitl_auto_resumes_per_trigger"] == {}
-        # total_repairs still bounds runaway across resumes.
         assert lc["total_repairs"] == 12
 
-    @pytest.mark.asyncio
-    async def test_resume_reset_fires_when_only_per_trigger_dict_has_entries(self):
-        """Edge case: all-zero gate counters BUT a populated
-        hitl_auto_resumes_per_trigger dict (e.g. checkpoint written
-        just as the session hit HITL for the first time). The helper
-        must still write — otherwise a stale per-trigger tally
-        survives into the fresh run and my Fix 1 cap would treat it
-        as pre-consumed budget."""
-        from harness.graph import _reset_stale_gate_counters_on_resume
-        from unittest.mock import AsyncMock, MagicMock
-        fake_state = MagicMock()
-        fake_state.values = {
-            "loop_counter": {
-                "hitl_auto_resumes_per_trigger": {"some_trigger": 1},
-                "total_repairs": 3,
-            }
-        }
-        compiled = MagicMock()
-        compiled.aget_state = AsyncMock(return_value=fake_state)
-        compiled.aupdate_state = AsyncMock(return_value=None)
-        await _reset_stale_gate_counters_on_resume(
-            compiled, {"configurable": {"thread_id": "t"}}
-        )
-        compiled.aupdate_state.assert_awaited_once()
-        args = compiled.aupdate_state.await_args.args
-        kwargs = compiled.aupdate_state.await_args.kwargs
-        updates = kwargs.get("values", args[1] if len(args) > 1 else {})
-        assert updates["loop_counter"]["hitl_auto_resumes_per_trigger"] == {}
 
     @pytest.mark.asyncio
     async def test_reset_stale_gate_counters_noop_when_all_zero(self):
@@ -5931,55 +5815,6 @@ class TestPriorPatchFailureSurfacing:
         assert prefix == "Some random error"
         assert wider is None
 
-    def test_replace_block_miss_directive_fires_at_two_misses(self):
-        from harness.graph import _format_replace_block_miss_directive
-        # 2 misses → directive fires.
-        out = _format_replace_block_miss_directive({"foo.py": 2})
-        assert "REPLACE_BLOCK pattern-repetition trap" in out
-        assert "foo.py" in out
-        assert "DELETE_BLOCK" in out
-        assert "INSERT_AT_BLOCK" in out
-        assert "CREATE_FILE" in out
-
-    def test_replace_block_miss_directive_unlocks_rewrite_file(self):
-        # Session 6177bcec terminated at HITL cap because the ≥2-miss
-        # directive nudged the LLM toward DELETE_BLOCK / INSERT_AT_BLOCK /
-        # CREATE_FILE but did NOT unlock REWRITE_FILE — the actual escape
-        # hatch for stuck-file loops. The system-prompt default gates
-        # REWRITE_FILE behind a "judge banner says so" phrase that never
-        # fires for REPLACE_BLOCK-miss patterns. The ≥2-miss directive
-        # must now grant it explicitly so the LLM has a byte-anchor-free
-        # escape.
-        from harness.graph import _format_replace_block_miss_directive
-        out = _format_replace_block_miss_directive({
-            "tests/test_filings.py": 3,
-        })
-        assert "REWRITE_FILE" in out, (
-            "≥2-miss directive must unlock REWRITE_FILE; the surgical "
-            "operations alone don't rescue a file whose LLM mental model "
-            "has drifted beyond recovery"
-        )
-        assert "UNLOCKED" in out, (
-            "The directive must be an explicit grant, not a suggestion — "
-            "otherwise the LLM defers to the system-prompt default that "
-            "gates REWRITE_FILE behind the judge banner"
-        )
-        assert "tests/test_filings.py" in out
-        # Recommendation ordering: REWRITE_FILE should be presented as
-        # option (a) — the primary escape hatch, not a footnote.
-        rw_idx = out.index("REWRITE_FILE")
-        db_idx = out.index("DELETE_BLOCK")
-        assert rw_idx < db_idx, (
-            "REWRITE_FILE grant must appear ABOVE the DELETE_BLOCK "
-            "alternatives so it reads as the recommended path"
-        )
-
-    def test_replace_block_miss_directive_silent_under_threshold(self):
-        from harness.graph import _format_replace_block_miss_directive
-        # 1 miss → no directive (one miss is normal, not stuck).
-        assert _format_replace_block_miss_directive({"foo.py": 1}) == ""
-        # Empty → no directive.
-        assert _format_replace_block_miss_directive({}) == ""
 
     def test_cascade_hint_fires_for_all_tests_plus_shared_symbol(self):
         # Fix #4: 5 test files all raise the same F821 for a symbol.
@@ -6197,15 +6032,6 @@ class TestPriorPatchFailureSurfacing:
         }]
         assert _format_test_collection_cascade_section(errs, str(tmp_path)) == ""
 
-    def test_replace_block_miss_directive_lists_only_stuck_files(self):
-        # Mixed: one file at 2, another at 1 → only the stuck one shown.
-        from harness.graph import _format_replace_block_miss_directive
-        out = _format_replace_block_miss_directive({
-            "stuck.py": 3, "safe.py": 1, "also_safe.py": 0,
-        })
-        assert "stuck.py" in out
-        assert "safe.py" not in out
-        assert "also_safe.py" not in out
 
     def test_repair_node_prompt_ordering_top_section_first(self):
         # Integration: confirm the new section appears BEFORE the
@@ -6660,7 +6486,6 @@ class TestGatekeeperRouting:
             state["current_gate"] = "REQUIREMENTS"
             state["node_state"] = {"gatekeeper_action": "refine"}
             assert route_after_gatekeeper(state) == "requirements_discovery_node"
-
 
 
 class TestGitGuardianLifecycle:

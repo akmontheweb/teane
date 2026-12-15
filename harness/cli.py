@@ -26,7 +26,7 @@ import sys
 from dataclasses import asdict, dataclass
 from typing import Any, Optional
 
-from harness import _platform
+from harness import _platform, repair_control
 from harness.loop_counter_keys import PER_BATCH_CAP_COUNTERS, STALL_TRIPWIRE_KEYS
 from harness.spec_files import (
     SPEC_FILE_EXTS,
@@ -950,14 +950,8 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
     }),
     "node_throttle": frozenset({
         "max_patch_repair_iterations",
-        # Consecutive-DISTRACTION circuit breaker for the repair loop.
-        "max_consecutive_distraction_rounds",
         "repair_thinking_after_rounds",
         "judge_source_chars",
-        "max_consecutive_patcher_blocked_rounds",
-        # Bug B (2026-07-04) — consecutive-low-signal-verdict circuit
-        # breaker for the repair loop.
-        "max_consecutive_low_signal_rounds",
         # How many grounded-but-undiagnosed files the repair reflection
         # prompt may list as RELATED FILES. The judge may name only the
         # diagnosed files plus these, so it bounds how far from the
@@ -1006,12 +1000,8 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "end_of_session_repair_diagnostic_cap",
         "end_of_session_repair_inventory_cap",
         "end_of_session_force_reasoning_model",
-        # 2026-07-06 — router tripwires promoted from hard-coded
-        # constants in graph.route_after_repair. See GatewayConfig
-        # fields of the same name for semantics.
         "stuck_target_limit",
-        "generic_no_progress_limit",
-        "same_missing_dep_limit",
+        "max_outside_allowlist_rounds",
     }),
     "persistence": frozenset({
         "db_path", "ttl_days", "redact_messages",
@@ -1458,18 +1448,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
     "hitl": frozenset({
         "requirement", "architecture", "repair", "deployment",
         "layout_divergence",
-        # Fix 1 (2026-07-10): per-session and per-trigger auto-resume
-        # caps for headless-mode HITL loop. See ``_HITL_AUTO_RESUME_CAP``
-        # / ``_HITL_AUTO_RESUME_CAP_PER_TRIGGER`` at module top.
-        "auto_resume_cap", "auto_resume_cap_per_trigger",
-        "auto_resume_cap_per_blocker",
-        # The class cap bounds thrash on ONE problem, so a class budget is
-        # refunded when the blocker it was charged for is gone and the new
-        # one is novel. False restores lifetime counting, which terminated
-        # lumina 01a169ed at 6/6 after it resolved five blockers.
-        "auto_resume_class_cap_resets_on_progress",
-        "auto_resume_class_charged_to_first_owner",
-        "auto_resume_futile_cap",
+        "auto_resume_cap",
         # ADR-0010 Step 1: when a cap is spent and the blocker is a bounded
         # set of failing tests, quarantine them and continue instead of
         # ending the run. See harness/blocker_parking.py.
@@ -1558,11 +1537,6 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "hitl.deployment": (bool,),
     "hitl.layout_divergence": (bool,),
     "hitl.auto_resume_cap": (int,),
-    "hitl.auto_resume_cap_per_trigger": (int,),
-    "hitl.auto_resume_cap_per_blocker": (int,),
-    "hitl.auto_resume_class_cap_resets_on_progress": (bool,),
-    "hitl.auto_resume_class_charged_to_first_owner": (bool,),
-    "hitl.auto_resume_futile_cap": (int,),
     "hitl.park_blocker_on_cap": (bool,),
     "hitl.max_parked_blockers": (int,),
     "hitl.max_parked_tests_per_blocker": (int,),
@@ -1595,11 +1569,8 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "token_budget.gates": (dict,),
     "token_budget.retry_charge": (dict,),
     "node_throttle.max_patch_repair_iterations": (int,),
-    "node_throttle.max_consecutive_distraction_rounds": (int,),
     "node_throttle.repair_thinking_after_rounds": (int,),
     "node_throttle.judge_source_chars": (int,),
-    "node_throttle.max_consecutive_patcher_blocked_rounds": (int,),
-    "node_throttle.max_consecutive_low_signal_rounds": (int,),
     "node_throttle.max_related_evidence_files": (int,),
     "node_throttle.preflight_section_char_cap": (int,),
     "node_throttle.spec_review_product_spec_chars": (int,),
@@ -1625,8 +1596,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "node_throttle.end_of_session_force_reasoning_model": (bool,),
     # 2026-07-06 promotions.
     "node_throttle.stuck_target_limit": (int,),
-    "node_throttle.generic_no_progress_limit": (int,),
-    "node_throttle.same_missing_dep_limit": (int,),
+    "node_throttle.max_outside_allowlist_rounds": (int,),
     "security.hard_ceiling_multiplier": (int,),
     "fanout.max_concurrency": (int,),
     "fanout.timeout_seconds": (int, float),
@@ -3178,180 +3148,14 @@ _HITL_FLAGS: dict[str, bool] = {}
 # review cycle but does catch a hung loop.
 MAX_GATEKEEPER_REFINES = 5
 
-# Per-trigger sub-cap. Bounds any SINGLE trigger's contribution so one
-# exhausted failure class can't monopolize the recovery pool. Session
-# 44c5e194-5715-451f-92c6-84362eeb7453 (2026-07-10) tripped the
-# session cap via 1× test_generation_max_iterations + 2× zero_patch_loop:2,
-# leaving the operator no slack for genuinely-different follow-on
-# failures — this per-trigger cap prevents that shape. Operators can
-# override via ``state['hitl_auto_resume_cap_per_trigger']``.
-_HITL_AUTO_RESUME_CAP_PER_TRIGGER = 3
-
-# Ceiling on auto-resumes attributable to the SAME blocker, across every
-# trigger class. The per-trigger cap stops one failure CLASS monopolising the
-# pool, but a single root cause routinely presents as several classes —
-# lumina 01a15308 (2026-10-19) tripped zero_patch_loop, then
-# reflection_distraction_loop, then persistent_build_failure, all from the
-# same two failing test locations, and so drew on three separate 3-resume
-# budgets before the session cap could bite. Keying on the blocker itself
-# closes that: the pathology gets one budget however it presents.
-# Equal to the session cap, deliberately: this is a BACKSTOP and a diagnostic
-# (its log line names which blocker consumed the budget), not a throughput
-# limit. At 4 it was tighter than the design it was added to complement and
-# became the binding constraint on every long build — lumina 01a15562's second
-# resume terminated on per-blocker 4/4 while the session cap sat at 4/9 and no
-# class cap exceeded 2/3, with $7.67 of $10 unspent and a batch mid-repair.
-# Three trigger classes x 3 each already allow a shifting blocker up to 9
-# resumes; capping it below that just moved the ceiling down.
-_HITL_AUTO_RESUME_CAP_PER_BLOCKER = 9
-
-# How many diagnostic locations form the signature. Enough to distinguish
-# genuinely different failures, few enough that one diagnostic
-# appearing/disappearing at the tail doesn't mint a "new" blocker and reset
-# the count.
+# How many diagnostic locations name a blocker in a message.
 _BLOCKER_SIGNATURE_LOCATIONS = 3
 
 
-#: How many further auto-resumes may follow a resume that left exactly the
-#: same failures. A resume exists to give repair another go; when that go ends
-#: where it began, the next one repeats it. Whether an edit landed says nothing:
-#: lumina run 01a27566 landed edit after edit that added methods below the
-#: fault and resumed into the same import error.
-#: Operators can set ``hitl.auto_resume_futile_cap``; 0 allows none.
-_HITL_AUTO_RESUME_FUTILE_CAP = 0
-
-#: Whether a class budget is refunded when the harness demonstrably made
-#: progress. Operators can set ``hitl.auto_resume_class_cap_resets_on_progress``
-#: false to restore lifetime counting.
-_HITL_CLASS_CAP_RESETS_ON_PROGRESS = True
-
-#: Whether every resume for one blocker is charged to the FIRST trigger class
-#: that saw it, so a rotating root cause draws ONE class budget instead of
-#: several. Operators can set ``hitl.auto_resume_class_charged_to_first_owner``
-#: false to restore per-trigger-class charging.
-_HITL_CLASS_CHARGED_TO_FIRST_OWNER = True
-
-
-def _charged_trigger_class(
-    *, trigger_class: str, blocker_sig: str, owners: dict[str, Any],
-    enabled: bool,
-) -> tuple[str, dict[str, Any]]:
-    """The class this resume is charged to, and the updated owner map.
-
-    One pathology routinely presents as several trigger classes. lumina run 5:
-    a single blocker walked ``reflection_distraction_loop`` ->
-    ``repair_loop_limit`` -> ``persistent_build_failure``, each staying around
-    1/6, so no class ever capped and the run spun until it was killed by hand.
-    Run 10 charged ``_004:80`` to two classes. The per-blocker cap (9) is the
-    existing backstop, but it sits ABOVE the class cap (6), so a blocker that
-    rotates still buys 50% more resumes than one that sits still -- the
-    accounting rewards presenting under a fresh label.
-
-    Charging every resume for a blocker to the class that first saw it makes
-    rotation worth nothing: three hops draw 3/6 of one budget, exactly as
-    three hops on an unchanging label would. The firing class is still
-    reported, so a post-mortem can see the rotation; it just no longer pays
-    for it.
-
-    Mirror image of ``_class_budget_progress_reset``, which stops the same
-    counter punishing success. Both exist because a per-class counter has to
-    measure thrash on ONE problem, which is neither "lifetime firings of this
-    label" nor "firings summed across labels".
-    """
-    _owners = dict(owners or {})
-    if not enabled or not blocker_sig:
-        return trigger_class, _owners
-    _owner = str(_owners.get(blocker_sig) or "")
-    if _owner:
-        return _owner, _owners
-    _owners[blocker_sig] = trigger_class
-    return trigger_class, _owners
-
-
-def _blocker_locations(signature: str) -> frozenset[str]:
-    """The ``file:line`` locations inside a blocker signature."""
-    return frozenset(
-        part for part in (signature or "").split("|") if part.strip()
-    )
-
-
-def _class_budget_progress_reset(
-    *,
-    trigger_class: str,
-    blocker_sig: str,
-    history: dict[str, Any],
-) -> tuple[bool, dict[str, Any]]:
-    """Should ``trigger_class``'s cap budget be refunded, and the new history.
-
-    The class cap exists to bound THRASH ON ONE PROBLEM. Counted over a
-    session's lifetime it instead punishes success: lumina 01a169ed (run 6,
-    2026-10-24) terminated on ``zero_patch_loop`` 6/6 having RESOLVED five
-    successive blockers --
-
-        resume  class  blocker  signature
-          1,2   1,2    1/9,2/9  story_001:29|story_004:66
-          3,4   3,4    1/9,2/9  story_004:66            (001 resolved)
-           5    5/6    1/9      contract:0|story_008:160|story_008:49
-           6    6/6    1/9      contract:0|story_008:158|story_008:49
-
-    -- while the session cap sat at 7/18, every blocker counter sat at 1/9,
-    and $8.02 of $10 was unspent. Each blocker-counter reset is the harness
-    telling us the previous blocker is GONE. The class counter ratcheted
-    through all of it and ended a run that was working.
-
-    This is the third counter in this family to do it: the per-blocker cap
-    was 4 and terminated lumina 01a15562 at 4/4 with session 4/9 and no
-    class above 2/3 ($7.67 unspent); the per-trigger cap keyed on the raw
-    label so embedded round numbers minted a "new" trigger every round.
-    Same lesson each time -- a counter must measure the thing its cap is
-    named for.
-
-    So refund only on PROVEN progress, which needs both:
-
-    * **novel** -- this signature has never been charged to this class.
-      Without it, a loop oscillating A -> B -> A refunds on every hop and
-      the cap bounds nothing; B's arrival looks like A's resolution and
-      vice versa. A returning blocker is thrash, not progress.
-    * **resolved** -- the signature charged last for this class shares NO
-      location with the current one. A set that merely grew or shrank at
-      the tail is the same pathology shifting, and
-      :data:`_BLOCKER_SIGNATURE_LOCATIONS` already truncates to 3 so a tail
-      diagnostic cannot mint a new blocker on its own.
-
-    Progress refunds the class budget only. The session cap is untouched and
-    remains the real bound on a long tail of distinct problems -- which is
-    what it is for, and why loosening this one is safe.
-    """
-    entry = history.get(trigger_class)
-    entry = dict(entry) if isinstance(entry, dict) else {}
-    previous = str(entry.get("last") or "")
-    charged = {str(x) for x in (entry.get("seen") or []) if str(x)}
-
-    novel = bool(blocker_sig) and blocker_sig not in charged
-    resolved = bool(previous) and bool(blocker_sig) and not (
-        _blocker_locations(previous) & _blocker_locations(blocker_sig)
-    )
-
-    if blocker_sig:
-        entry["last"] = blocker_sig
-        # Bounded: the signature set only needs to answer "have we paid for
-        # this before", and an unbounded list would ride every checkpoint.
-        charged.add(blocker_sig)
-        entry["seen"] = sorted(charged)[-32:]
-
-    updated = dict(history)
-    updated[trigger_class] = entry
-    return (novel and resolved), updated
-
-
 def _blocker_signature(state: dict[str, Any]) -> str:
-    """Stable identity for what is currently blocking the build.
-
-    The sorted ``file:line`` set of the current diagnostics, truncated to
-    :data:`_BLOCKER_SIGNATURE_LOCATIONS`. Returns ``""`` when there are no
-    diagnostics to key on, which disables per-blocker accounting for that
-    trip rather than lumping unrelated failures under one empty key.
-    """
+    """Where the build currently fails, for a message: the first
+    :data:`_BLOCKER_SIGNATURE_LOCATIONS` ``file:line`` of the diagnostics, or
+    ``""`` when there are none."""
     errors = state.get("compiler_errors") or []
     locs: set[str] = set()
     for err in errors:
@@ -3370,34 +3174,11 @@ def _blocker_signature(state: dict[str, Any]) -> str:
         return ""
     return "|".join(sorted(locs)[:_BLOCKER_SIGNATURE_LOCATIONS])
 
-# Per-session cap on consecutive headless HITL auto-resumes for
-# loop-stuck triggers (repair_loop_limit, persistent_build_failure,
-# zero_patch_loop, no_progress_failsafe, low_signal_verdict_loop, etc.).
-# The auto-resume path in ``hitl_menu_loop`` calls
-# ``_reset_hitl_trip_counters`` so the same guards don't re-fire
-# immediately — but the *underlying failure* is unchanged in headless
-# mode (no operator did anything between iterations), so the guards
-# accumulate to threshold again after a handful of rounds and HITL
-# re-fires. Every trip also spends an LLM escalation-summary call, so
-# an uncapped loop drains budget until it hits 0 (session cec4d124
-# fired 19 HITLs in ~2 hours before the operator killed the process
-# manually). This cap gives ``_reset_hitl_trip_counters`` a few shots
-# to genuinely unstick the loop and then terminates cleanly. Operators
-# can override via ``state['hitl_auto_resume_cap']`` when a long-tail
-# recovery legitimately needs more headroom.
-#
-# Sized as 3× the per-trigger cap so up to three distinct failure
-# classes can each spend their full per-trigger slack before the
-# session-level kill-switch fires. Previously equal to the per-trigger
-# cap, which defeated the point — with 3 distinct HITL triggers each
-# taking 1 auto-resume the session cap tripped before ANY trigger came
-# close to its own cap. Finsearch session 156032347 (2026-07-13)
-# terminated at 2× repair_loop_limit + 1× test_generation_max_iterations
-# = session cap 3/3, blocking a run that had per-trigger slack remaining
-# on both triggers. Trades a slightly larger budget-drain ceiling in the
-# genuinely-unrecoverable case for headroom in the multi-trigger case
-# that the per-trigger cap already bounds.
-_HITL_AUTO_RESUME_CAP = _HITL_AUTO_RESUME_CAP_PER_TRIGGER * 3
+# How many stops one headless session may resume from by itself. Not counted:
+# a stop of the repair loop, which is parked or ends the run, since every step
+# repair has was already tried (ADR-0023; session cec4d124 resumed 19 times into
+# the same failure). Overridden by ``hitl.auto_resume_cap``.
+_HITL_AUTO_RESUME_CAP = 9
 
 # Triggers that a headless HITL must terminate on IMMEDIATELY rather than
 # auto-resume. A decomposition failure produced zero stories; the repair
@@ -4210,153 +3991,37 @@ def _discovery_suspend(
     return {"messages": messages, "node_state": node_state}
 
 
-def _reset_hitl_trip_counters(loop_counter: dict[str, Any]) -> None:
-    """Zero the counters that gate ``route_after_compiler`` / ``route_after_patching``
-    HITL escalation so a headless auto-resume can't ping-pong forever.
-
-    In a TTY session the operator picks `[r]` after they've done something
-    outside the harness (widened the allowlist, edited config, fixed a
-    file); the preserved counters keep the directive-shaping context that
-    LLMs need across the resume. In the no-TTY auto-resume path nothing
-    outside the harness has changed — the counters are still at their
-    trip values, so the next ``route_after_compiler`` immediately re-fires
-    the same HITL trigger and the loop repeats within seconds until budget
-    is drained (observed session 4754c913).
-
-    Resets iff the caller explicitly opts in via ``hitl_menu_loop``'s
-    auto-resume path. Human resume path stays byte-identical to preserve
-    session 2d0164f0 / 19b28eff / 0a5c6fe8's fix (see
-    ``_reset_iteration_counters``).
-    """
-    # STALL_TRIPWIRE_KEYS is the canonical registry of router stall
-    # tripwires (see harness/loop_counter_keys.py). It includes
-    # ``cheap_shots_taken`` (2026-07-04): reset on HITL auto-resume so
-    # the cheap model gets a fresh ``max_repair_attempts - 1`` shots
-    # per HITL cycle. Without this, the counter accumulates across the
-    # whole session and every post-HITL round burns the reasoning
-    # model. Ciod session 523e86a7 saw 5+ escalations per batch because
-    # the cheap-shot budget was effectively exhausted after the first
-    # HITL cycle. Present-only reset: a legacy checkpoint without a key
-    # must not gain it here.
-    for key in STALL_TRIPWIRE_KEYS:
-        if key in loop_counter:
-            loop_counter[key] = 0
-    # PER_BATCH_CAP_COUNTERS is the canonical registry of caps that
-    # trip HITL (see harness/loop_counter_keys.py). Auto-resume must
-    # zero them or the very trigger that fired HITL trips again on
-    # the next entry and the session ping-pongs to the session cap
-    # (finsearch 156032347: test_generation counter carried 5 across
-    # batch boundary, tripped max_iterations on batch 110's first
-    # entry). Assignment (not ``if key in``) because a zero after
-    # first-time exposure is still the correct state.
-    for key in PER_BATCH_CAP_COUNTERS:
-        loop_counter[key] = 0
-    # judge_ignored bookkeeping resets on auto-resume — those flags
-    # exist to make the NEXT round's banner escalate ("YOU IGNORED THE
-    # JUDGE"), which only makes sense in a single unbroken repair
-    # stretch. But we deliberately KEEP
-    # ``judge_named_file_lines_last_round``,
-    # ``judge_persistent_files_last_round``, and
-    # ``persistent_blocker_streak_per_file``: in headless auto-resume
-    # nothing outside the harness has changed, so a blocker that was
-    # persistent BEFORE the HITL trip is still persistent AFTER it, and
-    # the persistent-blocker banner should fire IMMEDIATELY on the next
-    # round instead of waiting two more rounds to re-detect the streak
-    # from zero. Session bs27lvfpl demonstrated the miss: hard-cap fired
-    # every 6 rounds on ``edgar.py:172``, the wipe reset the streak, and
-    # the ESCAPE HATCH banner never got to fire because streak >= 3
-    # required three consecutive rounds without a HITL interruption.
-    for key in (
-        "judge_round_touched_files",
-        "judge_ignored_last_round",
-    ):
-        loop_counter.pop(key, None)
-    # Per-file miss counts drive the "use a different operation" LLM
-    # directive at >=2 — we want to keep that signal alive but not let
-    # the >=3 stuck-file HITL guard immediately re-trip. Cap at 2.
-    per_file = loop_counter.get("replace_block_misses_per_file")
-    capped_files: set[str] = set()
-    if isinstance(per_file, dict):
-        for f in list(per_file.keys()):
-            v = per_file[f]
-            if isinstance(v, int) and v > 2:
-                per_file[f] = 2
-                capped_files.add(str(f))
-    # Sibling of the cap-to-2 above: the stuck-target REWRITE recovery
-    # ledger vetoes a second recovery shot for any file already in it.
-    # If we cap the miss counter to unstick the router but leave the
-    # ledger populated, the very next stuck round (miss counter climbs
-    # back to 3) will HITL again without giving repair the recovery
-    # shot the cap was supposed to enable. Drop just the entries we
-    # capped, so the operator's headless auto-resume gets the recovery
-    # round the cap-to-2 was designed for.
-    ledger_raw = loop_counter.get("stuck_rewrite_recovery_attempted")
-    if isinstance(ledger_raw, list) and capped_files:
-        loop_counter["stuck_rewrite_recovery_attempted"] = sorted(
-            p for p in ledger_raw
-            if isinstance(p, str) and p not in capped_files
-        )
-
-
 def _reset_iteration_counters(
-    loop_counter: Optional[dict[str, Any]], *, total_repairs: int = 0,
+    loop_counter: Optional[dict[str, Any]],
 ) -> dict[str, Any]:
     """Reset only the iteration counters in ``loop_counter`` while preserving
     diagnostic trackers (``replace_block_misses_per_file``, etc.) that the
     repair loop relies on for prompt directives across HITL resume.
 
-    Wiping the whole dict here (the original behavior) was the root cause
-    behind sessions like 2d0164f0 ping-ponging through HITL: the
-    ``_format_replace_block_miss_directive`` only fires at ≥2 consecutive
-    misses per file, so resetting that counter to zero on every resume meant
-    the LLM never received the "use a different operation" directive and went
-    straight back to the same broken REPLACE_BLOCK pattern.
+    Wiping the whole dict was the root cause behind sessions like 2d0164f0
+    ping-ponging through HITL: the per-file miss counts are what makes repair
+    ask for a stuck file whole instead of sending another edit that misses.
 
-    The router stall tripwires (``STALL_TRIPWIRE_KEYS`` — distraction /
-    low-signal / zero-patch streaks and friends) are stepped back by ONE
-    instead of preserved verbatim or zeroed. Preserving them verbatim made
-    ``[r]`` Resume a dead end whenever the HITL trigger WAS one of them:
-    the counter sits at its cap when HITL fires, ``route_after_compiler``
-    consults it again BEFORE repair_node can run, and the only resets
-    (PROGRESS verdict in repair_node, green-build
-    ``_reset_stall_tripwires_on_progress``) are unreachable — session
-    22471c0c re-fired ``reflection_distraction_loop:3`` twenty seconds
-    after every resume with zero repair turns in between. Decrementing by
-    one admits exactly one more repair round through the gate that fired
-    (mirroring the ``total_repairs`` seed contract: "one more attempt
-    before HITL re-fires") while keeping the streak high enough that
-    directive escalations still hold (e.g. the reflection judge keeps
-    using the reasoning model at ``consecutive_distraction_rounds >= 2``).
-
-    Two counters ARE reset alongside the iteration counters because they
-    track the very condition the operator just intervened to address:
-
-    - ``missing_dep_consecutive_same``: counts consecutive same-symbol
-      MISSING_DEP recurrences. If we don't reset it, the next compiler
-      pass after a `[r]` Resume immediately re-trips the bypass guard
-      and routes straight back to HITL — exactly the loop session
-      90d3a8d2 got stuck in after the operator changed the image.
-    - ``missing_dep_last_symbol``: the symbol we were tracking. Cleared
-      so a different MISSING_DEP after resume starts fresh.
+    What could stop the run again at once is cleared: the patching tripwires,
+    the repair episode's history and the missing-dependency streak. Kept, the
+    first failing build would fire the same stop before any new repair round
+    (session 22471c0c did so twenty seconds after every resume; 90d3a8d2 after
+    the operator had already changed the image).
     """
     base = dict(loop_counter or {})
     # PER_BATCH_CAP_COUNTERS is the canonical registry of caps that
-    # trip HITL (see harness/loop_counter_keys.py). All three reset
-    # sites — this function, ``_reset_hitl_trip_counters``, and
-    # ``story_loop._batch_commit_node`` — must zero every key in it,
+    # trip HITL (see harness/loop_counter_keys.py). Both reset sites —
+    # this function and ``story_loop._batch_commit_node`` — must zero
+    # every key in it,
     # or a resumed batch trips its cap without any real iteration
     # (finsearch 156032347 batch 110). ``tests/test_reset_registry.py``
     # enforces the invariant.
     for key in PER_BATCH_CAP_COUNTERS:
         base[key] = 0
-    # Step each stall tripwire one below its current (= trip) value so
-    # the gate that fired HITL passes exactly once — see docstring.
-    # Present-only, like ``_reset_hitl_trip_counters``: a checkpoint
-    # without the key must not gain it here.
     for key in STALL_TRIPWIRE_KEYS:
         if key in base:
-            base[key] = max(0, int(base.get(key, 0) or 0) - 1)
-    base["total_repairs"] = total_repairs
+            base[key] = 0
+    repair_control.reset(base)
     base["missing_dep_consecutive_same"] = 0
     base["missing_dep_last_symbol"] = ""
     return base
@@ -4695,9 +4360,8 @@ def _build_outside_harness_actions(
         )
 
     # ---- replace_block_stuck:<file> ---------------------------------
-    # Router bailed after a specific file racked up ≥3 REPLACE_BLOCK
-    # misses AND the REWRITE-recovery round (repair_node's auto-promote)
-    # also failed to unstick it. The suffix carries the file path.
+    # Edits to one file kept missing, and asking for it whole did not help.
+    # The suffix carries the file path.
     elif trigger.startswith("replace_block_stuck"):
         stuck_head = ""
         stuck_extra = 0
@@ -4720,11 +4384,9 @@ def _build_outside_harness_actions(
         )
         head_ref = f"`{stuck_head}`" if stuck_head else "the stuck file"
         actions.append(
-            f"REPLACE_BLOCK on {head_ref}{also} has missed the on-disk "
-            "content three times in a row AND the automatic REWRITE_FILE "
-            "recovery round already spent its one shot. The LLM's mental "
-            "model of the file has drifted beyond surgical or wholesale "
-            "repair from inside the loop."
+            f"The edits to {head_ref}{also} do not match what is on disk, and "
+            "asking for the file whole did not help. The LLM's idea of the "
+            "file has drifted beyond repair from inside the loop."
         )
         if stuck_head:
             actions.append(
@@ -4740,15 +4402,12 @@ def _build_outside_harness_actions(
         )
 
     # ---- no_progress_repairs:<n>/<cap> -------------------------------
-    # Enough consecutive rounds shrunk neither the fingerprint set nor
-    # the raw diagnostic count that the harness declared the loop
-    # stalled. Distinct from repair_loop_limit — usually indicates the
-    # LLM is patching the wrong file / layer.
+    # That many rebuilds in a row made no progress, thinking included.
     elif trigger.startswith("no_progress_repairs"):
         actions.append(
-            "The repair loop hit its non-progress cap — enough "
-            "consecutive rounds shrunk neither the fingerprint set nor "
-            "the raw diagnostic count that the harness declared the "
+            "The repair loop stopped: that many rebuilds in a row neither "
+            "fixed a failure for the first time nor left fewer of them, "
+            "with the "
             "loop stalled. Usually this means the LLM is patching the "
             "wrong file (a test that documents a bug in the production "
             "code, or vice-versa) or the wrong layer (patching an "
@@ -4772,15 +4431,11 @@ def _build_outside_harness_actions(
         )
 
     # ---- hard_iteration_ceiling:<n>/<cap> ----------------------------
-    # Total repairs hit the hard cap (max_iterations * multiplier, default
-    # 12) while per-round progress signals kept the smaller no_progress
-    # cap from tripping. Batch is likely too broad for one loop.
+    # Rounds kept moving the failures without ever leaving fewer of them.
     elif trigger.startswith("hard_iteration_ceiling"):
         actions.append(
-            "The repair loop ran to the hard total-iteration ceiling "
-            "while STILL showing per-round progress. The batch is too "
-            "broad for a single repair loop to finish — each round fixed "
-            "one fingerprint but surfaced another of equal weight."
+            "The repair loop kept trading one failure for another: that many "
+            "rounds passed without the number of failures reaching a new low."
         )
         actions.append(
             "Best mitigation is prevention: split the story or narrow "
@@ -5338,14 +4993,6 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                     pass
                 return state
             else:
-                # Per-session cap on consecutive headless auto-resumes.
-                # See ``_HITL_AUTO_RESUME_CAP`` at module top for the
-                # rationale. ``_reset_hitl_trip_counters`` (called
-                # below when we DO auto-resume) doesn't touch this
-                # counter, so it survives across resumes and eventually
-                # forces a clean terminate instead of an unbounded
-                # budget-drain loop when the underlying failure isn't
-                # recoverable in headless mode.
                 _lc_for_cap = state.get("loop_counter")
                 if not isinstance(_lc_for_cap, dict):
                     _lc_for_cap = {}
@@ -5353,11 +5000,6 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                 _resumes_taken = int(
                     _lc_for_cap.get("hitl_auto_resumes_taken", 0) or 0
                 )
-                # Cap resolution: explicit state override wins, then
-                # config.json's ``hitl.auto_resume_cap``, then the
-                # module default. Both keys live on the config so the
-                # termination banner's recovery-hint suggestion isn't
-                # hollow.
                 _hitl_config = (
                     (state.get("harness_config") or {}).get("hitl") or {}
                 )
@@ -5366,186 +5008,37 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                     or _hitl_config.get("auto_resume_cap")
                     or _HITL_AUTO_RESUME_CAP
                 )
-                # Fix 1: per-trigger sub-cap. Session cap is the total
-                # auto-resume budget across all triggers; the sub-cap
-                # bounds any SINGLE trigger's contribution so one
-                # exhausted failure class can't monopolize the pool
-                # (session 44c5e194 termination: 1× test_gen +
-                # 2× zero_patch_loop = 3 session cap, leaving no
-                # slack for follow-on triggers).
-                _cap_per_trigger = int(
-                    state.get("hitl_auto_resume_cap_per_trigger")
-                    or _hitl_config.get("auto_resume_cap_per_trigger")
-                    or _HITL_AUTO_RESUME_CAP_PER_TRIGGER
-                )
-                # Per-trigger frequency so the termination banner (and
-                # post-mortems) can point at WHICH failure classes ate
-                # the auto-resume budget, not just the trigger that
-                # happened to fire last. Dict lives on loop_counter so
-                # it survives checkpoint round-trips.
-                _per_trigger_raw = _lc_for_cap.get(
-                    "hitl_auto_resumes_per_trigger"
-                )
-                _per_trigger: dict[str, int] = (
-                    dict(_per_trigger_raw)
-                    if isinstance(_per_trigger_raw, dict) else {}
-                )
-                # Cap-account by trigger CLASS (the part before the first
-                # ':'), NOT the full label. Labels like
-                # ``security_fix_limit:8/2`` embed a per-round counter, so
-                # keying on the raw label made every round a "new" trigger —
-                # the per-trigger sub-cap never accumulated, the security
-                # ping-pong evaded it entirely, and only the session cap
-                # (9) stopped the run ~9 rounds in (well past the security
-                # hard ceiling). Grouping by class matches the stated
-                # intent: one exhausted failure CLASS can't monopolize the
-                # auto-resume pool.
-                _trigger_class = trigger.split(":", 1)[0].strip() or trigger
-                # Per-blocker accounting, orthogonal to the class cap: the
-                # same root cause presenting under three trigger classes
-                # used to draw three class budgets (see
-                # _HITL_AUTO_RESUME_CAP_PER_BLOCKER).
-                _cap_per_blocker = int(
-                    state.get("hitl_auto_resume_cap_per_blocker")
-                    or _hitl_config.get("auto_resume_cap_per_blocker")
-                    or _HITL_AUTO_RESUME_CAP_PER_BLOCKER
-                )
+                # A resume that ends where it began would be repeated by the
+                # next one: the same failures, or, where nothing is failing to
+                # compare, the same kind of stop in the same batch.
+                from harness.graph import _failure_identity, _repair_decision
                 _blocker_sig = _blocker_signature(state)
-                # ...and now make the class cap immune to rotation: every
-                # resume for one blocker is charged to the class that first
-                # saw it. See _charged_trigger_class. ``_trigger_class`` is
-                # still what gets REPORTED, so a rotation stays visible in
-                # the log and the termination banner.
-                _owners_raw = _lc_for_cap.get("hitl_blocker_owner_class")
-                _charged_class, _owners = _charged_trigger_class(
-                    trigger_class=_trigger_class,
-                    blocker_sig=_blocker_sig,
-                    owners=_owners_raw if isinstance(_owners_raw, dict) else {},
-                    enabled=bool(
-                        state.get("hitl_auto_resume_class_charged_to_first_owner")
-                        if state.get(
-                            "hitl_auto_resume_class_charged_to_first_owner"
-                        ) is not None
-                        else _hitl_config.get(
-                            "auto_resume_class_charged_to_first_owner",
-                            _HITL_CLASS_CHARGED_TO_FIRST_OWNER,
-                        )
-                    ),
-                )
-                _lc_for_cap["hitl_blocker_owner_class"] = _owners
-                if _charged_class != _trigger_class:
-                    logger.info(
-                        "[HITL] Trigger class '%s' fired, but blocker '%s' "
-                        "was first charged to '%s' — charging there so a "
-                        "rotating root cause draws ONE class budget.",
-                        _trigger_class, _blocker_sig, _charged_class,
-                    )
-                _trigger_taken = int(_per_trigger.get(_charged_class, 0) or 0)
-                _per_blocker_raw = _lc_for_cap.get(
-                    "hitl_auto_resumes_per_blocker"
-                )
-                _per_blocker: dict[str, int] = (
-                    dict(_per_blocker_raw)
-                    if isinstance(_per_blocker_raw, dict) else {}
-                )
-                _blocker_taken = (
-                    int(_per_blocker.get(_blocker_sig, 0) or 0)
-                    if _blocker_sig else 0
-                )
-                # Refund this class's budget when the previous blocker it was
-                # charged for is demonstrably GONE (see
-                # _class_budget_progress_reset). Runs before the cap test, so
-                # progress made on THIS trip counts against termination rather
-                # than after it.
-                _progress_resets = bool(
-                    state.get("hitl_auto_resume_class_cap_resets_on_progress")
-                    if state.get(
-                        "hitl_auto_resume_class_cap_resets_on_progress"
-                    ) is not None
-                    else _hitl_config.get(
-                        "auto_resume_class_cap_resets_on_progress",
-                        _HITL_CLASS_CAP_RESETS_ON_PROGRESS,
-                    )
-                )
-                _class_hist_raw = _lc_for_cap.get("hitl_class_blocker_history")
-                _class_hist: dict[str, Any] = (
-                    dict(_class_hist_raw)
-                    if isinstance(_class_hist_raw, dict) else {}
-                )
-                if _progress_resets:
-                    _made_progress, _class_hist = (
-                        _class_budget_progress_reset(
-                            trigger_class=_charged_class,
-                            blocker_sig=_blocker_sig,
-                            history=_class_hist,
-                        )
-                    )
-                    if _made_progress and _trigger_taken:
-                        logger.info(
-                            "[HITL] Class '%s' budget refunded (was %d/%d): "
-                            "the blocker it was charged for is gone and '%s' "
-                            "is new, so the loop is making progress rather "
-                            "than thrashing. The session cap (%d/%d) still "
-                            "bounds the run.",
-                            _charged_class, _trigger_taken, _cap_per_trigger,
-                            _blocker_sig, _resumes_taken, _cap,
-                        )
-                        _per_trigger[_charged_class] = 0
-                        _trigger_taken = 0
-                _lc_for_cap["hitl_class_blocker_history"] = _class_hist
-                _session_cap_hit = _resumes_taken >= _cap
-                _trigger_cap_hit = _trigger_taken >= _cap_per_trigger
-                _blocker_cap_hit = bool(_blocker_sig) and (
-                    _blocker_taken >= _cap_per_blocker
-                )
-                # A resume that left exactly the same failures was futile:
-                # another would repeat it, whatever was edited meanwhile.
-                from harness.graph import _failure_identity
                 _failing_now = _failure_identity(state)
-                _last_resume = _lc_for_cap.get("hitl_last_auto_resume")
-                _futile_now = bool(_failing_now) and isinstance(_last_resume, dict) and (
-                    _last_resume.get("failures") == _failing_now
-                )
-                _futile_taken = (
-                    int(_lc_for_cap.get("hitl_futile_resumes", 0) or 0)
-                    if _futile_now else 0
-                )
-                _futile_cap_raw = state.get("hitl_auto_resume_futile_cap")
-                if _futile_cap_raw is None:
-                    _futile_cap_raw = _hitl_config.get("auto_resume_futile_cap")
-                _cap_futile = max(0, int(
-                    _HITL_AUTO_RESUME_FUTILE_CAP if _futile_cap_raw is None
-                    else _futile_cap_raw
-                ))
-                _futile_cap_hit = _futile_now and _futile_taken >= _cap_futile
-                _cap_hit = (
-                    _session_cap_hit or _trigger_cap_hit or _blocker_cap_hit
-                    or _futile_cap_hit
-                )
+                _this_stop = {
+                    "failures": _failing_now,
+                    "trigger": "" if _failing_now
+                    else trigger.split(":", 1)[0].strip(),
+                    "batch": int(state.get("current_batch_id") or 0),
+                }
+                # ADR-0023: one rule for each way of having nothing left to
+                # try. Repair stops only after its last step (asking for the
+                # file whole, thinking), so there is nothing to resume into.
+                # Patching stops under one of the same labels, before repair
+                # has had a turn: hence the question to the decision itself.
                 _cap_reason = ""
-                if _futile_cap_hit:
+                if (repair_control.is_repair_stop(trigger)
+                        and _repair_decision(state).stop):
+                    _cap_reason = f"repair has no step left ({trigger})"
+                elif _lc_for_cap.get("hitl_last_auto_resume") == _this_stop:
                     _cap_reason = (
-                        f"the last auto-resume left the same failure at "
-                        f"'{_blocker_sig}' ({_futile_taken}/{_cap_futile} "
-                        "further resumes allowed): another would repeat it"
+                        "the last auto-resume ended at the same "
+                        + (f"failure ('{_blocker_sig}')" if _failing_now
+                           else f"stop ('{_this_stop['trigger']}')")
+                        + ": another would repeat it"
                     )
-                elif _session_cap_hit:
+                elif _resumes_taken >= _cap:
                     _cap_reason = f"session cap {_resumes_taken}/{_cap}"
-                elif _trigger_cap_hit:
-                    _cap_reason = (
-                        f"per-trigger cap {_trigger_taken}/"
-                        f"{_cap_per_trigger} for '{_charged_class}'"
-                        + (
-                            f" (fired as '{_trigger_class}')"
-                            if _charged_class != _trigger_class else ""
-                        )
-                    )
-                elif _blocker_cap_hit:
-                    _cap_reason = (
-                        f"per-blocker cap {_blocker_taken}/"
-                        f"{_cap_per_blocker} for '{_blocker_sig}' "
-                        "(same blocker across every trigger class)"
-                    )
+                _cap_hit = bool(_cap_reason)
                 # ADR-0010 Step 1 — a spent cap used to have exactly one
                 # outcome: end the run. lumina run 12 ended here with 13 of
                 # 17 criteria verified and zero stories sealed; run 01a21db1
@@ -5561,11 +5054,9 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                         hitl_config=_hitl_config,
                     )
                 if _parked is not None:
-                    # Not counted as an auto-resume and no counter is reset:
-                    # the class budget is refunded by the progress rule once
-                    # this blocker is gone and a new one appears, and if the
-                    # park did not turn the build green the same caps are
-                    # still spent and the next trip finds nothing new to park.
+                    # Not counted as an auto-resume: the build goes on without
+                    # the parked tests, and what it fails on next is another
+                    # failure.
                     choice = "r"
                     auto_resumed_this_round = True
                 elif _cap_hit:
@@ -5578,12 +5069,9 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                     # this WARNING millions of times per second (session
                     # cec4d124 hit 18M repetitions in ~10 minutes).
                     logger.warning(
-                        "[HITL] Auto-resume cap reached (%s) in headless "
-                        "mode — terminating instead of looping. No "
-                        "operator can act on this in a headless session; "
-                        "further auto-resumes would just burn budget on "
-                        "repeat escalation-summary calls without changing "
-                        "the underlying failure.",
+                        "[HITL] Stopping the headless run: %s. Nobody is here "
+                        "to act on it, and going on unchanged would only "
+                        "spend budget.",
                         _cap_reason,
                     )
                     # Loud termination banner to stderr — the previous
@@ -5601,42 +5089,23 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                     _budget_left = float(
                         state.get("budget_remaining_usd") or 0.0
                     )
-                    _sorted_trigs = sorted(
-                        _per_trigger.items(),
-                        key=lambda kv: (-int(kv[1] or 0), kv[0]),
-                    )
-                    _trig_lines = [
-                        f"  {name:<40s} {count:>3d} auto-resume(s)"
-                        for name, count in _sorted_trigs
-                    ] or ["  (no per-trigger accounting recorded)"]
-                    _which_cap_line = (
-                        f"Cap tripped:          {_cap_reason}\n"
-                    )
-                    if _session_cap_hit and _trigger_cap_hit:
-                        _which_cap_line = (
-                            f"Cap tripped:          {_cap_reason} "
-                            "(both session AND per-trigger)\n"
-                        )
                     _banner = (
                         "\n"
                         + "=" * 78 + "\n"
-                        + "TERMINATED — HITL auto-resume cap exhausted "
-                        "(headless mode)\n"
+                        + "STOPPED — repair needs a person (headless mode)\n"
                         + "=" * 78 + "\n"
                         + f"Session:              {_session_id}\n"
                         + f"Last trigger:         {trigger}\n"
-                        + _which_cap_line
+                        + f"Why:                  {_cap_reason}\n"
                         + f"Total repairs:        {_total_repairs}\n"
                         + f"Budget remaining:     ${_budget_left:.4f}\n"
                         + "\n"
-                        + "Auto-resumes by trigger:\n"
-                        + "\n".join(_trig_lines) + "\n"
+                        + f"Auto-resumes taken:   {_resumes_taken}/{_cap}\n"
                         + "\n"
                         + "The work is kept (nothing is rolled back). "
                         "Resume with:\n"
                         + f"  teane resume --session-id {_session_id}\n"
-                        + "A resume gets one more repair attempt; the "
-                        "auto-resume counts stay spent.\n"
+                        + "A resume starts a fresh repair episode.\n"
                         + "\n"
                         + "Recovery options:\n"
                         + "  1. Rerun with -y removed and a TTY so the "
@@ -5644,19 +5113,9 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                         + "  2. Rerun with `--hitl-repair true` to opt "
                         "into interactive repair (still non-blocking\n"
                         + "     for other gates).\n"
-                        + (
-                            "  3. A higher cap will not help here: the same "
-                            "failure survived the last resume. Read the\n"
-                            "     diagnostic at the blocker named above: the "
-                            "cause may be elsewhere in that file, or\n"
-                            "     the check that fails it may be wrong.\n"
-                            if _futile_cap_hit else
-                            "  3. Raise the appropriate cap via config: "
-                            f"{'`hitl.auto_resume_cap_per_trigger: 6`' if _trigger_cap_hit else '`hitl.auto_resume_cap: 10`'} "
-                            "in config.json.\n"
-                            "     Higher caps trade budget for recovery "
-                            "slack.\n"
-                        )
+                        + "  3. Read the diagnostic at the failure: the cause "
+                        "may be elsewhere in that file, or\n"
+                        "     the check that fails it may be wrong.\n"
                         + "  4. Inspect the workspace at the state "
                         f"above and manually address the '{trigger}'\n"
                         + "     failure, then rerun `teane patch`.\n"
@@ -5677,7 +5136,6 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                             loop_counter=loop_counter.get("total_repairs", 0),
                             modified_files=len(modified_files),
                             reason="auto_resume_cap_hit",
-                            per_trigger_frequency=dict(_per_trigger),
                         )
                     except Exception:  # noqa: BLE001
                         pass
@@ -5688,35 +5146,14 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                     _lc_for_cap["hitl_auto_resumes_taken"] = (
                         _resumes_taken + 1
                     )
-                    _lc_for_cap["hitl_futile_resumes"] = (
-                        _futile_taken + 1 if _futile_now else 0
-                    )
-                    _lc_for_cap["hitl_last_auto_resume"] = (
-                        {"failures": _failing_now} if _failing_now else None
-                    )
-                    _per_trigger[_charged_class] = int(
-                        _per_trigger.get(_charged_class, 0) or 0
-                    ) + 1
-                    _lc_for_cap["hitl_auto_resumes_per_trigger"] = _per_trigger
-                    if _blocker_sig:
-                        _per_blocker[_blocker_sig] = int(
-                            _per_blocker.get(_blocker_sig, 0) or 0
-                        ) + 1
-                        _lc_for_cap["hitl_auto_resumes_per_blocker"] = (
-                            _per_blocker
-                        )
+                    _lc_for_cap["hitl_last_auto_resume"] = _this_stop
                     logger.info(
                         "[HITL] Repair menu auto-resumed "
                         "(--hitl-repair=false / CI / HARNESS_AUTO_APPROVE "
                         "/ no TTY). Auto-resume %d/%d for this session "
-                        "(trigger '%s' → class '%s' cumulative: %d/%d; "
-                        "blocker '%s' cumulative: %d/%d).",
-                        _resumes_taken + 1, _cap, trigger, _charged_class,
-                        _per_trigger[_charged_class], _cap_per_trigger,
+                        "(trigger '%s'; blocker '%s').",
+                        _resumes_taken + 1, _cap, trigger,
                         _blocker_sig or "<none>",
-                        int(_per_blocker.get(_blocker_sig, 0) or 0)
-                        if _blocker_sig else 0,
-                        _cap_per_blocker,
                     )
         else:
             # Structured envelope for remote UIs (the dashboard's HITL
@@ -5751,34 +5188,16 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
             print("-------------------------")
 
         elif choice == "r":
-            # Resume: clear HITL flags, reset loop counter to allow one more repair attempt
+            # Resume: clear HITL flags and begin a fresh repair episode
             node_state["hitl_active"] = False
             node_state["hitl_awaiting_input"] = False
             node_state["hitl_resolved"] = True
             state["node_state"] = node_state
-            # Reset iteration counters but preserve diagnostic trackers
-            # (replace_block_misses_per_file, consecutive_zero_patch_rounds) so
-            # the next repair iteration still sees the "use a different operation"
-            # directive that broke the LLM out of REPLACE_BLOCK pattern-repetition.
-            # Wiping them here re-opened the HITL ping-pong that this resume is
-            # meant to escape — sessions 19b28eff, 0a5c6fe8, 2d0164f0.
+            # Per-file trackers survive; what could stop the run again at once
+            # does not. See ``_reset_iteration_counters``.
             state["loop_counter"] = _reset_iteration_counters(
-                state.get("loop_counter"), total_repairs=2,
-            )
-            # Auto-resume path only: also clear the counters that gate
-            # ``route_after_compiler`` / ``route_after_patching`` HITL
-            # escalation. In a TTY session the operator did something
-            # outside the harness and those counters carry useful history;
-            # in headless mode nothing changed, so preserving them
-            # guarantees the very next router pass re-fires the same
-            # trigger — a ~7s ping-pong that only stops when budget dies
-            # (session 4754c913).
+                state.get("loop_counter"))
             if auto_resumed_this_round:
-                _reset_hitl_trip_counters(state["loop_counter"])
-                logger.info(
-                    "[HITL] Auto-resume: HITL-trip counters cleared to "
-                    "break the headless ping-pong."
-                )
                 # Clear env_misconfig state flags too. These are the
                 # "compile / test-generation hit a condition the operator
                 # is supposed to fix outside the harness" markers
@@ -5823,23 +5242,10 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
             # so the build kept hitting "missing pip" and ping-ponging
             # straight back to HITL.
             _refresh_session_config_into_state(state)
-            # The "2" refers to ``total_repairs`` — the seed value passed
-            # to ``_reset_iteration_counters`` so the next compile has
-            # one repair attempt remaining before the ``max_patch_repair_
-            # iterations`` cap re-fires HITL. Per-file miss counts are
-            # deliberately preserved so the repair LLM still gets the
-            # "use a different operation" directive; router stall
-            # tripwires are stepped one below their trip value so the
-            # trigger that fired admits one repair round instead of
-            # re-firing straight off the compile (session 22471c0c).
-            # All of them reset to 0 on the next green compile or
-            # successful code_review re-patch (see ``compiler_node`` /
-            # ``code_review_node``).
             from harness.graph import hitl_next_node as _hitl_next_node
             _next_node = _hitl_next_node(str(trigger or ""))
             logger.info(
-                "[HITL] %s. Iteration counters reset (total_repairs=2 — one "
-                "more repair attempt before HITL re-fires). Routing to %s.",
+                "[HITL] %s. A fresh repair episode begins. Routing to %s.",
                 "Auto-resume" if auto_resumed_this_round
                 else "Developer chose to resume",
                 _next_node,
@@ -5847,7 +5253,7 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
             return state
 
         elif choice == "e":
-            # Inject hint: append user string as a user message, reset loop counter to 1
+            # Inject hint: append it as a user message and begin a fresh repair episode
             from harness.hitl import get_channel as _get_channel
             hint = _get_channel().notes("[HITL] Enter hint/instruction for the repair node")
             if hint:
@@ -5856,16 +5262,13 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                 state["messages"] = messages
                 # Preserve diagnostic trackers — see comment in [r] branch.
                 state["loop_counter"] = _reset_iteration_counters(
-                    state.get("loop_counter"), total_repairs=1,
-                )
+                    state.get("loop_counter"))
                 node_state["hitl_active"] = False
                 node_state["hitl_awaiting_input"] = False
                 node_state["hitl_resolved"] = True
                 state["node_state"] = node_state
                 logger.info(
-                    "[HITL] Hint injected. Iteration counters reset "
-                    "(total_repairs=1 — two repair attempts before HITL "
-                    "re-fires). Resuming."
+                    "[HITL] Hint injected. A fresh repair episode begins."
                 )
                 return state
 
@@ -5900,8 +5303,7 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
             state["budget_remaining_usd"] = budget_remaining
             # Preserve diagnostic trackers — see comment in [r] branch.
             state["loop_counter"] = _reset_iteration_counters(
-                state.get("loop_counter"), total_repairs=0,
-            )
+                state.get("loop_counter"))
             print(f"[HITL] Budget increased by $2.00. New budget: ${budget_remaining:.2f}. Loop counter reset.")
             continue  # Stay in the menu loop
 

@@ -321,7 +321,7 @@ class TestReplaceBlockStuck:
             _base_state(), "replace_block_stuck",
         )
         text = "\n".join(actions)
-        assert "REPLACE_BLOCK" in text
+        assert "asking for the file whole did not help" in text
         assert _CATCHALL_MARKER not in text
 
 

@@ -291,28 +291,6 @@ class TestBlockerSignature:
         ]})
         assert s == "a.py:?|b.py:?"
 
-    def test_per_blocker_cap_is_a_backstop_not_a_throughput_limit(self):
-        """This replaces an assertion that had the invariant backwards.
-
-        It originally required the per-blocker cap to be BELOW the session cap,
-        on the reasoning that otherwise the session cap "would always bind
-        first and the per-blocker ceiling would be decorative". That is the
-        error itself: a fourth ceiling set below the three it complements
-        becomes the binding constraint on every long build. lumina 01a15562's
-        second resume terminated on per-blocker 4/4 with the session cap at
-        4/9, no class cap past 2/3, a batch mid-repair and $7.67 of $10
-        unspent. Being "decorative" in the common case is the correct
-        behaviour for a backstop whose value is its diagnostic — the
-        termination line naming which blocker consumed the budget.
-        """
-        assert (
-            cli._HITL_AUTO_RESUME_CAP_PER_BLOCKER
-            >= int(cli._HITL_AUTO_RESUME_CAP)
-        ), "a per-blocker cap under the session cap caps throughput, not drain"
-        assert cli._HITL_AUTO_RESUME_CAP_PER_BLOCKER > (
-            cli._HITL_AUTO_RESUME_CAP_PER_TRIGGER
-        ), "and it must still exceed a single class budget to mean anything"
-
 
 class TestAcceptanceRepairCapIsPerBatch:
     """F9 — the cap was per-SESSION while its config key said per-batch.
@@ -432,22 +410,6 @@ class TestResumeClearsEveryAutoResumeCeiling:
         "hitl_auto_resumes_per_blocker",
     )
 
-    def test_all_three_ceilings_are_handled_in_the_reset_block(self):
-        import inspect
-        from harness import graph
-        src = inspect.getsource(graph)
-        i = src.find("hitl_auto_resumes_taken")
-        assert i > 0
-        # The reset block is small; all three must appear inside it.
-        window = src[i - 3000:i + 3000]
-        for key in self.KEYS:
-            assert key in window, f"{key} missing from the resume reset block"
-
-    def test_per_blocker_is_cleared_not_merely_mentioned(self):
-        import inspect
-        from harness import graph
-        src = inspect.getsource(graph)
-        assert 'loop_counter["hitl_auto_resumes_per_blocker"] = {}' in src
 
     def test_regen_attempts_is_cleared_on_resume(self):
         """The per-test regeneration budget must reset too.
@@ -476,36 +438,6 @@ class TestResumeClearsEveryAutoResumeCeiling:
         i = src.find("not any(before.values())")
         assert i > 0
         assert "regen_attempts_stale" in src[i:i + 260]
-
-    def test_per_blocker_cap_is_not_tighter_than_the_session_cap(self):
-        """The regression that stopped resume 2 of lumina 01a15562.
-
-        It terminated on per-blocker 4/4 while the session cap sat at 4/9 and
-        no class cap exceeded 2/3 — a fourth ceiling, set below the design it
-        was meant to complement, binding before any of the original three.
-        Three classes x 3 gives a shifting blocker up to 9 resumes; capping it
-        at 4 regardless made it the throughput limit.
-        """
-        import json
-        cfg = json.load(open("config/config.json"))
-        per_blocker = (cfg.get("hitl") or {}).get("auto_resume_cap_per_blocker")
-        assert per_blocker is not None, "should be pinned in config, not left to the code default"
-        from harness import cli
-        assert per_blocker >= int(cli._HITL_AUTO_RESUME_CAP), (
-            "a per-blocker cap below the session cap makes itself the "
-            "binding constraint on every long build"
-        )
-
-    def test_staleness_check_considers_per_blocker(self):
-        # Otherwise a state whose ONLY populated ceiling is per_blocker
-        # returns early and never clears it.
-        import inspect
-        from harness import graph
-        src = inspect.getsource(graph)
-        assert "per_blocker_stale" in src
-        j = src.find("if (\n        not any(before.values())")
-        assert j > 0, "early-return guard not found in expected form"
-        assert "per_blocker_stale" in src[j:j + 220]
 
 
 class TestEmptyBatchSealAfterResume:

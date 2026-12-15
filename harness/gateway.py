@@ -3005,83 +3005,25 @@ class GatewayConfig:
     # a confused user (or hostile LLM) can loop indefinitely on follow-up
     # questions, burning budget. Clamped to [1, 30] at config load.
     max_discovery_iterations: int = 10
-    # Hard ceiling on build → repair → compile retries after the initial
-    # patching pass. After this many failed repair attempts the router
-    # diverts to HITL instead of looping forever. Clamped to [1, 10] at
-    # config load. Wired from node_throttle.max_patch_repair_iterations.
-    # Default raised from 3 → 5: empirically the TaskDispatcher-shaped
-    # multi-error tasks need >3 iterations to converge even when each
-    # iteration lands real patches (see A5 in the post-mortem). The
-    # speculative path also consumes part of this budget, so 3 leaves no
-    # headroom for actual repair when speculative ends up salvaging.
+    # The repair loop's limits (``harness.repair_control``, ADR-0023).
+    # max_patch_repair_iterations: rebuilds in a row without progress before
+    # repair stops. Clamped to [1, 10].
     max_patch_repair_iterations: int = 5
-    # Hard ceiling on consecutive repair rounds where the per-round
-    # reflection LLM verdicts DISTRACTION or REGRESSION. The existing
-    # ``max_patch_repair_iterations`` / ``no_progress_repairs`` gate
-    # resets on any fingerprint-set shrinkage; an LLM that oscillates
-    # the failing set (6 → 4 → 6 → 4) never trips it, because each
-    # shrinkage credits the round as progress. This counter listens to
-    # the reflection verdict directly: when the judgment says the
-    # repair LLM isn't touching the real blocker N rounds in a row,
-    # the router escalates to HITL. Clamped to [1, 10] at config load.
-    max_consecutive_distraction_rounds: int = 3
-    # Wired from node_throttle.repair_thinking_after_rounds: repair rounds the
-    # same failure may outlive before repair_fallback (and its mode) is used.
-    # 0 leaves only the cheap-shot count.
+    # Rebuilds without progress, or rounds that changed no file, before
+    # repair_fallback (and its mode) is asked instead. 0 = never.
     repair_thinking_after_rounds: int = 2
     # Wired from node_throttle.judge_source_chars: how much of the failing
-    # files the repair reflection judge is shown. 0 shows none.
+    # files the second opinion is shown. 0 shows none.
     judge_source_chars: int = 16000
-    # How many RELATED FILES the repair reflection prompt may name as
-    # grounded-but-undiagnosed (``graph._related_files_evidence``).
-    #
-    # The judge may only name files the diagnostics name plus these, so this
-    # is the width of the only window it has onto a defect that sits one hop
-    # away. Three sources now compete for the slots — the route the failure
-    # exercised, the failing files' imports, and the pytest fixture chain —
-    # where there used to be one, which is why the number is operator-
-    # visible rather than a literal in the call. Too small and the real file
-    # is crowded out (lumina 01a21929 named a schema for eleven verdicts
-    # while the defects sat in two files it could not see); too large and
-    # the judge is invited to shop around instead of localising.
-    # Clamped [1, 24].
+    # How many files around the failing ones the second opinion is told of
+    # (``graph._related_files_evidence``): the route the failure exercised, the
+    # failing files' imports and the pytest fixture chain. It may only name
+    # files it was shown, so too few hide the real one (lumina 01a21929 blamed
+    # a schema for eleven rounds). Clamped [1, 24].
     max_related_evidence_files: int = 6
-    # Bug B (2026-07-04) — low-signal-verdict circuit breaker. Ticked
-    # whenever the reflection judge falls back to the "insufficient
-    # data — no diagnostic locations available" sentinel, regardless of
-    # the verdict word. When it saturates this cap ``route_after_compiler``
-    # escalates to HITL — the judge has been unable to ground on the
-    # failing diagnostic for that many rounds, so the repair LLM is
-    # patching without a target. Session 54f4eaf2 (ciod) hit 21
-    # consecutive low-signal PROGRESS verdicts before external kill;
-    # this cap catches the same pattern in ~5. Clamped [1, 20].
-    max_consecutive_low_signal_rounds: int = 5
-    # Patcher-blocked circuit breaker (lumina run 01a21db1, 2026-11-27).
-    # Ticked when a repair round emitted patches and the PATCHER refused
-    # every one of them — an ambiguous SEARCH anchor, a search miss, a
-    # denied path. Such a round changed zero bytes for a reason that has
-    # nothing to do with the repair LLM's direction, so it must NOT tick
-    # ``max_consecutive_distraction_rounds``: in run 01a21db1 three
-    # rejected patches on one file (alias-pair @router decorators make
-    # every anchor ambiguous) drove the distraction counter to 3, which
-    # forced UNSATISFIABLE_TEST on two CORRECT acceptance tests over the
-    # production-fault veto's 7 refusals, the harness's own
-    # ``triage_test_bug=False`` and the model declining four times.
-    # This counter bounds the hold so a permanently unpatchable file
-    # cannot spin forever: once it saturates, normal distraction
-    # escalation resumes. Clamped [1, 20].
-    max_consecutive_patcher_blocked_rounds: int = 3
-    # Multiplier for the router's hard total-iteration ceiling. Combined
-    # with ``max_patch_repair_iterations``, sets the absolute cap on
-    # total repair rounds per compile phase — the tripwire for
-    # fingerprint-churn loops where each round technically resolves one
-    # fingerprint but introduces a new one of equal weight, so
-    # ``no_progress_repairs`` never trips. Default 4 gives a 3-round
-    # primary loop 12 rounds of headroom, enough for a cascading
-    # prod-smoke fix (ciod session 523e86a7 needed 9 rounds to converge
-    # cleanly on genuine per-round progress). Clamped [1, 20]: floor 1
-    # makes the hard ceiling equal to the primary limit; ceiling 20
-    # keeps a max_iterations=10 config from running to 200+ rounds.
+    # total_hard_cap_multiplier × max_patch_repair_iterations is how many rounds
+    # may pass without the failures reaching a new low, however much each round
+    # seemed to move them. Clamped [1, 20].
     total_hard_cap_multiplier: int = 4
     # Phase G — end-of-session regression repair cap. Caps the
     # repair → recompile loop the harness runs after security_scan
@@ -3102,26 +3044,12 @@ class GatewayConfig:
     # cheap-model rounds first. Off to fall back to the cycle-driven
     # escalation rule (escalates only on the LAST attempt before HITL).
     end_of_session_force_reasoning_model: bool = True
-    # Router tripwires promoted from hard-coded constants in
-    # ``harness/graph.py::route_after_repair`` on 2026-07-06 (session
-    # celery-cascade). Each caps a specific loop-fixation pattern:
-    #  * ``stuck_target_limit`` — router routes to HITL as soon as ANY
-    #    single file has failed to accept a REPLACE_BLOCK this many
-    #    times (default 3). Catches the "keep patching the same broken
-    #    anchor" loop.
-    #  * ``generic_no_progress_limit`` — hard cap on consecutive
-    #    zero-patch repair rounds EVEN when autofix is enabled
-    #    (default 5). Autofix normally bypasses the primary iteration
-    #    limit; this tripwire prevents that bypass from becoming
-    #    infinite.
-    #  * ``same_missing_dep_limit`` — router escalates when the SAME
-    #    MISSING_DEP symbol repeats consecutively (default 3). Catches
-    #    the "missing tool the manifest can't install" case (e.g.
-    #    ``pip`` itself against buildpack-deps:bookworm — 21+ attempts
-    #    observed in session 083770ac before external kill).
-    stuck_target_limit: int = 3
-    generic_no_progress_limit: int = 5
-    same_missing_dep_limit: int = 3
+    # stuck_target_limit: rounds a file's edits may miss before repair asks for
+    # the file whole.
+    stuck_target_limit: int = 2
+    # max_outside_allowlist_rounds: rounds in a row whose every edit was for a
+    # path repair may not write, before it stops.
+    max_outside_allowlist_rounds: int = 2
     # Security-scan tripwire promoted from
     # ``harness/security.py::_HARD_SECURITY_CEILING_MULTIPLIER`` on
     # 2026-07-06. Absolute ceiling on security-repair rounds =
@@ -6050,94 +5978,6 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             return 10
         return value
 
-    def _clamp_distraction_rounds(raw: Any) -> int:
-        """Clamp ``node_throttle.max_consecutive_distraction_rounds`` to [1, 10].
-
-        1 is the floor: at minimum, the operator wants the harness to
-        escalate after a single DISTRACTION verdict (effectively
-        trusting the judgment LLM). 10 is the ceiling: past that, the
-        counter never trips before the existing ``max_patch_repair_iterations``
-        ceiling fires, defeating its purpose.
-        """
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
-            return 3
-        if value < 1:
-            logger.warning(
-                "max_consecutive_distraction_rounds %d < 1; clamping to 1.",
-                value,
-            )
-            return 1
-        if value > 10:
-            logger.warning(
-                "max_consecutive_distraction_rounds %d > 10; clamping to 10.",
-                value,
-            )
-            return 10
-        return value
-
-    def _clamp_low_signal_rounds(raw: Any) -> int:
-        """Clamp ``node_throttle.max_consecutive_low_signal_rounds`` to [1, 20].
-
-        Ciod session 54f4eaf2 hit 21 consecutive low-signal PROGRESS
-        verdicts before external kill; a default cap of 5 is chosen to
-        catch the same pattern early while allowing brief bursts (bare
-        AssertionError from pytest recovering after one round of judge
-        confusion). Floor of 1 lets operators force immediate HITL on
-        any low-signal verdict; ceiling of 20 keeps the gate meaningful
-        even for permissive configs.
-        """
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
-            return 5
-        if value < 1:
-            logger.warning(
-                "max_consecutive_low_signal_rounds %d < 1; clamping to 1.",
-                value,
-            )
-            return 1
-        if value > 20:
-            logger.warning(
-                "max_consecutive_low_signal_rounds %d > 20; clamping to 20.",
-                value,
-            )
-            return 20
-        return value
-
-    def _clamp_patcher_blocked_rounds(raw: Any) -> int:
-        """Clamp ``node_throttle.max_consecutive_patcher_blocked_rounds``.
-
-        Range [1, 20]. A patcher-blocked round changed zero bytes because
-        the patcher refused the patch, not because the repair LLM chose
-        wrongly, so it is held out of the distraction circuit breaker --
-        but only for this many consecutive rounds, after which normal
-        escalation resumes so an unpatchable file cannot spin forever.
-        Floor of 1 keeps one round of grace (enough for the shared
-        patch_feedback directive to reach the model and land a corrected
-        anchor); ceiling of 20 keeps the bound meaningful.
-        """
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
-            return 3
-        if value < 1:
-            logger.warning(
-                "max_consecutive_patcher_blocked_rounds %d < 1; "
-                "clamping to 1.",
-                value,
-            )
-            return 1
-        if value > 20:
-            logger.warning(
-                "max_consecutive_patcher_blocked_rounds %d > 20; "
-                "clamping to 20.",
-                value,
-            )
-            return 20
-        return value
-
     def _clamp_hard_cap_multiplier(raw: Any) -> int:
         """Clamp ``node_throttle.total_hard_cap_multiplier`` to [1, 20].
 
@@ -6173,8 +6013,8 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
         ``[floor, ceiling]`` on out-of-range values with a warning.
 
         Shared by the 2026-07-06 config promotions
-        (``stuck_target_limit``, ``generic_no_progress_limit``,
-        ``same_missing_dep_limit``, ``hard_security_ceiling_multiplier``,
+        (``stuck_target_limit``, ``max_outside_allowlist_rounds``,
+        ``hard_security_ceiling_multiplier``,
         ``fanout.max_concurrency``) so every new knob gets identical
         guardrails without another bespoke clamp function per key.
         """
@@ -6340,17 +6180,6 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
         repair_thinking_after_rounds=_clamp_thinking_after(
             node_throttle.get("repair_thinking_after_rounds", 2)
         ),
-        max_consecutive_distraction_rounds=_clamp_distraction_rounds(
-            node_throttle.get("max_consecutive_distraction_rounds", 3)
-        ),
-        max_consecutive_low_signal_rounds=_clamp_low_signal_rounds(
-            node_throttle.get("max_consecutive_low_signal_rounds", 5)
-        ),
-        max_consecutive_patcher_blocked_rounds=(
-            _clamp_patcher_blocked_rounds(
-                node_throttle.get("max_consecutive_patcher_blocked_rounds", 3)
-            )
-        ),
         max_related_evidence_files=_clamp_positive_int(
             node_throttle.get("max_related_evidence_files", 6),
             name="node_throttle.max_related_evidence_files",
@@ -6482,16 +6311,12 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             "end_of_session_force_reasoning_model", True,
         )),
         stuck_target_limit=_clamp_positive_int(
-            node_throttle.get("stuck_target_limit", 3),
-            name="stuck_target_limit", default=3, floor=1, ceiling=50,
+            node_throttle.get("stuck_target_limit", 2),
+            name="stuck_target_limit", default=2, floor=1, ceiling=50,
         ),
-        generic_no_progress_limit=_clamp_positive_int(
-            node_throttle.get("generic_no_progress_limit", 5),
-            name="generic_no_progress_limit", default=5, floor=1, ceiling=50,
-        ),
-        same_missing_dep_limit=_clamp_positive_int(
-            node_throttle.get("same_missing_dep_limit", 3),
-            name="same_missing_dep_limit", default=3, floor=1, ceiling=50,
+        max_outside_allowlist_rounds=_clamp_positive_int(
+            node_throttle.get("max_outside_allowlist_rounds", 2),
+            name="max_outside_allowlist_rounds", default=2, floor=1, ceiling=50,
         ),
         hard_security_ceiling_multiplier=_clamp_positive_int(
             (config_dict.get("security", {}) or {}).get(

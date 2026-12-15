@@ -927,8 +927,8 @@ grep -E "\[park\]|birth check|\[acceptance\] (the client fixture|no credential)|
 
 How to read them:
 
-- **`[park] PARKED blocker N/M … K distinct cause(s)`** — a headless cap was
-  spent and the failing tests were quarantined, not fixed. One cause shared by
+- **`[park] PARKED blocker N/M … K distinct cause(s)`** — the headless run
+  had nothing left to try and the failing tests were quarantined, not fixed. One cause shared by
   many tests (the log names the largest) usually means ONE defect upstream of
   those tests; look there before reading the tests one by one.
 - **`[park] blocker NOT parked … distinct failure causes`** — too many unrelated

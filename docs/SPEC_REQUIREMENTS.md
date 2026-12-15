@@ -81,20 +81,24 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given no available backend and no opt-in, the harness raises `RuntimeError` and emits a `sandbox_start_failed` event.
 
 ### FR-007: Repair Loop with Budget Guardrail
-- **Description:** On build failure, the system MUST route to a repair node that analyzes compiler diagnostics and generates fix patches. After 3 failed repair attempts, the system MUST escalate to human intervention. If the budget ($2.00 default) is exhausted, execution MUST stop.
+- **Description:** On build failure, the system MUST route to a repair node that analyzes compiler diagnostics and generates fix patches. When `node_throttle.max_patch_repair_iterations` rebuilds in a row (default 5) made no progress, the system MUST stop repairing and escalate (ADR-0023). Progress is a failure gone for the first time, or fewer left than ever before. If the budget ($2.00 default) is exhausted, execution MUST stop.
 - **Priority:** Must Have
 - **Acceptance Criteria:**
-  - Given a build failure and < 3 prior repair attempts, repair_node is invoked.
-  - Given 3 failed repair attempts, human_intervention_node is triggered.
+  - Given a build failure and fewer than that many rebuilds without progress, repair_node is invoked.
+  - Given five rebuilds in a row that left the same failure, human_intervention_node is triggered, whether or not edits landed.
+  - Given two failures that replace each other, their return is not progress, and the loop stops.
+  - Given rounds the type checker asked for between two rebuilds, they are not counted as rebuilds.
+  - Given edits to one file that missed twice in a row, the next round asks for that file whole, once.
+  - Given the stop, its label is the reason the router stopped for.
   - Given `budget_remaining_usd <= 0`, all LLM calls are refused.
 
 ### FR-008: Cross-Model Repair Escalation
-- **Description:** Repair MUST use the cheap primary model for the first attempts and MUST escalate to `repair_fallback`, in its configured mode, on the last of `max_patch_repair_iterations` or once the same failure has outlived `node_throttle.repair_thinking_after_rounds` rounds (ADR-0022).
+- **Description:** Repair MUST use the cheap primary model for the first attempts and MUST escalate to `repair_fallback`, in its configured mode, after `node_throttle.repair_thinking_after_rounds` rebuilds without progress or rounds that changed nothing (ADR-0022, ADR-0023).
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given a configured `repair_fallback` model and two rounds that left the same failure (line numbers aside), the 3rd attempt uses the fallback model in `repair_fallback_mode`, including when it is the same model in another mode.
   - Given an escalated call that returns nothing, the round is answered by the primary model instead of stopping the run.
-  - Given an error on a line of a file, the reflection judge is shown that file (or the part around the line, within `node_throttle.judge_source_chars`), and repair is told to go by the code where the verdict contradicts it.
+  - Given an error on a line of a file, the model asked for a second opinion is shown that file (or the part around the line, within `node_throttle.judge_source_chars`), and repair gets its answer as advice, to be set aside where the code contradicts it; it never stops the loop.
   - Given an import error caused by a method named after a builtin that a later annotation in the same class uses, it is fixed with no model call.
   - Given no fallback model configured, the primary model is reused for all attempts.
 
@@ -673,8 +677,9 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a headless session hitting the auto-resume cap, the run stops with `hitl_gate_blocked` logged, without an interactive confirm round-trip and without rolling anything back.
   - Given an application with HTTP endpoints and a screen that needs a server function no endpoint exposes, the requirements stage asks for the endpoint (with its assumption) before the stories are planned, even where the product notes' endpoint table lacks it (ADR-0019 addendum).
   - Given two stories whose criteria assert the same outcome for the same state and trigger, the requirements stage removes or cuts down one of them, never removes a story or a story's last criterion, and records what it did in `docs/SPEC_OVERLAP.md` (ADR-0021).
-  - Given a headless auto-resume that left exactly the same failures, a further auto-resume beyond `hitl.auto_resume_futile_cap` is refused, whether or not edits landed, and the run stops with a banner naming that reason.
-  - Given the judge mentions a file in its text that repair has already answered with a no-op, that file is not added to the files to modify; a file named by the diagnostics stays.
+  - Given a headless auto-resume that ended at the same failures, no further auto-resume is taken, whether or not edits landed, and the run stops with a banner naming that reason.
+  - Given a headless stop because repair had no step left, the run is not auto-resumed: its failing tests are parked, or it is suspended with the work kept.
+  - Given patching stopped because its edits were outside the layout, before repair had a turn, the run is auto-resumed.
   - Given a fourth surgical edit to the same file in one turn, the screen rejects it with `[screen:over-cap]` before the patcher runs.
   - Given a `REPLACE_BLOCK` against an empty file, the patch is rejected with a Guard-4 error instead of a silent no-op loop.
 
@@ -719,11 +724,11 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a `repair_node` invocation with `total_repairs=5` and a 15-message input, the pruned array is 8 messages long (2 head + 6 tail) and `messages[0:2]` is byte-identical to the pre-prune head (cache anchor preserved).
 
 ### FR-083: Park a Failing-Test Blocker Instead of Ending the Run (ADR-0010 Step 1)
-- **Description:** When a headless auto-resume cap (session, class or blocker) is exhausted and the blocker is a bounded set of failing pytest functions, the harness (`harness/blocker_parking.py`, called from `hitl_menu_loop`) MUST quarantine them with the existing tagged non-strict `teane-quarantine` xfail marker, record an `attributable` acceptance deferral for any criterion they verify and a `defects` row (severity `parked_at_hitl_cap`) per test, and resume instead of terminating. The bound is the number of independent failure CAUSES (`hitl.max_parked_causes_per_blocker`, default 8): tests whose failure messages normalise to the same text (uuids, hex strings and long numeric runs collapsed; status codes and small numbers kept) are one cause, and a failure with no message or a bare exception name is a cause of its own. `hitl.max_parked_tests_per_blocker` (default 60) is a sanity ceiling; `hitl.max_parked_blockers` (default 12) bounds parks per session; `hitl.park_blocker_on_cap=false` restores termination. Parking MUST be refused, and the run terminate as before, when the trigger is not a failing-test blocker (budget, decomposition, sandbox/env, security, traceability), no failing pytest function can be identified, a test module fails to collect, a failure is not a Python test, a bound is exceeded, or every failing test is already parked (the previous park did not work). A park that includes an acceptance test MUST also spend the batch's `acceptance.max_repair_rounds_per_batch` so re-entry seals rather than starting a second repair loop. Verification is empirical: nothing predicts that a park will turn the build green; the resumed compile says so. Before writing markers the harness MUST restore the code to the last full-suite run of the batch whose failures are all still failing, when one exists, by restoring the files repair has patched since (and none of them when something else has since changed one), and MUST park only the tests failing in that run.
+- **Description:** When a headless run would stop (repair has no step left, an auto-resume ended at the same failure, or `hitl.auto_resume_cap` is spent) and the blocker is a bounded set of failing pytest functions, the harness (`harness/blocker_parking.py`, called from `hitl_menu_loop`) MUST quarantine them with the existing tagged non-strict `teane-quarantine` xfail marker, record an `attributable` acceptance deferral for any criterion they verify and a `defects` row (severity `parked_at_hitl_cap`) per test, and resume instead of terminating. The bound is the number of independent failure CAUSES (`hitl.max_parked_causes_per_blocker`, default 8): tests whose failure messages normalise to the same text (uuids, hex strings and long numeric runs collapsed; status codes and small numbers kept) are one cause, and a failure with no message or a bare exception name is a cause of its own. `hitl.max_parked_tests_per_blocker` (default 60) is a sanity ceiling; `hitl.max_parked_blockers` (default 12) bounds parks per session; `hitl.park_blocker_on_cap=false` restores termination. Parking MUST be refused, and the run terminate as before, when the trigger is not a failing-test blocker (budget, decomposition, sandbox/env, security, traceability), no failing pytest function can be identified, a test module fails to collect, a failure is not a Python test, a bound is exceeded, or every failing test is already parked (the previous park did not work). A park that includes an acceptance test MUST also spend the batch's `acceptance.max_repair_rounds_per_batch` so re-entry seals rather than starting a second repair loop. Verification is empirical: nothing predicts that a park will turn the build green; the resumed compile says so. Before writing markers the harness MUST restore the code to the last full-suite run of the batch whose failures are all still failing, when one exists, by restoring the files repair has patched since (and none of them when something else has since changed one), and MUST park only the tests failing in that run.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given 23 failing tests that all fail with the same normalised message, the park proceeds (one cause); given 23 tests with 23 distinct messages, it is refused with "23 distinct failure causes".
-  - Given a spent per-trigger cap and one failing acceptance test, the test carries a `teane-quarantine` marker, the criterion has an `attributable` deferral, a `defects` row exists, and the graph resumes.
+  - Given repair with no step left and one failing acceptance test, the test carries a `teane-quarantine` marker, the criterion has an `attributable` deferral, a `defects` row exists, and the graph resumes.
   - Given a trigger of `budget_exhausted`, no marker is written and the run terminates.
   - Given the same tests still failing after a park, the second attempt is refused with "every failing test is already parked".
   - Given `hitl.park_blocker_on_cap=false`, the run terminates exactly as before.

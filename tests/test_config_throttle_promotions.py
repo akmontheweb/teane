@@ -1,8 +1,8 @@
 """Regression tests for the 2026-07-06 config throttle promotions.
 
 Six per-node throttles moved from hard-coded module constants to
-``config.json`` — three router tripwires (``stuck_target_limit``,
-``generic_no_progress_limit``, ``same_missing_dep_limit``), the
+``config.json`` — two repair limits (``stuck_target_limit``,
+``max_outside_allowlist_rounds``), the
 security-scan hard-ceiling multiplier (``security.hard_ceiling_multiplier``),
 and the fanout worker pair (``fanout.max_concurrency`` /
 ``fanout.timeout_seconds``). Each promotion follows the same shape as
@@ -48,9 +48,8 @@ class TestRouterTripwireDefaults:
 
     def test_dataclass_defaults(self):
         cfg = GatewayConfig()
-        assert cfg.stuck_target_limit == 3
-        assert cfg.generic_no_progress_limit == 5
-        assert cfg.same_missing_dep_limit == 3
+        assert cfg.stuck_target_limit == 2
+        assert cfg.max_outside_allowlist_rounds == 2
         assert cfg.hard_security_ceiling_multiplier == 3
         assert cfg.fanout_max_concurrency == 8
         assert cfg.fanout_timeout_seconds == 180.0
@@ -65,22 +64,19 @@ class TestRouterTripwireConfigLoad:
             **_stub_routing(),
             "node_throttle": {
                 "stuck_target_limit": 7,
-                "generic_no_progress_limit": 10,
-                "same_missing_dep_limit": 4,
+                "max_outside_allowlist_rounds": 4,
             },
         })
         assert gw.config.stuck_target_limit == 7
-        assert gw.config.generic_no_progress_limit == 10
-        assert gw.config.same_missing_dep_limit == 4
+        assert gw.config.max_outside_allowlist_rounds == 4
 
     def test_missing_router_keys_fall_back_to_defaults(self):
         gw = create_gateway_from_config({
             **_stub_routing(),
             "node_throttle": {},
         })
-        assert gw.config.stuck_target_limit == 3
-        assert gw.config.generic_no_progress_limit == 5
-        assert gw.config.same_missing_dep_limit == 3
+        assert gw.config.stuck_target_limit == 2
+        assert gw.config.max_outside_allowlist_rounds == 2
 
     def test_router_tripwires_clamp_low(self):
         # Zero / negative would silently disable the gate — clamp up.
@@ -88,13 +84,11 @@ class TestRouterTripwireConfigLoad:
             **_stub_routing(),
             "node_throttle": {
                 "stuck_target_limit": 0,
-                "generic_no_progress_limit": -3,
-                "same_missing_dep_limit": 0,
+                "max_outside_allowlist_rounds": 0,
             },
         })
         assert gw.config.stuck_target_limit == 1
-        assert gw.config.generic_no_progress_limit == 1
-        assert gw.config.same_missing_dep_limit == 1
+        assert gw.config.max_outside_allowlist_rounds == 1
 
     def test_router_tripwires_clamp_high(self):
         # Absurdly large values would defeat the runaway-loop guard —
@@ -103,13 +97,11 @@ class TestRouterTripwireConfigLoad:
             **_stub_routing(),
             "node_throttle": {
                 "stuck_target_limit": 9999,
-                "generic_no_progress_limit": 9999,
-                "same_missing_dep_limit": 9999,
+                "max_outside_allowlist_rounds": 9999,
             },
         })
         assert gw.config.stuck_target_limit == 50
-        assert gw.config.generic_no_progress_limit == 50
-        assert gw.config.same_missing_dep_limit == 50
+        assert gw.config.max_outside_allowlist_rounds == 50
 
     def test_router_tripwires_reject_garbage_types(self):
         gw = create_gateway_from_config({
@@ -119,7 +111,7 @@ class TestRouterTripwireConfigLoad:
             },
         })
         # Garbage falls back to the code default rather than crashing.
-        assert gw.config.stuck_target_limit == 3
+        assert gw.config.stuck_target_limit == 2
 
 
 class TestSecurityCeilingConfigLoad:

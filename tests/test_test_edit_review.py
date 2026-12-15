@@ -914,88 +914,6 @@ class TestAWholeRepairRound:
 # ---------------------------------------------------------------------------
 
 
-class TestVerdictDemandsTestEdit:
-    def test_detects_the_lumina_recommendation(self):
-        verdict = {
-            "verdict": "DISTRACTION",
-            "recommendation": (
-                "Edit the API endpoint that returns the birthday list to wrap "
-                "the array in an 'items' key, or update "
-                "tests/acceptance/test_story_001_acceptance.py:162 to access "
-                "body['birthdays'] instead."
-            ),
-        }
-        assert g._verdict_demands_test_edit(verdict).startswith(
-            "tests/acceptance/test_story_001_acceptance.py"
-        )
-
-    def test_merely_citing_a_test_is_not_a_demand_to_edit_it(self):
-        # The normal case: the judge names the test as where the failure
-        # SURFACES.
-        verdict = {
-            "real_blocker": (
-                "The assertion at server/tests/test_main.py:21 fails because "
-                "the endpoint returns 500 from a database error."
-            ),
-            "recommendation": "Fix the database session handling in db.py.",
-        }
-        assert g._verdict_demands_test_edit(verdict) == ""
-
-    def test_production_only_recommendation_is_ignored(self):
-        verdict = {"recommendation": "Edit server/app/db.py to bind lazily."}
-        assert g._verdict_demands_test_edit(verdict) == ""
-
-    def test_handles_junk_input(self):
-        for junk in (None, "", [], {"recommendation": None}):
-            assert g._verdict_demands_test_edit(junk) == ""
-
-
-class TestWhereTheJudgeCanPointRepair:
-    TEST = "tests/test_calc.py"
-    ERRS = [{"file": "tests/test_calc.py", "line": 7,
-             "error_code": "AssertionError", "message": "assert 5 == 6"}]
-
-    def _files(self, ws, verdict):
-        return g._effective_judge_named_files(verdict, self.ERRS, self.ERRS, ws)
-
-    def test_the_default_is_still_the_implementation(self, ws):
-        files, promoted = self._files(ws, {
-            "real_blocker": f"AssertionError at {self.TEST}:7",
-            "recommendation": "Fix add().", "impl_file": "app/calc.py"})
-        assert files == ["app/calc.py"] and promoted == "app/calc.py"
-
-    def test_the_tests_marker_still_points_at_the_implementation(self, ws):
-        files, promoted = self._files(ws, {
-            "real_blocker": f"AssertionError at {self.TEST}:7",
-            "recommendation": "Fix the arithmetic."})
-        assert files == ["app/calc.py"] and promoted == "app/calc.py"
-
-    def test_a_judge_that_says_the_test_is_wrong_makes_the_test_the_target(self, ws):
-        # This verdict used to divert the round to a separate test author.
-        # The agent holding the diagnosis now acts on it.
-        files, promoted = self._files(ws, {
-            "real_blocker": f"AssertionError at {self.TEST}:7",
-            "recommendation": f"Update {self.TEST}:7 to expect 5; add(2, 3) is 5."})
-        assert files == [self.TEST] and promoted is None
-
-    def test_an_unanchored_failure_mandates_nothing(self, ws):
-        # Repair MAY edit the test, but a MUST-MODIFY mandate on it would
-        # steer every such failure toward rewriting the test.
-        pathlib.Path(ws, self.TEST).write_text(UNIT.replace("# @tests: app/calc.py\n", ""))
-        files, promoted = self._files(ws, {
-            "real_blocker": f"AssertionError at {self.TEST}:7",
-            "recommendation": "Fix the arithmetic."})
-        assert files == [] and promoted is None
-
-    def test_a_broken_test_named_on_a_non_assertion_round_is_a_target(self, ws):
-        errs = [{"file": self.TEST, "line": 2, "error_code": "NameError",
-                 "message": "name 'pytest' is not defined"}]
-        files, _ = g._effective_judge_named_files(
-            {"real_blocker": f"NameError at {self.TEST}:2",
-             "recommendation": "Import pytest."}, errs, errs, ws)
-        assert files == [self.TEST]
-
-
 # ---------------------------------------------------------------------------
 # The ladder is gone
 # ---------------------------------------------------------------------------
@@ -1109,10 +1027,6 @@ class TestTheDetectorsThatLivedInsideTheLadder:
         assert self._indent("# --- Layer 5: asserted-correct detection") == level
         assert self._indent("# --- Layer 6: truncated-round detection") == level
 
-    def test_their_flags_are_still_what_the_tripwire_reads(self):
-        tripwire = self.SRC[self.SRC.index("def _infer_hitl_trigger("):]
-        assert 'loop_counter.get("truncated_round")' in tripwire
-        assert 'loop_counter.get("asserted_correct_round")' in tripwire
 
     def test_a_model_claiming_the_code_is_right_is_told_to_correct_the_test(self):
         out = g._format_last_word_corrections({"asserted_correct_files": ["app/calc.py"]})
@@ -1181,123 +1095,6 @@ def _filter(verdict, errors, ws="/ws", contradiction=None):
     return g._judge_file_filter(verdict, errors, ws, contradiction)
 
 
-class TestBeingAllowedToEditATestIsNotBeingToldTo:
-    """Finding 1. An assertion failure is REPORTED at the test's assertion
-    line, so the judge names that line on nearly every round. With the old
-    guard-parity filter gone, the PERSISTENT BLOCKER directive ordered repair
-    to rewrite it."""
-
-    ERRS = [_diag(T_ACC, "assert 200 == 201")]
-
-    def test_a_test_the_judge_merely_cites_may_not_be_mandated(self):
-        may, demanded, ruled = _filter(
-            {"real_blocker": f"AssertionError at {T_ACC}:41",
-             "recommendation": "Return 201 from the create handler."}, self.ERRS)
-        assert not may(T_ACC) and demanded == [] and ruled == []
-
-    def test_production_code_always_may(self):
-        may, _, _ = _filter({"real_blocker": "x", "recommendation": "y"}, self.ERRS)
-        assert may("server/app/api.py")
-
-    def test_a_test_the_judge_asks_to_be_edited_may(self):
-        may, demanded, _ = _filter(
-            {"recommendation": f"Update {T_ACC}:41 to expect 200; the spec says 200."},
-            self.ERRS)
-        assert may(T_ACC) and demanded == [T_ACC]
-
-    def test_a_test_that_does_not_parse_may(self):
-        errs = [_diag("tests/test_x.py", "invalid syntax", code="SyntaxError")]
-        may, _, _ = _filter({"recommendation": "fix the syntax"}, errs)
-        assert may("tests/test_x.py")
-
-    def test_a_positively_triaged_test_authoring_bug_may(self):
-        # ADR-0005's fingerprints: nothing in production can define a name
-        # the test forgot to import.
-        errs = [_diag("tests/test_x.py", "name 'patch' is not defined", code="NameError")]
-        may, _, _ = _filter({"recommendation": "import patch"}, errs)
-        assert may("tests/test_x.py")
-
-    def test_an_ordinary_failure_in_a_test_frame_does_not(self):
-        errs = [_diag("tests/test_x.py", "'NoneType' object is not subscriptable",
-                      code="TypeError")]
-        may, _, _ = _filter({"recommendation": "return a dict from load()"}, errs)
-        assert not may("tests/test_x.py")
-
-    def test_a_non_assertion_round_does_not_mandate_the_test_it_names(self, ws):
-        errs = [_diag("tests/test_calc.py", "'NoneType' object is not subscriptable",
-                      code="TypeError", line=7),
-                _diag("app/calc.py", "boom", code="TypeError", line=2)]
-        files, _ = g._effective_judge_named_files(
-            {"real_blocker": "TypeError at tests/test_calc.py:7 and app/calc.py:2",
-             "recommendation": "Return a value from add()."}, errs, errs, ws)
-        assert files == ["app/calc.py"]
-
-    def test_the_persistence_machinery_only_sees_what_may_be_mandated(self):
-        body = HARNESS_SRC["graph.py"]
-        body = body[body.index("async def repair_node("):]
-        lines_block = body[body.index("_current_named_lines = ["):][:400]
-        files_block = body[body.index("_current_named_files_only: set[str] = {"):][:300]
-        assert "if _may_mandate(f)" in lines_block
-        assert "if _may_mandate(f)" in files_block
-
-
-class TestTheJudgesRulingOnAProvedContradiction:
-    """Finding 2. The judge was still told to set ``wrong_test`` and that the
-    harness would regenerate it; the only consumer had been deleted."""
-
-    T_A = "tests/acceptance/test_story_001_acceptance.py"
-    T_B = "tests/acceptance/test_story_004_acceptance.py"
-    ERRS = [_diag(T_A, "assert 30 == 250"), _diag(T_B, "assert 429 == 200")]
-    PROOF = {"file": "server/app/limits.py", "only_a": ["a"], "only_b": ["b"],
-             "sides": [{"tests": [f"{T_A}::test_ac_1"]},
-                       {"tests": [f"{T_B}::test_ac_3"]}]}
-    VERDICT = {"real_blocker": "The two criteria cannot both hold.",
-               "recommendation": "Correct the Given in the pagination test.",
-               "wrong_test": T_A}
-
-    def test_the_ruled_test_becomes_the_target(self):
-        may, demanded, ruled = _filter(self.VERDICT, self.ERRS, contradiction=self.PROOF)
-        assert ruled == [self.T_A] and demanded == []
-        assert may(self.T_A) and not may(self.T_B)
-
-    def test_it_outranks_an_implementation_pointer(self, ws):
-        # No production value satisfies both sides: that is what was proved.
-        verdict = {**self.VERDICT, "impl_file": "app/calc.py"}
-        files, promoted = g._effective_judge_named_files(
-            verdict, self.ERRS, self.ERRS, ws, contradiction=self.PROOF)
-        assert files == [self.T_A] and promoted is None
-
-    def test_without_a_proof_the_field_is_ignored(self):
-        _, demanded, ruled = _filter(self.VERDICT, self.ERRS, contradiction=None)
-        assert ruled == [] and demanded == []
-
-    def test_a_file_outside_the_proof_is_ignored(self):
-        verdict = {**self.VERDICT, "wrong_test": "tests/unit/test_other.py"}
-        errs = self.ERRS + [_diag("tests/unit/test_other.py", "assert 1 == 2")]
-        _, _, ruled = _filter(verdict, errs, contradiction=self.PROOF)
-        assert ruled == []
-
-    def test_a_test_that_is_no_longer_failing_is_ignored(self):
-        _, _, ruled = _filter(self.VERDICT, [self.ERRS[1]], contradiction=self.PROOF)
-        assert ruled == []
-
-    def test_a_node_id_is_accepted_for_the_file(self):
-        verdict = {**self.VERDICT, "wrong_test": f"{self.T_A}::test_ac_1"}
-        _, _, ruled = _filter(verdict, self.ERRS, contradiction=self.PROOF)
-        assert ruled == [self.T_A]
-
-    def test_the_judge_is_told_what_actually_happens_to_its_ruling(self):
-        src = HARNESS_SRC["graph.py"]
-        assert "the harness will\n" not in src[src.index("set ``wrong_test``"):][:300]
-        assert "will be pointed at that test to correct it" in src
-        assert "regenerate that scenario from its criterion" not in src
-
-    def test_both_callers_hand_over_the_proof(self):
-        src = HARNESS_SRC["graph.py"]
-        assert src.count(
-            'contradiction=loop_counter.get("oscillation_contradiction"),') == 2
-
-
 class TestEvidenceOutranksTheJudge:
     """Finding 3. The deleted ladder had one screen worth keeping: when the
     failing output proves the application is at fault, a judge saying "edit
@@ -1335,20 +1132,6 @@ class TestEvidenceOutranksTheJudge:
         # ...tolerating a path prefix on either side.
         assert ter.production_fault_reason(errs, "server/" + T_ACC)
 
-    def test_a_judge_asking_to_edit_such_a_test_is_overruled(self, ws):
-        errs = [_diag(T_ACC, "assert 200 == 404")]
-        verdict = {"real_blocker": f"AssertionError at {T_ACC}:41",
-                   "recommendation": f"Update {T_ACC}:41 to accept 200."}
-        may, demanded, _ = _filter(verdict, errs, ws)
-        assert demanded == [] and not may(T_ACC)
-        files, _ = g._effective_judge_named_files(verdict, errs, errs, ws)
-        assert T_ACC not in files
-
-    def test_a_ruling_on_such_a_test_is_overruled(self):
-        errs = [_diag(T_ACC, "assert 200 == 404")]
-        proof = {"sides": [{"tests": [f"{T_ACC}::t"]}, {"tests": ["tests/b.py::t"]}]}
-        _, _, ruled = _filter({"wrong_test": T_ACC}, errs, contradiction=proof)
-        assert ruled == []
 
     def test_the_review_refuses_an_edit_to_such_a_test_without_asking(self):
         edit = ter.FileEdit(

@@ -27,7 +27,7 @@ import os
 import subprocess
 from typing import Any, Optional
 
-from harness import layering, screen_criteria, story_state
+from harness import layering, repair_control, screen_criteria, story_state
 from harness.batch_sizing import DETERMINISTIC_BATCH_SIZE as DEFAULT_BATCH_SIZE
 from harness.loop_counter_keys import PER_BATCH_CAP_COUNTERS
 from harness.req_ids import STORY_NFR_ID_RE
@@ -1181,13 +1181,14 @@ def batch_commit_node(state: dict[str, Any]) -> dict[str, Any]:
     # Per-batch repair budgets reset between batches. Keys that don't
     # exist yet are tolerated — assignment, not increment.
     # PER_BATCH_CAP_COUNTERS is the canonical registry (see
-    # harness/loop_counter_keys.py) shared with the two resume paths
+    # harness/loop_counter_keys.py) shared with the resume path
     # in cli.py. Site-specific extras stay listed inline below.
     for key in PER_BATCH_CAP_COUNTERS:
         loop_counter[key] = 0
     for key in (
         "total_repairs",
-        "consecutive_zero_patch_rounds", "missing_dep_consecutive_same",
+        "consecutive_zero_patch_rounds",
+        "consecutive_all_allowlist_rejected_rounds", "missing_dep_consecutive_same",
         "diagnostics_rounds_since_compile",
     ):
         loop_counter[key] = 0
@@ -1199,6 +1200,7 @@ def batch_commit_node(state: dict[str, Any]) -> dict[str, Any]:
     loop_counter["story_zero_patch_rounds"] = {}
     loop_counter.pop("progress_tracker", None)
     loop_counter.pop("test_edit_refusals_per_file", None)
+    repair_control.reset(loop_counter)
 
     # Phase K — pop the sealed batch's gate-progress entry so a future
     # batch with the same id (shouldn't happen, IDs are monotonic) or
@@ -1267,8 +1269,6 @@ def batch_commit_node(state: dict[str, Any]) -> dict[str, Any]:
         # here too means inspection tools (dashboard, traceability) see
         # a clean state even if no next batch ever runs.
         "batch_patched_story_keys": [],
-        # A recovery round owed to the sealed batch's build is moot.
-        "stuck_rewrite_signal_paths": [],
         "loop_counter": loop_counter,
         "node_state": {
             "current_node": "batch_commit",

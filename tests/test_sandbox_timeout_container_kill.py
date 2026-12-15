@@ -344,7 +344,7 @@ class TestRouterEscalatesBuildEnvTimeout:
             "exit_code": 1,
             "budget_remaining_usd": 9.0,
         }
-        assert _infer_hitl_trigger(state, max_repair=5) == "build_env_timeout"
+        assert _infer_hitl_trigger(state) == "build_env_timeout"
 
     def test_trigger_precedes_persistent_build_failure(self):
         """Both conditions coexist (exit_code != 0 is what got us here),
@@ -357,7 +357,7 @@ class TestRouterEscalatesBuildEnvTimeout:
             "budget_remaining_usd": 9.0,
             "loop_counter": {"repair": 5},
         }
-        assert _infer_hitl_trigger(state, max_repair=5) == "build_env_timeout"
+        assert _infer_hitl_trigger(state) == "build_env_timeout"
 
     def test_absent_flag_does_not_produce_the_trigger(self):
         from harness.graph import _infer_hitl_trigger
@@ -367,7 +367,7 @@ class TestRouterEscalatesBuildEnvTimeout:
             "exit_code": 1,
             "budget_remaining_usd": 9.0,
         }
-        assert _infer_hitl_trigger(state, max_repair=5) != "build_env_timeout"
+        assert _infer_hitl_trigger(state) != "build_env_timeout"
 
     def test_router_sends_it_to_hitl(self):
         """route_after_compiler must escalate rather than dispatch repair."""

@@ -26,11 +26,17 @@ import logging
 import os
 import re
 import time
-from typing import Any, Callable, Iterable, Literal, Optional, Sequence, cast
+from typing import Any, Iterable, Literal, Optional, cast
 
 from typing_extensions import TypedDict
 
-from harness import _platform, screen_criteria, spec_questions
+from harness import (
+    _platform,
+    repair_control,
+    repair_opinion,
+    screen_criteria,
+    spec_questions,
+)
 from harness.sandbox import BUILDER_IMAGE
 from harness.spec_files import list_spec_files, read_product_spec, read_spec_file
 from harness.stack_policy import (
@@ -282,11 +288,6 @@ class AgentState(TypedDict, total=False):
     # deployment_node's last outcome. Its own channel because later nodes
     # (security_scan) replace ``node_state`` wholesale.
     deployment_status: dict[str, Any]
-    # Files owed one REWRITE_FILE-only recovery round. Written by repair_node,
-    # read by route_after_compiler and the next repair_node. Its own channel
-    # because diagnostics_node and compiler_node run in between and replace
-    # ``node_state``, which erased the signal before the router saw it.
-    stuck_rewrite_signal_paths: list[str]
     # `teane deploy --clean`: when True, deployment_node tears this
     # workspace's compose stack down (down --volumes --remove-orphans)
     # before `docker-compose up`, so the re-deploy starts from a clean
@@ -594,7 +595,6 @@ def create_initial_state(
         confirm_promote=bool(confirm_promote),
         adopt_build_files=bool(adopt_build_files),
         deployment_status={},
-        stuck_rewrite_signal_paths=[],
         clean_deploy=bool(clean_deploy),
         install_doc=bool(install_doc),
         installation_doc_path="",
@@ -1914,17 +1914,8 @@ content:
 <<<END_REWRITE_FILE>>>
 ```
 
-REWRITE_FILE overwrites an existing file wholesale. Use it when EITHER:
-  - the JUDGE'S VERDICT banner explicitly says "You MAY now emit
-    REWRITE_FILE on X" (fires when the SAME file:line has been the
-    blocker for 3+ rounds), OR
-  - the "## REPLACE_BLOCK pattern-repetition trap — REWRITE_FILE
-    UNLOCKED" section names the file (fires at ≥2 consecutive
-    REPLACE_BLOCK misses on the same file). Both grants are equivalent
-    — either one authorises REWRITE_FILE for the named files this
-    turn. The ≥2-miss grant is the escape hatch for stuck-file loops
-    where REPLACE_BLOCK searches keep missing (session 6177bcec
-    terminated at the HITL cap because this grant did not exist).
+REWRITE_FILE overwrites an existing file wholesale. Use it when the repair
+prompt asks for a file whole, or when the change is genuinely structural.
 For everyday edits, use REPLACE_BLOCK.
 
 Because REWRITE_FILE clobbers the file, you MUST supply the COMPLETE
@@ -2939,7 +2930,6 @@ async def _maybe_judgment_llm(
     budget_remaining_usd: float,
     purpose: str,
     enabled: bool,
-    escalate_to_reasoning: bool = False,
 ) -> tuple[Optional[str], float]:
     """Cheap one-shot LLM-judgment call shared by the four kill-switched
     judgment additions (HITL escalation summary, patcher rejection
@@ -2960,17 +2950,6 @@ async def _maybe_judgment_llm(
     A $0.01 floor is enforced on top of the gateway's hard guardrail —
     judgment calls are cheap (~$0.001) but a 0-budget call would still
     raise inside ``Gateway.dispatch``.
-
-    Fix C — ``escalate_to_reasoning=True`` routes this call through
-    ``NodeRole.REPAIR`` instead of ``NodeRole.JUDGMENT``. REPAIR runs
-    the same model but WITH the config's ``repair_mode`` thinking
-    setting engaged. Used by the repair-reflection call site when the
-    cheap judge has said DISTRACTION twice in a row — a smarter second
-    opinion catches the "LLM is right, judge was wrong" case where the
-    LLM's file choice is a plausible upstream cause the cheap judge
-    dismissed. Costs ~$0.03/round when triggered; the caller gates on
-    ``consecutive_distraction_rounds >= 2`` so it only fires in
-    demonstrably stuck loops.
     """
     if not enabled:
         return None, budget_remaining_usd
@@ -2984,29 +2963,11 @@ async def _maybe_judgment_llm(
     try:
         from harness.gateway import NodeRole
         messages = [{"role": "user", "content": prompt}]
-        _role = NodeRole.REPAIR if escalate_to_reasoning else NodeRole.JUDGMENT
-        # Naming the fallback model is what runs it in its configured mode;
-        # the REPAIR role alone uses repair_mode.
-        _fallback = str(getattr(gw.config, "repair_fallback", "") or "") \
-            if escalate_to_reasoning else ""
         response, new_budget = await gw.dispatch(
             messages=messages,
-            role=_role,
-            **({"model_override": _fallback} if _fallback else {}),
-            # Keep judgment prompts in their OWN cache family even when
-            # ``escalate_to_reasoning`` borrows the REPAIR role for its
-            # thinking setting. Without this the family defaults to
-            # ``role.value``, so a ~1.6k judgment prompt lands between two
-            # ~54k repair prompts in the ``repair`` bucket and the drift
-            # detector — which keys on (session_id, cache_family) — reports
-            # "auto-cache will miss this call" on a perfectly healthy
-            # sequence. lumina-verify-20260914-1151: 3 escalated calls, 3
-            # false role=repair drift warnings, while the real repair
-            # dispatches kept hitting cached=45184 throughout.
-            #
-            # The noise is not the main cost. Drift within a family is
-            # supposed to be load-bearing signal for a genuine cache leak,
-            # and false positives here drown that channel.
+            role=NodeRole.JUDGMENT,
+            # One family per purpose: prompts of different purposes share no
+            # prefix, and mixed they read as cache drift.
             cache_family=f"judgment:{purpose}",
             budget_remaining_usd=budget_remaining_usd,
         )
@@ -8603,12 +8564,7 @@ def _detect_state_reverts(
 
       * identity-no-op detection compares ``search`` to ``replace`` WITHIN
         one patch; these are genuine changes
-      * ``consecutive_zero_patch_rounds`` and ``no_progress_repairs`` key on
-        patches SUCCEEDING, and they all succeed
-      * ``recent_hypothesis_fingerprints`` tracks which FILES were touched,
-        not what content changed — same file every round, identical
-        fingerprint, no signal
-      * ``judge_target_noop_streak`` is reset by any real patch landing
+      * counting rounds in which no edit landed sees nothing: they all land
 
     lumina-run3-20260914-1330 is the worked example. Over six repair rounds
     the judge alternated between ``default=1`` and ``default=lambda: 1`` on
@@ -10052,7 +10008,7 @@ def _format_rewrite_file_noop_directive(rw_noops: dict[str, int]) -> str:
 def _trimmed_prior_turn(msg: "MessageDict") -> "MessageDict":
     """The previous assistant turn, with blockless prose cut to its head.
 
-    The DISTRACTION rebuild replays the last assistant turn so the model can
+    Repair replays the last assistant turn so the model can
     see what it just tried. That is right when the turn CONTAINED an attempt —
     patch blocks or READ_FILE requests are the work, and the model needs them
     to avoid repeating itself. It is actively harmful when the turn was pure
@@ -10253,48 +10209,27 @@ def _format_last_word_corrections(loop_counter: dict[str, Any]) -> str:
 def _format_stuck_rewrite_mandate(
     stuck_paths: list[str], workspace: str,
 ) -> str:
-    """Hard mandate injected into the repair prompt when a file has hit the
-    REPLACE_BLOCK stuck-target limit and the router has decided to give
-    codegen one last shot at REWRITE_FILE before escalating to HITL.
+    """Ask for files whole, because edits to them keep missing.
 
-    Distinct from ``_format_replace_block_miss_directive`` (soft grant at
-    ≥ 2 misses that unlocks REWRITE_FILE as an option). This is the
-    recovery-round mandate: the file has already crossed the >= 3 miss
-    threshold, the router would have HITL'd, but ``repair_node`` stamped
-    ``state["stuck_rewrite_signal_paths"]`` first — so the router
-    routes back here for one shot instead. The prompt tells the LLM:
-    surgical patches on this file are BANNED this round, emit
-    REWRITE_FILE with the current on-disk content shown below and the
-    minimum corrections. If this recovery round fails to unstick the
-    file (miss counter grows again while the recovery flag is already
-    consumed), the router HITLs on the next pass.
+    The search text of an edit comes from the model's memory of the file, and
+    for these files that memory is wrong: another edit would miss too (sessions
+    19b28eff, 0a5c6fe8 and 6177bcec). Their current bytes are shown, so that the
+    answer starts from what is there.
 
-    Empty string when there are no signal paths — the caller can
-    unconditionally append the return value.
+    Empty string when no file is stuck.
     """
     if not stuck_paths:
         return ""
     lines: list[str] = [
-        "\n## MANDATORY RECOVERY — REWRITE_FILE ONLY (last-chance before HITL)",
+        "\n## Write these files whole",
         (
-            "Prior surgical REPLACE_BLOCK / DELETE_BLOCK attempts on the "
-            "following file(s) have missed the on-disk content THREE or more "
-            "times in a row. The harness would have escalated to human "
-            "intervention on this round; instead you get ONE recovery shot "
-            "here. Rules for THIS round:\n"
-            "  1. You MUST emit `REWRITE_FILE` for each file listed below "
-            "with the COMPLETE corrected file contents (imports, every "
-            "class, every def, every existing test — nothing omitted).\n"
-            "  2. You MUST NOT emit `REPLACE_BLOCK`, `DELETE_BLOCK`, or "
-            "`INSERT_AT_BLOCK` against any of these files this round.\n"
-            "  3. If the file is fundamentally unfixable without changing "
-            "OTHER files first, emit a `REWRITE_FILE` for THIS file "
-            "restoring it to a coherent state AND `REWRITE_FILE` / "
-            "`REPLACE_BLOCK` for the OTHER files in the SAME response.\n"
-            "  4. If you refuse this mandate the router will escalate to "
-            "HITL on the next pass — no further recovery shots.\n"
-            "Current on-disk content for each stuck file (authoritative — "
-            "your surgical searches have been diverging from this):"
+            "Your edits to the file(s) below did not match what is on disk, "
+            "round after round. For THIS round:\n"
+            "  1. Send each of them as ONE `REWRITE_FILE` (the `rewrite_file` "
+            "tool) with the COMPLETE corrected contents: every import, class, "
+            "function and test, nothing left out.\n"
+            "  2. Send no other kind of edit for them.\n"
+            "  3. Start from the current content shown here, not from memory:"
         ),
     ]
     for path in stuck_paths:
@@ -10331,127 +10266,6 @@ def _format_stuck_rewrite_mandate(
             f"\n### `{path}` (current on-disk bytes)\n"
             f"```\n{body}{truncated}\n```"
         )
-    return "\n".join(lines) + "\n"
-
-
-def _decide_stuck_rewrite_signal(
-    rb_misses: dict[str, int],
-    attempted_prev: "Iterable[str]",
-    stuck_limit: int,
-) -> tuple[list[str], list[str]]:
-    """Compute the next-round stuck-target REWRITE-recovery decision.
-
-    Given the current per-file REPLACE_BLOCK miss counts, the ledger of
-    files that have already used their one recovery shot, and the
-    stuck-target limit (default 3), return:
-
-      * ``newly_stuck``: files that just crossed the limit AND have not
-        already exhausted their recovery. Stamped into
-        ``state["stuck_rewrite_signal_paths"]`` so the router
-        routes back to repair_node for a REWRITE_FILE-only round on
-        those files instead of escalating to HITL.
-      * ``attempted_next``: the ledger to persist under
-        ``loop_counter["stuck_rewrite_recovery_attempted"]``. Files
-        whose miss counter has been CLEARED this round (i.e. no longer
-        in ``rb_misses``) drop off the ledger — a self-healing file is
-        eligible for recovery again if it gets stuck later.
-
-    Lifecycle: the ledger lives and dies with
-    ``replace_block_misses_per_file``. HITL resume keeps both (session
-    2d0164f0 rationale). Three sites prune it:
-
-      * ``compiler_node`` on a green build clears it, with the miss counts
-        and any pending signal.
-      * ``cli._reset_hitl_trip_counters`` drops entries for files
-        whose miss counter it just capped to 2, so a headless
-        auto-resume from a stuck-file HITL actually gets its recovery
-        round instead of being vetoed by the pre-HITL ledger entry.
-      * ``graph._rewind_suspended_checkpoint`` after a headless
-        auto-resume cap stop clears the whole ledger (the operator's manual fix
-        outside the harness may have addressed every stuck file).
-
-    Pure function so the "one shot per file" semantics are testable
-    without spinning up repair_node's async / gateway machinery.
-    Called from the counter-tick block near the end of ``repair_node``.
-    """
-    attempted_prev_set: set[str] = {str(p) for p in attempted_prev}
-    # Drop files whose miss counter reset this round (real patch
-    # success elsewhere) — they earn back a recovery shot for a future
-    # stuck event in this same batch.
-    attempted_next_set: set[str] = {
-        p for p in attempted_prev_set if p in rb_misses
-    }
-    newly_stuck: list[str] = sorted(
-        f for f, n in rb_misses.items()
-        if isinstance(n, int)
-        and n >= stuck_limit
-        and f not in attempted_next_set
-    )
-    attempted_next_set.update(newly_stuck)
-    return newly_stuck, sorted(attempted_next_set)
-
-
-def _format_replace_block_miss_directive(rb_misses: dict[str, int]) -> str:
-    """When a file has ≥ 2 consecutive REPLACE_BLOCK misses, emit a
-    directive telling the LLM to break the pattern by using a different
-    operation on its next attempt at that file.
-
-    Sessions 19b28eff and 0a5c6fe8 stuck in HITL because the LLM kept
-    emitting REPLACE_BLOCK for the same file across iterations even
-    though the searches never matched. Forcing the LLM out of that
-    pattern with an explicit "use a different operation" instruction
-    breaks the loop deterministically.
-
-    Session 6177bcec (finsearch, ``tests/test_filings.py``) took this
-    further: DELETE_BLOCK + INSERT_AT_BLOCK / CREATE_FILE also require
-    surgical anchors, so a file whose LLM-mental-model has drifted
-    beyond recovery kept failing every surgical variant. REWRITE_FILE
-    is the escape hatch designed for exactly that case — it doesn't
-    search, it clobbers — but the system prompt gates it behind a
-    "JUDGE'S VERDICT banner says you MAY". The judge never granted it
-    for a stuck REPLACE_BLOCK loop, so the LLM never emitted REWRITE
-    _FILE, so the run terminated at the HITL cap with $7.45/$10 unused.
-    Explicit grant here closes that gap: at ≥2 REPLACE_BLOCK misses the
-    directive unlocks REWRITE_FILE for the named files. The stuck-
-    target router tripwire at ≥3 misses still fires as a backstop.
-
-    Returns empty string when no file is in the danger zone.
-    """
-    if not rb_misses:
-        return ""
-    stuck = sorted(f for f, n in rb_misses.items() if n >= 2)
-    if not stuck:
-        return ""
-    stuck_list = ", ".join(f"`{f}`" for f in stuck)
-    lines = [
-        "\n## REPLACE_BLOCK pattern-repetition trap — REWRITE_FILE UNLOCKED",
-        (
-            "You have failed REPLACE_BLOCK on the following file(s) TWO "
-            "OR MORE times in a row. Your next attempt MUST NOT use "
-            "REPLACE_BLOCK for any of these files. You have THREE options — "
-            "(a) is the surest escape hatch and is recommended:\n"
-            f"  (a) **REWRITE_FILE — now UNLOCKED for {stuck_list}.** "
-            "Emit ONE `REWRITE_FILE` per stuck file with the COMPLETE "
-            "corrected file contents (imports, every class, every def, "
-            "every existing test). REWRITE_FILE doesn't search — it "
-            "clobbers — so it can't miss the way REPLACE_BLOCK has been "
-            "missing. This grant overrides the system prompt's default "
-            "'only when the judge banner says so' constraint; the "
-            "≥2-miss condition IS the grant. Post-patch parse validation "
-            "still runs, so a syntactically broken REWRITE_FILE rolls "
-            "back cleanly — the surgical path is not safer here, it's "
-            "just less reliable.\n"
-            "  (b) `DELETE_BLOCK` to remove the offending lines + "
-            "`INSERT_AT_BLOCK` to put the corrected lines back.\n"
-            "  (c) `DELETE_BLOCK` on the entire current content of the "
-            "file + `CREATE_FILE` with the new full content.\n"
-            "Any of these forces a different patcher code path that "
-            "won't miss the way your REPLACE_BLOCK search has. Prefer "
-            "(a) — it's what this grant is for. Affected files:"
-        ),
-    ]
-    for f in stuck:
-        lines.append(f"- `{f}` (consecutive REPLACE_BLOCK misses: {rb_misses[f]})")
     return "\n".join(lines) + "\n"
 
 
@@ -11324,7 +11138,7 @@ _BOOTSTRAP_TOOLS: frozenset[str] = frozenset({
 def _is_bootstrap_tool(symbol: str) -> bool:
     """True when the missing symbol names something that would live in
     the sandbox image, not in a project manifest. Used by the
-    ``same_missing_dep_limit`` HITL trigger to pick between the two
+    ``same_missing_dep`` stop to pick between the two
     guidance messages. Normalisation: lowercase + strip common
     version / path suffixes so ``pip3.11``, ``pip`` and ``/usr/bin/pip``
     all collapse to ``pip``."""
@@ -11348,12 +11162,6 @@ def _is_bootstrap_tool(symbol: str) -> bool:
     return name in _BOOTSTRAP_TOOLS
 
 
-# Fix B — WORKING_HYPOTHESIS verdict streak cap. On the Nth consecutive
-# WORKING_HYPOTHESIS, the reflection loop promotes to DISTRACTION so an
-# upstream-theory bet can't camp indefinitely against the HITL cap.
-# 2 is the sweet spot: one round to test the theory, one to refine it,
-# then either it lands or the harness treats it as a real distraction.
-_WORKING_HYPOTHESIS_STREAK_CAP = 2
 _PREFLIGHT_FILE_CHAR_CAP = 6000
 
 # Fallback for the preflight file-content budget when no gateway is up (unit
@@ -12891,12 +12699,8 @@ async def _maybe_pytest_debug_rerun(
     * ``_nodeid_streak >= 3`` for the same failing nodeid. Two rounds are
       normal transient churn; three consecutive rounds against the same
       test with the same repair loop is the fingerprint of stuck.
-    * ``consecutive_distraction_rounds >= 1``. The reflection judge has
-      flagged DISTRACTION or REGRESSION at least once, meaning the repair
-      LLM's file choice keeps disagreeing with what the judge thinks is
-      the blocker. Without this signal, three same-nodeid rounds might
-      just be a slow-converging fix (LLM is progressing but not done);
-      the distraction signal means it's actively spinning.
+    * the last rebuild made no progress. Three rounds on one test can also be
+      a slow fix that is getting there.
 
     Re-runs that nodeid alone with ``TEANE_DIAGNOSTICS_MODE=debug`` set
     in the environment. The teane_diagnostics plugin sees the mode and
@@ -12926,8 +12730,8 @@ async def _maybe_pytest_debug_rerun(
     if streak.get(nodeid, 0) < 3:
         return
 
-    # Gate: reflection has flagged distraction/regression at least once.
-    if int(loop_counter.get("consecutive_distraction_rounds", 0) or 0) < 1:
+    # Gate: the loop is not moving.
+    if repair_control.stalled_rounds(loop_counter) < 1:
         return
 
     # Cache — avoid a second re-run for a nodeid we've already enriched.
@@ -12994,8 +12798,8 @@ async def _maybe_pytest_debug_rerun(
     hint = (
         "\n\n[HARNESS LAYER 3 DEBUG ENRICHMENT]\n"
         f"This test failed {streak.get(nodeid, 0)} rounds in a row on the "
-        "same nodeid AND the reflection judge has flagged the repair LLM "
-        "as DISTRACTED/REGRESSING. The harness re-ran the test with "
+        "same nodeid, and the last rebuild made no progress. The harness "
+        "re-ran the test with "
         "additional collectors turned on. Below is the extra runtime "
         "context (pre-call locals, unhandled asyncio task exceptions, "
         "non-destructively-cached response bodies) that ordinary pytest "
@@ -13062,45 +12866,6 @@ def _pytest_cmd_has_positional_args(build_cmd: str) -> bool:
                 continue
             return True
     return False
-
-
-#: Judge phrasings that mean "the fix is in a test file". The reflection judge
-#: routinely offers a test edit as its recommendation (lumina 969f8e1c:
-#: "…or update tests/acceptance/test_story_001_acceptance.py:162 to access
-#: body['birthdays']"). Repair may edit a test (ADR-0010 step 4), so a verdict
-#: phrased this way makes the test itself the target of the round.
-_TEST_EDIT_RECOMMENDATION_RE = re.compile(
-    r"\b(?:update|edit|change|fix|modify|correct|rewrite|adjust)\b[^.]{0,80}?"
-    r"\b(?:tests?/|[\w/]*tests?/[\w/]*|test_\w+\.py|\w+\.test\.[jt]sx?|"
-    r"\w+_test\.py|conftest\.py)",
-    re.IGNORECASE,
-)
-
-
-def _verdict_demands_test_edit(verdict: Any) -> str:
-    """The test path a reflection verdict says must change, or ``""``.
-
-    Returns the first test-file reference found in the verdict's
-    ``recommendation`` / ``real_blocker`` when the surrounding phrasing asks
-    for that file to be CHANGED. A verdict that merely *cites* a test as the
-    place a failure surfaces (the normal case) does not match — only one that
-    proposes editing it.
-    """
-    if not isinstance(verdict, dict):
-        return ""
-    for key in ("recommendation", "real_blocker"):
-        text = str(verdict.get(key) or "")
-        if not text or not _TEST_EDIT_RECOMMENDATION_RE.search(text):
-            continue
-        # Pull the concrete path out of the matched phrasing.
-        path = re.search(
-            r"[\w./\\-]*(?:tests?/[\w./\\-]+|test_[\w.]+\.py|"
-            r"[\w.]+_test\.py|[\w.]+\.test\.[jt]sx?|conftest\.py)",
-            text,
-        )
-        if path:
-            return path.group(0).rstrip(".,;:")
-    return ""
 
 
 async def _maybe_pytest_isolation_rerun(
@@ -13500,32 +13265,6 @@ def _missing_module_matches_workspace_source(
     return None
 
 
-def _test_dir_shadows_source_package(
-    workspace_path: str, top_name: str,
-) -> Optional[str]:
-    """When a source-package name is also the name of a directory
-    somewhere under ``tests/``, return the workspace-relative path of
-    the shadowing test directory.
-
-    Used defensively by ``_build_repair_reflection_prompt``: if
-    ``_ensure_test_package_init_chain`` didn't fix the shadow (readonly
-    tree, permissions, unusual layout), the judge's PATH/WIRING hint
-    needs to explicitly warn the LLM that PYTHONPATH edits won't help
-    and the fix is a ``touch <intermediate>/__init__.py`` chain.
-    """
-    if not workspace_path or not top_name:
-        return None
-    tests_root = os.path.join(workspace_path, "tests")
-    if not os.path.isdir(tests_root):
-        return None
-    for dirpath, dirnames, _ in os.walk(tests_root):
-        if top_name in dirnames:
-            return os.path.relpath(
-                os.path.join(dirpath, top_name), workspace_path,
-            )
-    return None
-
-
 def _ensure_test_package_init_chain(workspace_path: str) -> list[str]:
     """Add missing intermediate ``__init__.py`` files under ``tests/``.
 
@@ -13790,1100 +13529,6 @@ def _summarize_round_patches(patch_results: list[Any]) -> list[dict[str, Any]]:
     return out[:12]
 
 
-def _prior_round_was_patcher_blocked(
-    prior_round_patches: Optional[list[dict[str, Any]]],
-) -> bool:
-    """True when the previous round tried to patch and the PATCHER refused it all.
-
-    Distinguishes a round that changed zero bytes because the *patcher*
-    rejected every block from one that changed zero bytes because the
-    repair LLM chose the wrong target. Both look identical in the
-    fingerprint delta the reflection judge sees, and the judge calls both
-    DISTRACTION -- lumina run 01a21db1 recorded the verdict stating "the
-    previous round landed no patches (the only patch was REJECTED)" and
-    ticking the distraction counter anyway, three times, which forced
-    UNSATISFIABLE_TEST onto two correct acceptance tests.
-
-    A rejection is a tooling failure. ``server/app/api/celebrations.py``
-    carried deliberate alias pairs::
-
-        @router.post("/celebrations", ...)
-        @router.post("/birthdays", ..., include_in_schema=False)
-        def create_celebration(...)
-
-    so every SEARCH anchor matched twice and the patcher -- correctly --
-    refused to guess. Four rounds were spent before one landed. None of
-    that is evidence about the repair direction, which was right the whole
-    time: the file genuinely had no ``@router.get`` at all.
-
-    Returns ``False`` for a round with no patch attempts at all (a genuine
-    zero-patch refusal) and for a round where anything applied, including
-    partially. ``no-op`` entries are ignored rather than counted as
-    attempts: a byte-identical re-emission is the ASSERTED-CORRECT signal,
-    which has its own handling and must not be masked by this one.
-    """
-    attempts = [
-        p for p in (prior_round_patches or [])
-        if isinstance(p, dict) and str(p.get("outcome") or "").strip()
-    ]
-    if not attempts:
-        return False
-    rejected = 0
-    for entry in attempts:
-        outcome = str(entry.get("outcome") or "")
-        if outcome.startswith("applied"):
-            return False
-        if outcome.startswith("REJECTED"):
-            rejected += 1
-    return rejected > 0
-
-
-def _build_repair_reflection_prompt(
-    *,
-    prior_diagnostics_count: int,
-    current_diagnostics_count: int,
-    resolved_fingerprints: list[str],
-    persisted_fingerprints: list[str],
-    new_fingerprints: list[str],
-    top_persisted_diagnostics: list[dict[str, Any]],
-    install_failure_likely: bool = False,
-    path_wiring_module: Optional[str] = None,
-    build_output_tail: str = "",
-    judge_disagreement_history: Optional[list[dict[str, Any]]] = None,
-    judge_ignored_streak: int = 0,
-    judge_target_noop_streak: int = 0,
-    judge_target_noop_files: Optional[list[str]] = None,
-    file_revert_streak: int = 0,
-    file_revert_files: Optional[list[str]] = None,
-    related_imports: Optional[list[str]] = None,
-    related_importers: Optional[list[str]] = None,
-    oscillation_contradiction: Optional[dict[str, Any]] = None,
-    prior_reflection_verdict: Optional[dict[str, str]] = None,
-    prior_round_patches: Optional[list[dict[str, Any]]] = None,
-    workspace_path: str = "",
-    current_diagnostics: Optional[list[Any]] = None,
-    source_chars: int = 0,
-) -> str:
-    """Compose the prompt for the per-round repair-reflection judgment
-    (Phase 2.2).
-
-    The judgment LLM gets a structured before/after view of the failing
-    diagnostics (now including each error's file + line) and is asked
-    whether the previous round addressed the highest-priority error.
-    It must answer with strict JSON so the parser can act on the verdict
-    without LLM-shape gymnastics.
-
-    The verdict is consumed by repair_node, which — when DISTRACTION /
-    REGRESSION — injects ``real_blocker`` as a system message into the
-    upcoming dispatch, giving the repair LLM a second opinion before
-    it writes patches.
-
-    Anti-hallucination contract (fix A):
-    ------------------------------------
-    Earlier versions of this prompt passed only error codes + truncated
-    messages and demanded "citing a specific file/symbol/error" — so
-    the LLM had no choice but to invent file/symbol context. The
-    fabricated guidance got injected as authoritative direction and
-    repair would chase phantoms for dozens of rounds. The fix passes
-    real ``file:line`` for every persisted diagnostic and rephrases the
-    instructions to ground the answer in that data, with an explicit
-    escape hatch ("write \"insufficient data — investigate <file>'s
-    data flow\"") for the case where messages are too thin to localize.
-    """
-    res_block = (
-        "\n".join(f"  - {fp}" for fp in resolved_fingerprints[:5])
-        if resolved_fingerprints else "  (none)"
-    )
-    pers_block = (
-        "\n".join(f"  - {fp}" for fp in persisted_fingerprints[:5])
-        if persisted_fingerprints else "  (none)"
-    )
-    new_block = (
-        "\n".join(f"  - {fp}" for fp in new_fingerprints[:5])
-        if new_fingerprints else "  (none)"
-    )
-
-    def _fmt_loc(diag: dict[str, Any]) -> str:
-        f = str(diag.get("file", "") or "").strip()
-        ln_raw = diag.get("line", 0)
-        try:
-            ln = int(ln_raw) if ln_raw is not None else 0
-        except (TypeError, ValueError):
-            ln = 0
-        if f and ln > 0:
-            return f"{f}:{ln}"
-        if f:
-            return f
-        return "<no location>"
-
-    # Fix H — render each top diagnostic's ``semantic_context`` alongside its
-    # file:line. This is the SAME enrichment the repair prompt already gets
-    # (see the "Context (first occurrence)" block in
-    # ``_format_compiler_errors_for_repair``): the parser-extracted workspace
-    # call chain, the pytest assertion-rewrite lines that name the resolved
-    # values, the failure-frame locals, and the harness's runtime-object
-    # detail. Withholding it from the judge while handing it to repair was
-    # the core asymmetry behind lumina session 01a079dc: repair saw
-    # ``+ where 2 = len([<LogRecord: audit ...>, <LogRecord: httpx ...>])``
-    # and could name the contaminating logger, while the judge saw only
-    # ``[AssertionError] test_middleware.py:118 :: assert 2 == 1`` and had no
-    # choice but to return the "insufficient data" sentinel — five rounds
-    # running, which is exactly what tripped the HITL cap. The judge is the
-    # component whose verdict gates the loop; starving it starves the loop.
-    _CTX_PER_DIAG = 1200
-    _CTX_TOTAL = 3000
-    if top_persisted_diagnostics:
-        lines: list[str] = []
-        _ctx_budget = _CTX_TOTAL
-        for d in top_persisted_diagnostics[:3]:
-            code = str(d.get("error_code", "?"))
-            msg = str(d.get("message", ""))
-            loc = _fmt_loc(d)
-            lines.append(f"  - [{code}] {loc} :: {msg[:180]}")
-            ctx = str(d.get("semantic_context", "") or "").strip()
-            if not ctx or _ctx_budget <= 0:
-                continue
-            allowance = min(_CTX_PER_DIAG, _ctx_budget)
-            truncated = len(ctx) > allowance
-            shown = ctx[:allowance]
-            _ctx_budget -= len(shown)
-            indented = "\n".join(
-                f"      {ln}" for ln in shown.splitlines()
-            )
-            lines.append("    context:")
-            lines.append(indented)
-            if truncated:
-                lines.append("      … (context truncated)")
-        top_block = "\n".join(lines)
-    else:
-        top_block = "  (no persistent errors)"
-
-    # Fix A — enrich the judge with the raw build-output tail when the top
-    # persistent error's message is bare (equals the error code, or too short
-    # to localize). Without this, an AssertionError from pytest whose only
-    # useful info lives in the `--tb=long` traceback (e.g. "assert True is
-    # False where True = <Session>.is_active") reaches the judge as just
-    # "[AssertionError] tests/foo.py:42 :: AssertionError". The judge then
-    # hits the "insufficient data" escape hatch, and the repair loop chases
-    # ghosts for the rest of max_iterations (session 116667f5). Passing the
-    # tail unconditionally would double the judge's token cost; gating on a
-    # bare top message keeps the extra cost to sessions that need it.
-    def _top_message_is_bare(diags: list[dict[str, Any]]) -> bool:
-        # Fix H — scan the top 3, not just the first. The gate exists to ask
-        # "does the structured view alone let the judge localize?", and one
-        # richly-worded error at position 0 does not answer that for the two
-        # bare ones behind it. lumina 01a079dc happened to have a bare top
-        # error ("boom") so the tail was attached, but the ordering was luck:
-        # had the AssertionError sorted first, the judge would have lost the
-        # traceback entirely while still being unable to ground on the
-        # RuntimeError below it.
-        if not diags:
-            return False
-        for top in diags[:3]:
-            code = str(top.get("error_code", "") or "").strip()
-            msg = str(top.get("message", "") or "").strip()
-            if not msg:
-                return True
-            if code and msg.lower() == code.lower():
-                return True
-            if len(msg) < 40:
-                return True
-        return False
-    tail_block = ""
-    if build_output_tail and _top_message_is_bare(top_persisted_diagnostics):
-        # Fix H — slice the log the same way the repair prompt does instead
-        # of taking a blind last-2500-bytes cut. ``_slice_build_output_for_
-        # repair`` keeps a head window (where the root cause usually is),
-        # keeps a tail window (where the final state is), strips pip/
-        # deprecation noise, and lifts pytest's FAILURES/short-summary signal
-        # lines out of the dropped middle. The raw tail slice was actively
-        # misleading on lumina 01a079dc: the last 2.5KB began mid-traceback
-        # at "equest FAILED [ 98%]" and the ``test_main.py`` RuntimeError
-        # traceback body — the one thing the judge needed to localize the
-        # top error — fell entirely inside the discarded middle, leaving only
-        # the exception-group header. The judge said "insufficient data"
-        # because it genuinely had none.
-        _tail_snippet = _slice_build_output_for_repair(build_output_tail)
-        tail_block = (
-            "\nBUILD OUTPUT (head+tail slice, pytest signal lines lifted "
-            "from the middle — a top persistent error's message is a bare "
-            "exception type, so the traceback below is your primary source "
-            "of grounding for ``real_blocker``):\n"
-            "---\n"
-            f"{_tail_snippet}\n"
-            "---\n\n"
-        )
-
-    # Whether the LLM has ANY concrete file:line anchor to substitute into
-    # the "insufficient data — investigate <file>" escape hatch. When this
-    # is False (all prior errors were resolved but new ones appeared with
-    # no locations — e.g. pytest AssertionError from the collector), the
-    # placeholder text ``<file>`` has nothing to bind to; the prompt below
-    # switches to a distinct fallback string so the LLM never ships a
-    # literal ``<file>`` downstream. Observed in session 116667f5.
-    _has_anchor_location = any(
-        str(d.get("file", "") or "").strip()
-        and not str(d.get("file", "")).strip().startswith("<")
-        for d in top_persisted_diagnostics
-    )
-
-    # Fix G — test-assertion mode. Pytest ``AssertionError`` failures report
-    # only the test's assert line in ``compiler_errors``, but the fix almost
-    # always lives in the implementation the test exercises. Without the
-    # judge naming an explicit impl path, downstream seeding
-    # (``_verdict_named_files``) can only surface the test file as the
-    # "MUST MODIFY" target — which trained the repair LLM to patch the test
-    # (session 52c16e16-*: 3 non-progress rounds all editing the test file).
-    # The hint below asks the judge to include an ``impl_file`` field naming
-    # the implementation being tested (inferred from the test's imports).
-    # The downstream seeder swaps the compiler-errors-derived test file for
-    # that impl path so the "MUST MODIFY" line points where the fix belongs.
-    _is_test_assertion = _top_error_is_test_assertion(top_persisted_diagnostics)
-    if _has_anchor_location:
-        _generic_fallback_rule = (
-            "  - If the top-error messages are too generic to localize "
-            "(e.g. just a bare exception type), set ``real_blocker`` to "
-            "the literal string \"insufficient data — investigate "
-            "<file>'s data flow into the assertion\" with <file> "
-            "REPLACED by an actual path from the Top persistent errors "
-            "above. Do NOT leave the literal string ``<file>`` in your "
-            "response — the harness treats an unsubstituted placeholder "
-            "as a broken verdict and drops it. The harness will "
-            "recognise the substituted form and skip the misleading "
-            "injection instead of treating a guess as authoritative.\n\n"
-        )
-    else:
-        # No persisted diagnostics carry a file:line, so ``<file>`` has
-        # nothing to substitute. Tell the LLM to emit a distinct plain
-        # sentence — the parser rejects any leftover ``<file>`` anyway.
-        _generic_fallback_rule = (
-            "  - No diagnostic in the failing set carries a file:line "
-            "anchor (all prior errors resolved and the new ones lack "
-            "locations, or all messages are too generic to localize). "
-            "Set ``real_blocker`` to the literal string \"insufficient "
-            "data — no diagnostic locations available\". Do NOT invent "
-            "a file path and do NOT emit the placeholder ``<file>``; "
-            "the harness will recognise this fallback and skip the "
-            "misleading injection instead of treating a guess as "
-            "authoritative.\n\n"
-        )
-
-    # The path-wiring hint overrides the install-failure hint: when the
-    # missing module exists as a workspace source directory, the failure
-    # is upstream of both the source and the manifest — it's in the test
-    # invocation (wrong CWD, missing PYTHONPATH, ``cd <subdir> && pytest``
-    # putting source root out of sys.path). Suppressing the install hint
-    # in this case stops the judge from telling the repair LLM to add a
-    # source directory to requirements.txt (a nonsensical fix that
-    # burned three rounds in session 3193a24f).
-    if path_wiring_module:
-        # Before recommending PYTHONPATH/CWD fixes, check whether the
-        # missing package is being shadowed by a same-named directory
-        # under tests/. That's a subtly different failure mode: PYTHONPATH
-        # and pytest.ini pythonpath directives don't help because the
-        # SHADOW package IS on sys.path — it just doesn't have the
-        # submodule the test is asking for. Fix requires either an
-        # __init__.py chain repair or a rename.
-        shadow_hint = ""
-        try:
-            shadow_dir = _test_dir_shadows_source_package(
-                # Called only when path_wiring_module is set, so the
-                # workspace directory has already been validated by
-                # _missing_module_matches_workspace_source's os.path.isdir
-                # gate. Re-derive it via cwd here — the prompt builder
-                # doesn't currently carry workspace_path in its signature,
-                # so we conservatively skip the shadow check on any error.
-                os.getcwd(), path_wiring_module,
-            )
-        except Exception:  # noqa: BLE001
-            shadow_dir = None
-        if shadow_dir:
-            shadow_hint = (
-                "    - **SHADOW COLLISION DETECTED**: there is a directory "
-                f"``{shadow_dir}`` under ``tests/`` with the same top-level "
-                f"name as the source package ``{path_wiring_module}``. If "
-                "any intermediate ancestor between ``tests/`` and that "
-                "directory lacks an ``__init__.py``, pytest's rootdir walk "
-                f"prepends ``{os.path.dirname(shadow_dir)}`` to sys.path "
-                f"and later ``import {path_wiring_module}.X`` resolves "
-                "to the tests/ shadow instead of the real source package. "
-                "Recommend the fix ``touch <every intermediate tests/**/"
-                "__init__.py>`` — NOT a PYTHONPATH edit.\n"
-            )
-        path_wiring_hint_block = (
-            "\nPATH/WIRING FAILURE HINT — read before answering:\n"
-            f"  The missing module ``{path_wiring_module}`` EXISTS as a "
-            "top-level workspace source directory (the harness checked). "
-            "The manifest is fine — the failure is in the test-runner "
-            "invocation:\n"
-            + shadow_hint
-            + "    - pytest may be running from a subdir "
-            f"(e.g. ``cd {path_wiring_module} && pytest``) so tests "
-            f"importing ``from {path_wiring_module}.X`` cannot resolve "
-            f"the top-level ``{path_wiring_module}`` package on "
-            "sys.path;\n"
-            "    - PYTHONPATH may be unset so the workspace root isn't "
-            "on the import path;\n"
-            "    - a build-command wiring bug may be running the tests "
-            "in the wrong directory.\n"
-            "  Set ``real_blocker`` to a one-sentence description of "
-            "the WIRING bug (which command, wrong CWD, or missing env "
-            "var) and DO NOT recommend editing requirements.txt / "
-            "pyproject.toml / package.json — those already contain "
-            f"what's needed, and ``{path_wiring_module}`` is a source "
-            "directory, not a pip package. Recommend fixing the build "
-            "command / test-runner invocation instead.\n\n"
-        )
-        install_hint_block = ""
-    else:
-        path_wiring_hint_block = ""
-        # Optional install-failure hint. Inserted only when the harness's
-        # heuristic flags the persistent set as dominated by missing-module /
-        # unresolved-import errors. Acts as a second-opinion nudge — the
-        # judge can still rule it a code issue if the data warrants, but the
-        # hint stops the LLM from chasing source-level fixes when the real
-        # blocker is upstream of the compile.
-        install_hint_block = (
-            "\nENVIRONMENT-FAILURE HINT — read before answering:\n"
-            "  The harness's pre-check on this round's failing diagnostics "
-            "found that the majority look like missing-dependency / "
-            "unresolved-import errors (TS2307 / MISSING_DEP / "
-            "ModuleNotFoundError / ImportError / \"Cannot find module\"). "
-            "When the imported names are declared in the workspace's "
-            "package.json / requirements.txt / pyproject.toml, the right "
-            "fix is the BUILD or INSTALL step, not the source code:\n"
-            "    - the install step may not be running in the subdir where "
-            "the deps actually live (root-delegating-to-subdir layouts);\n"
-            "    - the build command may invoke the compiler before deps "
-            "are installed;\n"
-            "    - a package may be missing from the manifest entirely.\n"
-            "  If your inspection confirms this pattern, set "
-            "``real_blocker`` to a one-sentence description that points "
-            "the repair LLM at the BUILD configuration (package.json "
-            "scripts, Makefile, requirements.txt, install command in CI) "
-            "rather than the source file. Patching source code will NOT "
-            "make these errors go away.\n\n"
-        ) if install_failure_likely else ""
-
-    # Fix A — judge-disagreement history block. When the repair LLM has
-    # patched files disjoint from the judge's named blocker for 2+ rounds
-    # running, the reflection prompt names the recurring divergence and
-    # asks the judge to reconsider whether the LLM's file could be a
-    # plausible upstream cause. Without this, the judge repeats DISTRACTION
-    # indefinitely against a plausible upstream fix (finsearch STORY-038
-    # loop: 3 rounds of edgar_client.py patches while judge named the test
-    # file, ended in HITL).
-    # A no-op ON the judge's own target is the strongest evidence the
-    # harness can collect AGAINST the judge's hypothesis. The repair LLM
-    # went to the named file and reported that nothing there needs to
-    # change — an identity REPLACE_BLOCK is an assertion, not a shrug.
-    # Every other signal in this prompt assumes the judge is right and asks
-    # the LLM to comply harder; this is the one that pushes back.
-    #
-    # lumina-fresh-20260911-1107: the judge named birthday_service.py for
-    # 13 rounds. list_upcoming() was correct throughout. The real defect
-    # was a test posting future-dated births its own validator rejects, so
-    # every round spent on that file was wasted and the build died on the
-    # HITL cap.
-    # Widened evidence. A defect one hop from the diagnostics — a wrapper,
-    # a middleware, a registration site — is named by no diagnostic, so the
-    # grounding rule above makes it unnameable. The harness already computes
-    # this graph for the repair prompt; the judge was simply never shown it.
-    #
-    # lumina-run4-20260914-1608: the assertion was in
-    # test_birthdays_api.py, api/birthdays.py raised the right error, and
-    # main.py overwrote its message in a bare-except middleware. main.py is
-    # line 15 of the test's own import list and appeared in no diagnostic.
-    related_block = ""
-    _ri = [f for f in (related_imports or []) if isinstance(f, str) and f]
-    _rr = [f for f in (related_importers or []) if isinstance(f, str) and f]
-    if _ri or _rr:
-        _lines = []
-        if _ri:
-            _lines.append(
-                "  Workspace modules the failing file(s) IMPORT — the code "
-                "under test and the wiring that shapes its output:\n    "
-                + "\n    ".join(_ri)
-            )
-        if _rr:
-            _lines.append(
-                "  Workspace files that IMPORT the failing file(s) — "
-                "callers whose expectations it must satisfy:\n    "
-                + "\n    ".join(_rr)
-            )
-        related_block = (
-            "\nRELATED FILES (grounded — you MAY name these):\n"
-            + "\n".join(_lines) + "\n"
-            "These are resolved from the workspace, not guesses. When every "
-            "file named in the diagnostics looks correct on inspection, the "
-            "defect is usually in one of these: a value produced correctly "
-            "and then overwritten downstream, or a contract a caller "
-            "depends on.\n"
-        )
-
-    # An oscillation is evidence against the JUDGE, like a no-op on its
-    # target — the model is following guidance that keeps reversing, so
-    # telling it to try harder cannot help.
-    # A proved contradiction supersedes the generic cycling notice: it says
-    # not just THAT the loop is looping but WHY, and that no production
-    # change can end it. "Stop cycling" leaves the judge nowhere to go;
-    # "these two requirements are mutually exclusive" is actionable.
-    contradiction_block = ""
-    _con = oscillation_contradiction if isinstance(
-        oscillation_contradiction, dict
-    ) else None
-    if _con and _con.get("only_a") and _con.get("only_b"):
-        contradiction_block = (
-            "\nPROVED CONTRADICTION — no production change can resolve "
-            "this:\n"
-            f"  {_con.get('file')} has been flipped between two states. One "
-            "state leaves these failures:\n    "
-            + "\n    ".join(str(x) for x in _con["only_a"][:5]) + "\n"
-            "  The other leaves these instead:\n    "
-            + "\n    ".join(str(x) for x in _con["only_b"][:5]) + "\n"
-            "  Each state satisfies something the other breaks, so no value "
-            "of this file passes both. The conflict is between the "
-            "REQUIREMENTS, not in the code.\n"
-            "  Do NOT name this file again. Say plainly in ``real_blocker`` "
-            "which of the two requirements is wrong and must change — "
-            "naming a test whose expectation is incorrect is a valid and "
-            "expected answer here.\n"
-        )
-        # Name each side by its tests and the criteria they verify, with the
-        # specification's own words. Fingerprints alone told the run-24 judge
-        # nothing it could rule on, and it alternated between the two sides.
-        for _label, _side in zip(("A", "B"), _con.get("sides") or []):
-            if not (_side.get("tests") or _side.get("criteria")):
-                continue
-            contradiction_block += (
-                f"  Side {_label} — failing tests: "
-                + (", ".join(_side.get("tests") or []) or "(unlocated)") + "\n"
-            )
-            for _ac, _txt in (_side.get("criteria") or {}).items():
-                contradiction_block += (
-                    f"    verifies {_ac}, which the specification states as:\n"
-                    + "\n".join("      " + ln for ln in (_txt or "(text unavailable)").splitlines())
-                    + "\n"
-                )
-        if any((sd.get("tests") for sd in (_con.get("sides") or []))):
-            contradiction_block += (
-                "  Read both criteria as written. A test is wrong when it "
-                "requires something its OWN criterion does not — for example, "
-                "arranging a Given (\"the database contains N records\") "
-                "through an endpoint the other criterion constrains. When one "
-                "side's test is the wrong one, set ``wrong_test`` to that "
-                "test's file path (the part before ``::``); the repair agent "
-                "will be pointed at that test to correct it, and its edit is "
-                "reviewed against the criterion. Leave it empty "
-                "only if both tests faithfully implement their criteria and "
-                "the SPECIFICATION itself conflicts.\n"
-            )
-
-    revert_block = ""
-    # Keyed on a PER-FILE count. A global streak is diluted by progress
-    # elsewhere: lumina-run6-20260914-1230 saw config.py revert SEVEN times
-    # while the global streak never exceeded 3, because other files kept
-    # advancing and clearing it. One file cycling is a complete signal on
-    # its own, regardless of what the rest of the round achieved.
-    if (not contradiction_block
-            and file_revert_streak >= 2 and file_revert_files):
-        revert_block = (
-            "\nYOUR GUIDANCE IS CYCLING — read carefully:\n"
-            f"The last {file_revert_streak} round(s) returned "
-            f"{sorted(file_revert_files)} to a state it had ALREADY been in "
-            "earlier this session. The repair LLM is not ignoring you; it is "
-            "following you around a loop — you named one value, then the "
-            "other, then the first again.\n"
-            "Both alternatives you have been alternating between are "
-            "therefore wrong, or the defect is not in that file at all. Do "
-            "NOT recommend either of them again. Name a DIFFERENT mechanism "
-            "(a caller, the object's construction path, the test's own "
-            "setup), or state plainly in ``real_blocker`` that you cannot "
-            "localise it from the evidence available.\n"
-        )
-        if _ri or _rr:
-            revert_block += (
-                "  START with the RELATED FILES above. A value can be "
-                "produced correctly and then overwritten downstream — that "
-                "is invisible at the assertion's own file:line, and it is "
-                "the usual reason a correct-looking file keeps being "
-                "named.\n"
-            )
-
-    noop_on_target_block = ""
-    if judge_target_noop_streak >= 2 and judge_target_noop_files:
-        noop_on_target_block = (
-            "\nYOUR NAMED FILE WAS EXAMINED AND FOUND UNCHANGED — read "
-            "carefully:\n"
-            f"For {judge_target_noop_streak} round(s) the repair LLM DID go "
-            f"to the file(s) you named ({sorted(judge_target_noop_files)}) "
-            "and emitted a patch whose content was identical to what is "
-            "already on disk. It is not avoiding your target; it is "
-            "telling you that target is already correct.\n"
-            "Treat this as evidence against your current hypothesis. "
-            "Before naming the same file again, consider: is the defect "
-            "actually in a CALLER, in the WIRING that constructs this "
-            "module, or in the TEST'S OWN SETUP (fixture data that the "
-            "production code legitimately rejects, an assertion that "
-            "encodes the wrong contract)? If the failing test cannot be "
-            "satisfied by ANY production change, say so plainly in "
-            "``real_blocker`` rather than naming a production file again.\n"
-        )
-        if _ri or _rr:
-            noop_on_target_block += (
-                "  The RELATED FILES section above lists what that file "
-                "imports and what imports it. If the repair LLM reports it "
-                "is already correct, the defect is most likely in one of "
-                "those, not in the file itself.\n"
-            )
-
-    disagreement_block = ""
-    if (
-        judge_ignored_streak >= 2
-        and isinstance(judge_disagreement_history, list)
-        and judge_disagreement_history
-    ):
-        # Render only the last 3 rounds of disagreement — older signal is
-        # dominated by what happened recently.
-        _hist_lines: list[str] = []
-        for entry in judge_disagreement_history[-3:]:
-            if not isinstance(entry, dict):
-                continue
-            rnd = entry.get("round", "?")
-            jf = entry.get("judge_files") or []
-            lf = entry.get("llm_files") or []
-            _hist_lines.append(
-                f"  - round {rnd}: judge named {jf}; LLM patched {lf}"
-            )
-        # Aggregate file lists across the streak for the ``real_blocker``
-        # suggestion line.
-        _all_judge: list[str] = []
-        _all_llm: list[str] = []
-        for entry in judge_disagreement_history:
-            if not isinstance(entry, dict):
-                continue
-            for f in entry.get("judge_files") or []:
-                if isinstance(f, str) and f and f not in _all_judge:
-                    _all_judge.append(f)
-            for f in entry.get("llm_files") or []:
-                if isinstance(f, str) and f and f not in _all_llm:
-                    _all_llm.append(f)
-        disagreement_block = (
-            "\nREPAIR LLM'S RECURRING FILE CHOICE — read carefully:\n"
-            f"For the last {judge_ignored_streak} round(s) the repair LLM "
-            "has patched files DIFFERENT from the ones you (the judge) "
-            "named as the blocker:\n"
-            + "\n".join(_hist_lines) + "\n"
-            "Two scenarios are possible: (a) the LLM is failing to fix "
-            "the right thing, OR (b) the LLM's file choice is a legitimate "
-            "upstream cause you haven't considered. Before verdicting "
-            "DISTRACTION again, ask yourself: could a fault at "
-            f"{_all_llm} plausibly propagate to the failure at "
-            f"{_all_judge}? "
-            "If yes — even without direct proof, e.g. because the LLM's "
-            "file is imported by (or otherwise called from) the failing "
-            "code path — return verdict ``WORKING_HYPOTHESIS`` instead. "
-            "``WORKING_HYPOTHESIS`` tells the harness the LLM is testing "
-            "a plausible upstream theory; the harness will let it finish "
-            "(bounded at 2 consecutive rounds) instead of counting a "
-            "DISTRACTION strike against the HITL cap. Only verdict "
-            "DISTRACTION when the LLM's files are demonstrably UNRELATED "
-            "to the failing subsystem (wrong domain / wrong stack / "
-            "obvious cosmetics). When in doubt, prefer "
-            "WORKING_HYPOTHESIS — the harness's 2-round cap self-corrects "
-            "faster than three rounds of DISTRACTION-then-HITL.\n\n"
-        )
-
-    # Anti-repetition block. Feed the judge its own last-round verdict so
-    # it can textually detect when it's about to emit the same narrative
-    # again — the fixation pattern that finsearch STORY-042 hit (10+
-    # rounds of variations on "session tokens deterministic" without the
-    # repair LLM ever converging). The judge can either (a) pivot the
-    # recommendation to a structurally different approach when the same
-    # real_blocker recurs, or (b) recognise its own previous read was
-    # wrong and return a different real_blocker rooted elsewhere. Empty
-    # when this is the first reflection round (no prior verdict) or when
-    # the prior verdict lacks a real_blocker (PROGRESS or empty).
-    # What the round actually changed. Placed before the anti-repetition
-    # block on purpose: the judge should read the facts before it reads its
-    # own previous narrative.
-    patches_block = ""
-    if prior_round_patches:
-        _lines = "\n".join(
-            f"  {p.get('file', '?')}  {p.get('op', '?')}  {p.get('outcome', '?')}"
-            for p in prior_round_patches
-        )
-        patches_block = (
-            "\nPATCHES THE PREVIOUS ROUND APPLIED (the complete list):\n"
-            f"{_lines}\n"
-            "Any claim you make about what the previous round CHANGED must "
-            "match this list. A file that is not listed was not touched, and "
-            "a REJECTED entry changed nothing. Do not attribute a behaviour "
-            "change to a patch that is not here — say the behaviour is wrong "
-            "and name the file to edit instead.\n"
-        )
-    elif prior_round_patches is not None:
-        patches_block = (
-            "\nPATCHES THE PREVIOUS ROUND APPLIED: none — the round landed "
-            "no patch at all. Nothing it did can explain a change in "
-            "behaviour; any difference in the diagnostics comes from "
-            "elsewhere (a flaky test, shared state, or an earlier round).\n"
-        )
-
-    prior_verdict_block = ""
-    if isinstance(prior_reflection_verdict, dict):
-        _pv = prior_reflection_verdict.get("verdict") or ""
-        _pb = (prior_reflection_verdict.get("real_blocker") or "").strip()
-        _pr = (prior_reflection_verdict.get("recommendation") or "").strip()
-        if _pv and _pb:
-            prior_verdict_block = (
-                "\nYOUR PREVIOUS-ROUND VERDICT (anti-repetition check):\n"
-                f"  verdict:        {_pv}\n"
-                f"  real_blocker:   {_pb[:300]}\n"
-                f"  recommendation: {_pr[:300]}\n"
-                "If the current diagnostics would lead you to the SAME "
-                "real_blocker text, that means either (a) the repair LLM "
-                "did NOT act on your last recommendation — this round, "
-                "PIVOT the ``recommendation`` to a STRUCTURALLY DIFFERENT "
-                "approach (a different file, a different fix pattern, "
-                "upstream config or build/test invocation) rather than "
-                "restating the same fix, OR (b) your prior narrative was "
-                "wrong — return a materially different ``real_blocker`` "
-                "rooted in a different subsystem. NEVER verbatim-repeat "
-                "the same ``real_blocker`` + ``recommendation`` pair — "
-                "the harness treats verbatim repetition as evidence of "
-                "judge fixation and will escalate.\n\n"
-            )
-
-    # Fix G — test-assertion hint. Fires only when the top persisted error
-    # is a pytest assertion failure whose location is inside a test file.
-    # Zero effect on compile/import errors — those never trigger it. Asks
-    # the judge to add an optional ``impl_file`` naming the implementation
-    # module the test exercises, which the downstream seeder promotes to
-    # the "MUST MODIFY" list so the repair LLM stops rewriting the test
-    # and touches the impl instead.
-    if _is_test_assertion:
-        test_assertion_hint_block = (
-            "\nTEST-ASSERTION HINT — read before answering:\n"
-            "  The top persistent diagnostic is a pytest assertion failure "
-            "inside a test file. The file:line above is the assertion "
-            "site — the ANCHOR, not the fix location. In almost all cases "
-            "the fix belongs in the implementation module the test "
-            "exercises (a service, model, or utility that the test "
-            "imports), NOT in the test itself.\n"
-            "  You MUST identify that implementation module and return "
-            "its workspace-relative path in an additional JSON field "
-            "``impl_file`` (e.g. ``\"impl_file\": "
-            "\"backend/services/edgar.py\"``). Infer it from the failing "
-            "test's imports — they are typically shown at the top of the "
-            "traceback in the BUILD OUTPUT TAIL, or you can name the "
-            "obvious import based on the test's name and message. If — "
-            "and only if — you are confident the test itself is wrong "
-            "(bad expectation, typo, off-by-one in fixture data), omit "
-            "``impl_file`` and say so explicitly in ``recommendation``. "
-            "When in doubt, prefer naming an impl file — the harness "
-            "will drop the field silently if the path doesn't exist.\n"
-            "  A DIFFERENCE IN LIST ORDER OR RETURNED VALUES IS NOT "
-            "EVIDENCE THE TEST IS WRONG. If the implementation returns "
-            "the right elements in a different order than the test "
-            "asserts, it is almost certainly missing the sort/ordering "
-            "the test documents — fix the impl to produce the asserted "
-            "order. Read the test's own comments and assertion for its "
-            "intended contract before ever concluding it is 'reversed' "
-            "or 'backwards': a numeric summary like [1,2,3] vs [3,2,1] "
-            "hides the real sort key (by-name, by-date, nulls-first) and "
-            "must never be the basis for calling a test wrong.\n"
-            "  A FRAMEWORK DEFAULT ERROR BODY IS NOT EVIDENCE THE TEST IS "
-            "WRONG. A response body of {\"detail\": \"Method Not Allowed\"} "
-            "or {\"detail\": \"Not Found\"} is what the web framework emits "
-            "when NO handler is registered for that method and path. It "
-            "means the endpoint does not exist yet. The test is describing "
-            "an endpoint that still has to be written — name the router/API "
-            "module in ``impl_file`` and recommend implementing it. "
-            "Recommending a test edit here asks for the requirement to be "
-            "deleted.\n"
-            "  THE APPLICATION SUCCEEDING WHERE THE TEST EXPECTED A "
-            "REJECTION IS NEVER EVIDENCE THE TEST IS WRONG. If the test "
-            "asserts a 4xx and the response was 2xx — especially when the "
-            "body carries data the criterion says must not be returned — "
-            "the application performed an operation it is required to "
-            "refuse. That is a production defect, frequently a security "
-            "one (missing ownership or permission scoping). Editing the "
-            "test to accept the success would remove the only thing "
-            "detecting it. Name the module that should enforce the rule.\n"
-            "  The repair loop MAY edit a test file, and every such edit "
-            "is reviewed independently before it is applied. If you are "
-            "genuinely certain the test encodes a wrong expectation, omit "
-            "``impl_file`` and say in ``recommendation`` which test file "
-            "and line must change and what the correct expectation is. "
-            "NEVER recommend weakening or deleting a test or an assertion "
-            "to make a failure go away — that edit will be refused and the "
-            "round is spent.\n\n"
-        )
-    else:
-        test_assertion_hint_block = ""
-
-    # Fix G+ — on a test-assertion round, hand the judge the actual test and
-    # impl source so it can read the documented intent instead of guessing
-    # from object-repr fingerprints (lumina 019fa046). Volatile → in EVIDENCE.
-    source_evidence_block = ""
-    if _is_test_assertion:
-        source_evidence_block = _reflection_test_source_evidence(
-            top_persisted_diagnostics, workspace_path,
-        )
-
-    failing_code_block = _reflection_failing_code(
-        list(top_persisted_diagnostics or []) + list(current_diagnostics or []),
-        workspace_path, source_chars,
-        # Already shown above, as the failing test.
-        skip=str((top_persisted_diagnostics or [{}])[0].get("file", "") or "")
-        if source_evidence_block else "",
-    )
-
-    # Cache-stable layout: the instruction preamble (task + verdict
-    # definitions + grounding rules) is byte-identical every round, so it
-    # leads the prompt and the auto-cache reuses it across the session's judge
-    # calls. The per-round EVIDENCE (counts, fingerprints, source, hints) is
-    # volatile and trails; the output spec is last for format adherence.
-    # Before this, the volatile counts led the prompt and every judge call
-    # re-encoded from token 0 (cached=0 for all 6 calls, lumina 019fa046).
-    stable_preamble = (
-        "You are auditing the previous repair iteration's outcome to "
-        "tell the harness whether to keep going on the same track or "
-        "redirect. The repair LLM applied patches to fix compile/test "
-        "errors; the build was re-run; the delta in failing diagnostics "
-        "is in the EVIDENCE section below.\n\n"
-        "Answer ONE structured question: did the previous round make "
-        "PROGRESS on the highest-priority error, or did it spend the "
-        "iteration on a distraction? Use these definitions:\n"
-        "  PROGRESS — the most-critical persistent error from the prior "
-        "round was either resolved OR meaningfully changed (e.g. its "
-        "message moved closer to a fix). Even partial progress counts.\n"
-        "  DISTRACTION — the most-critical error is unchanged AND the "
-        "round's patches addressed lower-priority items (test mocks, "
-        "lint fixes, cosmetics) instead of the blocker.\n"
-        "  REGRESSION — the round introduced new failures that didn't "
-        "exist before, and the original blocker is also unchanged.\n\n"
-        "GROUNDING RULES — read carefully, this is where prior versions "
-        "of this prompt failed:\n"
-        "  - Where FAILING CODE is shown, read it before naming a cause. "
-        "The line reported is often only where the fault surfaced, and the "
-        "cause can be elsewhere in that file. Say nothing about what a line "
-        "does that the source does not show.\n"
-        "  - Your answer must be grounded ONLY in the diagnostics and source "
-        "in the EVIDENCE section below. The file:line locations shown there "
-        "are the ONLY files you may name, TOGETHER WITH any file listed "
-        "in the RELATED FILES section when one is present. Do NOT invent "
-        "file paths, symbol names, or call-site guesses that appear in "
-        "neither.\n"
-        "  - EXCEPTION for install / unresolved-import / test-plugin "
-        "errors (TS2307, MISSING_DEP, MODULENOTFOUND, IMPORTERROR, "
-        "UV_VERSION_CONSTRAINT and any diagnostic whose message includes "
-        "\"cannot find module\", \"no module named\", or \"async def "
-        "functions are not natively supported\" — the last of which "
-        "means pytest-asyncio is missing from the manifest or "
-        "`asyncio_mode` is not configured): the file:line shown is the "
-        "IMPORT / test-collection site, NOT where the fix lives. For "
-        "these codes the fix belongs in the manifest — `package.json`, "
-        "`requirements.txt`, `pyproject.toml`, `Cargo.toml`, `pytest.ini` "
-        "— or in the build/install command. You MAY name that manifest "
-        "even when it does not appear in the diagnostics; the grounding "
-        "rule above does not apply to install-class fixes. Do NOT "
-        "recommend editing the import site.\n"
-        "\nACTIONABILITY CONTRACT — what the next repair LLM can actually "
-        "do with your ``recommendation``:\n"
-        "  - The repair LLM's ENTIRE action space is emitting patch blocks "
-        "against workspace files (REPLACE_BLOCK / CREATE_FILE / "
-        "REWRITE_FILE / READ_FILE). It does not have a shell. It cannot "
-        "run a command, re-run the suite, change the pytest/build "
-        "invocation, add flags, set an environment variable, attach a "
-        "debugger, enable a log level, or inspect anything at runtime. Its "
-        "output goes straight to the patcher.\n"
-        "  - Therefore ``recommendation`` MUST name a concrete "
-        "workspace-relative file to edit and say what to change in it. A "
-        "recommendation the repair LLM cannot execute is worse than no "
-        "recommendation: it consumes the round and the same diagnostics "
-        "come back unchanged.\n"
-        "  - FORBIDDEN openings, and the shape they signal — never begin "
-        "``recommendation`` with any of these: \"Run …\", \"Re-run …\", "
-        "\"Execute …\", \"Invoke …\", \"Investigate …\", \"Inspect …\", "
-        "\"Examine …\", \"Look at …\", \"Check …\", \"Verify …\", "
-        "\"Confirm …\", \"Determine …\", \"Debug …\", \"Trace …\", "
-        "\"Reproduce …\", \"Enable logging …\", \"Add logging to …\". "
-        "Each of these asks for an OBSERVATION the repair LLM has no way "
-        "to make.\n"
-        "  - If you genuinely cannot localize a fix, say so in "
-        "``real_blocker`` via the insufficient-data sentinel and leave "
-        "``recommendation`` EMPTY. An empty recommendation is honest and "
-        "the harness handles it. A pseudo-actionable one (\"run pytest "
-        "with -vv to capture the traceback\") is not: it reads as guidance, "
-        "gets injected as authoritative direction, and cannot be followed.\n"
-        "  - Good: \"Edit server/app/middleware/audit.py:21 to await "
-        "call_next inside a try/finally so the duration is recorded on the "
-        "error path too.\" Bad: \"Run pytest with --log-cli-level=DEBUG to "
-        "identify where the RuntimeError originates.\"\n"
-    )
-    evidence = (
-        "\n=== EVIDENCE (this round) ===\n"
-        f"Diagnostics before this round: {prior_diagnostics_count}\n"
-        f"Diagnostics after this round:  {current_diagnostics_count}\n\n"
-        f"Resolved (previous round → gone):\n{res_block}\n\n"
-        f"Persisted (still failing):\n{pers_block}\n\n"
-        f"New (introduced by this round's patches):\n{new_block}\n\n"
-        f"Top persistent errors (with file:line):\n{top_block}\n\n"
-        f"{tail_block}"
-        f"{source_evidence_block}"
-        f"{failing_code_block}"
-        f"{patches_block}"
-        f"{prior_verdict_block}"
-        f"{contradiction_block}"
-        f"{related_block}"
-        f"{revert_block}"
-        f"{noop_on_target_block}"
-        f"{disagreement_block}"
-        f"{path_wiring_hint_block}"
-        f"{install_hint_block}"
-        f"{test_assertion_hint_block}"
-    )
-    output_spec = (
-        f"{_generic_fallback_rule}"
-        "Respond with STRICT JSON ONLY — no prose, no markdown, no code "
-        "fences. Shape:\n"
-        '{"verdict": "PROGRESS" | "DISTRACTION" | "REGRESSION" '
-        '| "WORKING_HYPOTHESIS", '
-        '"real_blocker": "<one-sentence description grounded in the '
-        'file:line locations in the EVIDENCE section, OR the literal '
-        'insufficient-data sentence shown in the grounding rules; may be '
-        'empty when verdict=PROGRESS or verdict=WORKING_HYPOTHESIS>", '
-        '"recommendation": "<one short imperative sentence for the next '
-        'repair LLM, e.g. \\"Edit src/services/AuthService.ts lines '
-        '20/25/73 to call jwt.sign(payload, secret, {expiresIn: ...}) '
-        'instead of passing options as the second arg.\\""'
-        + (
-            ', "impl_file": "<workspace-relative path to the '
-            'implementation module the failing test exercises, e.g. '
-            'backend/services/edgar.py — REQUIRED per the TEST-ASSERTION '
-            'HINT unless the test itself is genuinely wrong>"'
-            if _is_test_assertion else ""
-        )
-        + (
-            ', "wrong_test": "<workspace-relative path of the test file on '
-            'the WRONG side of the PROVED CONTRADICTION, or empty>"'
-            if contradiction_block else ""
-        )
-        + "}\n"
-    )
-    return stable_preamble + evidence + output_spec
-
-
-def _hypothesis_fingerprint(
-    verdict: dict[str, str], workspace_path: str,
-) -> frozenset[str]:
-    """Return a stable fingerprint of the *target* the reflection
-    verdict is naming — the set of workspace-relative file paths in
-    the ``real_blocker`` + ``recommendation`` text.
-
-    Used by the same-hypothesis fixation detector (finsearch session
-    44c5e194 root causes C1/C2): when a PROGRESS verdict names the
-    same file(s) as the last several verdicts, the LLM is oscillating
-    on the same wrong hypothesis (COMPLETED ↔ FAILED at
-    ``test_ingestion.py:71``, or 12 rounds blaming
-    ``pytest-runs-from-subdir``) — not making real progress. The
-    fingerprint is a frozenset so equality/subset checks are cheap and
-    hashable for storing in ``loop_counter``.
-
-    Empty fingerprint when the verdict names no files under workspace
-    (e.g. the ``insufficient data`` sentinel, or a pure-prose blocker
-    that references no code). Callers must treat empty as "no signal"
-    — do not compare empty fingerprints for match.
-    """
-    files = _verdict_referenced_files(verdict, workspace_path)
-    return frozenset(files)
-
-
-def _same_hypothesis_streak(
-    current_fp: frozenset[str],
-    recent_fps: list[list[str]],
-) -> int:
-    """Given the current hypothesis fingerprint and the last-N
-    fingerprints (stored as sorted lists in loop_counter for JSON
-    round-tripping), return the number of consecutive prior rounds
-    whose fingerprint intersects ``current_fp``.
-
-    Intersection (not equality) is the right test: verdict N might
-    reference ``a.py, b.py`` and verdict N+1 only ``a.py`` — that's
-    still the same hypothesis narrowing, not a new one. Two verdicts
-    that name entirely different files break the streak.
-    """
-    if not current_fp:
-        return 0
-    streak = 0
-    for prev in reversed(recent_fps):
-        prev_set = frozenset(prev or ())
-        if not prev_set:
-            break
-        if current_fp & prev_set:
-            streak += 1
-        else:
-            break
-    return streak
-
-
-def _reflection_verdict_is_low_signal(verdict: dict[str, str]) -> bool:
-    """Return True when the reflection verdict's ``real_blocker`` is the
-    prompt's ``insufficient data`` escape-hatch sentinel — i.e. the judge
-    could not localize the failure and emitted a placeholder rather than a
-    grounded diagnosis.
-
-    Callers use this to (a) skip promoting the verdict into the "JUDGE'S
-    VERDICT" banner (there is nothing actionable to inject), and (b) skip
-    ticking ``consecutive_distraction_rounds`` so a stream of low-signal
-    verdicts does not race the circuit-breaker to HITL when the underlying
-    problem may be fixable if given more context (see Fix A which enriches
-    the judge's view of bare exception-type errors). Observed in session
-    116667f5: six rounds of oscillating DISTRACTION/REGRESSION verdicts,
-    each promoted verbatim as the banner directive despite the sentinel
-    containing zero actionable information.
-    """
-    blocker = (verdict.get("real_blocker") or "").strip().lower()
-    return blocker.startswith("insufficient data")
-
-
-def _judge_calibration_cell(
-    verdict: dict[str, str], actual_progress: bool,
-) -> str:
-    """Classify one (judge verdict, deterministic outcome) pair into a
-    confusion-matrix cell for the reflection-judge calibration metric.
-
-    The reflection judge and the fingerprint-survival check evaluate the
-    SAME previous repair round in the same repair_node invocation — the
-    judge semantically ("did it address the top error?"), the fingerprint
-    diff factually ("did a prior diagnostic disappear / the count
-    shrink?"). Pairing them auto-labels every verdict from data the
-    harness already tracks, so every long run doubles as a calibration
-    dataset with zero extra cost.
-
-    Cells (positive class = "judge said PROGRESS"):
-      tp — PROGRESS and the round factually advanced.
-      fp — PROGRESS but nothing advanced: the expensive error, it delays
-           escalation and burns budget on a stuck loop.
-      tn — DISTRACTION/REGRESSION and nothing advanced.
-      fn — DISTRACTION/REGRESSION but the round DID advance: premature-
-           escalation pressure.
-      low_signal — the "insufficient data" sentinel; excluded from the
-           matrix (the judge abstained) but tracked as a rate, since a
-           high abstention rate is its own defect (judge can't see the
-           diagnostics — see the finsearch b674f3ca incident).
-      working_hypothesis — the judge explicitly DEFERRED judgement to let
-           the LLM test an upstream theory. Neither a positive nor a
-           negative: counting it as fn/tn (the original behavior) made a
-           correctly-deferring judge read as one that damns progressing
-           rounds, corrupting the exact recall signal this metric exists
-           to isolate. Excluded from the matrix like low_signal, tracked
-           as its own rate.
-    """
-    if _reflection_verdict_is_low_signal(verdict):
-        return "low_signal"
-    v = str(verdict.get("verdict") or "").strip().upper()
-    if v == "WORKING_HYPOTHESIS":
-        return "working_hypothesis"
-    if v == "PROGRESS":
-        return "tp" if actual_progress else "fp"
-    return "fn" if actual_progress else "tn"
-
-
-def _reflection_grounds_in_diagnostics(
-    verdict: dict[str, str],
-    compiler_errors: list[dict[str, Any]],
-) -> bool:
-    """Fix C — return True iff the reflection's real_blocker or
-    recommendation references a file that is actually present in the
-    current ``compiler_errors``. Used to gate injection of the
-    reflection verdict into the repair prompt: when the LLM names a
-    location that doesn't intersect the real failing set, the
-    diagnosis is almost certainly fabricated and forwarding it to
-    repair just anchors the next round on a phantom.
-
-    The check is deliberately lenient — it matches on either the full
-    relative path or the basename, and on either side of the verdict
-    payload. The intent is "did the reflection model engage with the
-    actual diagnostic locations at all?", not "did it pinpoint the
-    exact line." False positives (text accidentally contains a file
-    name) are acceptable; false negatives are not, because they'd
-    mute a real injection.
-
-    Special case: the explicit "insufficient data" escape-hatch
-    sentence introduced by fix A is treated as deliberately ungrounded
-    — we return False so it does NOT get injected. The grounding-rule
-    text in the prompt tells the LLM the harness will skip it.
-    """
-    blocker = (verdict.get("real_blocker") or "").strip().lower()
-    recommendation = (verdict.get("recommendation") or "").strip().lower()
-    if not blocker:
-        return False
-    # Honour the fix-A escape hatch — but ONLY when the recommendation is
-    # also vague. Observed in session cf3fcd27: the judge wrote
-    # "insufficient data — investigate <file>" in real_blocker AND
-    # "Mock the service function that triggers the RuntimeError at
-    # services/edgar.py:48" in recommendation — i.e. it hedged on the
-    # blocker line but knew the fix. Treating that as ungrounded buries
-    # the actionable half of the verdict. We now ignore the blocker text
-    # in that case and ground purely against the recommendation.
-    if "insufficient data" in blocker:
-        haystack = recommendation
-        if not recommendation:
-            return False
-    else:
-        haystack = blocker + " " + recommendation
-    files_seen: set[str] = set()
-    for err in compiler_errors:
-        f = str(err.get("file", "") or "").strip()
-        if not f or f.startswith("<"):
-            continue  # skip synthetic markers like "<harness:...>"
-        files_seen.add(f.lower())
-        # Also accept basename — LLMs often shorten paths.
-        basename = os.path.basename(f).lower()
-        if basename:
-            files_seen.add(basename)
-    if not files_seen:
-        # No file info to ground against — fall open (don't penalise
-        # diagnostics that lack file info; injection MAY still help).
-        return True
-    if any(name in haystack for name in files_seen):
-        return True
-    # Install-class escape hatch — mirror of the reflection prompt's
-    # grounding-rules exception. For TS2307 / MISSING_DEP / MODULE_NOT_
-    # FOUND / IMPORTERROR / UV_VERSION_CONSTRAINT, the diagnostic's
-    # file:line is the IMPORT site (App.tsx:2 for "cannot find module
-    # 'react-router-dom'"), NOT where the fix goes. The reflection is
-    # told to name package.json / requirements.txt / pyproject.toml /
-    # Cargo.toml instead — files that legitimately won't appear in
-    # ``compiler_errors``. Without this branch the strict grounding
-    # check mutes those verdicts as "ungrounded" even though they are
-    # the correct answer. See sweep item #3.
-    codes = {str(e.get("error_code", "") or "").upper() for e in compiler_errors}
-    is_install_class = (
-        any(c.startswith(pfx) for c in codes
-            for pfx in _INSTALL_ERROR_CODE_PREFIXES)
-        or any(frag in str(e.get("message", "") or "").lower()
-               for e in compiler_errors
-               for frag in _INSTALL_ERROR_MSG_FRAGMENTS)
-    )
-    if is_install_class:
-        for manifest in (
-            "package.json", "requirements.txt", "pyproject.toml",
-            "cargo.toml", "package-lock.json",
-            # pytest-asyncio "not natively supported" is manifest-class
-            # too — the fix is adding the dep or setting asyncio_mode in
-            # pytest.ini / pyproject.toml. Accept the config file as a
-            # grounded target so the verdict isn't muted.
-            "pytest.ini", "setup.cfg", "tox.ini",
-        ):
-            if manifest in haystack:
-                return True
-    return False
-
-
 _TEST_FILENAME_RE = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+_test)\.py$")
 
 
@@ -14897,8 +13542,7 @@ def _top_error_is_test_assertion(
     Distinct from compile / import errors where the diagnostic file is
     also the fix target. For assertions the file is only the *anchor*;
     the fix usually lives in the impl the test exercises. Callers use
-    this to switch the reflection prompt / seeder into the test-
-    assertion path — see the ``impl_file`` field on the verdict.
+    this to look past the test for the fault.
 
     Guarded to the *top* diagnostic only: a mixed set (assertion +
     compile error) is treated as compile-class because those errors
@@ -14928,111 +13572,17 @@ def _top_error_is_test_assertion(
     return assertion_signals
 
 
-def _verdict_named_files(
-    verdict: dict[str, str],
-    compiler_errors: list[dict[str, Any]],
-) -> list[str]:
-    """Return the relative paths of files that BOTH appear in the judge's
-    real_blocker/recommendation text AND are present in the current
-    ``compiler_errors`` failing set.
-
-    Used by the judge-ignored gate (Fix #3): after the repair LLM applies
-    patches, we check whether any of these files were modified. If the judge
-    named ``services/edgar.py`` and the LLM patched ``test_api.py`` instead,
-    the round is a structural distraction regardless of what the next
-    reflection verdict ends up saying.
-
-    Returns full relative paths (not basenames) so the touched-files check
-    can match on path-suffix. Empty list when nothing matches — caller must
-    treat that as "no enforcement this round."
-    """
-    blocker = (verdict.get("real_blocker") or "").lower()
-    recommendation = (verdict.get("recommendation") or "").lower()
-    if not blocker:
-        return []
-    # Same recommendation-fallback as _reflection_grounds_in_diagnostics:
-    # an "insufficient data" blocker with a concrete recommendation is
-    # still actionable — pull file names from the recommendation alone.
-    if "insufficient data" in blocker:
-        if not recommendation:
-            return []
-        haystack = recommendation
-    else:
-        haystack = blocker + " " + recommendation
-    matched: list[str] = []
-    seen: set[str] = set()
-    for err in compiler_errors:
-        f = str(err.get("file", "") or "").strip()
-        if not f or f.startswith("<"):
-            continue
-        if f in seen:
-            continue
-        basename = os.path.basename(f).lower()
-        if f.lower() in haystack or (basename and basename in haystack):
-            matched.append(f)
-            seen.add(f)
-    return matched
-
-
-def _resolve_impl_file_in_workspace(
-    impl_file: str, workspace_path: str,
-) -> Optional[str]:
-    """Resolve the judge's ``impl_file`` guess to a real workspace path by
-    unique suffix/basename match, or None.
-
-    Lumina session 019f7109: the reflection judge (which sees only the
-    diagnostics' file:line anchors — no build-output imports, no workspace
-    file list) answered ``impl_file: "db.py"`` for an assertion failure in
-    ``tests/test_db.py``. The real module is ``server/app/db.py``, so Fix
-    G's verbatim ``os.path.isfile`` check dropped the field silently and
-    the MUST-MODIFY banner fell back to mandating the test file — which
-    the tamper guard of the time vetoed, a guaranteed zero-patch HITL. A
-    basename-right guess is the judge's common case (it is TOLD to infer
-    from the test's name when imports aren't visible), so meet it halfway:
-    accept the guess iff it matches exactly ONE on-disk file. Ambiguity
-    (two ``db.py``) returns None — promotion must never be a coin flip.
-
-    Test-shaped matches are excluded by pruning test dirs from the walk
-    and re-checking the basename pattern, mirroring the caller's own
-    refuse-to-promote-a-test guard.
-    """
-    if not impl_file or not workspace_path or not os.path.isdir(workspace_path):
-        return None
-    needle = impl_file.replace("\\", "/").lstrip("./")
-    if not needle or needle.endswith("/"):
-        return None
-    matches: list[str] = []
-    for root, dirs, files in os.walk(workspace_path):
-        dirs[:] = [
-            d for d in dirs
-            if d not in _SMOKE_CHECK_SKIP_DIRS
-            and not d.startswith(".")
-            and not d.endswith(".egg-info")
-        ]
-        for fname in files:
-            rel = os.path.relpath(os.path.join(root, fname), workspace_path)
-            rel_slash = rel.replace(os.sep, "/")
-            if rel_slash == needle or rel_slash.endswith("/" + needle):
-                if _is_test_artifact(rel_slash):
-                    continue
-                matches.append(rel_slash)
-                if len(matches) > 1:
-                    return None  # ambiguous — refuse early
-    return matches[0] if matches else None
-
-
 def _impl_from_tests_marker(
     test_path: str, workspace_path: str,
 ) -> Optional[str]:
     """Return the implementation module a failing test maps to via its
     ``# @tests: <source>`` marker, or None.
 
-    A DETERMINISTIC alternative to the reflection judge's ``impl_file``
-    guess: every harness-generated test records the code it exercises in
+    Every harness-generated test records the code it exercises in
     a traceability marker at the top of the file. For an assertion
     failure whose only diagnostic anchor is the test itself, this
-    recovers the real fix target even when the judge omitted ``impl_file``
-    or hallucinated a path — lumina 019fa046: the judge named the
+    recovers the real fix target without asking a model — lumina 019fa046:
+    the judge named the
     non-existent ``server/repository.py`` for a failure whose test was
     marked ``# @tests: server/app/repositories/contacts_repository.py``,
     leaving the repair loop with no scope anchor so it wandered into
@@ -15065,483 +13615,6 @@ def _impl_from_tests_marker(
         if os.path.isfile(os.path.join(workspace_path, rel)):
             return rel
     return None
-
-
-def _judge_targeted_tests(
-    verdict: Any,
-    compiler_errors: list[dict[str, Any]],
-    workspace_path: str,
-    contradiction: Optional[dict[str, Any]] = None,
-) -> tuple[list[str], list[str]]:
-    """``(demanded, ruled)`` — the FAILING test files the judge has said must
-    themselves change, spelled as the diagnostics spell them.
-
-    Repair may edit any test, but it is only *directed* at one on the
-    judge's say-so, in one of two forms:
-
-    * ``demanded`` — the verdict's prose asks for a test to be edited
-      (:func:`_verdict_demands_test_edit`).
-    * ``ruled`` — a contradiction has been PROVED, and the judge's
-      ``wrong_test`` names a test on one of that proof's own sides. A
-      ``wrong_test`` with no proof behind it, or naming any other file, is
-      ignored rather than trusted.
-
-    Either way the failure evidence can overrule the judge. When the test's
-    own failing output proves the application is at fault — the framework's
-    default 404 body, a 2xx where a 4xx was asserted, a 500 — prose loses,
-    and the test is not made a target. lumina run 11 is why: the judge
-    recommended editing two correct tests, one of which was the only thing
-    detecting an authorization hole.
-    """
-    if not isinstance(verdict, dict):
-        return [], []
-    from harness.test_edit_review import _same_file, production_fault_reason
-
-    demanded_path = _normalize_ws_path(
-        _verdict_demands_test_edit(verdict), workspace_path,
-    ) if _verdict_demands_test_edit(verdict) else ""
-    ruled_path = ""
-    wrong = str(verdict.get("wrong_test") or "").strip()
-    if wrong and isinstance(contradiction, dict):
-        named = _normalize_ws_path(wrong.split("::", 1)[0], workspace_path)
-        on_a_side = {
-            _normalize_ws_path(str(t).split("::", 1)[0], workspace_path)
-            for side in (contradiction.get("sides") or [])
-            for t in (side.get("tests") or [])
-        }
-        if any(_same_file(named, s) for s in on_a_side):
-            ruled_path = named
-    if not demanded_path and not ruled_path:
-        return [], []
-
-    demanded: list[str] = []
-    ruled: list[str] = []
-    for d in compiler_errors or []:
-        if not isinstance(d, dict):
-            continue
-        raw = str(d.get("file", "") or "")
-        if not raw or not _is_test_artifact(raw):
-            continue
-        norm = _normalize_ws_path(raw, workspace_path)
-        is_ruled = bool(ruled_path) and _same_file(norm, ruled_path)
-        is_demanded = bool(demanded_path) and _same_file(norm, demanded_path)
-        if not (is_ruled or is_demanded) or raw in demanded or raw in ruled:
-            continue
-        why = production_fault_reason(compiler_errors, norm)
-        if why:
-            logger.warning(
-                "[repair_node] The judge says %s is what must change, but "
-                "its failing output shows the APPLICATION is at fault: %s. "
-                "Not making the test a target.", norm, why,
-            )
-            try:
-                from harness.observability import emit_event as _emit_veto
-                _emit_veto(
-                    "test_edit_target_vetoed", file=norm, evidence=why,
-                    ruled=is_ruled,
-                )
-            except Exception:  # noqa: BLE001 — telemetry must not block
-                pass
-            continue
-        (ruled if is_ruled else demanded).append(raw)
-    return demanded, ruled
-
-
-def _judge_file_filter(
-    verdict: Any,
-    compiler_errors: list[dict[str, Any]],
-    workspace_path: str,
-    contradiction: Optional[dict[str, Any]] = None,
-) -> tuple[Callable[[str], bool], list[str], list[str]]:
-    """``(may_mandate, demanded, ruled)`` for one round's verdict.
-
-    ``may_mandate(path)`` answers whether the harness may ORDER repair to
-    change ``path`` — in MUST-MODIFY, or in the PERSISTENT BLOCKER directive
-    that requires the patch to contain a specific line. Production files
-    always; a test file only when it is review-exempt (it does not parse or
-    collect, so the fix can only be in it), when the ADR-0005 triage
-    classifier has positively identified a test-AUTHORING defect in it (an
-    undefined name, a bad patch target — fingerprints no production change
-    can satisfy), or when the judge targeted it.
-
-    An assertion failure is REPORTED at the test's assertion line, so the
-    judge names that line on nearly every round. Without this filter the
-    persistence directive would order repair to rewrite the assertion that
-    is detecting the defect — session 52c16e16's failure, with a mandate
-    behind it. Being allowed to edit a test is not being told to.
-    """
-    from harness.test_edit_review import _same_file
-
-    exempt = _syntax_broken_test_files(compiler_errors, workspace_path)
-    demanded, ruled = _judge_targeted_tests(
-        verdict, compiler_errors, workspace_path, contradiction,
-    )
-    targeted = [
-        _normalize_ws_path(t, workspace_path) for t in demanded + ruled
-    ]
-    triaged: set[str] = set()
-    try:
-        from harness.test_triage import classify_diagnostic
-        for d in compiler_errors or []:
-            if not isinstance(d, dict):
-                continue
-            raw = str(d.get("file", "") or "")
-            if raw and _is_test_artifact(raw) and classify_diagnostic(d).is_test_bug:
-                triaged.add(_normalize_ws_path(raw, workspace_path))
-    except Exception:  # noqa: BLE001 — the classifier must not break a round
-        triaged = set()
-
-    def may_mandate(path: str) -> bool:
-        if not _is_test_artifact(path):
-            return True
-        norm = _normalize_ws_path(path, workspace_path)
-        return (
-            norm in exempt
-            or norm in triaged
-            or any(_same_file(norm, t) for t in targeted)
-        )
-
-    return may_mandate, demanded, ruled
-
-
-def _effective_judge_named_files(
-    verdict: dict[str, str],
-    compiler_errors: list[dict[str, Any]],
-    top_persisted_diagnostics: list[dict[str, Any]],
-    workspace_path: str,
-    *,
-    contradiction: Optional[dict[str, Any]] = None,
-    already_correct: Sequence[str] = (),
-) -> tuple[list[str], Optional[str]]:
-    """Return ``(files, impl_file_promoted)`` — the effective "MUST MODIFY"
-    list to use in the JUDGE'S VERDICT banner AND in the judge-ignored gate.
-
-    ``already_correct`` are files the repair model has answered with a no-op
-    (it says they need no change). A file the judge only MENTIONS in its text
-    is left off the list when it is one of them: the judge writes "the last
-    patch only touched ``db.py``, which does not matter", and that sentence
-    must not make ``db.py`` the file to modify again (lumina run 01a269ec:
-    three rounds re-patched ``db.py`` to no effect while the blocker was in
-    ``migrations/env.py``). A file named by the diagnostics themselves stays.
-
-    On non-test-assertion rounds returns the standard
-    ``_verdict_named_files`` output unchanged and ``impl_file_promoted=None``.
-
-    Repair may edit a test (ADR-0010 step 4), but the harness only
-    MANDATES one when the judge has targeted it — by asking for the test to
-    be edited, or by ruling it the wrong side of a proved contradiction
-    (``contradiction``) — and the failure evidence does not say the
-    application is at fault. See :func:`_judge_file_filter`. Otherwise the
-    default on a test-assertion round is the implementation module (Fix G
-    below), and a test file the judge merely names as where the failure
-    SURFACES is never mandated.
-
-    Fix G — when the top persistent diagnostic is a pytest assertion failure
-    inside a test file AND the verdict carries an ``impl_file`` field that
-    exists on disk under ``workspace_path``, REPLACE the compiler-errors-
-    derived list with ``[impl_file]``. Rationale: for assertion failures the
-    only file in ``compiler_errors`` is the test (where the assert lives),
-    so the strict-grounding seeder can only name the test as the fix target.
-    That trained the repair LLM to rewrite the test until the assertion
-    passed instead of fixing the impl — session 52c16e16-* cycled 3 rounds
-    on ``tests/unit/backend/test_edgar.py:49`` doing exactly that. The judge
-    now names the actual impl (``backend/services/edgar.py``); we surface
-    that as the sole "MUST MODIFY" target so the banner directive and the
-    downstream ignored-gate check agree on where the fix belongs.
-
-    Both call sites (banner seeding and judge-ignored gate) MUST route
-    through this helper so the two stay consistent — otherwise the banner
-    says "MUST MODIFY impl" while the gate checks "did LLM patch test?".
-
-    ``impl_file_promoted`` is the impl_file path when the swap fired, so
-    the caller can emit a ``repair_impl_file_promoted`` event. ``None`` in
-    all other cases.
-    """
-    base_files = _verdict_named_files(verdict, compiler_errors)
-    # Fix #1 — augment ``base_files`` with non-test workspace files the
-    # judge references in ``real_blocker`` / ``recommendation`` but that
-    # don't appear in ``compiler_errors``. Motivating case: finsearch
-    # STORY-038 round 23. The judge's recommendation said "Edit
-    # server/main.py to include the company search router with
-    # app.include_router(search_router, prefix='/api')" — a concrete impl
-    # target — but ``compiler_errors`` only pointed at the failing test
-    # (assertion sites). ``_verdict_named_files`` filters by
-    # ``compiler_errors`` membership, so ``server/main.py`` never made
-    # the MUST-MODIFY list. The banner then told the LLM to touch test
-    # files only. The LLM correctly ignored that constraint and patched
-    # main.py anyway (using a hallucinated REPLACE_BLOCK anchor), and
-    # the judge-ignored gate later penalised it for touching main.py
-    # instead of the test files. Every side of the harness was fighting
-    # every other side.
-    #
-    # ``_verdict_referenced_files`` returns text-mentioned paths that
-    # exist on disk under the workspace, with path-traversal and
-    # extension guards. We union those with ``base_files`` and drop any
-    # test-shaped path to keep the MUST-MODIFY set focused on the fix
-    # target (test files already came in via ``base_files``).
-    if workspace_path:
-        try:
-            referenced = _verdict_referenced_files(verdict, workspace_path)
-        except Exception:  # noqa: BLE001 — best-effort augmentation
-            referenced = []
-        for rel in referenced:
-            if rel in base_files:
-                continue
-            # Skip test files — they're already in ``base_files`` when
-            # they appear in ``compiler_errors``, and adding them here
-            # would just duplicate. The augmentation is for impl paths
-            # the judge names in the recommendation.
-            rel_slash = rel.replace(os.sep, "/")
-            if _is_test_path(rel) or _TEST_FILENAME_RE.search(rel_slash):
-                continue
-            if any(
-                rel_slash == c or rel_slash.endswith("/" + c) or c.endswith("/" + rel_slash)
-                for c in (str(x).replace(os.sep, "/") for x in already_correct if x)
-            ):
-                continue
-            base_files = base_files + [rel]
-
-    _may_mandate, _demanded, _ruled = _judge_file_filter(
-        verdict, compiler_errors, workspace_path, contradiction,
-    )
-
-    def _with(tests: list[str]) -> list[str]:
-        out = [f for f in base_files if _may_mandate(f)]
-        return out + [t for t in tests if t not in out]
-
-    # A ruling on a PROVED contradiction outranks everything below: no
-    # production value satisfies both sides, which is what was proved, so
-    # the test the judge ruled wrong is the only thing that can change.
-    if _ruled:
-        return _with(_ruled), None
-
-    if not _top_error_is_test_assertion(top_persisted_diagnostics):
-        return _with([]), None
-
-    # Test-assertion round: the fix belongs in the impl the test
-    # exercises, not the test (which is only the assertion anchor).
-    # Prefer the judge's ``impl_file``; when it is missing or will not
-    # resolve, fall back to the failing test's own ``# @tests:`` marker —
-    # a deterministic pointer to the impl that beats the judge's guess and
-    # keeps repair from wandering into unrelated files for lack of an
-    # anchor (lumina 019fa046).
-    _failing_test = str(
-        (top_persisted_diagnostics[0] or {}).get("file", "") or ""
-    ).strip()
-    marker_impl = _impl_from_tests_marker(_failing_test, workspace_path)
-
-    def _giveup() -> tuple[list[str], Optional[str]]:
-        # The judge was asked to omit ``impl_file`` and say so when it is
-        # confident the TEST is wrong. When it does, the test is the target
-        # and the marker's implementation pointer must not override it.
-        if _demanded:
-            return _with(_demanded), None
-        if marker_impl:
-            return [marker_impl], marker_impl
-        # No implementation to point at, and the judge has not said the
-        # test is wrong. Repair MAY edit the test, but a MUST-MODIFY mandate
-        # on it would steer every unanchored assertion failure toward
-        # rewriting the test — the default has to stay production code. So
-        # nothing is mandated.
-        return _with([]), None
-
-    impl_file = str(verdict.get("impl_file", "") or "").strip()
-    if not impl_file or not workspace_path:
-        return _giveup()
-    # Normalise + workspace-relative check. Reject absolute paths,
-    # traversal, and non-existent files — the LLM occasionally
-    # hallucinates plausible-looking paths.
-    if os.path.isabs(impl_file) or ".." in impl_file.split("/"):
-        return _giveup()
-    abs_path = os.path.join(workspace_path, impl_file)
-    if not os.path.isfile(abs_path):
-        # The judge's guess doesn't exist verbatim — try a unique
-        # suffix/basename resolution before giving up. The reflection
-        # judge sees neither the build-output imports nor a workspace
-        # file list, so "db.py" for "server/app/db.py" is its best
-        # possible answer (lumina 019f7109 rounds 12-13).
-        resolved = _resolve_impl_file_in_workspace(impl_file, workspace_path)
-        if resolved is None:
-            return _giveup()
-        impl_file = resolved
-    # Guard: refuse to promote a test path as the impl target (the judge
-    # would only do this by mistake, but we should never end up back
-    # where we started).
-    if _is_test_path(impl_file) or _TEST_FILENAME_RE.search(
-        impl_file.replace(os.sep, "/")
-    ):
-        return _giveup()
-    # When ``impl_file`` is a valid, on-disk, non-test path, replace
-    # ``base_files`` wholesale — the judge has explicitly named where
-    # the fix belongs, and the LLM should focus on it rather than
-    # spreading edits across tests + impl. The augmentation added
-    # above is DELIBERATELY dropped here: ``impl_file`` is a stronger
-    # signal than a text-scanned reference, and mixing them re-invites
-    # the "LLM rewrites the test to make the assertion pass" bug that
-    # ``impl_file`` was introduced to fix (session 52c16e16-*).
-    return [impl_file], impl_file
-
-
-def _verdict_named_file_lines(
-    verdict: dict[str, str],
-    compiler_errors: list[dict[str, Any]],
-) -> list[tuple[str, int]]:
-    """Extract ``(file, line)`` tuples from the judge's ``real_blocker`` /
-    ``recommendation`` text that also appear in ``compiler_errors``.
-
-    Used by the persistent-blocker directive (Fixes #2/#3 from the audit).
-    When the judge names the SAME ``file:line`` two rounds running, the
-    repair LLM's last patch either missed the target or landed a cosmetic
-    change nearby. Round N+1's banner promotes that fact to a hard
-    directive ("your patch MUST alter line 126 of test_edgar.py"), so
-    the LLM stops nibbling around the target.
-
-    Grounding rule: the tuple must be present in the CURRENT failing set.
-    A stale ``real_blocker`` string that mentions a file:line pair the
-    compiler is no longer complaining about is dropped — we never
-    hard-target a file the build has already moved past.
-
-    Returns ``[]`` when nothing matches; caller treats that as "no
-    persistence directive this round."
-    """
-    blocker = (verdict.get("real_blocker") or "")
-    recommendation = (verdict.get("recommendation") or "")
-    if not blocker and not recommendation:
-        return []
-    haystack = blocker + " " + recommendation
-    # Match "<any path>.<py|json|ts|tsx|js|jsx|md>:<line>" and
-    # "<path> line <line>" / "line <line> of <path>" / "line <line> in <path>".
-    # File chars stay conservative — no whitespace, no punctuation that would
-    # cross word boundaries. Line 0 is filtered out (summary-row artefact from
-    # ``_parse_pytest_summary``, not a real location).
-    _colon = re.compile(
-        r"(?P<file>[\w./\-]+\.(?:py|json|ts|tsx|js|jsx|md))"
-        r":(?P<line>\d+)\b"
-    )
-    _line_of = re.compile(
-        r"line\s+(?P<line>\d+)\s+(?:of|in)\s+"
-        r"(?P<file>[\w./\-]+\.(?:py|json|ts|tsx|js|jsx|md))",
-        re.IGNORECASE,
-    )
-    _file_line = re.compile(
-        r"(?P<file>[\w./\-]+\.(?:py|json|ts|tsx|js|jsx|md))\s+"
-        r"(?:on\s+|at\s+)?line\s+(?P<line>\d+)",
-        re.IGNORECASE,
-    )
-    candidates: set[tuple[str, int]] = set()
-    for pat in (_colon, _line_of, _file_line):
-        for m in pat.finditer(haystack):
-            try:
-                lineno = int(m.group("line"))
-            except (TypeError, ValueError):
-                continue
-            if lineno <= 0:
-                continue
-            candidates.add((m.group("file"), lineno))
-    if not candidates:
-        return []
-    # Ground the tuples against compiler_errors — file suffix match on
-    # either full path or basename, line number must equal. Preserves the
-    # form the compiler reported (full relative path), so subsequent
-    # comparisons across rounds use a stable key.
-    matched: list[tuple[str, int]] = []
-    seen: set[tuple[str, int]] = set()
-    for err in compiler_errors:
-        err_file = str(err.get("file", "") or "").strip()
-        try:
-            err_line = int(err.get("line", 0) or 0)
-        except (TypeError, ValueError):
-            err_line = 0
-        if not err_file or err_line <= 0 or err_file.startswith("<"):
-            continue
-        err_basename = os.path.basename(err_file).lower()
-        for cand_file, cand_line in candidates:
-            if cand_line != err_line:
-                continue
-            cand_low = cand_file.lower()
-            if (
-                cand_low == err_file.lower()
-                or err_file.lower().endswith(cand_low)
-                or cand_low.endswith(err_file.lower())
-                or (err_basename and cand_low.endswith(err_basename))
-            ):
-                key = (err_file, err_line)
-                if key not in seen:
-                    matched.append(key)
-                    seen.add(key)
-                break
-    return matched
-
-
-def _verdict_referenced_files(
-    verdict: dict[str, str],
-    workspace_path: str,
-    *,
-    max_matches: int = 10,
-) -> list[str]:
-    """Return workspace-relative paths of files that appear in the judge's
-    ``real_blocker`` / ``recommendation`` text AND exist on disk under
-    ``workspace_path``.
-
-    Looser than ``_verdict_named_files`` (which requires the file to
-    appear in current compiler_errors). Used by the persistent-blocker
-    save so a file the judge names round-over-round is remembered even
-    when the compile diagnostics point at a DIFFERENT file — the common
-    case for symbol-not-found ImportErrors where the failing test file
-    is in compiler_errors but the source file the judge blames isn't.
-    Session b8vbfdxxa demonstrated this: judge repeatedly named
-    ``backend/services/parser.py`` (missing ``HAS_BS4``, ``BeautifulSoup``,
-    etc.) but pytest's ImportError location was ``backend/tests/
-    test_parser.py``. ``_verdict_named_files`` returned [] → no
-    persistence → no banner.
-
-    Matches by workspace-suffix so the judge's bare
-    ``backend/services/parser.py`` grounds against the on-disk
-    workspace-root file. Guards against filesystem noise: only accepts
-    paths that (a) exist as regular files, (b) live under the workspace
-    root (path traversal blocked by the ``os.path.commonpath`` check),
-    (c) look like a source/test file (``.py``, ``.ts``, ``.tsx``,
-    ``.js``, ``.jsx``, ``.json``, ``.md``, ``.yaml``, ``.yml``,
-    ``.toml``) rather than an arbitrary regex hit.
-    """
-    if not workspace_path or not os.path.isdir(workspace_path):
-        return []
-    blocker = (verdict.get("real_blocker") or "")
-    recommendation = (verdict.get("recommendation") or "")
-    haystack = blocker + " " + recommendation
-    if not haystack.strip():
-        return []
-    _path_re = re.compile(
-        r"(?<![\w./\-])"
-        r"([\w][\w./\-]*?"
-        r"\.(?:py|ts|tsx|js|jsx|json|md|yaml|yml|toml))"
-        r"(?![\w])"
-    )
-    workspace_abs = os.path.abspath(workspace_path)
-    matched: list[str] = []
-    seen: set[str] = set()
-    for m in _path_re.finditer(haystack):
-        candidate = m.group(1)
-        # Path traversal / absolute-path guard: resolve to real
-        # workspace-relative form, drop anything that would escape.
-        abs_candidate = os.path.abspath(os.path.join(workspace_abs, candidate))
-        try:
-            common = os.path.commonpath([abs_candidate, workspace_abs])
-        except ValueError:
-            continue  # different drives on Windows, etc.
-        if common != workspace_abs:
-            continue
-        if not os.path.isfile(abs_candidate):
-            continue
-        rel = os.path.relpath(abs_candidate, workspace_abs)
-        rel_norm = os.path.normpath(rel)
-        if rel_norm in seen:
-            continue
-        seen.add(rel_norm)
-        matched.append(rel_norm)
-        if len(matched) >= max_matches:
-            break
-    return matched
 
 
 # Maximum entries per section — bounded so a single stuck file doesn't
@@ -16054,487 +14127,6 @@ def _infer_missing_exports_for_module(
         if scanned >= _MAX:
             break
     return sorted(imported - exports_here)
-
-
-def _related_test_files(
-    source_file: str,
-    workspace_path: str,
-    *,
-    max_matches: int = 5,
-) -> list[str]:
-    """Return relative paths of test files whose basename matches
-    ``test_<stem>.py`` for the given ``source_file`` and live under a
-    ``tests/`` / ``test/`` directory in the workspace.
-
-    Used by the "fix may belong in the test file" hint (session
-    b92043caq): when the reflection judge persistently names a source
-    file (``backend/services/edgar.py`` → 4 rounds of "coroutine not
-    awaited"), the LLM tends to keep patching the source even when the
-    real fix is in the test's mock setup. Surfacing the related test
-    path gives the LLM a concrete second target to consider.
-
-    Path resolution is basename-only — we don't try to match full
-    module paths because tests are often placed in a mirror layout
-    (``tests/backend/services/test_edgar.py``) OR flat
-    (``backend/tests/test_edgar.py``) OR top-level (``tests/test_edgar.py``).
-    Basename covers all three without hard-coding a project layout.
-
-    Returns ``[]`` when no candidate matches or ``workspace_path``
-    can't be walked. Never raises.
-    """
-    if not source_file or not workspace_path:
-        return []
-    stem = os.path.splitext(os.path.basename(source_file))[0]
-    if not stem or stem.startswith("__"):
-        return []
-    target = f"test_{stem}.py"
-    matches: list[str] = []
-    try:
-        for root, dirs, files in os.walk(workspace_path):
-            # Skip obviously irrelevant dirs. VCS + package caches +
-            # deps trees dominate os.walk runtime without ever
-            # containing a project test file. Keep the exclusion set
-            # narrow so we don't accidentally skip a legitimate
-            # ``tests/`` layout the operator happened to place under
-            # e.g. ``vendor/``.
-            dirs[:] = [
-                d for d in dirs
-                if not d.startswith(".")
-                and d not in {
-                    "node_modules", "__pycache__", ".pytest_cache",
-                    ".mypy_cache", ".venv", "venv", "dist", "build",
-                }
-            ]
-            rel_root = os.path.relpath(root, workspace_path)
-            # Only accept matches under a directory named ``tests`` or
-            # ``test`` somewhere in the relative path — a bare
-            # ``test_foo.py`` sitting at workspace root next to source
-            # is much more likely to be an accidental collision than
-            # a real test target.
-            path_parts = {p.lower() for p in rel_root.split(os.sep)}
-            if not ({"tests", "test"} & path_parts):
-                continue
-            if target in files:
-                rel_path = os.path.normpath(os.path.join(rel_root, target))
-                # Never suggest editing the file that IS the persistent
-                # blocker source — happens when someone named their
-                # source file test_x.py by mistake.
-                if os.path.normpath(rel_path) != os.path.normpath(source_file):
-                    matches.append(rel_path)
-                    if len(matches) >= max_matches:
-                        break
-    except OSError:
-        return []
-    return matches
-
-
-def _reconcile_repair_directives(
-    banner_lines: list[str],
-    reflection_verdict: dict[str, Any],
-    workspace_path: str,
-) -> tuple[list[str], list[str]]:
-    """Post-process the assembled repair banner to enforce cross-block
-    invariants that no single directive generator can enforce on its own.
-
-    Rationale: the repair banner is assembled by 6+ independently-authored
-    directive blocks (REQUIRED ACTION / MUST MODIFY / PERSISTENT BLOCKER /
-    ESCAPE HATCH / FAN-OUT / etc.). Each block was engineered in isolation
-    to fix a specific past-session bug. Each block, alone, is defensively
-    correct. They collide because no arbitrator harmonises them — a class
-    of failure documented in the finsearch STORY-038 round-23 dump where
-    REQUIRED ACTION named ``server/main.py`` but MUST MODIFY excluded it,
-    FAN-OUT threatened termination if the LLM didn't shotgun all 6 files,
-    and ESCAPE HATCH was offered on a test file while ``server/main.py``
-    (also a persistent blocker) got no escape.
-
-    This function is the arbitrator. It runs AFTER every block has been
-    appended to ``banner_lines``, scans the lines by known prefixes, and
-    rewrites any that violate cross-block invariants. Pure — no side
-    effects, no mutations of arguments, no external state. Fail-safe —
-    every string operation is guarded so a malformed line falls through
-    to the unchanged output.
-
-    Invariants enforced:
-
-    * **MUST_MODIFY ⊇ REQUIRED_ACTION-referenced files.** If the judge's
-      ``recommendation`` names a workspace file that exists on disk and
-      is a source (not test) path, that file MUST appear in MUST MODIFY.
-      Duplicates the augmentation done by ``_effective_judge_named_files``
-      (Fix #1) — kept here as a safety net for future call sites that
-      compute ``judge_named_files`` without going through the seeder.
-
-    * **FAN-OUT downgrade when REQUIRED_ACTION is present.** If a
-      "REQUIRED ACTION:" line is present and a legacy "FAN-OUT:" line is
-      still present (the pre-Fix-#4 form threatening termination for
-      shotgun failure), rewrite the FAN-OUT line to its advisory form.
-      Safety net for the same reason as above.
-
-    Returns ``(new_banner_lines, corrections_log)`` where
-    ``corrections_log`` is a list of one-line human-readable strings
-    naming each invariant that had to be repaired — surfaced to logging
-    and the ``prompt_reconciler_correction`` observability event so a
-    post-mortem can trace which subsystem's output needed correction.
-    """
-    lines = list(banner_lines)
-    corrections: list[str] = []
-
-    # --- gather signals from the verdict + banner ---
-    recommendation = str(reflection_verdict.get("recommendation") or "").strip()
-    has_required_action = bool(recommendation)
-
-    # Which files does the REQUIRED ACTION mention that exist on disk?
-    required_action_files: list[str] = []
-    if has_required_action and workspace_path:
-        try:
-            required_action_files = _verdict_referenced_files(
-                {"recommendation": recommendation, "real_blocker": ""},
-                workspace_path,
-            )
-        except Exception:  # noqa: BLE001 — best-effort augmentation
-            required_action_files = []
-        # Only keep non-test paths — test files come through MUST MODIFY
-        # via the compiler_errors intersection and don't need arbitration.
-        required_action_files = [
-            f for f in required_action_files
-            if not (_is_test_path(f) or _TEST_FILENAME_RE.search(f.replace(os.sep, "/")))
-        ]
-
-    # --- Invariant 1: MUST MODIFY ⊇ REQUIRED_ACTION-referenced files ---
-    if required_action_files:
-        _mm_prefix = "YOUR PATCHES THIS ROUND MUST MODIFY at least one of: "
-        for i, line in enumerate(lines):
-            if not line.startswith(_mm_prefix):
-                continue
-            tail = line[len(_mm_prefix):]
-            current_files = [f.strip() for f in tail.split(",") if f.strip()]
-            missing = [f for f in required_action_files if f not in current_files]
-            if missing:
-                new_list = current_files + missing
-                lines[i] = _mm_prefix + ", ".join(new_list)
-                corrections.append(
-                    f"MUST MODIFY augmented with {missing} "
-                    "(present in REQUIRED ACTION but missing from seed)"
-                )
-            break
-
-    # --- Invariant 2: FAN-OUT downgrade when REQUIRED ACTION is present ---
-    if has_required_action:
-        # Recognise the harsh legacy form. The Fix #4 advisory form starts
-        # with "Fan-out context (advisory):" so it slips past this check.
-        _fanout_prefix = "FAN-OUT:"
-        for i, line in enumerate(lines):
-            if not line.startswith(_fanout_prefix):
-                continue
-            # Try to preserve the "files" list from the original line so the
-            # advisory replacement still names the fan-out set.
-            _files_match = re.search(
-                r"appears across \d+ files:\s*([^.]+)\.", line,
-            )
-            _files_str = _files_match.group(1).strip() if _files_match else ""
-            _code_match = re.search(r"error code (\S+)", line)
-            _code = _code_match.group(1) if _code_match else "same"
-            _files_display = f" ({_files_str})" if _files_str else ""
-            lines[i] = (
-                f"Fan-out context (advisory): error code {_code} also "
-                f"appears in multiple files{_files_display}. "
-                "These share ONE root cause. PRIORITIZE the REQUIRED "
-                "ACTION above; once you land it, extend the SAME fix "
-                "pattern to the other files IF the fix is genuinely "
-                "identical. Do not shotgun unrelated speculative "
-                "changes across all files — one focused fix is "
-                "better than five wrong ones."
-            )
-            corrections.append(
-                "FAN-OUT downgraded to advisory (REQUIRED ACTION present)"
-            )
-            break
-
-    return lines, corrections
-
-
-def _shared_root_cause_fanout(
-    compiler_errors: list[dict[str, Any]],
-    *,
-    threshold: int = 3,
-) -> list[tuple[str, list[str]]]:
-    """Group current failing diagnostics by ``error_code`` and return any
-    (code, files) pairs where the same code appears across ≥ ``threshold``
-    distinct files.
-
-    Used by the JUDGE'S VERDICT banner (Fix #3): when one root cause spans
-    many test files (e.g. 10 tests all hitting an EDGAR mock guard with
-    the same RuntimeError), the LLM otherwise patches one per round and
-    the no_progress gate fires on partial wins. The banner adds a
-    "patch ALL of them in one response" directive sourced from this list.
-
-    Returns ``[]`` when no code clears the threshold — the directive is
-    silent and the banner reads identically to the single-site case.
-    """
-    files_by_code: dict[str, set[str]] = {}
-    for err in compiler_errors:
-        code = str(err.get("error_code", "") or "").strip()
-        f = str(err.get("file", "") or "").strip()
-        if not code or not f or f.startswith("<"):
-            continue
-        files_by_code.setdefault(code, set()).add(f)
-    return [
-        (code, sorted(files))
-        for code, files in files_by_code.items()
-        if len(files) >= threshold
-    ]
-
-
-def _patches_touched_judge_files(
-    patch_results: list[Any], judge_named: list[str],
-    *,
-    include_attempts: bool = False,
-) -> bool:
-    """True iff at least one patch touched a file the judge named (suffix /
-    basename match — LLMs and the harness use slightly different path
-    roots, e.g. ``services/edgar.py`` vs ``server/services/edgar.py``).
-
-    By default only *successful*, non-no-op patches count. When
-    ``include_attempts=True``, failed patches with a non-empty file also
-    count — for the judge-ignored gate we want to distinguish "the LLM
-    chose the wrong file" (real distraction) from "the LLM chose the right
-    file but the patch's REPLACE_BLOCK search missed" (mechanical failure,
-    not distraction). The patcher's per-file rejection diagnosis already
-    surfaces the search-miss reason to the next round, so escalating with
-    a judge-ignored banner on top causes the LLM to thrash between
-    "address the rejection" and "stop ignoring the judge".
-    """
-    if not judge_named:
-        return True  # nothing to enforce
-    judge_norm = [(p, os.path.basename(p)) for p in judge_named]
-    for r in patch_results:
-        success = getattr(r, "success", False)
-        no_op = getattr(r, "no_op", False)
-        if not include_attempts:
-            if not success or no_op:
-                continue
-        else:
-            # Attempt-mode counts no-ops too. A no-op on a judge-named file
-            # is not absence of effort — it is the model looking at the
-            # judge's target and reporting that nothing there needs to
-            # change. An identity REPLACE_BLOCK returns
-            # ``success=False, no_op=True`` (patcher.py ~1644), so the old
-            # ``if no_op: continue`` scored that as IGNORING the judge and
-            # escalated the banner to push harder at the same file.
-            #
-            # lumina-fresh-20260911-1107: forced onto
-            # ``birthday_service.py`` by Fix G, the model emitted
-            # search == replace four rounds running because
-            # ``list_upcoming()`` was in fact correct — the real defect was
-            # a test posting future-dated births. Every one of those
-            # rounds incremented judge_ignored_streak. The model was right
-            # and was penalised for saying so.
-            pass
-        f = str(getattr(r, "file", "") or "")
-        if not f:
-            continue
-        f_base = os.path.basename(f)
-        for j, j_base in judge_norm:
-            if f == j or f.endswith("/" + j) or j.endswith("/" + f):
-                return True
-            if f_base and j_base and f_base == j_base:
-                return True
-    return False
-
-
-# Fix I — openings that mark a reflection ``recommendation`` as something
-# the repair LLM structurally cannot do. The repair role's whole action
-# space is emitting patch blocks; it has no shell, cannot re-run the suite,
-# cannot change the build/test invocation, and cannot observe anything at
-# runtime. A recommendation phrased as an investigation step therefore
-# cannot be followed, but it is injected downstream as authoritative
-# direction all the same — so the round is spent and the diagnostics come
-# back identical. lumina session 01a079dc returned "Run pytest with -vv and
-# --log-cli-level=DEBUG to capture the full exception traceback" for five
-# consecutive rounds and tripped the low-signal HITL cap on it.
-_UNACTIONABLE_RECOMMENDATION_RE = re.compile(
-    r"^\s*(?:please\s+)?(?:first\s+|next\s+|then\s+)?"
-    r"(?:re-?run|run|execute|invoke|launch|"
-    r"investigate|inspect|examine|review|study|analy[sz]e|"
-    r"look\s+at|look\s+into|check|verify|confirm|determine|identify|"
-    r"debug|trace|diagnose|reproduce|observe|capture|measure|profile|"
-    r"print|log|enable\s+logging|add\s+logging|add\s+a?\s*breakpoint)\b",
-    re.IGNORECASE,
-)
-
-
-def _recommendation_is_unactionable(recommendation: str) -> bool:
-    """True when ``recommendation`` asks the repair LLM for an observation
-    rather than an edit.
-
-    Matched on the OPENING verb only, deliberately. The imperative that
-    starts the sentence is what the repair LLM acts on, and a mid-sentence
-    "check" is usually a qualifier on a real edit ("Edit foo.py:20 to check
-    for None before indexing") — matching those would reject good guidance.
-    An edit-shaped recommendation that merely mentions running tests
-    afterwards stays actionable.
-    """
-    return bool(_UNACTIONABLE_RECOMMENDATION_RE.match(recommendation or ""))
-
-
-#: The repair-reflection judge's verdict vocabulary. ONE definition, because
-#: it is stated in three places that have to agree: the judge's own
-#: ``output_spec``, this parser's acceptance check, and the schema hint the
-#: malformed-JSON repair re-prompts with. The hint drifted from the other two
-#: (no WORKING_HYPOTHESIS, wrong emptiness rule), so a repaired deferral came
-#: back as a different verdict entirely.
-_REFLECTION_VERDICTS: tuple[str, ...] = (
-    "PROGRESS", "DISTRACTION", "REGRESSION", "WORKING_HYPOTHESIS",
-)
-
-#: Verdicts allowed to omit ``real_blocker`` — the judge is signalling "trust
-#: the LLM's current direction". DISTRACTION / REGRESSION must name a blocker.
-_REFLECTION_VERDICTS_BLOCKER_OPTIONAL: tuple[str, ...] = (
-    "PROGRESS", "WORKING_HYPOTHESIS",
-)
-
-#: Optional keys the judge may add and the parser preserves. They are
-#: load-bearing: ``impl_file`` names the implementation module so a failing
-#: test is repaired in PRODUCTION rather than rewritten, and ``wrong_test``
-#: carries the proved contradiction. A repair prompt must never drop them.
-_REFLECTION_OPTIONAL_KEYS: tuple[str, ...] = ("impl_file", "wrong_test")
-
-
-def _reflection_verdict_schema_hint() -> str:
-    """The schema hint for the malformed-JSON repair, built from the same
-    constants the parser enforces so the two cannot drift apart."""
-    verdicts = ", ".join(f"'{v}'" for v in _REFLECTION_VERDICTS)
-    optional_blocker = " or ".join(
-        f"verdict='{v}'" for v in _REFLECTION_VERDICTS_BLOCKER_OPTIONAL
-    )
-    optional_keys = " and ".join(f"'{k}'" for k in _REFLECTION_OPTIONAL_KEYS)
-    return (
-        f"A JSON object with three required keys: 'verdict' (one of "
-        f"{verdicts}), 'real_blocker' (string — the underlying reason the "
-        f"repair loop is stuck; may be empty only when {optional_blocker}), "
-        f"and 'recommendation' (string). PRESERVE the optional keys "
-        f"{optional_keys} with their values whenever the text carries them — "
-        f"they route the round to production repair and must never be "
-        f"dropped. Add no keys that are not already present."
-    )
-
-
-def _parse_repair_reflection_verdict(
-    raw: str,
-) -> Optional[dict[str, str]]:
-    """Parse the strict-JSON response from the repair-reflection judgment.
-
-    Returns a dict with keys ``verdict``, ``real_blocker``,
-    ``recommendation`` (all strings) when the response is well-formed,
-    or ``None`` on any parse failure / missing keys. The caller treats
-    None as "skip reflection injection, proceed as normal."
-    """
-    if not raw:
-        return None
-    text = raw.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
-        text = re.sub(r"\n?```\s*$", "", text)
-    try:
-        parsed = json.loads(text)
-    except (ValueError, TypeError):
-        logger.debug(
-            "[judgment:repair_reflection] Non-JSON verdict; skipping (raw=%r).",
-            text[:200],
-        )
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    verdict = str(parsed.get("verdict", "")).strip().upper()
-    # Fix B — WORKING_HYPOTHESIS is a new "hold judgement, let the LLM
-    # finish testing its upstream theory" verdict. Accepted here so the
-    # downstream repair loop treats it as a bounded PROGRESS-like state
-    # (no consecutive-distraction tick, no HITL escalation) for at most
-    # 2 rounds. See ``_maybe_promote_working_hypothesis_to_distraction``
-    # for the third-round cap.
-    if verdict not in _REFLECTION_VERDICTS:
-        return None
-    real_blocker = str(parsed.get("real_blocker", "")).strip()
-    recommendation = str(parsed.get("recommendation", "")).strip()
-    if not real_blocker and verdict not in _REFLECTION_VERDICTS_BLOCKER_OPTIONAL:
-        # PROGRESS and WORKING_HYPOTHESIS verdicts can omit the blocker
-        # (the judge is signalling "trust the LLM's current direction");
-        # DISTRACTION / REGRESSION must name it.
-        return None
-    # Escape-hatch placeholder guard — mirror of the prompt-side change.
-    # If the LLM shipped the literal ``<file>`` (or the ``<no location>``
-    # marker the harness uses when a diagnostic has no file field) still
-    # unsubstituted in ``real_blocker``, treat the sentence as broken and
-    # rewrite it to the plain fallback string. Downstream grounding logic
-    # already special-cases "insufficient data" text, so the rewritten
-    # form still routes correctly — it just no longer carries a template
-    # placeholder into logs, events, or system-message injections.
-    # See session 116667f5 where deepseek-v4-flash returned the literal
-    # ``<file>`` template because ``top_persisted_diagnostics`` was empty.
-    _placeholder_markers = ("<file>", "<no location>", "<file:line>")
-    if any(marker in real_blocker for marker in _placeholder_markers):
-        logger.warning(
-            "[judgment:repair_reflection] Escape-hatch template returned "
-            "with unsubstituted placeholder (%r); rewriting to plain "
-            "'insufficient data — no diagnostic locations available'.",
-            real_blocker[:200],
-        )
-        real_blocker = "insufficient data — no diagnostic locations available"
-    # Fix G — optional ``impl_file`` field, populated by the judge when
-    # the TEST-ASSERTION HINT fires. Absent on all non-test-assertion
-    # rounds. We do minimal sanitisation here (strip, reject placeholders
-    # and non-string) — the on-disk existence check happens in the
-    # seeder so we can drop hallucinated paths without penalising the
-    # rest of the verdict.
-    impl_file_raw = parsed.get("impl_file", "")
-    if isinstance(impl_file_raw, str):
-        impl_file = impl_file_raw.strip()
-        if impl_file and any(m in impl_file for m in _placeholder_markers):
-            impl_file = ""
-    else:
-        impl_file = ""
-    # Fix I — drop a recommendation the repair LLM cannot act on. The
-    # prompt forbids these shapes; this is the enforcement, because a judge
-    # that ignores the instruction still gets its text injected as a
-    # "REQUIRED ACTION" system message and still burns the round. Blanking
-    # it degrades the verdict to "verdict + real_blocker", which every
-    # downstream consumer already handles (recommendation is optional and
-    # frequently empty on PROGRESS). We do NOT reject the whole verdict:
-    # the verdict/real_blocker halves may still be sound and are what the
-    # low-signal and fixation detectors read.
-    if recommendation and _recommendation_is_unactionable(recommendation):
-        logger.warning(
-            "[judgment:repair_reflection] Dropping unactionable "
-            "recommendation (%r) — it asks the repair LLM to run or "
-            "investigate something, and the repair role can only emit "
-            "patch blocks. Verdict and real_blocker are kept.",
-            recommendation[:200],
-        )
-        try:
-            from harness.observability import emit_event as _emit_unact
-            _emit_unact(
-                "reflection_recommendation_unactionable",
-                verdict=verdict,
-                recommendation=recommendation[:300],
-                real_blocker=real_blocker[:300],
-            )
-        except Exception:  # noqa: BLE001
-            pass
-        recommendation = ""
-    result = {
-        "verdict": verdict,
-        "real_blocker": real_blocker,
-        "recommendation": recommendation,
-    }
-    if impl_file:
-        result["impl_file"] = impl_file
-    # Only requested alongside a PROVED CONTRADICTION; repair_node checks it
-    # against the proof's own test list before acting on it.
-    wrong_test = parsed.get("wrong_test", "")
-    if isinstance(wrong_test, str) and wrong_test.strip() and not any(
-        m in wrong_test for m in _placeholder_markers
-    ):
-        result["wrong_test"] = wrong_test.strip().split("::", 1)[0]
-    return result
 
 
 def _workspace_has_source_files(
@@ -18325,9 +15917,8 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     # the fingerprint of shared-state pollution (module-level singletons,
     # ``@lru_cache`` clients, asyncio-loop-scoped transports, mutable
     # conftest fixtures). Without this signal the repair LLM keeps
-    # patching the endpoint under test — where the bug is NOT — and the
-    # reflection judge keeps flagging DISTRACTION because the fix must
-    # touch shared state elsewhere. Cost: one extra pytest invocation
+    # patching the endpoint under test — where the bug is NOT: the fix
+    # must touch shared state elsewhere. Cost: one extra pytest invocation
     # (~2-5s) gated on the strict "exactly 1 failure" filter so it can't
     # fan out on broad regressions. Results cached in loop_counter so
     # subsequent compile rounds don't re-pay if the nodeid recurs.
@@ -18342,7 +15933,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
                 _iso_exc,
             )
         # Layer 3b — heavier debug re-run, gated on same-nodeid streak +
-        # reflection-flagged distraction. Runs AFTER the isolation
+        # a rebuild that made no progress. Runs AFTER the isolation
         # helper so ``_nodeid_streak`` is up to date. If the isolation
         # step already attached a pollution hint, Layer 3b still fires
         # (they attach to the same diagnostic; both bodies are useful).
@@ -18529,7 +16120,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     # different (usually better-covering) build_command, swap it in
     # place. The next compile uses the new command; if the missing dep
     # is genuinely absent from every manifest the streak keeps ticking
-    # and the same_missing_dep_limit HITL fires as before.
+    # and the same_missing_dep stop fires as before.
     #
     # Rationale: the HITL trigger already had auto-rewire, but only
     # AFTER hitting the streak cap and forcing an auto-resume — costing
@@ -18932,13 +16523,8 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
         # Anything appended after this point reflects a real drift between
         # what tests verified and what's on disk.
         return_dict["pending_mutations"] = []
-        # No file is stuck once the build is green. The miss counts, the
-        # recovery ledger and any pending signal go together: dropping only the
-        # signal would leave a file marked as already recovered, and its next
-        # failure would reach HITL without ever getting the rewrite round.
+        # No file is stuck once the build is green.
         loop_counter["replace_block_misses_per_file"] = {}
-        loop_counter["stuck_rewrite_recovery_attempted"] = []
-        return_dict["stuck_rewrite_signal_paths"] = []
         loop_counter.pop("test_edit_refusals_per_file", None)
         # Phase K — mark batch-mode's compile gate as passed so
         # ``route_after_story_loop`` skips re-running this chain on a
@@ -18957,7 +16543,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     # Emit the loop_counter as an observability event so post-mortem grep
     # of ~/.harness/logs/<session>.jsonl surfaces the stall-tracking
     # counters (consecutive_zero_patch_rounds, replace_block_misses_per_file,
-    # cheap_shots_taken, total_repairs, ...) without having to reconstruct
+    # repair_history, total_repairs, ...) without having to reconstruct
     # them from bump-site log lines. Compiler_node is the natural per-round
     # heartbeat — it fires between every patch+repair cycle, so the LAST
     # snapshot in a session is close to final state and INTERMEDIATE ones
@@ -18980,25 +16566,6 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     return return_dict
 
 
-# Keys wiped by :func:`_reset_stall_tripwires_on_progress`. Every counter
-# here is a "how many rounds in a row has this bad pattern persisted"
-# tripwire that ``route_after_compiler`` / ``route_after_patching``
-# consult to short-circuit to HITL. Any signal of real forward progress
-# (green build, successful code_review re-patch, successful patching
-# round) invalidates them: the loop is by definition NOT stuck any more.
-#
-# ``no_progress_repairs`` sits in this list because ``route_after_
-# compiler`` (line ~14138) escalates to HITL when it reaches
-# ``max_iterations`` — same stale-counter false positive as
-# ``consecutive_zero_patch_rounds`` before commit 5c47b81. Repair_node
-# resets it inline when a round shrinks the fingerprint set, but a
-# green compile / code_review re-patch bypasses repair_node entirely
-# and would otherwise leave the counter at its pre-progress value; on
-# the next compile fail the router re-fires HITL without a repair
-# round ever running.
-# ``cheap_shots_taken`` sits here for the same reason at a smaller
-# scale — see :func:`_reset_stall_tripwires_on_progress` docstring for
-# the cost story.
 # Canonical tuple lives in harness.loop_counter_keys — shared with the
 # two HITL-resume reset sites in cli.py so the key lists cannot drift.
 from harness.loop_counter_keys import STALL_TRIPWIRE_KEYS as _STALL_TRIPWIRE_KEYS  # noqa: E402 — re-export at former def site
@@ -19040,188 +16607,134 @@ def _reset_stall_tripwires_on_progress(loop_counter: dict[str, Any]) -> None:
 
     Called by ``compiler_node`` on ``exit_code == 0`` and by
     ``code_review_node`` when the re-patch pass lands ≥1 real patch.
-    Both events prove the loop is not stuck any more, so the counters
-    that would otherwise short-circuit to HITL should reset.
-
-    Fix for session cec4d124 HITL#4: ``consecutive_zero_patch_rounds``
-    carried its ``2`` across HITL#3 resume → green compile → code_review
-    re-patch (3/3 files) → compile-fail. ``route_after_compiler`` saw
-    the stale ``2`` and escalated to HITL despite the intervening real
-    progress. The reset now fires on both green build and code_review
-    re-patch so the counter cannot survive a period of visible progress.
-
-    Mirrors the reset ``patching_node`` (graph.py ~L4113) and
-    ``repair_node`` (graph.py ~L11998) already do inline on
-    ``real_success_count > 0``; extracted here so the two out-of-loop
-    reset sites (compiler + code_review) share the same key list and
-    rationale and future tripwire additions land in exactly one place.
-
-    The same-failure count goes too: progress ends the stretch it measured.
-
-    ``cheap_shots_taken`` reset here is the "one-and-done cost fix"
-    (audit finding #7): the counter otherwise accumulates across the
-    whole session, so a session that spent 4 cheap rounds on failure
-    #1 immediately escalates to the reasoning model on the first
-    attempt of failure #2 even though the intervening green build
-    proves the earlier stretch of cheap-model burn was resolved. A
-    fresh failure episode should get a fresh cheap-shot budget.
+    Both end the repair episode: what the next failing build shows is a new
+    failure, not more of the old one (session cec4d124 stopped on a count
+    carried across a green build).
     """
     for key in _STALL_TRIPWIRE_KEYS:
         loop_counter[key] = 0
-    loop_counter.pop("repair_failure_identity", None)
-    loop_counter.pop("repair_same_failure_rounds", None)
+    repair_control.reset(loop_counter)
 
 
-def _repair_budget_warning(total_repairs: int, cap: int) -> Optional[str]:
-    """Return a soft system-message warning when repair iterations are
-    running out (audit #19).
 
-    The harness already enforces ``cap`` as a hard ceiling — past it the
-    router moves to HITL. The warning fires at the last two iterations
-    (``remaining <= 2``) so the LLM has a chance to adjust strategy
-    *before* it gets cut off. A model that knows it's near the wall
-    favours small surgical edits over rewrites, which is exactly the
-    right move late in a run.
-
-    Returns ``None`` when there's still slack. The 2-step ramp (medium
-    warning at remaining==2, hard warning at remaining==1) gives the
-    model a chance to register the signal before the final attempt.
-    """
-    if cap <= 0:
-        return None
-    remaining = cap - total_repairs
-    if remaining <= 0 or remaining > 2:
-        return None
-    if remaining == 1:
-        return (
-            "[System budget warning] This is the LAST repair iteration "
-            "before the harness routes to human intervention. Emit the "
-            "smallest possible patch that fixes the failing diagnostic — "
-            "no refactors, no rewrites, no speculative cleanups. If the "
-            "fix is uncertain, prefer a narrow change over a broad one."
-        )
-    return (
-        "[System budget warning] 2 repair iterations remain before the "
-        "harness escalates. Favour focused, surgical fixes over broad "
-        "changes. If the same error keeps recurring across attempts, "
-        "narrow the scope rather than widening it."
-    )
-
-
-def _detect_fixation_files(
+async def _second_opinion(
+    state: AgentState,
     loop_counter: dict[str, Any],
-    *,
-    threshold: int = 3,
-    window: int = 5,
-) -> list[tuple[str, int]]:
-    """Return files edited in ≥``threshold`` of the last ``window`` rounds.
+    decision: "repair_control.Decision",
+) -> tuple[Optional[dict[str, str]], str, float]:
+    """``(opinion, notice, budget left)`` for a failure that has not moved.
 
-    Reads :func:`_record_file_modification_history`'s per-file entries.
-    A round counts if the entry recorded a successful, non-no-op patch
-    (i.e. the LLM actually changed the file that round). Returned list
-    is ``(path, rounds_touched)`` sorted by rounds_touched descending;
-    empty when nothing crosses the threshold.
-
-    The window/threshold defaults are chosen so a legitimate 2-round
-    incremental fix on one file never trips this signal — 3+ rounds on
-    the same file with the loop stalled is the fixation shape the
-    caller is looking for.
+    The notice is what the harness recorded about the rounds so far. The
+    opinion is a cheap model's reading of the failing code, kept under
+    ``loop_counter["last_reflection_verdict"]`` for the next round, the test
+    author and the post-mortem. Both are empty while repair is making progress.
     """
-    hist_raw = loop_counter.get("file_modification_history")
-    if not isinstance(hist_raw, dict) or not hist_raw:
-        return []
-    latest_round = 0
-    for entries in hist_raw.values():
-        if not isinstance(entries, list):
-            continue
-        for entry in entries:
-            if isinstance(entry, (list, tuple)) and entry:
-                try:
-                    r = int(entry[0])
-                    if r > latest_round:
-                        latest_round = r
-                except (TypeError, ValueError):
-                    continue
-    if latest_round <= 0:
-        return []
-    lower = max(1, latest_round - window + 1)
-    out: list[tuple[str, int]] = []
-    for path, entries in hist_raw.items():
-        if not isinstance(path, str) or not isinstance(entries, list):
-            continue
-        rounds: set[int] = set()
-        for entry in entries:
-            if not isinstance(entry, (list, tuple)) or len(entry) < 4:
-                continue
-            try:
-                rnd = int(entry[0])
-            except (TypeError, ValueError):
-                continue
-            success = bool(entry[2])
-            no_op = bool(entry[3])
-            if not success or no_op:
-                continue
-            if lower <= rnd <= latest_round:
-                rounds.add(rnd)
-        if len(rounds) >= threshold:
-            out.append((path, len(rounds)))
-    out.sort(key=lambda x: (-x[1], x[0]))
-    return out
-
-
-def _format_fixation_breaker_message(
-    fixated: list[tuple[str, int]],
-) -> str:
-    """Compose the fixation-breaker system message.
-
-    Names the fixated file(s) with round counts and steers the LLM
-    toward the code the failing test invokes. Empty when the fixated
-    list is empty; single-file phrasing when there's exactly one.
-    """
-    if not fixated:
-        return ""
-    top = fixated[:3]
-    if len(top) == 1:
-        path, count = top[0]
-        subject = f"`{path}` (edited in {count} recent rounds)"
-    else:
-        subject = "these files (edited in the recent rounds shown): " + ", ".join(
-            f"`{path}` ×{count}" for path, count in top
-        )
-    return (
-        "[Fixation-breaker] You have been repeatedly editing "
-        f"{subject}, but the failing-test count is not going down. "
-        "The bug is very likely NOT in the file(s) you keep patching. "
-        "For this round, do the following BEFORE emitting any patch:\n"
-        "  1. Look at the `Code under test` section (if present) — the "
-        "production symbols named there are what the failing test "
-        "actually invokes. The bug is probably in one of those "
-        "definitions, not in the test or the file you keep touching.\n"
-        "  2. Walk the callers section for the file(s) above. If a "
-        "caller passes different inputs than the test expects, the "
-        "caller — not the file above — is where to patch.\n"
-        "  3. If after tracing you still believe the fix belongs in a "
-        "file above, name a CONCRETE, DIFFERENT hypothesis than the "
-        "previous rounds. Repeating the same-shape edit will not "
-        "converge; emit READ_FILE against a plausible sibling instead "
-        "and stop this round if nothing else is warranted."
+    budget = float(state.get("budget_remaining_usd", 0.0) or 0.0)
+    gateway = get_gateway()
+    config = getattr(gateway, "config", None)
+    workspace = str(state.get("workspace_path") or "")
+    cycling = _cycling_files(loop_counter)
+    proof = loop_counter.get("oscillation_contradiction")
+    patches = loop_counter.get("last_round_patches")
+    errors = [
+        dict(e) for e in state.get("compiler_errors") or []
+        if isinstance(e, dict)
+        and str(e.get("severity", "error")).lower() != "warning"
+    ]
+    # What outlived the last round first: that is what is stuck.
+    before = set(state.get("prior_diag_fingerprints") or [])
+    errors.sort(key=lambda e: _diagnostic_fingerprint(e) not in before)
+    top = errors[:3]
+    imports: list[str] = []
+    importers: list[str] = []
+    if decision.stalled >= 1 and top:
+        try:
+            imports, importers = _related_files_evidence(
+                workspace,
+                [str(e["file"]) for e in top if e.get("file")],
+                diagnostics=top,
+            )
+        except Exception:  # noqa: BLE001 — evidence only
+            logger.debug("[repair_node] related files failed", exc_info=True)
+    notice = repair_opinion.stuck_notice(
+        stalled=decision.stalled,
+        limit=repair_control.Limits.from_config(config).stall_rounds,
+        patches=patches,
+        cycling=cycling,
+        contradiction=proof,
+        importers=importers,
     )
+    if (
+        decision.stalled < 1 or not top or config is None
+        or not bool(getattr(config, "llm_judgment_repair_reflection", True))
+    ):
+        return None, notice, budget
+
+    test_source = (
+        _reflection_test_source_evidence(top, workspace)
+        if _top_error_is_test_assertion(top) else ""
+    )
+    source_dir = _missing_module_matches_workspace_source(errors, workspace)
+    prompt = repair_opinion.build_prompt(
+        errors=top,
+        patches=patches,
+        failing_code=_reflection_failing_code(
+            errors, workspace, int(getattr(config, "judge_source_chars", 16000)),
+            skip=str(top[0].get("file") or "") if test_source else "",
+        ),
+        test_source=test_source,
+        build_output_tail=_slice_build_output_for_repair(str(
+            (state.get("node_state") or {}).get("last_build_output") or "")),
+        imports=imports,
+        importers=importers,
+        cycling=cycling,
+        contradiction=proof,
+        unresolved_source_dir=source_dir or "",
+        install_failure=_diagnostics_look_like_install_failure(errors),
+        # The first stalled round has no earlier opinion about this failure.
+        previous=loop_counter.get("last_reflection_verdict")
+        if decision.stalled >= 2 else None,
+    )
+    answer, left = await _maybe_judgment_llm(
+        prompt=prompt, budget_remaining_usd=budget,
+        purpose="repair_reflection", enabled=True,
+    )
+    if isinstance(left, (int, float)):
+        budget = float(left)
+    opinion = repair_opinion.parse(answer or "")
+    if opinion is None:
+        logger.info("[repair_node] The second opinion named no cause.")
+        return None, notice, budget
+    loop_counter["last_reflection_verdict"] = opinion
+    logger.info(
+        "[repair_node] Second opinion: %s", opinion["real_blocker"][:200])
+    try:
+        from harness.observability import emit_event as _emit
+        _emit(
+            "repair_reflection_verdict",
+            iteration=loop_counter.get("total_repairs", 0),
+            stalled=decision.stalled, **opinion,
+        )
+    except Exception:  # noqa: BLE001 — telemetry must not block
+        pass
+    return opinion, notice, budget
+
 
 
 async def repair_node(state: AgentState) -> dict[str, Any]:
     """
     Node 4: The Fixer.
 
-    Invoked when the compiler_node returns a non-zero exit code and the
-    loop_counter is under the throttle limit (3).
+    Invoked when a build or a later gate fails and ``repair_control.decide``
+    has a step left to take.
 
     Uses the configured repair model (repair_primary in .harness_config.json)
     with thinking mode enabled via the gateway to analyze structured compiler
     diagnostics and produce a targeted fix patch. Applies the resulting patches
     to disk immediately.
 
-    Increments the repair loop counter. If the counter hits the threshold,
-    the conditional edge will route to human_intervention_node instead.
+    Records how the round ended in the episode's history, which the router
+    reads after the next build.
     """
     logger.info("[repair_node] Analyzing compiler errors and preparing fix...")
     # For the cost of the whole iteration: judge, fan-out and reviewer calls
@@ -19235,764 +16748,18 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
     from harness.static_preflight import note_shown_to_repair
     note_shown_to_repair(loop_counter, state.get("compiler_errors") or [])
 
-    # Phase 1.1 — progress-based budget. The previous repair iteration's
-    # patches were applied, then compiler_node ran again; if the resulting
-    # fingerprint set is missing AT LEAST ONE fingerprint from the prior
-    # round, the previous round made real progress (some earlier error is
-    # gone). When this fails, we tick a separate ``no_progress_repairs``
-    # counter that route_after_compiler uses for the HITL gate, while
-    # ``total_repairs`` keeps incrementing for telemetry. Net effect: rounds
-    # that demonstrably move the failing-set forward don't count against the
-    # budget, so a session that improves 251 → 9 → 3 → 1 → 0 fits in budget
-    # even if it took 4 rounds, while a session that goes 3 → 3 → 3 hits
-    # HITL at the no_progress cap. The first repair iteration has no prior
-    # to compare against — credit it neutrally (don't tick no_progress).
-    prior_fps_set = set(state.get("prior_diag_fingerprints") or [])
-    current_fps_set = set(state.get("last_diag_fingerprints") or [])
-    prior_diag_count = int(state.get("prior_diag_count") or 0)
-    current_diag_count = int(state.get("last_diag_count") or 0)
-    is_first_iteration = loop_counter["total_repairs"] == 1
-    # The prior reading is uninformative when it has no fingerprints AND no
-    # diagnostic count — that means the previous compiler run failed before
-    # producing any parseable errors (e.g. crashed in `npm install` so the
-    # TS-compile diagnostics never materialised). Going from prior=0 to a
-    # non-zero current is the first real signal, not a regression — without
-    # this guard the no_progress counter ticks on the very round that
-    # finally surfaced real errors. Treat as neutral, same as the first
-    # iteration. See session 7c30bce2 for the original symptom.
-    has_meaningful_prior = bool(prior_fps_set) or prior_diag_count > 0
-    # Primary progress signal: at least one fingerprint that was in the
-    # prior set is NO LONGER in the current set. Set-difference, NOT
-    # cardinality shrinkage — a 1 → 1 transition where the identity
-    # changed (prior failure resolved, downstream failure surfaced by
-    # the same fix) counts as progress. Regressions where the new
-    # fingerprint was *introduced* by the round's patch (rather than
-    # uncovered by fixing the prior one) are caught downstream by the
-    # LLM judge's REGRESSION verdict. The name and log copy below say
-    # "advanced" rather than "shrank" because the set can advance without
-    # shrinking in cardinality — historically both were phrased as
-    # "shrank", which was misleading when the numbers were equal.
-    fps_advanced = bool(prior_fps_set - current_fps_set)
-    # Raw-count shrinkage is the secondary signal — when many tests share
-    # one fingerprint (e.g. 10 tests all hitting the same EDGAR-mock
-    # guard collapse to ONE ``RuntimeError::Real EDGAR HTTP call …``
-    # fingerprint), fixing tests one-at-a-time leaves the set the same
-    # size but reduces the raw count by 1. Without this signal the
-    # no_progress gate fires on a loop that's actually making real
-    # progress. Only counts as progress when there WAS a prior count to
-    # compare against (current_diag_count==0 means success — handled
-    # separately by the loop terminator).
-    count_shrank = (
-        prior_diag_count > 0
-        and current_diag_count > 0
-        and current_diag_count < prior_diag_count
-    )
-    prior_round_made_progress = fps_advanced or count_shrank
-    if is_first_iteration or not has_meaningful_prior:
-        prior_round_made_progress = True  # neutral; nothing to evaluate yet
-    if not prior_round_made_progress:
-        loop_counter["no_progress_repairs"] = (
-            loop_counter.get("no_progress_repairs", 0) + 1
-        )
-        logger.info(
-            "[repair_node] Prior repair resolved no prior fingerprint AND "
-            "did not shrink raw count (fps prior=%d/current=%d shared=%d; "
-            "count prior=%d/current=%d). no_progress_repairs=%d.",
-            len(prior_fps_set), len(current_fps_set),
-            len(prior_fps_set & current_fps_set),
-            prior_diag_count, current_diag_count,
-            loop_counter["no_progress_repairs"],
-        )
-    else:
-        # Reset on progress so non-consecutive stalls don't accumulate.
-        # Matches the spirit of consecutive_zero_patch_rounds: a stretch
-        # of progress earns back the budget.
-        if loop_counter.get("no_progress_repairs", 0) > 0:
-            if fps_advanced:
-                _resolved = sorted(prior_fps_set - current_fps_set)
-                _resolved_preview = ", ".join(_resolved[:3]) + (
-                    f" (+{len(_resolved) - 3} more)"
-                    if len(_resolved) > 3 else ""
-                )
-                _signal_msg = (
-                    "prior fingerprint(s) no longer present: "
-                    + _resolved_preview
-                )
-            else:
-                _signal_msg = "raw diagnostic count shrank"
-            logger.info(
-                "[repair_node] Progress signal — %s (fps prior=%d → "
-                "current=%d; count prior=%d → current=%d). Resetting "
-                "no_progress_repairs from %d to 0.",
-                _signal_msg,
-                len(prior_fps_set), len(current_fps_set),
-                prior_diag_count, current_diag_count,
-                loop_counter["no_progress_repairs"],
-            )
-        loop_counter["no_progress_repairs"] = 0
+    # One history, one decision (ADR-0023). Until this round says how it
+    # ended, it counts as one that changed nothing.
+    history = _repair_history(state)
+    decision = _repair_decision(state, history)
+    loop_counter[repair_control.KEY] = repair_control.record(
+        history, repair_control.UNLANDED)
 
-    # Phase 2.2 — per-round repair reflection. Cheap LLM judges whether
-    # the PREVIOUS round actually addressed the highest-priority error.
-    # When it didn't (verdict = DISTRACTION or REGRESSION), the verdict's
-    # ``real_blocker`` is injected as a system message into the upcoming
-    # dispatch so the repair LLM sees a second opinion before it writes
-    # its next patches. Only runs from iteration 2 onward — iteration 1
-    # has nothing to reflect on. Strictly fail-open: any error in the
-    # reflection path leaves repair behavior unchanged.
-    reflection_verdict: Optional[dict[str, str]] = None
-    if (
-        not is_first_iteration
-        and bool(prior_fps_set)  # need a prior to compare against
-    ):
-        gw_for_reflection = get_gateway()
-        reflection_enabled = bool(
-            gw_for_reflection is not None
-            and getattr(
-                gw_for_reflection.config,
-                "llm_judgment_repair_reflection",
-                True,
-            )
-        )
-        if reflection_enabled:
-            # Diff the fingerprint sets and grab a few top persistent
-            # error messages for the prompt body. The fingerprint sets
-            # use Phase 3(a) normalisation; re-normalise when matching
-            # against raw compiler_errors so quoted-span variants align.
-            resolved = sorted(prior_fps_set - current_fps_set)
-            persisted = sorted(current_fps_set & prior_fps_set)
-            new_fps = sorted(current_fps_set - prior_fps_set)
-            # Phase 2.2 fix A — pass full diagnostic dicts (with file/line)
-            # so the reflection LLM can ground its answer in real locations
-            # instead of hallucinating file/symbol names to satisfy the
-            # earlier "cite a file/symbol" prompt demand.
-            top_persisted_diagnostics: list[dict[str, Any]] = []
-            _seen_fps: set[str] = set()
-            _reflection_errors: list[DiagnosticObjectDict] = (
-                state.get("compiler_errors", []) or []
-            )
-            for err in _reflection_errors:
-                code = str(err.get("error_code", "?"))
-                msg = str(err.get("message", ""))
-                fp = f"{code}::{_normalize_diagnostic_message(msg)}"
-                if fp in persisted and fp not in _seen_fps:
-                    _seen_fps.add(fp)
-                    top_persisted_diagnostics.append(dict(err))
-                if len(top_persisted_diagnostics) >= 3:
-                    break
-            # Bug A fix — when no diagnostic is persisted (every failure this
-            # round is fresh, e.g. after a recent patch broke a new test), the
-            # judge would previously receive an empty ``top_persisted_diagnostics``
-            # list and fall back to the "insufficient data — no diagnostic
-            # locations available" sentinel, even though ``compiler_errors``
-            # actually carried locations. That drove the ciod session 54f4eaf2
-            # loop: pytest kept surfacing 2 fresh diagnostics/round with
-            # file:line info, the judge kept saying "no locations", the repair
-            # LLM kept guessing. Fall back to the top-3 fresh diagnostics with
-            # a real file field so the judge has SOMETHING to ground on. Prefer
-            # entries whose file field is a real path (not the ``<no location>``
-            # placeholder or a bare-code stub).
-            if not top_persisted_diagnostics:
-                for err in _reflection_errors:
-                    f = str(err.get("file", "") or "").strip()
-                    if not f or f.startswith("<"):
-                        continue
-                    top_persisted_diagnostics.append(dict(err))
-                    if len(top_persisted_diagnostics) >= 3:
-                        break
-                if top_persisted_diagnostics:
-                    logger.info(
-                        "[repair_node] No diagnostics were in the persisted "
-                        "intersection this round; passing %d fresh "
-                        "diagnostic(s) with file locations to the judge so "
-                        "it can ground on real anchors instead of emitting "
-                        "the 'insufficient data' sentinel.",
-                        len(top_persisted_diagnostics),
-                    )
-            persistent_errors_for_scoring = [
-                err for err in _reflection_errors
-                if (str(err.get("error_code", "?")) + "::" +
-                    _normalize_diagnostic_message(str(err.get("message", ""))))
-                in persisted
-            ]
-            install_failure_likely = _diagnostics_look_like_install_failure(
-                # Score against the FULL persistent failing-set, not just
-                # the top-3 we show — the heuristic should see the whole
-                # distribution before deciding the pattern.
-                persistent_errors_for_scoring,
-            )
-            # Detect the sub-case where the "missing" module is actually a
-            # workspace source dir — a wiring/CWD failure, not an install
-            # failure. Suppress the install-failure hint here so the judge
-            # doesn't send the repair LLM to add a source dir name to
-            # requirements.txt (session 3193a24f burned 3 rounds on this).
-            _workspace_for_wiring = state.get("workspace_path") or ""
-            path_wiring_module = _missing_module_matches_workspace_source(
-                persistent_errors_for_scoring, _workspace_for_wiring,
-            )
-            if path_wiring_module:
-                install_failure_likely = False
-                logger.info(
-                    "[repair_node] Reflection input flagged as PATH/WIRING "
-                    "failure (missing module %r is a workspace source dir). "
-                    "Judge prompt will include the wiring hint and suppress "
-                    "the install-failure hint.",
-                    path_wiring_module,
-                )
-                try:
-                    from harness.observability import emit_event as _emit
-                    _emit(
-                        "repair_reflection_path_wiring_detected",
-                        module=path_wiring_module,
-                        persisted_count=len(persistent_errors_for_scoring),
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-            elif install_failure_likely:
-                logger.info(
-                    "[repair_node] Reflection input flagged as likely "
-                    "install/environment failure (majority of persistent "
-                    "errors are missing-module / unresolved-import). "
-                    "Judge prompt will include the install-failure hint."
-                )
-            # Fix A — pass the accumulated judge-vs-LLM disagreement
-            # history so the reflection prompt can escalate to a
-            # WORKING_HYPOTHESIS ask when the LLM has consistently
-            # patched a different file than the judge named. Empty on
-            # PROGRESS rounds (cleared upstream), so the block only
-            # renders on the second consecutive disagreement.
-            _judge_disagreement_history_raw = loop_counter.get(
-                "judge_disagreement_history",
-            )
-            _judge_disagreement_history = (
-                _judge_disagreement_history_raw
-                if isinstance(_judge_disagreement_history_raw, list)
-                else []
-            )
-            _judge_ignored_streak = int(
-                loop_counter.get("judge_ignored_streak", 0) or 0
-            )
-            # Anti-repetition wiring: feed the judge its OWN last-round
-            # verdict so it can textually detect when it's about to
-            # restate the same narrative. Persisted below after this
-            # round's verdict finalises. Missing on the first repair
-            # round (no prior); the prompt block renders empty then.
-            _prior_reflection = loop_counter.get("last_reflection_verdict")
-            if not isinstance(_prior_reflection, dict):
-                _prior_reflection = None
-            # Widened evidence: what the failing files import, and what
-            # imports them. Best-effort — an empty result just renders no
-            # RELATED FILES section.
-            _diag_files_for_ev = [
-                _f for _f in (
-                    str(_d.get("file", "") or "")
-                    for _d in (top_persisted_diagnostics or [])
-                    if isinstance(_d, dict)
-                ) if _f
-            ][:4]
-            try:
-                _related_imports, _related_importers = _related_files_evidence(
-                    str(state.get("workspace_path", "") or ""),
-                    _diag_files_for_ev,
-                    diagnostics=top_persisted_diagnostics,
-                )
-            except Exception:  # noqa: BLE001 — never block the judge
-                _related_imports, _related_importers = [], []
-            reflection_prompt = _build_repair_reflection_prompt(
-                prior_diagnostics_count=len(prior_fps_set),
-                current_diagnostics_count=len(current_fps_set),
-                resolved_fingerprints=resolved,
-                persisted_fingerprints=persisted,
-                new_fingerprints=new_fps,
-                top_persisted_diagnostics=top_persisted_diagnostics,
-                current_diagnostics=state.get("compiler_errors") or [],
-                source_chars=int(getattr(
-                    getattr(gw_for_reflection, "config", None),
-                    "judge_source_chars", 16000)),
-                install_failure_likely=install_failure_likely,
-                path_wiring_module=path_wiring_module,
-                build_output_tail=str(
-                    state.get("node_state", {}).get("last_build_output", "")
-                    or ""
-                ),
-                judge_disagreement_history=_judge_disagreement_history,
-                judge_ignored_streak=_judge_ignored_streak,
-                judge_target_noop_streak=int(
-                    loop_counter.get("judge_target_noop_streak", 0) or 0
-                ),
-                judge_target_noop_files=[
-                    f for f in (
-                        loop_counter.get("judge_target_noop_files") or []
-                    ) if isinstance(f, str) and f
-                ],
-                file_revert_streak=max(
-                    [int(loop_counter.get("file_revert_streak", 0) or 0)]
-                    + [
-                        int(v or 0) for v in (
-                            loop_counter.get("file_revert_counts") or {}
-                        ).values()
-                    ]
-                ),
-                file_revert_files=sorted({
-                    f for f in (
-                        loop_counter.get("file_revert_files") or []
-                    ) if isinstance(f, str) and f
-                } | {
-                    f for f, n in (
-                        loop_counter.get("file_revert_counts") or {}
-                    ).items() if isinstance(f, str) and int(n or 0) >= 2
-                }),
-                related_imports=_related_imports,
-                related_importers=_related_importers,
-                oscillation_contradiction=loop_counter.get(
-                    "oscillation_contradiction",
-                ),
-                prior_reflection_verdict=_prior_reflection,
-                prior_round_patches=loop_counter.get("last_round_patches"),
-                workspace_path=state.get("workspace_path") or "",
-            )
-            # Fix C — escalate the reflection judge to the reasoning
-            # model at the moment its cheap-mode verdict is most likely
-            # to be wrong. Two consecutive DISTRACTION verdicts means
-            # either (a) the LLM is genuinely stuck, in which case the
-            # smarter judge produces the same DISTRACTION cheaper than
-            # HITL, or (b) the cheap judge misread a plausible upstream
-            # fix as DISTRACTION, in which case the reasoning judge is
-            # what unblocks the loop. Either way, ~$0.03 well spent.
-            _reflection_escalate = int(
-                loop_counter.get("consecutive_distraction_rounds", 0) or 0
-            ) >= 2
-            if _reflection_escalate:
-                logger.info(
-                    "[repair_node] Escalating reflection judge to reasoning "
-                    "model (consecutive_distraction_rounds=%d).",
-                    loop_counter.get("consecutive_distraction_rounds", 0),
-                )
-            verdict_raw, new_budget = await _maybe_judgment_llm(
-                prompt=reflection_prompt,
-                budget_remaining_usd=state.get("budget_remaining_usd", 0.0),
-                purpose="repair_reflection",
-                enabled=True,
-                escalate_to_reasoning=_reflection_escalate,
-            )
-            # Persist the (possibly reduced) budget back to state so the
-            # main repair dispatch sees the up-to-date number.
-            if isinstance(new_budget, (int, float)) and new_budget != state.get("budget_remaining_usd", 0.0):
-                state = cast(AgentState, dict(state))
-                state["budget_remaining_usd"] = float(new_budget)
-            reflection_verdict = _parse_repair_reflection_verdict(verdict_raw or "")
-            # One-shot JSON-repair when the verdict didn't parse — the
-            # judge often produced signal but wrapped it wrong. Better
-            # to spend one small judgment call than to silently drop
-            # the reasoning.
-            if reflection_verdict is None and (verdict_raw or "").strip():
-                _gw = get_gateway()
-                if _gw is not None:
-                    from harness.gateway import NodeRole as _NodeRole
-                    async def _reflection_repair_dispatch(msgs, bud):
-                        return await _gw.dispatch(
-                            messages=list(msgs),
-                            role=_NodeRole.JUDGMENT,
-                            cache_family='judgment:reflection_repair_dispatch',
-                            budget_remaining_usd=bud,
-                        )
-                    # Built from the same constants the parser enforces —
-                    # this hint had drifted from both the judge's output_spec
-                    # and the parser. See _REFLECTION_VERDICTS.
-                    _reflection_schema = _reflection_verdict_schema_hint()
-                    repaired_verdict, repaired_budget = await _repair_malformed_json(
-                        raw_text=verdict_raw or "",
-                        schema_hint=_reflection_schema,
-                        dispatch=_reflection_repair_dispatch,
-                        budget_remaining_usd=state.get("budget_remaining_usd", 0.0),
-                        purpose="repair_reflection",
-                    )
-                    if isinstance(repaired_budget, (int, float)) and repaired_budget != state.get("budget_remaining_usd", 0.0):
-                        state = cast(AgentState, dict(state))
-                        state["budget_remaining_usd"] = float(repaired_budget)
-                    if isinstance(repaired_verdict, dict):
-                        reflection_verdict = _parse_repair_reflection_verdict(
-                            json.dumps(repaired_verdict)
-                        )
-            if reflection_verdict:
-                logger.info(
-                    "[repair_node] Reflection verdict: %s. Blocker: %s",
-                    reflection_verdict["verdict"],
-                    reflection_verdict["real_blocker"][:200],
-                )
-                # Consecutive-DISTRACTION circuit breaker. The existing
-                # ``no_progress_repairs`` gate resets on any fingerprint
-                # shrinkage, so an LLM that oscillates the failing set
-                # never trips it. This counter listens to the reflection
-                # verdict directly: DISTRACTION/REGRESSION ticks it up,
-                # PROGRESS resets it. ``route_after_compiler`` consults
-                # the counter against ``max_consecutive_distraction_rounds``
-                # and escalates to HITL when it saturates.
-                _v = reflection_verdict["verdict"]
-                # Frozen BEFORE the WH streak-cap promotion below mutates
-                # reflection_verdict in place — the calibration emit must
-                # record what the judge actually issued, not what the
-                # harness promoted it to.
-                _judge_issued_verdict = str(reflection_verdict.get("verdict") or "")
-                _low_signal = _reflection_verdict_is_low_signal(reflection_verdict)
-                # Was the PREVIOUS round's zero-byte outcome the patcher's
-                # doing rather than the LLM's? ``last_round_patches`` is
-                # the same fact the judge was shown; it is read here so
-                # the circuit breaker stops counting tooling failures as
-                # wrong-direction rounds. See
-                # ``_prior_round_was_patcher_blocked``.
-                _patcher_blocked = _prior_round_was_patcher_blocked(
-                    loop_counter.get("last_round_patches")
-                )
-                try:
-                    _gw_pb_cfg = getattr(get_gateway(), "config", None)
-                except Exception:  # noqa: BLE001
-                    _gw_pb_cfg = None
-                _max_patcher_blocked = int(getattr(
-                    _gw_pb_cfg,
-                    "max_consecutive_patcher_blocked_rounds",
-                    3,
-                ) or 3)
-                _patcher_blocked_streak = int(
-                    loop_counter.get("consecutive_patcher_blocked_rounds", 0)
-                    or 0
-                )
-                if not _patcher_blocked and _patcher_blocked_streak:
-                    # The patcher is landing patches again — this streak
-                    # must not leak into an unrelated later stall, or the
-                    # bound fires on a round that was never blocked.
-                    logger.info(
-                        "[repair_node] patcher landed a patch — resetting "
-                        "consecutive_patcher_blocked_rounds from %d to 0.",
-                        _patcher_blocked_streak,
-                    )
-                    loop_counter["consecutive_patcher_blocked_rounds"] = 0
-                    _patcher_blocked_streak = 0
-                # Fix B — WORKING_HYPOTHESIS: judge is deferring on a
-                # plausible upstream fix. Does NOT tick the distraction
-                # counter (that would race us to HITL against a bet the
-                # judge itself asked us to give the LLM room to test).
-                # Bounded at ``_WORKING_HYPOTHESIS_STREAK_CAP`` (2 by
-                # default): a third consecutive WORKING_HYPOTHESIS is
-                # promoted to DISTRACTION so the LLM can't camp on an
-                # upstream theory indefinitely.
-                if _v == "WORKING_HYPOTHESIS":
-                    # The judge accepted the LLM/judge disagreement as a
-                    # plausible upstream fix — Fix A did its job.
-                    # Clear the tracker so a subsequent DISTRACTION on a
-                    # NEW disagreement starts fresh (streak counter must
-                    # not carry over into an unrelated future stuck loop).
-                    loop_counter["judge_ignored_streak"] = 0
-                    loop_counter.pop("judge_disagreement_history", None)
-                    _wh_streak = int(
-                        loop_counter.get("working_hypothesis_streak", 0) or 0
-                    ) + 1
-                    if _wh_streak > _WORKING_HYPOTHESIS_STREAK_CAP:
-                        # Cap hit — treat as DISTRACTION going forward.
-                        # Reset the WH streak so a future genuine
-                        # WORKING_HYPOTHESIS gets its full budget after
-                        # the LLM course-corrects.
-                        loop_counter["working_hypothesis_streak"] = 0
-                        loop_counter["consecutive_distraction_rounds"] = (
-                            loop_counter.get("consecutive_distraction_rounds", 0) + 1
-                        )
-                        # Mutate the verdict so downstream (banner,
-                        # seeder, routing) sees DISTRACTION consistently.
-                        reflection_verdict["verdict"] = "DISTRACTION"
-                        _v = "DISTRACTION"
-                        logger.warning(
-                            "[repair_node] WORKING_HYPOTHESIS streak hit "
-                            "cap (%d) — promoting to DISTRACTION. "
-                            "consecutive_distraction_rounds=%d.",
-                            _WORKING_HYPOTHESIS_STREAK_CAP,
-                            loop_counter["consecutive_distraction_rounds"],
-                        )
-                    else:
-                        loop_counter["working_hypothesis_streak"] = _wh_streak
-                        # Hold the distraction counter steady — this
-                        # verdict explicitly asked us NOT to escalate.
-                        logger.info(
-                            "[repair_node] WORKING_HYPOTHESIS (streak=%d/%d) "
-                            "— judge is deferring on a plausible upstream "
-                            "fix; consecutive_distraction_rounds held at %d.",
-                            _wh_streak, _WORKING_HYPOTHESIS_STREAK_CAP,
-                            loop_counter.get("consecutive_distraction_rounds", 0),
-                        )
-                elif (
-                    _v in {"DISTRACTION", "REGRESSION"}
-                    and not _low_signal
-                    and _patcher_blocked
-                    and _patcher_blocked_streak < _max_patcher_blocked
-                ):
-                    # The round changed zero bytes because the PATCHER
-                    # refused every block, not because the repair LLM
-                    # went off-target. Ticking the distraction counter
-                    # here is how lumina run 01a21db1 reached
-                    # UNSATISFIABLE_TEST on two correct tests: three
-                    # rejected patches on one file saturated the counter
-                    # and the forced escape overrode the production-fault
-                    # veto, triage and the model's own four declines.
-                    # Hold that counter; tick a bounded one instead so a
-                    # permanently unpatchable file still escalates.
-                    #
-                    # Note the harness ALREADY reasons this way about a
-                    # *model* zero-change round: the ASSERTED-CORRECT
-                    # branch reads byte-identical re-emission as "the file
-                    # is already correct, look elsewhere". Same
-                    # observable, opposite cause; only one was handled.
-                    loop_counter["consecutive_patcher_blocked_rounds"] = (
-                        _patcher_blocked_streak + 1
-                    )
-                    loop_counter["working_hypothesis_streak"] = 0
-                    logger.warning(
-                        "[repair_node] Reflection verdict %s, but every "
-                        "patch last round was REJECTED BY THE PATCHER "
-                        "(%s) — a tooling failure, not a wrong direction. "
-                        "Holding consecutive_distraction_rounds at %d; "
-                        "consecutive_patcher_blocked_rounds=%d/%d. The "
-                        "shared patch_feedback directive tells the model "
-                        "how to fix the anchor; blaming a test for an "
-                        "anchor it cannot match would be the wrong "
-                        "conclusion.",
-                        _v,
-                        ", ".join(
-                            f"{e.get('file')}: {e.get('outcome')}"
-                            for e in (
-                                loop_counter.get("last_round_patches") or []
-                            )[:3]
-                        ) or "no detail",
-                        loop_counter.get("consecutive_distraction_rounds", 0),
-                        loop_counter["consecutive_patcher_blocked_rounds"],
-                        _max_patcher_blocked,
-                    )
-                elif _v in {"DISTRACTION", "REGRESSION"} and not _low_signal:
-                    loop_counter["consecutive_distraction_rounds"] = (
-                        loop_counter.get("consecutive_distraction_rounds", 0) + 1
-                    )
-                    # A non-WH DISTRACTION/REGRESSION resets any prior
-                    # WH streak — the judge is back to naming a target.
-                    loop_counter["working_hypothesis_streak"] = 0
-                    logger.info(
-                        "[repair_node] consecutive_distraction_rounds=%d "
-                        "(verdict=%s).",
-                        loop_counter["consecutive_distraction_rounds"], _v,
-                    )
-                elif _v in {"DISTRACTION", "REGRESSION"} and _low_signal:
-                    # Fix B — the judge fell back to "insufficient data" (its
-                    # escape hatch for bare exception-type errors). The verdict
-                    # word oscillates on the failing-count delta but carries no
-                    # actionable content, so ticking the distraction circuit-
-                    # breaker would race us to HITL on noise instead of a real
-                    # distraction signal. Hold that counter steady.
-                    #
-                    # Fix D (session 116667f5 escalation) — but tick a SECOND
-                    # counter that measures how many consecutive rounds the
-                    # judge could not localize. When it hits the escalation
-                    # threshold the repair prompt injects the raw build-output
-                    # tail so the repair LLM sees the full pytest traceback
-                    # (assertion-rewrite lines, attribute values, etc.) that
-                    # the structured diagnostics lack. Without this the loop
-                    # was silently spinning until ``total_repairs`` ran out.
-                    loop_counter["consecutive_low_signal_rounds"] = (
-                        loop_counter.get("consecutive_low_signal_rounds", 0) + 1
-                    )
-                    logger.info(
-                        "[repair_node] Reflection verdict %s but real_blocker "
-                        "is the 'insufficient data' sentinel — holding "
-                        "consecutive_distraction_rounds at %d, "
-                        "consecutive_low_signal_rounds=%d.",
-                        _v,
-                        loop_counter.get("consecutive_distraction_rounds", 0),
-                        loop_counter["consecutive_low_signal_rounds"],
-                    )
-                else:  # PROGRESS — earn back the budget.
-                    # Finsearch session 44c5e194 root causes C1/C2: a
-                    # PROGRESS verdict that keeps naming the SAME file(s)
-                    # as the last few rounds is not real progress — the
-                    # LLM is oscillating on one wrong hypothesis (12
-                    # rounds all blaming "pytest running from subdir",
-                    # or COMPLETED/FAILED flip-flops on
-                    # test_ingestion.py:71). Track the hypothesis
-                    # fingerprint (referenced-files set) and don't reset
-                    # the distraction counter when the current
-                    # fingerprint overlaps recent ones.
-                    _ws_hp = state.get("workspace_path") or ""
-                    _fp = _hypothesis_fingerprint(reflection_verdict, _ws_hp)
-                    _recent_raw = loop_counter.get(
-                        "recent_hypothesis_fingerprints", []
-                    ) or []
-                    _recent: list[list[str]] = [
-                        list(r) for r in _recent_raw if isinstance(r, list)
-                    ]
-                    _streak = _same_hypothesis_streak(_fp, _recent)
-                    # Rolling window of 5 last fingerprints — enough to
-                    # detect the 6-round COMPLETED/FAILED oscillation and
-                    # the 12-round pytest-subdir loop without blowing up
-                    # state.
-                    if _fp:
-                        _recent = _recent[-4:] + [sorted(_fp)]
-                        loop_counter["recent_hypothesis_fingerprints"] = _recent
-                    loop_counter["same_hypothesis_streak"] = _streak
-                    # Delta gate: the LLM's PROGRESS verdict is a hypothesis
-                    # about the last round's patches. When the deterministic
-                    # fingerprint delta (fps_advanced or count_shrank) does
-                    # NOT confirm progress, the judge is over-optimistic —
-                    # treat this the same as the same-hypothesis fixation
-                    # case and hold consecutive_distraction_rounds instead
-                    # of resetting it. Without this, an unverified PROGRESS
-                    # resets the distraction counter every round, masking
-                    # the drift the counter is supposed to catch. See
-                    # finsearch session 48c1ca37 where a PROGRESS verdict
-                    # was followed by "no_progress_repairs=1" on the next
-                    # round with fingerprints unchanged (fps 1/1 shared=1,
-                    # count 6/6). Guarded by ``has_meaningful_prior`` so
-                    # the very first repair (no delta to check against)
-                    # still earns the reset.
-                    _delta_confirms_progress = (
-                        not has_meaningful_prior or prior_round_made_progress
-                    )
-                    if _streak < 2 and not _delta_confirms_progress:
-                        logger.warning(
-                            "[repair_node] PROGRESS verdict not confirmed by "
-                            "fingerprint delta (fps prior=%d/current=%d "
-                            "shared=%d; count prior=%d/current=%d). Judge "
-                            "is optimistic; deterministic signal disagrees. "
-                            "consecutive_distraction_rounds held at %d.",
-                            len(prior_fps_set), len(current_fps_set),
-                            len(prior_fps_set & current_fps_set),
-                            prior_diag_count, current_diag_count,
-                            loop_counter.get(
-                                "consecutive_distraction_rounds", 0,
-                            ),
-                        )
-                    elif _streak >= 2:
-                        # Two prior rounds of the same hypothesis + a
-                        # PROGRESS verdict targeting the same files = the
-                        # LLM is stuck on this narrative. Preserve the
-                        # distraction budget; do not reset. When the
-                        # streak clears the streak counter naturally
-                        # falls to 0 and the next PROGRESS resets as
-                        # normal.
-                        logger.warning(
-                            "[repair_node] PROGRESS verdict but same "
-                            "hypothesis (streak=%d, files=%s) — "
-                            "treating as continued fixation. "
-                            "consecutive_distraction_rounds held at %d.",
-                            _streak, sorted(_fp),
-                            loop_counter.get(
-                                "consecutive_distraction_rounds", 0,
-                            ),
-                        )
-                    else:
-                        if loop_counter.get(
-                            "consecutive_distraction_rounds", 0,
-                        ) > 0:
-                            logger.info(
-                                "[repair_node] Reflection verdict PROGRESS; "
-                                "resetting consecutive_distraction_rounds from "
-                                "%d to 0.",
-                                loop_counter["consecutive_distraction_rounds"],
-                            )
-                        loop_counter["consecutive_distraction_rounds"] = 0
-                    # Bug B fix — a PROGRESS verdict that is ITSELF low-signal
-                    # (the judge said "insufficient data — no diagnostic
-                    # locations available") is NOT progress. It's the judge
-                    # telling us it can't see anything. Previously the reset
-                    # below fired on every PROGRESS regardless of signal,
-                    # which meant ciod session 54f4eaf2 accumulated 21
-                    # consecutive PROGRESS+insufficient-data verdicts without
-                    # ever ticking the low-signal counter — the loop just
-                    # ground until HITL was tripped by other means. When the
-                    # PROGRESS is low-signal, tick the counter the same as a
-                    # low-signal DISTRACTION/REGRESSION so the HITL gate below
-                    # sees the streak.
-                    if _low_signal:
-                        loop_counter["consecutive_low_signal_rounds"] = (
-                            loop_counter.get("consecutive_low_signal_rounds", 0) + 1
-                        )
-                        logger.info(
-                            "[repair_node] Reflection verdict PROGRESS but "
-                            "real_blocker is the 'insufficient data' "
-                            "sentinel — NOT resetting low-signal streak "
-                            "(now %d). Judge cannot see the failing "
-                            "diagnostic; if this repeats, HITL will be "
-                            "escalated by the low_signal_verdict_loop gate.",
-                            loop_counter["consecutive_low_signal_rounds"],
-                        )
-                    else:
-                        if loop_counter.get("consecutive_low_signal_rounds", 0) > 0:
-                            logger.info(
-                                "[repair_node] Reflection verdict PROGRESS; "
-                                "resetting consecutive_low_signal_rounds from "
-                                "%d to 0.",
-                                loop_counter["consecutive_low_signal_rounds"],
-                            )
-                        loop_counter["consecutive_low_signal_rounds"] = 0
-                try:
-                    from harness.observability import emit_event as _emit
-                    _emit(
-                        "repair_reflection_verdict",
-                        iteration=loop_counter["total_repairs"],
-                        verdict=reflection_verdict["verdict"],
-                        real_blocker=reflection_verdict["real_blocker"][:500],
-                        recommendation=reflection_verdict["recommendation"][:500],
-                        prior_count=len(prior_fps_set),
-                        current_count=len(current_fps_set),
-                        consecutive_distraction_rounds=loop_counter.get(
-                            "consecutive_distraction_rounds", 0
-                        ),
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-                # Judge calibration: pair this verdict with the
-                # deterministic fingerprint-survival outcome computed at
-                # the top of this invocation — both evaluate the SAME
-                # previous round. Only emitted when the deterministic
-                # label was informative (not the neutral first-iteration
-                # / no-meaningful-prior credit). Aggregated by
-                # ``teane metrics`` into precision/recall for the judge.
-                try:
-                    if has_meaningful_prior and not is_first_iteration:
-                        from harness.observability import emit_event as _emit_cal
-                        # Classify against the verdict the judge ISSUED —
-                        # the WH streak cap may have promoted
-                        # reflection_verdict to DISTRACTION in place, and
-                        # calibrating the judge on a verdict the harness
-                        # wrote would poison the dataset.
-                        _issued = dict(reflection_verdict)
-                        _issued["verdict"] = _judge_issued_verdict
-                        _emit_cal(
-                            "judge_calibration",
-                            cell=_judge_calibration_cell(
-                                _issued,
-                                bool(prior_round_made_progress),
-                            ),
-                            verdict=_judge_issued_verdict,
-                            promoted_to=(
-                                str(reflection_verdict.get("verdict") or "")
-                                if str(reflection_verdict.get("verdict") or "")
-                                != _judge_issued_verdict else ""
-                            ),
-                            actual_progress=bool(prior_round_made_progress),
-                            fps_advanced=bool(fps_advanced),
-                            count_shrank=bool(count_shrank),
-                            iteration=loop_counter["total_repairs"],
-                            session_id=str(state.get("session_id") or ""),
-                        )
-                except Exception:  # noqa: BLE001 — telemetry never breaks repair
-                    pass
-                # Stash a compact copy of the FINAL verdict so the next
-                # round's reflection prompt can feed it back for anti-
-                # repetition. Length-capped so state stays bounded across
-                # long repair sessions.
-                loop_counter["last_reflection_verdict"] = {
-                    "verdict": str(reflection_verdict.get("verdict") or ""),
-                    "real_blocker": str(
-                        reflection_verdict.get("real_blocker") or ""
-                    )[:500],
-                    "recommendation": str(
-                        reflection_verdict.get("recommendation") or ""
-                    )[:500],
-                }
+    opinion, stuck_text, _budget_left = await _second_opinion(
+        state, loop_counter, decision)
+    if _budget_left != state.get("budget_remaining_usd", 0.0):
+        state = cast(AgentState, dict(state))
+        state["budget_remaining_usd"] = _budget_left
 
     # Failure-path memory cleanse: from the SECOND repair iteration onward,
     # trim the message list so iteration N's LLM call doesn't carry the bloat
@@ -20170,6 +16937,8 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
     # skip the LLM call entirely. Hand the routing back to compiler_node
     # for re-verification with the modified files in state.
     if applied_fixes and not unhandled:
+        loop_counter[repair_control.KEY] = repair_control.record(
+            history, repair_control.AUTOFIX)
         return {
             "messages": autofix_messages,
             "modified_files": autofix_modified_files,
@@ -20322,7 +17091,7 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
                     import_prefetch.append(_imp_rel)
                     if len(import_prefetch) >= 6:
                         break
-            # The judge's named blocker goes to the FRONT of the prefetch.
+            # The file the second opinion names goes to the FRONT of the prefetch.
             #
             # The import prefetch above is one hop from the failing test and
             # capped at 6, filled in iteration order. That is how
@@ -20341,34 +17110,23 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
             # round and already demonstrated relevant. Extending the cap is
             # also wrong — the prompt is over-fed as it is (median 67k
             # tokens in, 165 out).
-            _judge_named_prefetch: list[str] = []
-            try:
-                _jv = (state.get("loop_counter", {}) or {}).get(
-                    "last_reflection_verdict",
-                )
-                if isinstance(_jv, dict):
-                    _jtext = " ".join(
-                        str(_jv.get(k) or "")
-                        for k in ("real_blocker", "recommendation")
-                    )
-                    for _cand in _RE_WS_SOURCE_PATH.findall(_jtext):
-                        _cn = _normalize_ws_path(_cand, workspace_path)
-                        if not _is_workspace_source_path(_cn, workspace_path):
-                            continue
-                        if _cn in diag_files or _cn in _judge_named_prefetch:
-                            continue
-                        if not os.path.exists(
-                            os.path.join(workspace_path, _cn)
-                        ):
-                            continue
-                        _judge_named_prefetch.append(_cn)
-                        if len(_judge_named_prefetch) >= 3:
-                            break
-            except Exception:  # noqa: BLE001 — prefetch is best-effort
-                _judge_named_prefetch = []
+            _opinion_files: list[str] = []
+            for _cand in _RE_WS_SOURCE_PATH.findall(
+                " ".join((opinion or {}).values())
+            ):
+                _cn = _normalize_ws_path(_cand, workspace_path)
+                if (
+                    _cn not in _opinion_files
+                    and _is_workspace_source_path(_cn, workspace_path)
+                    and os.path.exists(os.path.join(workspace_path, _cn))
+                ):
+                    _opinion_files.append(_cn)
+            _opinion_files = _opinion_files[:3]
+            _judge_named_prefetch = [
+                f for f in _opinion_files if f not in diag_files]
             if _judge_named_prefetch:
                 logger.info(
-                    "[repair_node] Prefetching the judge's named file(s) %s "
+                    "[repair_node] Prefetching the second opinion's named file(s) %s "
                     "ahead of the import walk — they are the blocker this "
                     "round and may be more than one hop from the test.",
                     _judge_named_prefetch,
@@ -20442,32 +17200,10 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
                     "duplicate READ_FILE round trips: %s",
                     len(_reread_candidates), _reread_candidates,
                 )
-            # Persistent-blocker files get full-read treatment: the
-            # standard 6 KB truncation hides the failing line when it
-            # sits past the head of a large file (session badv74q2n
-            # stalled 4+ rounds on ``edgar.py:172`` because the prompt
-            # showed only lines 1-133 of a 250-line file). Any file the
-            # judge named in the previous round with a specific line is
-            # a candidate — lift the caps for exactly those paths so
-            # the failing line is visible.
-            _prev_named_lines_raw = list(
-                loop_counter.get("judge_named_file_lines_last_round") or []
-            )
-            _persistent_files: set[str] = set()
-            for _pair in _prev_named_lines_raw:
-                if isinstance(_pair, (list, tuple)) and len(_pair) == 2:
-                    _persistent_files.add(str(_pair[0]))
-            # Also lift caps for files named without a line — session
-            # bz4xcajwa stalled on ``backend/services/parser.py`` for 3+
-            # rounds where the judge only had a "missing symbol" error
-            # (no line number). The file-only persistence detection above
-            # promotes such files to the persistent set, so the same
-            # full-file rendering should apply to them.
-            for _f in loop_counter.get(
-                "judge_persistent_files_last_round"
-            ) or []:
-                if isinstance(_f, str) and _f:
-                    _persistent_files.add(_f)
+            # The files the second opinion names are shown whole: the ordinary
+            # truncation hides a line past the head of a large file (session
+            # badv74q2n: edgar.py:172, with lines 1-133 shown).
+            _persistent_files: set[str] = set(_opinion_files)
             # A failing test gets a WINDOW, not a full read. The promotion
             # above exists so the LLM can compose a REPLACE_BLOCK spanning
             # the failing line, and the default fix is in production code,
@@ -20677,39 +17413,15 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
             workspace_path, _conftest_chains,
             record_hashes_into=files_seen_by_llm,
         )
-    # Stuck-target recovery round. When repair_node's PREVIOUS iteration
-    # detected a file crossing the REPLACE_BLOCK stuck-target limit for
-    # the first time, it stamped ``state["stuck_rewrite_signal_paths"]``
-    # so ``route_after_compiler`` routes back here (instead of HITL) for
-    # exactly one recovery round. This mandate is stronger than the ≥2-
-    # miss "REWRITE_FILE UNLOCKED" grant below — it BANS surgical ops on
-    # the listed files this round and injects each file's current bytes
-    # so the LLM can produce a clean rewrite without another READ_FILE.
-    # Spent by the round that puts it in front of the model: the return at the
-    # end of this node replaces the channel. The returns above (preflight and
-    # autofix short-circuits) never reach the model and leave it pending.
-    _rewrite_signal_raw = state.get("stuck_rewrite_signal_paths")
-    _rewrite_signal_paths: list[str] = (
-        [str(p) for p in _rewrite_signal_raw]
-        if isinstance(_rewrite_signal_raw, list) else []
-    )
-    if _rewrite_signal_paths:
+    if decision.rewrite:
         logger.info(
-            "[repair_node] REWRITE_FILE-only recovery round for %s.",
-            _rewrite_signal_paths,
+            "[repair_node] Asking for %s whole: edits to it keep missing.",
+            list(decision.rewrite),
         )
         error_summary += _format_stuck_rewrite_mandate(
-            _rewrite_signal_paths, workspace_path,
+            list(decision.rewrite), workspace_path,
         )
-    # Fix #3: if any file has accumulated ≥ 2 consecutive REPLACE_BLOCK
-    # misses, force the LLM out of the pattern with an explicit "use a
-    # different operation" directive before the diagnostics.
-    _rb_per_file_raw = loop_counter.get("replace_block_misses_per_file")
-    error_summary += _format_replace_block_miss_directive(
-        _rb_per_file_raw if isinstance(_rb_per_file_raw, dict) else {}
-    )
-    # Sibling directive: REWRITE_FILE no-op fixation. Runs after the
-    # REPLACE_BLOCK section so the two blocks appear back-to-back when
+    # A file re-sent exactly as it already is.
     # the LLM has both patterns going on the same run.
     _rw_per_file_raw = loop_counter.get("rewrite_file_no_ops_per_file")
     error_summary += _format_rewrite_file_noop_directive(
@@ -20761,7 +17473,6 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
         return {
             "node_state": {"current_node": "repair", "error": "No gateway configured"},
             "loop_counter": loop_counter,
-            "stuck_rewrite_signal_paths": [],
         }
     # The same switch that puts "Native tool-use is ENABLED" into the shared
     # system prompt (_build_system_prompt). Repair must honour it, or it tells
@@ -20975,63 +17686,21 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
         if raw_output:
             error_summary += f"\n## Raw Build Output\n```\n{_slice_build_output_for_repair(raw_output)}\n```"
 
-    # Fix D — low-signal escalation. When the reflection judge returns the
-    # ``insufficient data — investigate <file>`` sentinel, the structured
-    # diagnostics alone are not enough for the repair LLM to converge
-    # (session 116667f5: 6 rounds spent guessing at the value
-    # ``session.is_active`` returned because the bare AssertionError
-    # message hid it). Inject the raw build-output tail alongside the
-    # structured summary so the LLM sees the full pytest traceback
-    # (assertion-rewrite lines, ``+  where`` value explanations,
-    # attribute traversals) that the parser cannot reduce to a single
-    # message.
-    #
-    # 2026-07-08 — threshold lowered from 2 to 1. The previous threshold
-    # waited for TWO consecutive low-signal rounds before injecting,
-    # burning the first round on a repair LLM that had already been told
-    # by its own judge that the diagnostics were unusable. The
-    # extra-token cost of a first-round injection is negligible (~2 KB
-    # prompt at ~$0.0004 at DeepSeek pricing) versus the ~$0.001-0.005
-    # LLM cost + compile time of a wasted repair round; even at a 100%
-    # false-positive rate the trade favours injecting immediately. The
-    # HITL escalation gate that also reads ``consecutive_low_signal_rounds``
-    # (via ``max_consecutive_low_signal_rounds``, default 5) is
-    # independent of this threshold.
-    _low_signal_streak = int(
-        loop_counter.get("consecutive_low_signal_rounds", 0) or 0
-    )
-    if errors and _low_signal_streak >= 1:
+    # The structured diagnostics can hide the value that matters (session
+    # 116667f5: six rounds guessing at what ``session.is_active`` returned), so
+    # once the failure has not moved the build's own output goes in as well.
+    if errors and decision.stalled >= 1:
         raw_output = state.get("node_state", {}).get("last_build_output", "")
         if raw_output:
             error_summary += (
-                "\n## Raw Build Output (low-signal escalation)\n"
-                "The reflection judge has been unable to localize the "
-                "failing diagnostic for "
-                f"{_low_signal_streak} consecutive rounds — the "
-                "structured diagnostics above collapse to bare exception "
-                "types. The full pytest traceback below is your primary "
-                "source of grounding this round: look for ``E   assert "
-                "<expr>``, ``E    +  where <val> = <obj>.<attr>``, and "
+                "\n## Raw Build Output\n"
+                "Look for ``E   assert <expr>``, "
+                "``E    +  where <val> = <obj>.<attr>``, and "
                 "similar assertion-rewrite lines that name the resolved "
                 "values so you can see what the assertion actually "
                 "compared.\n"
                 f"```\n{_slice_build_output_for_repair(raw_output)}\n```\n"
             )
-            logger.info(
-                "[repair_node] Low-signal escalation: injected raw build "
-                "output tail into repair prompt "
-                "(consecutive_low_signal_rounds=%d).",
-                _low_signal_streak,
-            )
-            try:
-                from harness.observability import emit_event as _emit_ls
-                _emit_ls(
-                    "repair_low_signal_escalation",
-                    iteration=loop_counter.get("total_repairs", 0),
-                    consecutive_low_signal_rounds=_low_signal_streak,
-                )
-            except Exception:  # noqa: BLE001
-                pass
 
     # When any diagnostic is MISSING_DEP, attach the current contents of the
     # dependency manifest the build command references. Without this the LLM
@@ -21052,7 +17721,10 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
 
         # Use the autofix-augmented messages list so the LLM sees the
         # "we already fixed X" system message and doesn't re-fix.
-        messages = list(autofix_messages)
+        messages = [
+            _trimmed_prior_turn(m) if m.get("role") == "assistant" else m
+            for m in autofix_messages
+        ]
         # Condense the mid-array history once total_repairs > 3. The
         # immutable system prompt + initial user turn stay pinned at
         # the front (prefix-cache anchor); the last few turns carry
@@ -21089,48 +17761,11 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
             state = cast(AgentState, dict(state))
             state["budget_remaining_usd"] = budget
 
-        # --- Cross-Model Speculative Execution ---
-        # Use the cheap model (repair_primary) for the first N-1 attempts;
-        # escalate to the heavy reasoning model (repair_fallback) for the
-        # LAST attempt before HITL. This saves tokens by only spending the
-        # expensive model when the cheap one has had every chance.
-        # N comes from the operator's config (node_throttle.max_patch_repair_iterations).
+        # The fallback model (the same one, thinking, unless configured
+        # otherwise) is asked once the ordinary attempts have not moved the
+        # failure: see ``repair_control.decide``.
         total_repairs = loop_counter["total_repairs"]
-        max_repair_attempts = int(getattr(gateway.config, "max_patch_repair_iterations", 5))
-        # 2026-07-04 fix — decouple escalation from ``total_repairs``.
-        # ``total_repairs`` is used for iteration counting, memory-cleanse
-        # timing, hard-cap gating, and previously ALSO for escalation.
-        # When ``_TOTAL_HARD_CAP_MULTIPLIER`` was raised to 4 (default
-        # hard cap = 12 rounds) the escalation-side coupling meant every
-        # round from round 2 onward used the reasoning model — 11
-        # reasoning-model rounds per HITL cycle, which showed up as
-        # "5+ escalations per batch" cost in ciod session 523e86a7.
-        #
-        # ``cheap_shots_taken`` is a dedicated counter that:
-        #   * increments each round that ran the cheap model,
-        #   * resets on session start and on HITL auto-resume via
-        #     ``_reset_hitl_trip_counters``,
-        # so the cheap model gets ``max_repair_attempts - 1`` fresh
-        # shots every HITL cycle, not one-and-done.
-        cheap_shots_taken = int(loop_counter.get("cheap_shots_taken", 0) or 0)
-        # The other sign that the ordinary attempts have had their chance: the
-        # same failure has outlived several of them. The shot count alone never
-        # got there on lumina run 01a27566 — the distraction gate fires first
-        # and the auto-resume clears the count — so 22 calls in a row answered
-        # one import error without thinking. Kept across a resume on purpose.
-        _identity = _failure_identity(state)
-        _same_rounds = (
-            int(loop_counter.get("repair_same_failure_rounds", 0) or 0) + 1
-            if _identity and _identity == loop_counter.get("repair_failure_identity")
-            else 0
-        )
-        loop_counter["repair_failure_identity"] = _identity
-        loop_counter["repair_same_failure_rounds"] = _same_rounds
-        _think_after = int(getattr(gateway.config, "repair_thinking_after_rounds", 2))
-        use_escalation = (
-            cheap_shots_taken >= max(1, max_repair_attempts - 1)
-            or (_think_after > 0 and _same_rounds >= _think_after)
-        )
+        use_escalation = decision.think
         # Phase J: at end-of-session repair, jump straight to the
         # reasoning model. The failing tests at this gate ran after
         # security-scan repairs, so a one-shot diagnosis benefits
@@ -21147,33 +17782,19 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
         if _eos_active and _eos_force:
             use_escalation = True
 
-        # Persist the incremented cheap-shot count when we're about to
-        # spend a cheap round. Stored in ``loop_counter`` so the next
-        # repair_node call sees the running tally. Skipped when
-        # ``use_escalation`` is True — that round is going to spend
-        # the reasoning model, so the cheap-shot budget stays intact
-        # for the fresh chance the next HITL auto-resume grants.
-        if not use_escalation:
-            loop_counter["cheap_shots_taken"] = cheap_shots_taken + 1
         if use_escalation:
             escalation_model = gateway.config.repair_fallback or gateway.config.planning_fallback
             primary_model = gateway.config.repair_primary
-            # ``cheap_shots_taken`` is the actual count of rounds that
-            # dispatched the cheap model in this HITL cycle. Using
-            # ``total_repairs - 1`` here (the prior behaviour) reported the
-            # iteration index instead, which grew unbounded across the
-            # escalation-only rounds and made the log read as "cheap
-            # failed 10 times" when the cheap model had only run twice.
             # The same model asked in another mode is still an escalation.
             _fallback_mode = str(getattr(gateway.config, "repair_fallback_mode", ""))
             _other_mode = _fallback_mode.startswith("thinking") != str(
                 getattr(gateway.config, "repair_mode", "")).startswith("thinking")
             if escalation_model and (escalation_model != primary_model or _other_mode):
                 logger.warning(
-                    "[repair_node] Escalating after %d cheap shot(s), %d round(s) "
-                    "on the same failure: %s (%s).",
-                    cheap_shots_taken, _same_rounds, escalation_model,
-                    _fallback_mode or "mode unset",
+                    "[repair_node] Asking %s (%s): %d rebuild(s) in a row "
+                    "without progress.",
+                    escalation_model, _fallback_mode or "mode unset",
+                    decision.stalled,
                 )
             else:
                 logger.warning(
@@ -21288,702 +17909,9 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
                 +"The build failed with the following errors. Generate precise SEARCH/REPLACE "
                 f"patches to fix them.\n\n{error_summary}"
             )
-        # Soft turn-budget warning (audit #19). Injected as a system
-        # message so the LLM treats it with authority. Fires only on the
-        # last two repair iterations; quiet otherwise. With Phase 1.1
-        # the warning is keyed on ``no_progress_repairs`` (the actual HITL
-        # gate), not raw ``total_repairs``. A model that has spent 5 total
-        # rounds but made progress in every one shouldn't see a "last
-        # iteration" warning — its budget is intact. Conversely, a model
-        # that has stalled twice will see the warning at total=2.
-        _no_progress_for_warning = int(loop_counter.get("no_progress_repairs", 0))
-        budget_warning = _repair_budget_warning(_no_progress_for_warning, max_repair_attempts)
-        if budget_warning is not None:
-            messages.append(MessageDict(role="system", content=budget_warning))
-            try:
-                from harness.observability import emit_event
-                emit_event(
-                    "repair_budget_warning",
-                    total_repairs=total_repairs,
-                    no_progress_repairs=_no_progress_for_warning,
-                    cap=max_repair_attempts,
-                    remaining=max_repair_attempts - _no_progress_for_warning,
-                )
-            except Exception:  # noqa: BLE001 — telemetry must not block
-                pass
-
-        # Fix 4 — fixation-breaker. When the same file has been edited
-        # in ≥3 recent rounds AND the loop has stalled (no_progress ≥2),
-        # the LLM has committed to a wrong-file hypothesis. Inject an
-        # authoritative system message that names the fixated file(s)
-        # and pushes the model to widen the blast radius. Session
-        # cec4d124 burned 9 rounds patching a test file when the bug was
-        # in a production dedup — the modification history was in the
-        # prompt but no signal read it out as "you are stuck on this."
-        #
-        # Finsearch session 44c5e194 root cause C3: the ``>= 2``
-        # threshold was too generous — the LLM cycled the same wrong
-        # hypothesis for 12 rounds because it kept making PROGRESS on
-        # the fingerprint count (each patch changed the failing-diag
-        # shape) while never solving the actual bug.
-        # ``same_hypothesis_streak`` (finsearch C1/C2) surfaces this
-        # directly: when the LLM's *narrative* has stayed the same for
-        # 3+ rounds we should fire the breaker even if no_progress is
-        # low, because "same narrative" is a stronger fixation signal
-        # than "no fingerprint shrink."
-        _fixated = _detect_fixation_files(
-            loop_counter, threshold=3, window=5,
-        )
-        _hyp_streak = int(
-            loop_counter.get("same_hypothesis_streak", 0) or 0
-        )
-        _fixation_grounds = (
-            (_fixated and _no_progress_for_warning >= 2)
-            or (_fixated and _hyp_streak >= 3)
-        )
-        if _fixation_grounds:
-            fixation_warning = _format_fixation_breaker_message(_fixated)
-            if fixation_warning:
-                messages.append(MessageDict(
-                    role="system", content=fixation_warning,
-                ))
-                try:
-                    from harness.observability import emit_event as _emit_fix
-                    _emit_fix(
-                        "repair_fixation_breaker",
-                        fixated_files=[f for f, _ in _fixated],
-                        no_progress_repairs=_no_progress_for_warning,
-                        total_repairs=total_repairs,
-                    )
-                except Exception:  # noqa: BLE001 — telemetry must not block
-                    pass
-
-        # Phase 2.2 — inject the reflection verdict as an authoritative
-        # system message ahead of the repair prompt. The model that just
-        # finished an iteration was, by definition, blind to whether its
-        # patches addressed the right error; the cheap reflection judge
-        # has perspective and tells it explicitly. For PROGRESS verdicts
-        # we don't inject anything (don't waste tokens on "you did fine"),
-        # only on DISTRACTION or REGRESSION where the next round needs to
-        # change direction.
-        #
-        # Fix C — file-intersection gate. The reflection LLM is cheap
-        # and small; when its real_blocker doesn't name any file that
-        # is present in the current compiler_errors, the diagnosis is
-        # almost certainly hallucinated (the previous loop spent dozens
-        # of rounds chasing "the filing list retrieval logic" while the
-        # actual bug was in a regex — see post-mortem on session
-        # cf3fcd27). Skip the injection in that case rather than letting
-        # noise become authoritative.
-        #
-        # SRS-trim (Fix #1+#2): when the verdict is DISTRACTION/REGRESSION
-        # we ALSO rebuild ``messages`` from scratch — drop the giant SRS
-        # at messages[0] (180k+ chars on real sessions) plus the iter-1..N-1
-        # chatter, and lead the dispatch with the judge's banner. The
-        # SRS-driven repair LLM was reading the spec and patching
-        # cosmetics; with the SRS gone the verdict is the only authority
-        # left in front of the model.
-        # Pre-compute whether the outer conditional would ordinarily
-        # fail but the persistence path still has something to say.
-        # When the judge names a file the previous round already named,
-        # persistence trumps the "did you engage with compiler_errors"
-        # gate — we KNOW the location is real because the same judge
-        # made the same call twice. Without this bypass, session
-        # b8vbfdxxa's ``parser.py`` file-only persistent-blocker never
-        # got to fire even though the state was being saved correctly.
-        _workspace_for_persist_check = str(
-            state.get("workspace_path", "") or ""
-        )
-        _persistence_bypass_grounds = False
-        # Default cache-family bucket for this repair dispatch. Overridden
-        # inside the focused-reflection branch below when the judge names a
-        # persistent blocker and we swap to the "You are the repair LLM"
-        # framer — that framer's system prompt does NOT match the main
-        # repair bucket's prefix, so it belongs in its own drift bucket.
-        _repair_cache_family = "repair:main"
-        if (
-            reflection_verdict is not None
-            and reflection_verdict["verdict"] in {"DISTRACTION", "REGRESSION"}
-            and reflection_verdict["real_blocker"]
-            and not _reflection_verdict_is_low_signal(reflection_verdict)
-        ):
-            _pb_prev_files = set(
-                str(p) for p in (
-                    loop_counter.get("judge_persistent_files_last_round") or []
-                )
-                if isinstance(p, str)
-            )
-            if _pb_prev_files:
-                _pb_current = set(
-                    _verdict_referenced_files(
-                        reflection_verdict, _workspace_for_persist_check,
-                    )
-                )
-                if _pb_current & _pb_prev_files:
-                    _persistence_bypass_grounds = True
-        if (
-            reflection_verdict is not None
-            and reflection_verdict["verdict"] in {"DISTRACTION", "REGRESSION"}
-            and reflection_verdict["real_blocker"]
-            and not _reflection_verdict_is_low_signal(reflection_verdict)
-            and (
-                _reflection_grounds_in_diagnostics(
-                    reflection_verdict, state.get("compiler_errors", []) or []
-                )
-                or _persistence_bypass_grounds
-            )
-        ):
-            _compiler_errors_for_seed = state.get("compiler_errors", []) or []
-            judge_named_files, _impl_promoted = (
-                _effective_judge_named_files(
-                    reflection_verdict,
-                    _compiler_errors_for_seed,
-                    _compiler_errors_for_seed[:3],
-                    _workspace_for_persist_check,
-                    contradiction=loop_counter.get("oscillation_contradiction"),
-                    already_correct=loop_counter.get("judge_target_noop_files") or [],
-                )
-            )
-            if _impl_promoted:
-                logger.info(
-                    "[repair_node] Fix G — test-assertion mode: promoted "
-                    "judge's impl_file %r as the MUST-MODIFY target "
-                    "(compiler_errors named only the test anchor).",
-                    _impl_promoted,
-                )
-                try:
-                    from harness.observability import emit_event as _emit_ip
-                    _emit_ip(
-                        "repair_impl_file_promoted",
-                        iteration=loop_counter.get("total_repairs", 0),
-                        impl_file=_impl_promoted,
-                        anchor_files=[
-                            str(e.get("file", "") or "")
-                            for e in _compiler_errors_for_seed[:3]
-                            if str(e.get("file", "") or "").strip()
-                        ],
-                        source="banner_seed",
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-            ignored_last_round = bool(
-                loop_counter.get("judge_ignored_last_round")
-            )
-            ignored_files_prev = list(
-                loop_counter.get("judge_named_files_last_round") or []
-            )
-            ignored_touched_prev = list(
-                loop_counter.get("judge_round_touched_files") or []
-            )
-            # Fix C — put a stable preamble at the top so the LLM
-            # provider's prefix cache matches from round to round. The
-            # verdict word (DISTRACTION vs REGRESSION) is the noisiest
-            # field: it can flip round-to-round on the same underlying
-            # blocker just because the failing-count delta changed sign
-            # (session 116667f5 logged three cache_prefix_drift events
-            # driven purely by the ``Verdict:`` line at offset 67).
-            # Moving the volatile fields to the end keeps a couple hundred
-            # chars of banner in-cache regardless of how the verdict
-            # oscillates.
-            reflection_banner_lines = [
-                "=== JUDGE'S VERDICT — READ THIS FIRST ===",
-                (
-                    "The reflection judge audited the previous repair round "
-                    "and gives the directive below. Treat it as course "
-                    "correction: it compared this round with the last, which "
-                    "you did not. It can still be wrong about the code. Where "
-                    "it contradicts what you can read in the code and the "
-                    "diagnostics, go by the code and say in one line which "
-                    "part you set aside."
-                ),
-                "----- directive -----",
-                f"Real blocker: {reflection_verdict['real_blocker']}",
-            ]
-            if reflection_verdict["recommendation"]:
-                reflection_banner_lines.append(
-                    f"REQUIRED ACTION: {reflection_verdict['recommendation']}"
-                )
-            if judge_named_files:
-                reflection_banner_lines.append(
-                    "YOUR PATCHES THIS ROUND MUST MODIFY at least one of: "
-                    + ", ".join(judge_named_files)
-                )
-            # Persistent-blocker directive (Fixes #2/#3). When the judge's
-            # real_blocker names the SAME (file, line) two rounds running,
-            # the previous repair round either missed the target entirely
-            # or landed a cosmetic change nearby — session 674bfdbd cycled
-            # 8+ rounds on `test_edgar.py:126` with 0-1 patches per round,
-            # each leaving line 126 untouched. Promote that fact to a
-            # non-negotiable directive: patch MUST alter the exact line.
-            #
-            #
-            # Only locations the harness may ORDER repair to change. The
-            # judge names a failing test's assertion line on nearly every
-            # round — that is where the failure is reported, not where the
-            # fix is — so a test location enters this machinery only when
-            # the judge targeted that test (see _judge_file_filter).
-            _may_mandate, _, _ = _judge_file_filter(
-                reflection_verdict,
-                state.get("compiler_errors", []) or [],
-                str(state.get("workspace_path", "") or ""),
-                loop_counter.get("oscillation_contradiction"),
-            )
-            _current_named_lines = [
-                (f, ln) for (f, ln) in _verdict_named_file_lines(
-                    reflection_verdict,
-                    state.get("compiler_errors", []) or [],
-                )
-                if _may_mandate(f)
-            ]
-            _prev_named_lines_raw = list(
-                loop_counter.get("judge_named_file_lines_last_round") or []
-            )
-            _prev_named_lines: set[tuple[str, int]] = set()
-            for _pair in _prev_named_lines_raw:
-                # Stored as list-of-lists / list-of-tuples depending on
-                # roundtrip through JSON — normalise on read.
-                if isinstance(_pair, (list, tuple)) and len(_pair) == 2:
-                    try:
-                        _prev_named_lines.add((str(_pair[0]), int(_pair[1])))
-                    except (TypeError, ValueError):
-                        continue
-            _persistent_lines = [
-                (f, ln) for (f, ln) in _current_named_lines
-                if (f, ln) in _prev_named_lines
-            ]
-            # File-only persistence detection (fallback when the diagnostic
-            # doesn't carry a line number). Session bz4xcajwa demonstrated
-            # the miss: judge said "backend/services/parser.py does not
-            # export FilingParser" for 3+ rounds, but with no line
-            # reference the file:line persistence never triggered, ESCAPE
-            # HATCH never fired, and the LLM kept emitting failing
-            # DELETE_BLOCK+CREATE_FILE against an empty file. When the
-            # SAME FILE (not file:line) recurs round-over-round, promote
-            # it too — with a weaker directive since we can't hard-target
-            # a specific line.
-            # Use the LOOSER file-reference extractor for current-round
-            # detection so a judge that names a source file (which
-            # isn't in compiler_errors because the compile error location
-            # is elsewhere) still enters the persistence check. Grounded
-            # via workspace-existence, same as the save site.
-            _workspace_for_banner = str(state.get("workspace_path", "") or "")
-            _current_named_files_only: set[str] = {
-                f for f in _verdict_referenced_files(
-                    reflection_verdict, _workspace_for_banner,
-                )
-                if _may_mandate(f)
-            }
-            _prev_named_files_only = set(
-                str(p) for p in (
-                    loop_counter.get("judge_persistent_files_last_round") or []
-                )
-                if isinstance(p, str)
-            )
-            _persistent_files_only = sorted(
-                (_current_named_files_only & _prev_named_files_only)
-                - {f for f, _ in _persistent_lines}
-            )
-            if _persistent_lines or _persistent_files_only:
-                _display = ", ".join(
-                    f"{f}:{ln}" for f, ln in _persistent_lines[:5]
-                )
-                # Streak counter: how many CONSECUTIVE rounds this exact
-                # location has been the blocker. 2 rounds → normal
-                # persistent directive. 3+ rounds → also unlock
-                # REWRITE_FILE as the escape hatch. Tracked per-file so
-                # a fresh blocker in a different file resets the streak
-                # correctly on that file only.
-                _streak_raw = loop_counter.get(
-                    "persistent_blocker_streak_per_file"
-                ) or {}
-                _streak: dict[str, int] = (
-                    dict(_streak_raw) if isinstance(_streak_raw, dict) else {}
-                )
-                _persistent_files_set = (
-                    {f for f, _ in _persistent_lines}
-                    | set(_persistent_files_only)
-                )
-                for _f in _persistent_files_set:
-                    _streak[_f] = _streak.get(_f, 1) + 1
-                # Reset streaks for files that dropped out of the
-                # persistent set — keeps the counter honest across
-                # blocker migrations.
-                for _f in list(_streak.keys()):
-                    if _f not in _persistent_files_set:
-                        _streak.pop(_f, None)
-                loop_counter["persistent_blocker_streak_per_file"] = _streak
-                _max_streak = max(_streak.values(), default=0)
-                if _persistent_lines:
-                    reflection_banner_lines.append(
-                        "PERSISTENT BLOCKER — the SAME location has failed "
-                        f"two+ rounds running: {_display}. Your previous "
-                        "patch either missed the target or landed a "
-                        "cosmetic change nearby. MANDATORY: your search "
-                        "block(s) THIS round MUST include the exact "
-                        "failing line — read the current file (READ_FILE) "
-                        "if needed to lift the surrounding context, then "
-                        "emit a REPLACE_BLOCK / DELETE_BLOCK that "
-                        "textually contains the failing line. A patch "
-                        "that does not touch these lines will be treated "
-                        "as no progress."
-                    )
-                if _persistent_files_only:
-                    _file_display = ", ".join(_persistent_files_only[:5])
-                    reflection_banner_lines.append(
-                        "PERSISTENT BLOCKER (file scope) — the SAME file(s) "
-                        f"have been the blocker two+ rounds without a "
-                        f"specific line: {_file_display}. This usually "
-                        "means the file is missing an entire symbol / "
-                        "class / definition (not a wrong line), or your "
-                        "previous patches keep landing outside the "
-                        "allowlist. If the file is empty or nearly empty, "
-                        "emit CREATE_FILE with the FULL required content. "
-                        "If the file exists but lacks the symbol the "
-                        "import expects, emit REPLACE_BLOCK / "
-                        "INSERT_AT_BLOCK adding the required definition. "
-                        "Do NOT emit patches whose search block cannot be "
-                        "found on disk — a REPLACE_BLOCK miss on a "
-                        "persistent-file target is treated as no progress."
-                    )
-                if _max_streak >= 3:
-                    _stuck_files = sorted({
-                        f for f, s in _streak.items() if s >= 3
-                    })[:5]
-                    reflection_banner_lines.append(
-                        "ESCAPE HATCH — this location has been stuck for "
-                        f"3+ rounds. You MAY now emit <<<REWRITE_FILE>>> "
-                        f"on: {', '.join(_stuck_files)}. Use it ONLY if "
-                        "your surgical patches keep missing — REWRITE_FILE "
-                        "replaces the entire file content, so you must "
-                        "supply the FULL corrected file body (imports, "
-                        "class defs, all tests). Format: same as "
-                        "CREATE_FILE, but the block name is REWRITE_FILE / "
-                        "END_REWRITE_FILE. Post-patch parse validation "
-                        "still applies: broken syntax rolls the file "
-                        "back."
-                    )
-                    # "Fix may belong in the test file" hint. When a
-                    # source file has been the persistent blocker for
-                    # 3+ rounds without converging, the fix is often
-                    # actually in the test's mock setup or assertion,
-                    # NOT the source file the traceback points at.
-                    # Session b92043caq stalled on
-                    # ``backend/services/edgar.py:96`` for 4 rounds while
-                    # the real bug was an AsyncMock context-manager
-                    # setup in ``backend/tests/test_edgar.py``. Surface
-                    # the sibling test path so the LLM has a concrete
-                    # second target to consider before REWRITE_FILE'ing
-                    # the source.
-                    _workspace = str(state.get("workspace_path", "") or "")
-                    _companion_tests: list[str] = []
-                    for _sf in _stuck_files:
-                        # Only look for a companion when the stuck file
-                        # is NOT itself a test — patching a test with a
-                        # test is not the failure mode this catches.
-                        _sf_norm = _sf.lower()
-                        if "test_" in os.path.basename(_sf_norm):
-                            continue
-                        _companion_tests.extend(
-                            _related_test_files(_sf, _workspace)
-                        )
-                    # Dedupe + cap to keep the banner focused.
-                    _companion_tests = list(dict.fromkeys(_companion_tests))[:5]
-                    if _companion_tests:
-                        reflection_banner_lines.append(
-                            "TEST-FILE HINT — before REWRITE_FILE'ing the "
-                            "source, check whether the fix belongs in the "
-                            f"related test file(s): {', '.join(_companion_tests)}. "
-                            "This pattern (persistent blocker in a source "
-                            "file after 3+ rounds) is often caused by a "
-                            "mock setup bug in the test: `session.get()` "
-                            "patched with `return_value=`, `AsyncMock` "
-                            "used as an async-context-manager without "
-                            "wiring `__aenter__`, `json_side_effect` "
-                            "assigned to `mock.json` instead of "
-                            "`mock.json.side_effect`, etc. Read the test "
-                            "file (READ_FILE) and consider whether the "
-                            "traceback is telling you the source is wrong "
-                            "OR that the test's harness is lying to it. "
-                            "Patch whichever side is actually broken."
-                        )
-                # Workspace context enrichment (fixes 1+2+3): for every
-                # persistent-blocker file, surface (a) modification history
-                # this session so the LLM sees which ops already ran, (b)
-                # currently-defined symbols so it doesn't have to
-                # re-derive from a truncated file view, (c) which callers
-                # import which symbols and any missing-export candidates
-                # cross-checked against the dep graph. Best-effort:
-                # helper swallows dep-graph build failures.
-                try:
-                    _lsp_maps_b = await _prefetch_lsp_caller_maps(
-                        _persistent_files_set, _workspace_for_banner,
-                    )
-                    _ws_ctx = _format_workspace_context_for_files(
-                        _persistent_files_set,
-                        _workspace_for_banner,
-                        loop_counter,
-                        lsp_caller_maps=_lsp_maps_b or None,
-                    )
-                    if _ws_ctx.strip():
-                        reflection_banner_lines.append(_ws_ctx)
-                except Exception as _ws_exc:  # noqa: BLE001
-                    logger.debug(
-                        "[repair_node] workspace context enrichment "
-                        "failed: %s", _ws_exc,
-                    )
-            else:
-                # No persistent lines this round — clear per-file streaks
-                # so a NEW blocker on a stale-streak file doesn't inherit
-                # a bogus count.
-                loop_counter.pop("persistent_blocker_streak_per_file", None)
-            # Verdict word last: this is the noisiest single field across
-            # rounds and belongs after everything the cache can plausibly
-            # match.
-            reflection_banner_lines.append(
-                f"Verdict category (meta): {reflection_verdict['verdict']}"
-            )
-            # Fan-out directive (Fix #3): see ``_shared_root_cause_fanout``.
-            # Logic lives in the helper so it can be unit-tested without
-            # standing up a full repair_node fixture.
-            _shared_root_causes = _shared_root_cause_fanout(
-                state.get("compiler_errors", []) or [],
-            )
-            if _shared_root_causes:
-                _code, _files_list = _shared_root_causes[0]
-                _display_files = _files_list[:8]
-                _extra = max(0, len(_files_list) - len(_display_files))
-                _files_str = ", ".join(_display_files)
-                if _extra:
-                    _files_str += f" (+{_extra} more)"
-                # Fix #4 — when the judge has issued a specific REQUIRED
-                # ACTION (a non-empty ``recommendation`` naming what to
-                # do), soften FAN-OUT so it doesn't override the focused
-                # directive. Motivating case: finsearch STORY-038 round
-                # 23. Judge's REQUIRED ACTION was "Edit server/main.py to
-                # include the company search router". FAN-OUT then told
-                # the LLM to emit patches for ALL 6 fan-out files under
-                # threat of loop termination. The LLM shotgun-patched all
-                # 6, diluting attention from the ONE fix that mattered.
-                # With a REQUIRED ACTION present the fan-out message
-                # becomes advisory — "if the same root cause affects
-                # these siblings, extend your fix to them too" — instead
-                # of a hard constraint that overrides the judge.
-                _has_required_action = bool(
-                    (reflection_verdict.get("recommendation") or "").strip()
-                )
-                if _has_required_action:
-                    reflection_banner_lines.append(
-                        f"Fan-out context (advisory): error code {_code} also "
-                        f"appears in {len(_files_list)} files: {_files_str}. "
-                        "These share ONE root cause. PRIORITIZE the REQUIRED "
-                        "ACTION above; once you land it, extend the SAME fix "
-                        "pattern to the other files IF the fix is genuinely "
-                        "identical. Do not shotgun unrelated speculative "
-                        "changes across all files — one focused fix is "
-                        "better than five wrong ones."
-                    )
-                else:
-                    reflection_banner_lines.append(
-                        f"FAN-OUT: error code {_code} appears across "
-                        f"{len(_files_list)} files: {_files_str}. They share "
-                        "ONE root cause. Emit patches for ALL of them in this "
-                        "single response — patching one per round is treated "
-                        "as no progress and will terminate the loop."
-                    )
-            # Prompt-assembly reconciler — enforce cross-block invariants
-            # AFTER every generator has appended its directive. Safety net
-            # for the class of bug documented in finsearch STORY-038 round
-            # 23 where independently-authored blocks contradicted each
-            # other (REQUIRED ACTION named main.py, MUST MODIFY excluded
-            # it, FAN-OUT threatened termination if the LLM didn't shotgun
-            # the fan-out set). See ``_reconcile_repair_directives`` for
-            # the full invariant list. Pure — never raises, never mutates
-            # inputs; corrections are logged as observability events so a
-            # post-mortem can trace which generator's output needed repair.
-            try:
-                _reconciled, _reconciler_corrections = _reconcile_repair_directives(
-                    reflection_banner_lines,
-                    reflection_verdict,
-                    _workspace_for_banner,
-                )
-                if _reconciler_corrections:
-                    reflection_banner_lines = _reconciled
-                    for _correction in _reconciler_corrections:
-                        logger.info(
-                            "[repair_node] Prompt reconciler correction: %s",
-                            _correction,
-                        )
-                    try:
-                        from harness.observability import emit_event as _emit_pr
-                        _emit_pr(
-                            "prompt_reconciler_correction",
-                            iteration=loop_counter.get("total_repairs", 0),
-                            corrections=_reconciler_corrections,
-                            verdict=reflection_verdict.get("verdict", ""),
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-            except Exception as _rc_exc:  # noqa: BLE001
-                logger.debug(
-                    "[repair_node] Prompt reconciler skipped due to error: %s",
-                    _rc_exc,
-                )
-            reflection_msg = "\n".join(reflection_banner_lines)
-            if ignored_last_round and ignored_files_prev:
-                touched_str = (
-                    ", ".join(ignored_touched_prev[:6])
-                    if ignored_touched_prev else "(none)"
-                )
-                reflection_msg = (
-                    "=== YOU IGNORED THE JUDGE LAST ROUND ===\n"
-                    f"The judge named {', '.join(ignored_files_prev)} as the "
-                    f"blocker. Your patches instead touched: {touched_str}. "
-                    "Cosmetic mock-target renames and unrelated tweaks will "
-                    "cause this loop to terminate. Patch the named file(s) "
-                    "this round — no exceptions.\n\n"
-                    + reflection_msg
-                )
-            # Build the focused dispatch list. 2026-07-04 fix — keep
-            # ``messages[0]`` (the SRS) AND ``messages[1]`` (the static
-            # repair-role framer) byte-stable across every focused-
-            # dispatch call so the provider prompt cache actually hits.
-            # Previously the reflection banner was written to index 0;
-            # its ``Real blocker:`` / ``REQUIRED ACTION:`` fields change
-            # every round, so the stable-prefix hash (n_stable=2)
-            # invalidated every dispatch. Ciod session 523e86a7 logged
-            # 29 cache_prefix_drift events on the repair role alone;
-            # this restructure eliminates them.
-            #
-            # New layout:
-            #   [0] SRS system prompt         — session-static, cache anchor
-            #   [1] static repair framer      — session-static
-            #   [2] reflection banner         — volatile, but past cache window
-            #   [...preserved chatter...]
-            #   [last assistant turn]         — variable, past cache window
-            #
-            # The SRS is intentionally kept in-context here (not trimmed
-            # as before). The attention-competition concern the prior
-            # trim was designed to address is a smaller cost than the
-            # provider cache miss on every repair dispatch.
-            _focused: list[MessageDict] = [
-                messages[0],
-                MessageDict(role="system", content=(
-                    "You are the repair LLM. Your only job this turn "
-                    "is to fix the failing diagnostic the judge names "
-                    "in the banner below. The SRS above is workspace "
-                    "context you may reference; do not re-derive the "
-                    "goal from it. "
-                    + ("Make every change by calling the patch tools "
-                       "— no prose."
-                       if _repair_use_tools else
-                       "Emit patches in the block DSL only — no prose.")
-                )),
-                MessageDict(role="system", content=reflection_msg),
-            ]
-            _last_assistant_msg: Optional[MessageDict] = None
-            for _m in reversed(messages):
-                if _m.get("role") == "assistant":
-                    _last_assistant_msg = _m
-                    break
-            # Preserve any non-SRS system messages already accumulated
-            # this turn (autofix note, budget_warning). Skip messages[0]
-            # (the SRS — already at index 0) and any system messages
-            # that look like full planning prompts (>8000 chars
-            # heuristic — the SRS and the original planning user message
-            # both exceed this; reflection / autofix / status notes do
-            # not).
-            for _idx, _m in enumerate(messages):
-                if _idx == 0:
-                    continue  # the SRS — already at index 0
-                if _m.get("role") != "system":
-                    continue
-                content = str(_m.get("content", "") or "")
-                if len(content) > 8000:
-                    continue  # likely a planning blob
-                _focused.append(_m)
-            if _last_assistant_msg is not None:
-                _focused.append(_trimmed_prior_turn(_last_assistant_msg))
-            _before = len(messages)
-            messages = _focused
-            # cache_family scopes drift tracking so the focused-reflection
-            # repair prefix (system[0]=SRS, system[1]="You are the repair
-            # LLM. Your only job this turn...") does NOT collide with the
-            # main repair bucket (whose message[1] is the original planning
-            # user prompt "Build finsearch web application ..."). Session
-            # 6177bcec logged repair drift at first_diff_line=3600 with
-            # excerpts alternating between "user|Build finsearch..." and
-            # "system|You are the repair LLM..." — cross-family churn, not
-            # a real leak. Split the bucket.
-            _repair_cache_family = "repair:focused_reflection"
-            logger.info(
-                "[repair_node] %s verdict — rebuilt repair messages: %d → %d "
-                "(dropped SRS + chatter; led with judge banner; judge_files=%s, "
-                "ignored_prior=%s).",
-                reflection_verdict["verdict"], _before, len(messages),
-                judge_named_files or "(none)", ignored_last_round,
-            )
-            try:
-                from harness.observability import emit_event as _emit_lead
-                _emit_lead(
-                    "repair_reflection_promoted_to_lead",
-                    verdict=reflection_verdict["verdict"],
-                    judge_named_files=judge_named_files,
-                    ignored_prior_round=ignored_last_round,
-                    ignored_files_prev=ignored_files_prev,
-                    messages_before=_before,
-                    messages_after=len(messages),
-                )
-            except Exception:  # noqa: BLE001 — telemetry must not block
-                pass
-        elif (
-            reflection_verdict is not None
-            and reflection_verdict["verdict"] in {"DISTRACTION", "REGRESSION"}
-            and reflection_verdict["real_blocker"]
-            and _reflection_verdict_is_low_signal(reflection_verdict)
-        ):
-            # Fix B — the judge fell back to the "insufficient data" sentinel.
-            # Promoting it to the banner gave the repair LLM no actionable
-            # direction and cost a cache-prefix miss on the noise (session
-            # 116667f5). Skip injection; let the ordinary error_summary do
-            # the talking.
-            logger.info(
-                "[repair_node] Reflection verdict is low-signal "
-                "('insufficient data' sentinel) — skipping banner "
-                "injection (verdict=%s).",
-                reflection_verdict["verdict"],
-            )
-            try:
-                from harness.observability import emit_event as _emit_skip
-                _emit_skip(
-                    "repair_reflection_injection_skipped",
-                    reason="low_signal_sentinel",
-                    verdict=reflection_verdict["verdict"],
-                    real_blocker=reflection_verdict["real_blocker"][:500],
-                )
-            except Exception:  # noqa: BLE001
-                pass
-        elif (
-            reflection_verdict is not None
-            and reflection_verdict["verdict"] in {"DISTRACTION", "REGRESSION"}
-            and reflection_verdict["real_blocker"]
-        ):
-            logger.info(
-                "[repair_node] Reflection real_blocker did not reference "
-                "any file present in compiler_errors — skipping injection "
-                "(verdict=%s, blocker=%s).",
-                reflection_verdict["verdict"],
-                reflection_verdict["real_blocker"][:200],
-            )
-            try:
-                from harness.observability import emit_event as _emit_skip
-                _emit_skip(
-                    "repair_reflection_injection_skipped",
-                    reason="no_file_intersection",
-                    verdict=reflection_verdict["verdict"],
-                    real_blocker=reflection_verdict["real_blocker"][:500],
-                )
-            except Exception:  # noqa: BLE001
-                pass
+        # What has been tried, and the second opinion, close the prompt: in the
+        # middle of the diagnostics they went unread.
+        repair_prompt += stuck_text + repair_opinion.as_advice(opinion)
 
         # Append the repair prompt first
         messages.append(MessageDict(role="user", content=repair_prompt))
@@ -22086,10 +18014,6 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         # Use the non-mutating model_override path so concurrent dispatches
         # don't see each other's transient config mutations and exceptions
         # don't leave gateway.config in an inconsistent state.
-        # cache_family reflects whether the focused-reflection branch above
-        # rebuilt ``messages`` with the "You are the repair LLM" framer —
-        # that framer's system prompt does NOT match the main-repair
-        # bucket's prefix, so it needs its own drift bucket.
         # One log per repair iteration (ADR-0010 step 2). Every dispatch
         # this iteration makes shares it, so the run budget is per
         # iteration rather than per dispatch, and a result the model paid
@@ -22140,7 +18064,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                         messages=cur_messages,
                         budget=cur_budget,
                         role=NodeRole.REPAIR,
-                        cache_family=_repair_cache_family,
+                        cache_family="repair:main",
                         tools=_repair_tools_for_state(state),
                         workspace=state.get("workspace_path", os.getcwd()),
                         state=state,
@@ -22169,13 +18093,13 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                         role=NodeRole.REPAIR,
                         budget_remaining_usd=cur_budget,
                         model_override=_override,
-                        cache_family=_repair_cache_family,
+                        cache_family="repair:main",
                     )
                 return await gateway.dispatch(
                     messages=list(cur_messages),
                     role=NodeRole.REPAIR,
                     budget_remaining_usd=cur_budget,
-                    cache_family=_repair_cache_family,
+                    cache_family="repair:main",
                 )
 
             _override = escalation_model if (use_escalation and escalation_model) else None
@@ -22870,7 +18794,6 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                     _assert_hist[_rel] = _digest
         if _asserted:
             _asserted = sorted(set(_asserted))
-            loop_counter["asserted_correct_round"] = True
             loop_counter["asserted_correct_files"] = _asserted
             logger.warning(
                 "[repair_node] ASSERTED-CORRECT round: the model re-emitted "
@@ -22891,7 +18814,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             except Exception:  # noqa: BLE001 — telemetry must not block
                 pass
         else:
-            loop_counter["asserted_correct_round"] = False
+            loop_counter.pop("asserted_correct_files", None)
 
         # --- Layer 6: truncated-round detection -------------------
         # finish_reason == "length" means the model ran out of output
@@ -22919,7 +18842,6 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             and not patch_results
         )
         if _truncated_round:
-            loop_counter["truncated_round"] = True
             logger.warning(
                 "[repair_node] TRUNCATED round: the response hit the "
                 "output token cap (finish_reason=length, %d chars) "
@@ -22937,8 +18859,6 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 )
             except Exception:  # noqa: BLE001 — telemetry must not block
                 pass
-        else:
-            loop_counter["truncated_round"] = False
 
         # --- Layer 4: unparsed-round detection -------------------------
         # A round that lands nothing because the harness did not UNDERSTAND
@@ -22965,8 +18885,6 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 str(c.get("dialect") or "?") for c in _unparsed_calls
             })
             _names = sorted({str(c.get("name") or "?") for c in _unparsed_calls})
-            loop_counter["unparsed_tool_round"] = True
-            loop_counter["unparsed_tool_dialects"] = _dialects
             logger.warning(
                 "[repair_node] UNPARSED round: the response contained %d "
                 "tool invocation(s) in dialect(s) %s naming %s, which this "
@@ -22986,8 +18904,6 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 )
             except Exception:  # noqa: BLE001 — telemetry must not block
                 pass
-        else:
-            loop_counter["unparsed_tool_round"] = False
 
         # Post-patch bookkeeping for the repeat-search detector.
         _update_search_history_post_patch(
@@ -23011,16 +18927,14 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 ),
             )
             if _reverted:
-                loop_counter["file_revert_streak"] = int(
-                    loop_counter.get("file_revert_streak", 0) or 0
-                ) + 1
-                loop_counter["file_revert_files"] = _reverted
+                _revert_streak = max(
+                    int((loop_counter.get("file_revert_counts") or {}).get(f, 0))
+                    for f in _reverted)
                 logger.warning(
                     "[repair_node] REVERT detected: %s returned to a state "
-                    "already seen this session (streak=%d). The loop is "
-                    "oscillating, not converging — the next reflection "
-                    "prompt will tell the judge its guidance is cycling.",
-                    _reverted, loop_counter["file_revert_streak"],
+                    "already seen this session (%d time(s) in a row). The loop "
+                    "is oscillating, not converging.",
+                    _reverted, _revert_streak,
                 )
                 _contradiction = _prove_oscillation_contradiction(
                     loop_counter, _reverted,
@@ -23055,32 +18969,11 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                     _emit_rev(
                         "repair_state_revert",
                         files=_reverted,
-                        streak=int(loop_counter["file_revert_streak"]),
+                        streak=_revert_streak,
                         total_repairs=loop_counter.get("total_repairs", 0),
                     )
                 except Exception:  # noqa: BLE001 — telemetry must not block
                     pass
-            else:
-                # Reset ONLY on genuine forward progress. "No revert this
-                # round" is not the same as "the oscillation stopped": a
-                # no-op round has nothing to revert, and clearing the
-                # counter there erases the evidence.
-                #
-                # lumina-run6-20260914-1230 showed exactly that. config.py
-                # reverted on three consecutive rounds (streak 1, 2, 3),
-                # then a no-op round on the judge's own target reset it to
-                # zero — so the reflection prompt built next never carried
-                # the cycling block, despite the loop still oscillating.
-                # A no-op is itself evidence of being stuck; it must HOLD
-                # the signal, not clear it.
-                _forward_progress = any(
-                    getattr(r, "success", False)
-                    and not getattr(r, "no_op", False)
-                    for r in patch_results
-                )
-                if _forward_progress:
-                    loop_counter["file_revert_streak"] = 0
-                    loop_counter["file_revert_files"] = []
         # Merge refused test edits AND anti-drift screen rejections so the
         # LLM sees both in the next round's status message alongside the
         # patcher's own results. Order: refused test edits first (each says
@@ -23251,276 +19144,6 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         del _repair_allowlist_rejections
         messages.append(MessageDict(role="system", content=status_msg))
 
-        # Consecutive-zero-patch tripwire: track how many repair rounds in
-        # a row landed zero patches. Two in a row means the loop is stuck
-        # (LLM keeps emitting bad blocks, patcher keeps rejecting them) and
-        # further iterations just burn budget. route_after_compiler short-
-        # circuits to HITL when this counter hits the threshold.
-        #
-        # Use real_success_count (success minus no-ops) so a DELETE_BLOCK on
-        # an already-deleted file — or any other idempotency no-op — does NOT
-        # reset the tripwire. Without this guard the LLM can mask a stuck
-        # loop by re-emitting patches that have nothing to apply.
-        if real_success_count == 0:
-            loop_counter["consecutive_zero_patch_rounds"] = (
-                loop_counter.get("consecutive_zero_patch_rounds", 0) + 1
-            )
-        else:
-            loop_counter["consecutive_zero_patch_rounds"] = 0
-        # See patching_node — mirror the all-allowlist-rejected counter so
-        # the same short-circuit fires whether the rejection happened in
-        # the initial patching pass or in a downstream repair round.
-        # `fail_count` here excludes no-ops (real_success_count subtracted
-        # already), so equality with allowlist_rejections is exact.
-        all_rejected_by_allowlist_repair = _round_all_rejected_by_allowlist(
-            patch_results, allowlist_rejections, real_success_count,
-        )
-        if all_rejected_by_allowlist_repair:
-            loop_counter["consecutive_all_allowlist_rejected_rounds"] = (
-                loop_counter.get("consecutive_all_allowlist_rejected_rounds", 0) + 1
-            )
-        else:
-            loop_counter["consecutive_all_allowlist_rejected_rounds"] = 0
-
-        # Persistent-blocker persistence (Fixes #2/#3). Save the
-        # ``(file, line)`` tuples the judge named this round so the NEXT
-        # round's banner can detect two-round persistence and inject a
-        # hard "your patch MUST alter line N" directive. Save only on
-        # DISTRACTION/REGRESSION (a persistent stuck state); clear on
-        # PROGRESS so stale locations from earlier failures don't leak.
-        # Serialise as list-of-list so JSON checkpointing round-trips
-        # cleanly.
-        if (
-            reflection_verdict is not None
-            and reflection_verdict["verdict"] in {"DISTRACTION", "REGRESSION"}
-            and not _reflection_verdict_is_low_signal(reflection_verdict)
-        ):
-            _named_file_lines_now = _verdict_named_file_lines(
-                reflection_verdict, state.get("compiler_errors", []) or []
-            )
-            if _named_file_lines_now:
-                loop_counter["judge_named_file_lines_last_round"] = [
-                    [f, ln] for (f, ln) in _named_file_lines_now
-                ]
-            else:
-                loop_counter.pop("judge_named_file_lines_last_round", None)
-            # File-only (line-agnostic) counterpart — needed for the
-            # "PERSISTENT BLOCKER (file scope)" banner to detect
-            # symbol-not-found errors that recur across rounds without a
-            # line reference. Distinct from the existing
-            # ``judge_named_files_last_round`` which is only maintained
-            # during judge-ignored rounds; this one saves on every
-            # DISTRACTION/REGRESSION so the persistent-blocker directive
-            # sees the full history.
-            #
-            # Uses ``_verdict_referenced_files`` (looser) rather than
-            # ``_verdict_named_files`` (stricter) so we save files the
-            # judge names EVEN WHEN they're not in the current-round
-            # compiler_errors. This is the common case for symbol-not-
-            # found errors: the judge blames ``backend/services/
-            # parser.py`` but the ImportError location in
-            # compiler_errors is ``backend/tests/test_parser.py``.
-            # Grounding is preserved by requiring the file to actually
-            # exist under workspace_path.
-            _workspace_for_ref = str(state.get("workspace_path", "") or "")
-            _named_files_now = _verdict_referenced_files(
-                reflection_verdict, _workspace_for_ref,
-            )
-            if _named_files_now:
-                loop_counter["judge_persistent_files_last_round"] = list(
-                    _named_files_now
-                )
-            else:
-                loop_counter.pop("judge_persistent_files_last_round", None)
-        else:
-            loop_counter.pop("judge_named_file_lines_last_round", None)
-            loop_counter.pop("judge_persistent_files_last_round", None)
-
-        # Judge-ignored gate (Fix #3). When the reflection verdict named
-        # specific files as the real blocker, check that the round's
-        # patches actually touched at least one of them. If not, the
-        # round is a structural distraction even if the next reflection
-        # verdict somehow comes back PROGRESS — record it so the NEXT
-        # round's reflection banner can lead with "YOU IGNORED THE JUDGE"
-        # and force the repair LLM back onto the blocker. Match by path
-        # suffix / basename so judge-named ``services/edgar.py`` and
-        # touched ``server/services/edgar.py`` both count.
-        if (
-            reflection_verdict is not None
-            and reflection_verdict["verdict"] in {"DISTRACTION", "REGRESSION"}
-            and not _reflection_verdict_is_low_signal(reflection_verdict)
-        ):
-            _compiler_errors_for_gate = state.get("compiler_errors", []) or []
-            _judge_named_now, _ = _effective_judge_named_files(
-                reflection_verdict,
-                _compiler_errors_for_gate,
-                _compiler_errors_for_gate[:3],
-                str(state.get("workspace_path", "") or ""),
-                contradiction=loop_counter.get("oscillation_contradiction"),
-                already_correct=loop_counter.get("judge_target_noop_files") or [],
-            )
-            if _judge_named_now:
-                _touched_judge_files = _patches_touched_judge_files(
-                    patch_results, _judge_named_now,
-                )
-                # Soft-pass: if no SUCCESS touched a judge file but at least
-                # one ATTEMPTED patch did, treat as mechanical failure (not
-                # distraction). The patcher's per-file rejection diagnosis
-                # already tells the LLM why its REPLACE_BLOCK missed; piling
-                # on a judge-ignored banner makes the LLM flip between two
-                # contradictory directives. See session 7c30bce2: round 4
-                # patched client/package.json AND attempted client/src/App.tsx
-                # (quote-style search miss) — the attempt on the right file
-                # should have counted as compliance.
-                _attempted_judge_files = (
-                    _touched_judge_files
-                    or _patches_touched_judge_files(
-                        patch_results, _judge_named_now, include_attempts=True,
-                    )
-                )
-                # Inverse signal: did the LLM land a deliberate NO-OP on a
-                # file the judge named? That is the model asserting the
-                # judge's target is already correct, and it is the only
-                # evidence the harness gathers AGAINST the judge. Tracked
-                # separately from the ignored-streak so the reflection
-                # prompt can push back instead of escalating compliance.
-                _noop_on_judge_target = sorted({
-                    str(getattr(r, "file", "") or "")
-                    for r in patch_results
-                    if getattr(r, "no_op", False)
-                    and not getattr(r, "already_applied", False)
-                    and str(getattr(r, "file", "") or "")
-                    and _patches_touched_judge_files(
-                        [r], _judge_named_now, include_attempts=True,
-                    )
-                })
-                _any_real_this_round = any(
-                    getattr(r, "success", False)
-                    and not getattr(r, "no_op", False)
-                    for r in patch_results
-                )
-                if _noop_on_judge_target and not _any_real_this_round:
-                    loop_counter["judge_target_noop_streak"] = int(
-                        loop_counter.get("judge_target_noop_streak", 0) or 0
-                    ) + 1
-                    loop_counter["judge_target_noop_files"] = (
-                        _noop_on_judge_target
-                    )
-                    logger.warning(
-                        "[repair_node] No-op on the judge's own target %s "
-                        "(streak=%d). The repair LLM says that file is "
-                        "already correct — next reflection prompt will ask "
-                        "the judge to reconsider rather than re-name it.",
-                        _noop_on_judge_target,
-                        loop_counter["judge_target_noop_streak"],
-                    )
-                elif _any_real_this_round and not loop_counter.get(
-                    "file_revert_streak",
-                ):
-                    # Mirrors the revert-streak rule: reset only on genuine
-                    # forward progress. A round whose "real patch" was
-                    # itself a REVERT is not progress — it is the
-                    # oscillation — and clearing the no-op signal there
-                    # loses the second half of the picture.
-                    #
-                    # lumina-run6-20260914-1230 showed both counters
-                    # erasing each other: a no-op round cleared the revert
-                    # streak, and a revert round cleared the no-op streak,
-                    # so neither ever reached the 2 it needs to render
-                    # while the loop visibly cycled on config.py and
-                    # birthdays.py. Two guards for the same underlying
-                    # condition must not cancel out.
-                    loop_counter["judge_target_noop_streak"] = 0
-                    loop_counter["judge_target_noop_files"] = []
-                if not _attempted_judge_files:
-                    loop_counter["judge_ignored_last_round"] = True
-                    loop_counter["judge_named_files_last_round"] = _judge_named_now
-                    _llm_touched = sorted({
-                        r.file for r in patch_results
-                        if getattr(r, "success", False)
-                        and not getattr(r, "no_op", False)
-                        and r.file
-                    })
-                    loop_counter["judge_round_touched_files"] = _llm_touched
-                    # Fix A — streak counter + rolling history for the
-                    # reflection prompt. When the LLM and judge disagree on
-                    # the target for 2+ rounds running, the next
-                    # reflection prompt asks the judge to reconsider
-                    # whether the LLM's chosen file could be a plausible
-                    # upstream cause of the failure the judge points at.
-                    # Without this the judge repeats DISTRACTION indefinitely
-                    # (finsearch STORY-038 loop: 3 rounds → HITL cap).
-                    loop_counter["judge_ignored_streak"] = int(
-                        loop_counter.get("judge_ignored_streak", 0) or 0
-                    ) + 1
-                    _hist_raw = loop_counter.get("judge_disagreement_history")
-                    _hist: list[dict[str, Any]] = (
-                        list(_hist_raw) if isinstance(_hist_raw, list) else []
-                    )
-                    _hist.append({
-                        "round": int(loop_counter.get("total_repairs", 0) or 0),
-                        "judge_files": list(_judge_named_now),
-                        "llm_files": list(_llm_touched),
-                    })
-                    # Cap at last 3 rounds — the reflection prompt only
-                    # renders the trailing window; older entries are
-                    # noise.
-                    if len(_hist) > 3:
-                        _hist = _hist[-3:]
-                    loop_counter["judge_disagreement_history"] = _hist
-                    logger.warning(
-                        "[repair_node] Judge-ignored: round %d patched %s "
-                        "but judge named %s. Streak=%d. Next round's banner will "
-                        "escalate.",
-                        loop_counter.get("total_repairs", 0),
-                        loop_counter["judge_round_touched_files"] or "(none)",
-                        _judge_named_now,
-                        loop_counter["judge_ignored_streak"],
-                    )
-                    try:
-                        from harness.observability import emit_event as _emit_ji
-                        _emit_ji(
-                            "repair_judge_ignored",
-                            iteration=loop_counter.get("total_repairs", 0),
-                            judge_named_files=_judge_named_now,
-                            touched_files=loop_counter[
-                                "judge_round_touched_files"
-                            ],
-                            verdict=reflection_verdict["verdict"],
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-                else:
-                    if not _touched_judge_files:
-                        logger.info(
-                            "[repair_node] Judge-attempted: round %d had no "
-                            "SUCCESS on judge-named %s, but an attempt was "
-                            "recorded — soft-passing as compliance (patcher "
-                            "rejection diagnosis carries the mechanical "
-                            "fix-up directive).",
-                            loop_counter.get("total_repairs", 0),
-                            _judge_named_now,
-                        )
-                    # Clear stale flags — this round complied with the judge.
-                    loop_counter.pop("judge_ignored_last_round", None)
-                    loop_counter.pop("judge_named_files_last_round", None)
-                    loop_counter.pop("judge_round_touched_files", None)
-                    # Fix A — LLM complied → break the streak. History is
-                    # kept for one more round for the audit trail then aged
-                    # out; the reflection prompt gates rendering on
-                    # streak >= 2 so a solitary post-compliance entry
-                    # doesn't leak into the next round's prompt.
-                    loop_counter["judge_ignored_streak"] = 0
-        else:
-            # PROGRESS verdict or no verdict — clear any stale flags so the
-            # next round doesn't get a phantom "you ignored the judge"
-            # banner from an earlier failure that's since been addressed.
-            loop_counter.pop("judge_ignored_last_round", None)
-            loop_counter.pop("judge_named_files_last_round", None)
-            loop_counter.pop("judge_round_touched_files", None)
-            loop_counter["judge_ignored_streak"] = 0
-            loop_counter.pop("judge_disagreement_history", None)
-
         # Per-file modification history — surfaces into the repair
         # prompt via ``_format_workspace_context_for_files`` so the LLM
         # sees "you already tried REWRITE_FILE on ``models/__init__.py``
@@ -23538,9 +19161,8 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
 
         # Per-file REPLACE_BLOCK miss tracker (fix #3). Bump for each
         # failed REPLACE_BLOCK, clear for any file with a successful
-        # operation this round. The next iteration's prompt will direct
-        # the LLM to use a different operation on any file at ≥ 2
-        # consecutive misses — see _format_replace_block_miss_directive.
+        # operation this round. ``repair_control.decide`` asks for a file whole
+        # once its misses reach ``stuck_target_limit``.
         #
         # Sibling tracker: ``rewrite_file_no_ops_per_file`` counts
         # consecutive REWRITE_FILE emissions the patcher rejected as
@@ -23554,6 +19176,8 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         rb_misses: dict[str, int] = dict(_rb_raw) if isinstance(_rb_raw, dict) else {}
         _rw_raw = loop_counter.get("rewrite_file_no_ops_per_file", {})
         rw_noops: dict[str, int] = dict(_rw_raw) if isinstance(_rw_raw, dict) else {}
+        _missed_now: set[str] = set()
+        _matched_now: set[str] = set()
         for r in patch_results:
             op_str = (
                 r.operation.value if hasattr(r.operation, "value") else str(r.operation)
@@ -23570,6 +19194,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             if op_str == "rewrite_file":
                 if r.success and not getattr(r, "no_op", False):
                     # Real content change — clear both trackers.
+                    _matched_now.add(r.file)
                     rb_misses.pop(r.file, None)
                     rw_noops.pop(r.file, None)
                 elif getattr(r, "no_op", False):
@@ -23585,6 +19210,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             if getattr(r, "already_applied", False):
                 continue
             if r.success:
+                _matched_now.add(r.file)
                 rb_misses.pop(r.file, None)
                 # Any successful non-rewrite op on a file means the LLM
                 # broke out of any prior no-op pattern too.
@@ -23598,50 +19224,31 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 # file" and sent a test into the REWRITE recovery.
                 and not r.error.startswith(_TEST_EDIT_REFUSED)
             ):
-                rb_misses[r.file] = rb_misses.get(r.file, 0) + 1
+                _missed_now.add(r.file)
+        # Counted per round: several blocks written from one stale view of a
+        # file are one miss.
+        for f in _missed_now:
+            if f not in _matched_now:
+                rb_misses[f] = rb_misses.get(f, 0) + 1
         loop_counter["replace_block_misses_per_file"] = rb_misses
         loop_counter["rewrite_file_no_ops_per_file"] = rw_noops
 
-        # Stuck-target rewrite-recovery signal. When a file's miss counter
-        # crosses the router's ``stuck_target_limit`` (default 3) for the
-        # first time, stamp ``state["stuck_rewrite_signal_paths"]`` so
-        # ``route_after_compiler`` routes back here for one REWRITE_FILE-
-        # only recovery round instead of HITL. ``stuck_rewrite_recovery
-        # _attempted`` is the idempotency ledger (see
-        # ``_decide_stuck_rewrite_signal``) — a file gets one recovery round
-        # per stuck episode; if that round also fails to unstick it, the
-        # router escalates on the next pass.
-        #
-        # This block runs AFTER the miss-counter update above so
-        # ``rb_misses`` reflects the round's outcome.
-        _gw_for_stuck = get_gateway()
-        _stuck_limit_recov = (
-            int(getattr(_gw_for_stuck.config, "stuck_target_limit", 3))
-            if _gw_for_stuck is not None else 3
+        # How this round ended, for the decision after the next build.
+        if real_success_count > 0 or applied_fixes:
+            _outcome = repair_control.LANDED
+            loop_counter["consecutive_zero_patch_rounds"] = 0
+            loop_counter["consecutive_all_allowlist_rejected_rounds"] = 0
+        elif _round_all_rejected_by_allowlist(
+            patch_results, allowlist_rejections, real_success_count,
+        ):
+            _outcome = repair_control.OUTSIDE
+        elif _truncated_round or _unparsed_calls:
+            _outcome = repair_control.UNREAD
+        else:
+            _outcome = repair_control.UNLANDED
+        loop_counter[repair_control.KEY] = repair_control.record(
+            history, _outcome, rewrite=decision.rewrite, missing=rb_misses,
         )
-        _attempted_raw = loop_counter.get(
-            "stuck_rewrite_recovery_attempted"
-        ) or []
-        _attempted_prev = (
-            _attempted_raw
-            if isinstance(_attempted_raw, (list, set, tuple)) else []
-        )
-        _newly_stuck, _attempted_next = _decide_stuck_rewrite_signal(
-            rb_misses, _attempted_prev, _stuck_limit_recov,
-        )
-        # Always write back the ledger so the "drop cleared-counter
-        # entries" filter inside the helper takes effect even on rounds
-        # with no fresh stuck event.
-        loop_counter["stuck_rewrite_recovery_attempted"] = _attempted_next
-        if _newly_stuck:
-            logger.warning(
-                "[repair_node] Stuck-target REWRITE recovery armed for "
-                "%d file(s) %s (miss counter at >=%d, first recovery this "
-                "batch). Next router pass will route back to repair_node "
-                "with a REWRITE_FILE-only mandate instead of HITL.",
-                len(_newly_stuck), _newly_stuck, _stuck_limit_recov,
-            )
-        _stuck_rewrite_signal_paths_next: list[str] = _newly_stuck
 
         # Audit §6.4: surface cross-file impact warnings after repair
         # patches too. Best-effort.
@@ -23704,7 +19311,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         # call so route_after_compiler can escalate to HITL when repair
         # has been burning budget without landing real patches. Uses
         # ``real_success_count`` (excludes idempotency no-ops) to match
-        # the existing ``consecutive_zero_patch_rounds`` semantics.
+        # what the repair history counts as landed.
         from harness.no_progress import update_and_check as _np_update_and_check
         _np_update_and_check(
             loop_counter,
@@ -23722,14 +19329,13 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         )
         logger.info(
             "[repair_node] Repair #%d complete. prompt=%d tokens_out=%d cost=$%.6f budget_left=$%.4f "
-            "patches=%d succeed=%d no_op=%d fail=%d consecutive_zero=%d",
+            "patches=%d succeed=%d no_op=%d fail=%d",
             loop_counter["total_repairs"],
             response.usage.prompt_tokens,
             response.usage.output_tokens,
             iteration_cost,
             new_budget,
             len(patch_results), real_success_count, no_op_count, fail_count,
-            loop_counter["consecutive_zero_patch_rounds"],
         )
         _emit_per_stage_spend_summary()
 
@@ -23768,9 +19374,6 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                 # repair iteration's drift detector has the full record.
                 "files_seen_by_llm": files_seen_by_llm,
             },
-            # This round spent any pending signal; arm one only for a file
-            # that first crossed the limit now.
-            "stuck_rewrite_signal_paths": _stuck_rewrite_signal_paths_next,
         }
     except RuntimeError as exc:
         # Distinguish empty-response (P1.5) and budget-too-low (P1.4) from
@@ -23787,7 +19390,6 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                     "hitl_trigger": "llm_silent",
                 },
                 "loop_counter": loop_counter,
-                "stuck_rewrite_signal_paths": [],
             }
         if isinstance(exc, BudgetTooLowError):
             logger.warning("[repair_node] Pre-flight budget refusal: %s", exc)
@@ -23799,24 +19401,21 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                     "hitl_trigger": "budget_preflight",
                 },
                 "loop_counter": loop_counter,
-                "stuck_rewrite_signal_paths": [],
             }
         logger.warning("[repair_node] Gateway refused during repair: %s", exc)
         return {
             "node_state": {"current_node": "repair", "error": str(exc), "budget_exhausted": True},
             "loop_counter": loop_counter,
-            "stuck_rewrite_signal_paths": [],
         }
     except Exception as exc:
         logger.exception("[repair_node] Unexpected error during repair.")
         return {
             "node_state": {"current_node": "repair", "error": str(exc)},
             "loop_counter": loop_counter,
-            "stuck_rewrite_signal_paths": [],
         }
 
 
-def _infer_hitl_trigger(state: AgentState, *, max_repair: int) -> str:
+def _infer_hitl_trigger(state: AgentState) -> str:
     """Return a human-readable label for *why* the run is at HITL.
 
     Routers that escalate to HITL via a conditional edge
@@ -23889,177 +19488,24 @@ def _infer_hitl_trigger(state: AgentState, *, max_repair: int) -> str:
         return "budget_exhausted"
     if _np_tripped_inf(loop_counter):
         return "no_progress_failsafe"
-    if sec_attempts >= max_sec_attempts and max_sec_attempts > 0:
-        return f"security_fix_limit:{sec_attempts}/{max_sec_attempts}"
-    # Same-file REPLACE_BLOCK stuck-target trip (router L~17679). Any file
-    # with >= stuck_target_limit consecutive miss rounds means the LLM's
-    # SEARCH text keeps diverging from disk on that file. Must precede
-    # the generic zero-patch / repair-limit / persistent-failure fallbacks
-    # so post-mortem learning attaches to the right hypothesis. Reads the
-    # same counter (``replace_block_misses_per_file``) and the same config
-    # key (``stuck_target_limit``, default 3) as the router.
-    _gw_for_stuck = get_gateway()
-    _stuck_limit_inf = (
-        int(getattr(_gw_for_stuck.config, "stuck_target_limit", 3))
-        if _gw_for_stuck is not None else 3
-    )
-    _rb_per_file_inf = loop_counter.get("replace_block_misses_per_file") or {}
-    if isinstance(_rb_per_file_inf, dict):
-        _stuck_files_inf = sorted(
-            f for f, n in _rb_per_file_inf.items()
-            if isinstance(n, int) and n >= _stuck_limit_inf
-        )
-        if _stuck_files_inf:
-            # Cap the label at the first file to keep it dashboard-friendly;
-            # the full list is already in the emitted log warning.
-            _head = _stuck_files_inf[0]
-            _extra = len(_stuck_files_inf) - 1
-            _suffix = f"+{_extra}" if _extra > 0 else ""
-            return f"replace_block_stuck:{_head}{_suffix}"
-    consecutive_all_rejected = int(
-        loop_counter.get("consecutive_all_allowlist_rejected_rounds", 0) or 0
-    )
-    if consecutive_all_rejected >= 2:
-        return f"all_allowlist_rejected:{consecutive_all_rejected}"
-    if consecutive_zero >= 2:
-        # An unparsed round produced no patches because its request was not
-        # understood, not because the model would not act. Escalating to
-        # HITL on it hides a harness-side parse gap behind an operator
-        # prompt; the corrective feedback gets a round to work first.
-        if bool(loop_counter.get("unparsed_tool_round")):
-            logger.info(
-                "[router] zero_patch_loop suppressed: last round carried "
-                "tool invocations in dialect(s) %s that the harness could "
-                "not translate. The model has been told the expected "
-                "grammar — giving it the round.",
-                loop_counter.get("unparsed_tool_dialects") or [],
-            )
-        elif bool(loop_counter.get("truncated_round")):
-            # The model ran out of output budget mid-thought. That is a
-            # dispatch-shaped failure, not a refusal, and an operator has
-            # nothing to act on — see Layer 6 in repair_node.
-            logger.info(
-                "[router] zero_patch_loop suppressed: last round hit the "
-                "output token cap without completing a patch block. The "
-                "budget ran out — the model did not decline."
-            )
-        elif bool(loop_counter.get("asserted_correct_round")):
-            # Same principle as the unparsed carve-out above, one step
-            # further along: the model DID act, deliberately and twice, and
-            # what it expressed was "this file is already correct". Counting
-            # that as a refusal is what ended lumina-run7 with the real
-            # defect sitting untouched in a test file. The ladder handles
-            # the claim; HITL has nothing to add.
-            logger.info(
-                "[router] zero_patch_loop suppressed: last round re-asserted "
-                "byte-identical content for %s. The model is claiming the "
-                "production file is correct, not declining to act — routing "
-                "on that claim instead of escalating.",
-                loop_counter.get("asserted_correct_files") or [],
-            )
-        else:
-            return f"zero_patch_loop:{consecutive_zero}"
-    # Consecutive-DISTRACTION circuit breaker. The route gate compares
-    # loop_counter["consecutive_distraction_rounds"] against
-    # ``gw.config.max_consecutive_distraction_rounds`` — we reuse the
-    # same threshold here so the HITL label matches the actual gate.
-    _gw_for_inf = get_gateway()
-    _distraction_cap = (
-        int(getattr(_gw_for_inf.config, "max_consecutive_distraction_rounds", 3))
-        if _gw_for_inf is not None else 3
-    )
-    consecutive_distraction = int(
-        loop_counter.get("consecutive_distraction_rounds", 0) or 0
-    )
-    if consecutive_distraction >= _distraction_cap:
-        return f"reflection_distraction_loop:{consecutive_distraction}"
-    # Bug B — low-signal-verdict circuit breaker. When the judge has
-    # said "insufficient data — no diagnostic locations available" for
-    # ``max_consecutive_low_signal_rounds`` rounds running (default 5),
-    # the loop is grinding on failures the judge can't ground. That is
-    # exactly the ciod session 54f4eaf2 pattern where 21 consecutive
-    # PROGRESS+insufficient-data verdicts burned ~2 hours of budget
-    # without converging. Mirrored on the route side below.
-    _low_signal_cap = (
-        int(getattr(_gw_for_inf.config, "max_consecutive_low_signal_rounds", 5))
-        if _gw_for_inf is not None else 5
-    )
-    consecutive_low_signal = int(
-        loop_counter.get("consecutive_low_signal_rounds", 0) or 0
-    )
-    if consecutive_low_signal >= _low_signal_cap:
-        return f"low_signal_verdict_loop:{consecutive_low_signal}"
-    # ``has_autofixable`` (mirror of the router-side computation at
-    # route_after_compiler L~17657). The router skips no_progress /
-    # hard_cap / repair-limit escalations when every current diagnostic
-    # is deterministically autofixable — the autofix bypass will land
-    # the fix without a repair round. Inference must gate the same way;
-    # otherwise a HITL reached via a DIFFERENT path (e.g. security
-    # branch) with autofixable diagnostics + counters at cap would be
-    # mislabeled as no_progress_repairs / hard_iteration_ceiling and
-    # post-mortem learning would attach to the wrong hypothesis.
-    _autofixable_codes = frozenset({"MISSING_DEP", "DEP_RESOLUTION_CONFLICT"})
-    _current_errors_raw = state.get("compiler_errors", []) or []
-    _current_errors: list[Any] = (
-        [e for e in _current_errors_raw if isinstance(e, dict)]
-        if isinstance(_current_errors_raw, list) else []
-    )
-    _has_autofixable_now = bool(_current_errors) and all(
-        str(e.get("error_code", "")).upper() in _autofixable_codes
-        for e in _current_errors
-    )
-    # Progress-based repair budget (router L~17836). Ticks in repair_node
-    # when a round shrinks neither the fingerprint set nor the raw
-    # diagnostic count. Distinct from ``total_repairs`` — a session can
-    # sit at total_repairs=11 while no_progress_repairs=3 tripped first.
-    # Ordered BEFORE same_missing_dep: matches the router's own gate
-    # sequence (route_after_compiler evaluates no_progress at 17836
-    # before same_missing_dep at 17890), and defends against a stale
-    # missing-dep counter left over from an earlier resolved cascade.
-    _no_progress = int(loop_counter.get("no_progress_repairs", 0) or 0)
-    if _no_progress >= max_repair and not _has_autofixable_now:
-        return f"no_progress_repairs:{_no_progress}/{max_repair}"
-    # Hard total-iteration ceiling (router L~17864). Sized at
-    # ``max_iterations * total_hard_cap_multiplier`` (default 4 → cap 20
-    # with default max_iterations=5). Must precede the generic
-    # ``repair_loop_limit`` fallback since both check ``total_repairs``;
-    # this is the more-specific cap that fires when per-round progress
-    # signals kept the earlier gates from tripping.
-    _hard_cap_mult = (
-        int(getattr(_gw_for_inf.config, "total_hard_cap_multiplier", 4))
-        if _gw_for_inf is not None else 4
-    )
-    _hard_cap = max_repair * _hard_cap_mult
-    _total_repairs = int(loop_counter.get("total_repairs", 0) or 0)
-    if _total_repairs >= _hard_cap and not _has_autofixable_now:
-        return f"hard_iteration_ceiling:{_total_repairs}/{_hard_cap}"
-    # Same-MISSING_DEP-symbol trip (router L~17890). The autofixable
-    # bypass has demonstrably failed to resolve the same package N times.
-    # Reads ``missing_dep_consecutive_same`` (per-symbol) and the same
-    # ``same_missing_dep_limit`` config key (default 3) as the router.
-    # Additionally gated on CURRENT diagnostics containing MISSING_DEP —
-    # the counter can persist across a resolved cascade, so without this
-    # guard a stale count from earlier in the batch would shadow the
-    # real reason we're at HITL (e.g., a stuck test file with an old
-    # missing-dep symbol still in loop_counter).
-    _same_dep_limit = (
-        int(getattr(_gw_for_inf.config, "same_missing_dep_limit", 3))
-        if _gw_for_inf is not None else 3
-    )
-    _same_dep_count = int(
-        loop_counter.get("missing_dep_consecutive_same", 0) or 0
-    )
-    _has_missing_dep_now = any(
-        str(e.get("error_code", "")).upper() == "MISSING_DEP"
-        for e in _current_errors
-    )
-    if _same_dep_count >= _same_dep_limit and _has_missing_dep_now:
-        _sym = str(loop_counter.get("missing_dep_last_symbol", "") or "?")
-        return f"same_missing_dep:{_sym}"
-    if _total_repairs >= max_repair:
-        return "repair_loop_limit"
     exit_code_raw = state.get("exit_code", -1)
     exit_code = int(exit_code_raw) if exit_code_raw is not None else -1
+    # Before the security limit: a build that a security fix broke and repair
+    # could not mend stopped on the build, with the fixes already counted.
+    if exit_code != 0:
+        decision = _repair_decision(state)
+        if decision.stop:
+            return decision.stop
+    if sec_attempts >= max_sec_attempts and max_sec_attempts > 0:
+        return f"security_fix_limit:{sec_attempts}/{max_sec_attempts}"
+    # What patching counts. Repair clears both when it lands an edit.
+    if consecutive_zero >= 2:
+        all_rejected = int(
+            loop_counter.get("consecutive_all_allowlist_rejected_rounds", 0)
+            or 0)
+        if all_rejected >= 2:
+            return f"all_allowlist_rejected:{all_rejected}"
+        return f"zero_patch_loop:{consecutive_zero}"
     if exit_code != 0:
         return "persistent_build_failure"
     return "unknown"
@@ -24071,7 +19517,7 @@ async def human_intervention_node(state: AgentState) -> dict[str, Any]:
 
     Terminal HITL node invoked when:
         - Budget is exhausted ($2.00 cap breached)
-        - Repair loop counter hits the throttle limit (3 iterations)
+        - The repair loop has no step left (``harness.repair_control``)
         - Any other guardrail violation
 
     Presents an interactive stdin menu to the developer:
@@ -24094,17 +19540,8 @@ async def human_intervention_node(state: AgentState) -> dict[str, Any]:
     # escalation summary's budget arithmetic below.
     budget_remaining = state.get("budget_remaining_usd", 0.0)
 
-    # Same source of truth as route_after_compiler — the operator's
-    # node_throttle.max_patch_repair_iterations in config.json. Keeping
-    # the two reads identical means a config change can never produce a
-    # mismatch where the router decided "you hit the limit" but the HITL
-    # banner says something else.
     gw = get_gateway()
-    max_repair = (
-        int(getattr(gw.config, "max_patch_repair_iterations", 5))
-        if gw is not None else 3
-    )
-    trigger_reason = _infer_hitl_trigger(state, max_repair=max_repair)
+    trigger_reason = _infer_hitl_trigger(state)
 
     # Inject trigger reason into state so the menu can display it
     state_dict: dict[str, Any] = dict(state)
@@ -24181,13 +19618,14 @@ async def human_intervention_node(state: AgentState) -> dict[str, Any]:
     # triggers — repair limit, persistent failure, or no-progress
     # tripwires — generate a one-paragraph operator briefing that
     # explains why the loop couldn't fix it and what to try manually.
-    # The bare trigger string ("repair_loop_limit") tells the operator
+    # The bare trigger string ("no_progress_repairs:5/5") tells the operator
     # the cap was hit; this tells them what the loop was actually doing
     # and why it failed. Triggers with already-precise messages
     # (budget_exhausted, env_misconfig:<symbol>) skip the call.
-    summary_eligible = trigger_reason in {
-        "repair_loop_limit", "persistent_build_failure",
-    }
+    summary_eligible = (
+        repair_control.is_repair_stop(trigger_reason)
+        or trigger_reason == "persistent_build_failure"
+    )
     if summary_eligible and gw is not None:
         prompt = _build_hitl_escalation_summary_prompt(state, trigger_reason)
         summary, new_budget = await _maybe_judgment_llm(
@@ -24802,8 +20240,8 @@ def _failure_identity(state: Any) -> list[str]:
     """What is failing, told apart from where in a file it is reported: each
     error's file, code and normalised message, and the failing tests. Line
     numbers are left out, since an edit that fixes nothing still moves them.
-    Repair's thinking escalation and the headless auto-resume both ask whether
-    this stayed the same."""
+    The repair decision and the headless auto-resume both ask whether this
+    stayed the same."""
     failing = {
         f"{err.get('file') or ''}|{_diagnostic_fingerprint(err)}"
         for err in state.get("compiler_errors") or []
@@ -24812,6 +20250,78 @@ def _failure_identity(state: Any) -> list[str]:
     }
     tests = (state.get("node_state") or {}).get("pytest_failing_nodeids") or []
     return sorted(failing) + sorted(str(t) for t in tests)
+
+
+def _repair_history(state: Any) -> Any:
+    """The repair episode's history with the latest build folded in. The lint
+    gate's findings are not a rebuild, so they are left out."""
+    loop_counter = state.get("loop_counter") or {}
+    raw = loop_counter.get(repair_control.KEY)
+    if int(loop_counter.get("diagnostics_rounds_since_compile") or 0):
+        return raw
+    count = sum(
+        1 for err in state.get("compiler_errors") or []
+        if isinstance(err, dict)
+        and str(err.get("severity", "error")).lower() != "warning"
+    )
+    return repair_control.observe(raw, _failure_identity(state), count)
+
+
+def _missing_dependency(state: Any) -> str:
+    """What the build could not find, when that is what it reported."""
+    for err in state.get("compiler_errors") or []:
+        if (isinstance(err, dict)
+                and str(err.get("error_code", "")).upper() == "MISSING_DEP"):
+            return str(err.get("missing_symbol") or "?").strip().lower()
+    return ""
+
+
+def _cycling_files(loop_counter: Any) -> list[str]:
+    """Files whose content returned to an earlier state twice in a row."""
+    counts = (loop_counter or {}).get("file_revert_counts")
+    if not isinstance(counts, dict):
+        return []
+    return sorted(f for f, n in counts.items() if int(n or 0) >= 2)
+
+
+def _repair_decision(
+    state: Any, history: Any = None,
+) -> "repair_control.Decision":
+    """What the repair loop does about the current failure (ADR-0023)."""
+    gateway = get_gateway()
+    loop_counter = state.get("loop_counter") or {}
+    misses = loop_counter.get("replace_block_misses_per_file")
+    return repair_control.decide(
+        history if history is not None else _repair_history(state),
+        repair_control.Limits.from_config(getattr(gateway, "config", None)),
+        misses=misses if isinstance(misses, dict) else {},
+        cycling=_cycling_files(loop_counter),
+        missing_dependency=_missing_dependency(state),
+    )
+
+
+def _explain_repair_stop(state: Any, stop: str) -> str:
+    """One sentence on a stop of :func:`repair_control.decide`, for the log."""
+    reason = stop.split(":", 1)[0]
+    if reason == "same_missing_dep":
+        if _is_bootstrap_tool(_missing_dependency(state)):
+            return (
+                "a BOOTSTRAP TOOL is missing. It belongs in the sandbox image "
+                "(sandbox.docker_image), not in the workspace manifest.")
+        return (
+            "a package stays missing. It is usually in a manifest that "
+            "build_command does not install from: check that the command "
+            "installs the requirements.txt, pyproject.toml or package.json "
+            "that names it.")
+    return {
+        "all_allowlist_rejected":
+            "every edit was for a path outside the configured layout.",
+        "replace_block_stuck":
+            "the edits do not match the file on disk, and asking for it whole "
+            "did not help.",
+        "hard_iteration_ceiling":
+            "the failures keep changing but never get fewer.",
+    }.get(reason, "the failures have not moved.")
 
 
 def _rotate_diag_fingerprints_delta(
@@ -24824,17 +20334,10 @@ def _rotate_diag_fingerprints_delta(
     ``prior_diag_fingerprints`` and derives the new "current" from
     ``diagnostics``.
 
-    Without this rotation the reflection judge in repair_node sees a
-    stale "current" (typically ``[]`` from the last green build) and
-    hallucinates a PROGRESS verdict, resetting the
-    ``consecutive_distraction_rounds`` circuit-breaker and letting the
-    repair loop run forever. Regression fix for session 7e4cba32 where
-    the prod-smoke short-circuit hit exactly this class.
-
-    Any new short-circuit / gate that emits ``compiler_errors`` should
-    merge this helper's result into its return; the alternative
-    (silently letting the judge see stale state) is a Class-2 bug
-    waiting to be filed.
+    Without this rotation nothing downstream can
+    tell which failures are new from this round and which were there before.
+    Any new short-circuit / gate that emits ``compiler_errors`` should merge
+    this helper's result into its return.
     """
     return {
         "prior_diag_fingerprints": list(
@@ -25664,12 +21167,11 @@ def route_after_diagnostics(state: AgentState) -> Literal["repair_node", "compil
     right after the compile this router falls through to.
 
     Loop-risk ranking (graph loop-back audit convention): LOW. The
-    diagnostics → repair → diagnostics cycle is doubly bounded: the global
-    ``total_repairs`` cap shared with route_after_compiler, plus the
+    diagnostics → repair → diagnostics cycle is bounded by the
     per-compile-cycle ``diagnostics_rounds_since_compile`` counter
     (incremented by diagnostics_node when it emits, reset by compiler_node
-    and batch_commit_node). Once either cap trips, the exit edge to
-    compiler_node is unconditional.
+    and batch_commit_node). Once it trips, the exit edge to compiler_node is
+    unconditional.
     """
     node_state: dict[str, Any] = state.get("node_state", {}) or {}
     diag: dict[str, Any] = node_state.get("diagnostics", {}) or {}
@@ -25702,14 +21204,6 @@ def route_after_diagnostics(state: AgentState) -> Literal["repair_node", "compil
     if _np_tripped(loop_counter):
         return _transition("compiler_node")
 
-    gw = get_gateway()
-    max_iterations: int = (
-        int(getattr(gw.config, "max_patch_repair_iterations", 5))
-        if gw is not None else 3
-    )
-    if int(loop_counter.get("total_repairs", 0)) >= max_iterations:
-        return _transition("compiler_node")
-
     diag_cfg: dict[str, Any] = state.get("diagnostics_config", {}) or {}
     max_rounds = int(diag_cfg.get("max_rounds", 2))
     if int(loop_counter.get("diagnostics_rounds_since_compile") or 0) > max_rounds:
@@ -25738,41 +21232,17 @@ def route_after_compiler(state: AgentState) -> Literal["repair_node", "human_int
         llm_silent flag set                                  → HITL
         no_tests_collected AND has_source                    → test_generation_node
         no_tests_collected AND empty repo                    → HITL
-        consecutive_zero_patch_rounds >= 2 (non-autofixable) → HITL
-        consecutive_zero_patch_rounds >= 5 (generic)         → HITL
-        total_repairs >= max_iterations (non-autofixable)    → HITL
-        same MISSING_DEP symbol >= 3 in a row                → HITL
-        total_repairs >= max_iterations (autofixable)        → repair_node (autofix bypass)
-        otherwise (build failed, within budget)              → repair_node
+        ``repair_control.decide`` says stop                  → HITL
+        otherwise                                            → repair_node
 
-    Counter semantics (Phase E.3+):
-        - In batch-mode (``current_batch_id > 0``), ``total_repairs``
-          tallies repair cycles for the CURRENT BATCH's verification
-          chain. ``batch_commit_node`` resets it between batches.
-        - In monolithic mode (no batch), ``total_repairs`` is per-session.
-        - ``consecutive_zero_patch_rounds`` is per-compile-cycle in
-          both modes — it tracks rounds where the patcher landed
-          nothing, regardless of how stories/batches are organized.
-
-    ``max_iterations`` is read from
-    ``gateway.config.max_patch_repair_iterations`` (config-driven,
-    default 5; the historical default of 3 only applies when the router
-    is invoked in a test that bypasses gateway initialization).
+    Whether another repair round is worth taking is one decision over the
+    episode's history, shared with ``_infer_hitl_trigger`` and
+    ``repair_node``: see ``harness.repair_control`` and ADR-0023.
     """
     exit_code: int = state.get("exit_code", -1)
     loop_counter: dict[str, Any] = state.get("loop_counter", {})
     budget_remaining: float = state.get("budget_remaining_usd", 0.0)
     total_repairs: int = loop_counter.get("total_repairs", 0)
-    # Read the repair-loop limit from the operator's config (single source:
-    # node_throttle.max_patch_repair_iterations). Falls back to the historical
-    # default of 3 when the gateway hasn't been initialised — only happens in
-    # narrow test scenarios that construct the router in isolation.
-    gw = get_gateway()
-    max_iterations: int = (
-        int(getattr(gw.config, "max_patch_repair_iterations", 5))
-        if gw is not None else 3
-    )
-
     _Dest = Literal["repair_node", "human_intervention_node", "security_scan_node", "test_generation_node"]
 
     def _transition(dest: _Dest) -> _Dest:
@@ -25894,331 +21364,19 @@ def route_after_compiler(state: AgentState) -> Literal["repair_node", "human_int
         )
         return _transition("human_intervention_node")
 
-    # Autofixable diagnostics bypass the repair-limit gate. R4
-    # (_try_missing_dep, MISSING_DEP) appends to requirements.txt with
-    # ZERO LLM calls; R5 (_try_dep_resolution_conflict,
-    # DEP_RESOLUTION_CONFLICT) strips version pins the same way. Refusing
-    # to enter repair_node when the limit is reached AND the diagnostic
-    # is deterministic-autofixable strands the operator in HITL on a
-    # problem they can't fix from inside the loop (compiler_node's
-    # MISSING_DEP detection was logging "Routing through repair loop so
-    # autofix / LLM can amend the dep manifest" right before the router
-    # then refused to do so — observed in session d880f762).
-    compiler_errors: list[Any] = state.get("compiler_errors", []) or []
-    autofixable_codes: frozenset[str] = frozenset({
-        "MISSING_DEP", "DEP_RESOLUTION_CONFLICT",
-    })
-    has_autofixable = bool(compiler_errors) and all(
-        str(err.get("error_code", "")).upper() in autofixable_codes
-        for err in compiler_errors
-    )
-
-    # Same-file REPLACE_BLOCK stuck-target tripwire. When any single file
-    # racks up >=3 consecutive REPLACE_BLOCK misses — the LLM emitting
-    # search blocks the patcher can't match against the on-disk content,
-    # round after round — the directive at >=2 (_format_replace_block_miss_
-    # directive) has demonstrably not unstuck the LLM. Burning further
-    # iterations on the same file only piles up identical rejections. Go
-    # to HITL with a specific reason: the operator can manually fix the
-    # one file or accept that codegen of that file should be retried.
-    #
-    # Sized to fire AFTER the >=2 directive has had one full round to
-    # work (LLM saw "use a different operation" prompt + the actual file
-    # bytes, and still missed). Three is the smallest count where giving
-    # up is more useful than retrying.
-    _STUCK_TARGET_LIMIT = (
-        int(getattr(gw.config, "stuck_target_limit", 3))
-        if gw is not None else 3
-    )
-    _rb_per_file = loop_counter.get("replace_block_misses_per_file") or {}
-    if isinstance(_rb_per_file, dict):
-        stuck_files = sorted(
-            f for f, n in _rb_per_file.items()
-            if isinstance(n, int) and n >= _STUCK_TARGET_LIMIT
-        )
-        if stuck_files:
-            # REWRITE-recovery override. ``repair_node`` stamps
-            # ``state["stuck_rewrite_signal_paths"]`` the first time a
-            # file crosses the stuck-target limit. When
-            # non-empty, that means the operator hasn't yet been asked
-            # AND recovery hasn't yet been attempted — route back to
-            # repair_node for one REWRITE_FILE-only round instead of
-            # HITL. The signal is consumed on entry to repair_node so a
-            # second stuck event with the ledger already populated
-            # (``stuck_rewrite_recovery_attempted``) will NOT re-stamp,
-            # so this branch's signal check fails and we HITL as before.
-            _signal_paths_raw = state.get("stuck_rewrite_signal_paths")
-            _signal_paths: list[str] = (
-                [str(p) for p in _signal_paths_raw]
-                if isinstance(_signal_paths_raw, list) else []
-            )
-            if _signal_paths:
-                logger.warning(
-                    "[router] REPLACE_BLOCK stuck on file(s) %s (>=%d misses "
-                    "each) — REWRITE recovery armed for %s. Routing back to "
-                    "repair_node for one REWRITE_FILE-only round instead of "
-                    "HITL.",
-                    stuck_files, _STUCK_TARGET_LIMIT,
-                    _signal_paths,
-                )
-                return _transition("repair_node")
-            logger.warning(
-                "[router] REPLACE_BLOCK stuck on file(s) %s (>=%d misses each). "
-                "The LLM keeps emitting search blocks the patcher rejects against "
-                "the on-disk content. Routing to HITL: the operator can edit the "
-                "file by hand or restart codegen for it.",
-                stuck_files, _STUCK_TARGET_LIMIT,
-            )
-            return _transition("human_intervention_node")
-
-    # All-allowlist-rejected tripwire. The LLM emitted patches, all of them
-    # targeted paths outside the patcher allowlist, and nothing landed.
-    # Another round MIGHT change that in headless auto-resume mode where
-    # ``_reset_hitl_trip_counters`` wipes the counter — the follow-up
-    # dispatch has the same directive shape but a fresh judge banner. To
-    # give that recovery attempt a chance we escalate at ``>= 2`` (mirrors
-    # ``consecutive_zero_patch_rounds``); at ``>= 1`` the router tripped
-    # HITL on the very first rejected round and the auto-resume reset
-    # then re-tripped on the next round in ~15s, burning the budget on
-    # the ping-pong dance instead of the actual repair (session
-    # 7e9c1... on ciod). At ``>= 2`` the auto-resume gets one full round
-    # to land patches before we escalate again.
-    consecutive_all_rejected = int(
-        loop_counter.get("consecutive_all_allowlist_rejected_rounds", 0) or 0
-    )
-    if consecutive_all_rejected >= 2:
+    decision = _repair_decision(state)
+    if decision.stop:
         logger.warning(
-            "[router] %d consecutive round(s) where every patch was rejected "
-            "by the allowlist. The LLM is targeting paths outside the "
-            "configured layout; another round won't change that. Routing to "
-            "HITL so the operator can widen the allowlist or rewire the "
-            "signals the LLM is picking up.",
-            consecutive_all_rejected,
+            "[router] Repair stops (%s): %s Routing to HITL.",
+            decision.stop, _explain_repair_stop(state, decision.stop),
         )
         return _transition("human_intervention_node")
 
-    # No-patches-landed tripwire (A6). Two consecutive repair rounds where
-    # the patcher applied zero patches means the loop is stuck (LLM keeps
-    # emitting blocks the patcher rejects, build state never changes). Don't
-    # let it burn through the rest of max_iterations on a loop that
-    # demonstrably isn't making progress — go straight to HITL with a
-    # specific reason so the operator knows what to fix manually.
-    consecutive_zero = int(loop_counter.get("consecutive_zero_patch_rounds", 0))
-    if consecutive_zero >= 2 and not has_autofixable:
-        # This counter is reset on every green compile
-        # (``compiler_node`` exit=0 branch) and on every successful
-        # code_review re-patch (see ``code_review_node``), so seeing
-        # ≥2 here means the last two patcher-touching rounds both
-        # landed zero real patches AND no green compile intervened —
-        # a genuine stall, not a stale counter carried over from
-        # earlier in the session. See session cec4d124 for the
-        # scenario the resets were added to fix.
-        logger.warning(
-            "[router] Last %d patching/repair round(s) landed zero real "
-            "patches AND the current diagnostics have no autofix path. "
-            "Routing to HITL early (saves %d remaining repair iteration(s)) "
-            "— further LLM rounds on this stall would just burn budget.",
-            consecutive_zero, max(0, max_iterations - total_repairs),
-        )
-        return _transition("human_intervention_node")
-
-    # Audit §6.1: generic no-progress tripwire that is NOT gated on
-    # has_autofixable. The earlier guard exempted any iteration that
-    # had an autofixable diagnostic — but an alternating cycle (pip
-    # missing → autofix → wheel missing → autofix → pip missing again)
-    # resets the per-symbol counter and slips past the same-symbol
-    # ceiling. After 5 consecutive zero-patch rounds we escalate even
-    # when autofix is in play; that's enough cycles to give a real
-    # autofix progression a fair chance while still bounding loops
-    # that aren't actually making the build move forward.
-    _GENERIC_NO_PROGRESS_LIMIT = (
-        int(getattr(gw.config, "generic_no_progress_limit", 5))
-        if gw is not None else 5
+    logger.info(
+        "[router] Build failed (exit %d). Repair round %d; %d rebuild(s) in a "
+        "row without progress.",
+        exit_code, total_repairs + 1, decision.stalled,
     )
-    if consecutive_zero >= _GENERIC_NO_PROGRESS_LIMIT:
-        logger.warning(
-            "[router] %d consecutive repair iteration(s) landed zero real "
-            "patches even with autofix in play. Loop is not advancing "
-            "(likely alternating MISSING_DEP cycle); routing to HITL.",
-            consecutive_zero,
-        )
-        return _transition("human_intervention_node")
-
-    # Consecutive-DISTRACTION circuit breaker. ``repair_node`` ticks
-    # ``consecutive_distraction_rounds`` for every reflection verdict in
-    # {DISTRACTION, REGRESSION} and resets it on PROGRESS. When the count
-    # saturates the configured cap, escalate to HITL — the judgment LLM
-    # has told us N rounds running that the repair LLM isn't addressing
-    # the real blocker, and the existing fingerprint-shrinkage gate
-    # below can't catch this because shrinkage oscillates across rounds.
-    # Gate is NOT bypassed by has_autofixable: a DISTRACTION verdict
-    # already means the autofix path hasn't been advancing the blocker.
-    max_distraction = (
-        int(getattr(gw.config, "max_consecutive_distraction_rounds", 3))
-        if gw is not None else 3
-    )
-    consecutive_distraction = int(
-        loop_counter.get("consecutive_distraction_rounds", 0) or 0
-    )
-    if consecutive_distraction >= max_distraction:
-        logger.warning(
-            "[router] %d consecutive reflection verdict(s) flagged "
-            "DISTRACTION/REGRESSION (cap=%d). The judgment LLM has "
-            "repeatedly said the repair LLM isn't touching the real "
-            "blocker; further rounds will keep cycling on the same "
-            "guidance. Routing to HITL.",
-            consecutive_distraction, max_distraction,
-        )
-        return _transition("human_intervention_node")
-
-    # Bug B fix — low-signal-verdict circuit breaker. Ticked by
-    # ``repair_node`` whenever the judge falls back to "insufficient
-    # data — no diagnostic locations available" regardless of the verdict
-    # word. When it saturates ``max_consecutive_low_signal_rounds`` the
-    # loop is grinding on diagnostics the judge cannot ground — the
-    # repair LLM is guessing without a target. Escalating to HITL lets
-    # the operator inject a hint or accept the current diff before more
-    # budget burns. Ciod session 54f4eaf2 ran 21 consecutive
-    # PROGRESS+insufficient-data verdicts for ~2 hours before we killed
-    # it; this gate would have caught it in ~5 rounds.
-    max_low_signal = (
-        int(getattr(gw.config, "max_consecutive_low_signal_rounds", 5))
-        if gw is not None else 5
-    )
-    consecutive_low_signal = int(
-        loop_counter.get("consecutive_low_signal_rounds", 0) or 0
-    )
-    if consecutive_low_signal >= max_low_signal:
-        logger.warning(
-            "[router] %d consecutive reflection verdict(s) collapsed to the "
-            "'insufficient data' sentinel (cap=%d). The judgment LLM has "
-            "been unable to ground on a real file:line for that many rounds "
-            "— the repair LLM is patching without a target. Routing to HITL.",
-            consecutive_low_signal, max_low_signal,
-        )
-        return _transition("human_intervention_node")
-
-    # Phase 1.1 — progress-based budget gate. The HITL escalation now reads
-    # ``no_progress_repairs`` (rounds that failed to shrink the fingerprint
-    # set; see repair_node for the counter) instead of raw ``total_repairs``.
-    # A session that goes 251 → 9 → 3 → 1 → 0 over 4 rounds no longer
-    # escalates at round 3 even though it spent 3 iterations — those rounds
-    # all made progress and don't count against the budget. The safety
-    # ceiling at ``2 * max_iterations`` total prevents runaway loops where
-    # the LLM keeps producing different patches that never converge but
-    # appear to make per-round progress (fingerprint churn).
-    no_progress_repairs = int(loop_counter.get("no_progress_repairs", 0))
-    if no_progress_repairs >= max_iterations and not has_autofixable:
-        logger.warning(
-            "[router] No-progress repair limit reached (%d non-progress / "
-            "%d cap; %d total rounds). Routing to HITL.",
-            no_progress_repairs, max_iterations, total_repairs,
-        )
-        return _transition("human_intervention_node")
-
-    # Hard safety ceiling on total iterations regardless of per-round
-    # progress signal. Catches the fingerprint-churn case where each round
-    # technically resolves one fingerprint but introduces a new one of
-    # equal weight, so no_progress_repairs never trips.
-    #
-    # Multiplier promoted to ``gw.config.total_hard_cap_multiplier`` on
-    # 2026-07-04 (default 4, was hard-coded 2) after ciod session
-    # 523e86a7 tripped the ceiling at 6/6 while making genuine per-round
-    # progress on a prod-smoke cascade. The batch converged 3 minutes
-    # after auto-resume, so the HITL trip was purely wall-clock loss.
-    # With ``max_patch_repair_iterations`` default 3, the new cap is
-    # 3 × 4 = 12 total rounds — enough headroom for a cascade whose
-    # per-round fix rate is honest but slow, still tight enough to
-    # catch fingerprint-churn thrash. Operators can override via
-    # config.json ``node_throttle.total_hard_cap_multiplier``.
-    _hard_cap_multiplier = (
-        int(getattr(gw.config, "total_hard_cap_multiplier", 4))
-        if gw is not None else 4
-    )
-    total_hard_cap = max_iterations * _hard_cap_multiplier
-    if total_repairs >= total_hard_cap and not has_autofixable:
-        logger.warning(
-            "[router] Hard total-iteration ceiling reached (%d/%d). "
-            "Loop is making per-round progress but not converging. "
-            "Routing to HITL.",
-            total_repairs, total_hard_cap,
-        )
-        return _transition("human_intervention_node")
-
-    # Same-MISSING_DEP-symbol tripwire (bug #1 from the latest log
-    # review). When the SAME missing_symbol recurs N times consecutively,
-    # the deterministic autofix has demonstrably failed to resolve it —
-    # typically because the missing tool is something the manifest cannot
-    # install (`pip` itself, `make`, a system package). Continuing to
-    # bypass the iteration limit just burns budget on patches that can't
-    # land the fix; escalate to HITL with a message that points at the
-    # sandbox image, not the manifest. Session 083770ac demonstrates the
-    # unguarded loop: 21+ attempts on missing 'pip' against
-    # buildpack-deps:bookworm before being killed externally.
-    SAME_MISSING_DEP_LIMIT = (
-        int(getattr(gw.config, "same_missing_dep_limit", 3))
-        if gw is not None else 3
-    )
-    consecutive_same_dep = int(
-        loop_counter.get("missing_dep_consecutive_same", 0) or 0
-    )
-    if (
-        has_autofixable
-        and consecutive_same_dep >= SAME_MISSING_DEP_LIMIT
-    ):
-        last_symbol = str(
-            loop_counter.get("missing_dep_last_symbol", "") or "?"
-        )
-        # Improvement 1 — split HITL guidance by symbol class. Bootstrap
-        # tools genuinely can't be fixed from inside the loop (they belong
-        # in the sandbox image). Regular pip / npm packages usually
-        # indicate a workspace-manifest topology mismatch (workspace has
-        # deps at path A but build_command installs from path B) and the
-        # LLM CAN fix them if pointed at the right lever. Same HITL
-        # trigger, different actionable message.
-        if _is_bootstrap_tool(last_symbol):
-            logger.warning(
-                "[router] Missing dependency '%s' has recurred %d times in a "
-                "row despite landed patches. This is a BOOTSTRAP TOOL — it "
-                "belongs in the sandbox image, not the workspace manifest. "
-                "The deterministic-autofix bypass cannot resolve it from "
-                "inside the loop. Routing to HITL: fix the docker_image "
-                "(sandbox.docker_image in config.json or your project's "
-                "build_command), then resume.",
-                last_symbol, consecutive_same_dep,
-            )
-        else:
-            logger.warning(
-                "[router] Missing package '%s' has recurred %d times in a "
-                "row despite landed patches. This is a REGULAR PIP / NPM "
-                "PACKAGE — not a bootstrap tool. The most common cause is "
-                "workspace-manifest topology mismatch: the workspace has "
-                "multiple dep manifests (root pyproject.toml + root "
-                "requirements.txt + subdir requirements.txt) but the "
-                "build_command only installs from a subset. Routing to "
-                "HITL. Operator: (1) grep the workspace for every "
-                "requirements.txt / pyproject.toml / package.json / "
-                "Pipfile / setup.py, (2) confirm '%s' appears in at least "
-                "one of them, (3) confirm the build_command installs from "
-                "THAT manifest (uv pip install -e . OR uv pip install -r "
-                "<manifest> — whichever contains the package). Auto-resume "
-                "will retry with the harness's auto-detected build_command "
-                "which typically includes both '-e .' AND every top-level "
-                "requirements.txt.",
-                last_symbol, consecutive_same_dep, last_symbol,
-            )
-        return _transition("human_intervention_node")
-
-    if total_repairs >= max_iterations and has_autofixable:
-        logger.info(
-            "[router] Repair limit (%d/%d) reached but all %d diagnostic(s) "
-            "are deterministically autofixable (codes=%s). Routing to "
-            "repair_node so autofix can land the fix without an LLM call.",
-            total_repairs, max_iterations, len(compiler_errors),
-            sorted({str(e.get("error_code", "")) for e in compiler_errors}),
-        )
-
-    logger.info("[router] Build failed (exit %d). Repair attempt %d/%d.", exit_code, total_repairs + 1, max_iterations)
     return _transition("repair_node")
 
 
@@ -32492,24 +27650,15 @@ async def _reset_stale_gate_counters_on_resume(
 ) -> None:
     """Zero the repair-loop gate counters on every resume entry.
 
-    The repair-loop gates (``consecutive_zero_patch_rounds``,
-    ``no_progress_repairs``, ``consecutive_distraction_rounds``,
-    ``missing_dep_consecutive_same``) accumulate across rounds. When a
-    session ends — clean exit, external kill, or [s] Save & Quit — and
-    the operator later runs ``teane resume``, the checkpoint restores
-    these counters at their last values. If any of them was sitting at
-    or above the cap when the session ended, the FIRST call to
-    ``route_after_compiler`` on the resumed run trips HITL with the
-    same trigger as last time, before any new repair round runs. That
-    failure mode looks like "resume immediately HITLs for the same
-    reason" to the operator and is what motivated this helper.
+    The repair episode's history (``repair_control.KEY``) and the patching
+    tripwires are restored from the checkpoint as they were when the session
+    ended. Left alone, the first failing build would stop the run again for
+    the reason it stopped before, with no new repair round in between.
 
     The operator's mental model on ``teane resume`` is "give me another
     chance" — matching that semantics, we zero the gate counters so the
-    new run gets a fresh repair budget. ``total_repairs`` (telemetry +
-    hard ceiling) is preserved so a session can't run away forever
-    across many resumes; the hard cap at ``2 * max_iterations`` still
-    bounds total work.
+    new run gets a fresh repair budget. ``total_repairs`` is telemetry and
+    is kept; the session's token budget is what bounds many resumes.
 
     The helper runs UNCONDITIONALLY for every resume — orthogonal to
     :func:`_rewind_suspended_checkpoint`, which only fires for [s]
@@ -32531,23 +27680,9 @@ async def _reset_stale_gate_counters_on_resume(
         return
     values = getattr(state, "values", None) or {}
     loop_counter = dict(values.get("loop_counter", {}) or {})
-    # Kept in sync with :func:`harness.cli._reset_hitl_trip_counters`
-    # (the auto-resume path's equivalent) so a headless auto-resume and
-    # a ``teane resume`` produce the same fresh-repair-budget state.
-    # ``consecutive_all_allowlist_rejected_rounds`` — omitted pre-
-    # 2026-07-07 — would otherwise re-trip route_after_compiler's ≥ 2
-    # HITL guard on the first resumed round.
-    # ``cheap_shots_taken`` — omitted pre-2026-07-07 — would otherwise
-    # burn the reasoning model on round 1 unnecessarily even though
-    # the operator's resume grants a fresh cheap-shot budget.
     gate_keys = (
-        "consecutive_zero_patch_rounds",
-        "consecutive_all_allowlist_rejected_rounds",
-        "no_progress_repairs",
-        "consecutive_distraction_rounds",
-        "consecutive_low_signal_rounds",
+        *_STALL_TRIPWIRE_KEYS,
         "missing_dep_consecutive_same",
-        "cheap_shots_taken",
         # 2026-07-10 fix — session 44c5e194 resume tripped
         # test_generation_max_iterations IMMEDIATELY on re-entry
         # because the checkpointed counter was already at 7 (past
@@ -32581,20 +27716,6 @@ async def _reset_stale_gate_counters_on_resume(
         "hitl_auto_resumes_taken",
     )
     before = {k: int(loop_counter.get(k, 0) or 0) for k in gate_keys}
-    # Also clear the per-trigger dict, which mirrors the session
-    # counter above. Any state carrying entries is stale on resume.
-    per_trigger_stale = bool(
-        loop_counter.get("hitl_auto_resumes_per_trigger")
-    )
-    # Same reasoning for the per-BLOCKER dict: it is the third ceiling on the
-    # same auto-resume budget, so leaving it populated while the session and
-    # per-trigger counters are zeroed makes each successive resume weaker than
-    # the last, and eventually caps a build at four blocker-trips no matter how
-    # many times the operator resumes. That defeats the purpose of resume being
-    # the way to finish a long build.
-    per_blocker_stale = bool(
-        loop_counter.get("hitl_auto_resumes_per_blocker")
-    )
     # The per-test REGENERATION counter goes the same way, for the same
     # reason: ``test_regen_attempts`` is per-run bookkeeping of the test
     # author's rewrites (its repeat detection keys on it), and an operator
@@ -32602,26 +27723,24 @@ async def _reset_stale_gate_counters_on_resume(
     regen_attempts_stale = bool(loop_counter.get("test_regen_attempts"))
     if (
         not any(before.values())
-        and not per_trigger_stale
-        and not per_blocker_stale
+        and repair_control.KEY not in loop_counter
+        and not loop_counter.get("hitl_last_auto_resume")
         and not regen_attempts_stale
     ):
         return
     for k in gate_keys:
         loop_counter[k] = 0
-    if per_trigger_stale:
-        loop_counter["hitl_auto_resumes_per_trigger"] = {}
-    if per_blocker_stale:
-        loop_counter["hitl_auto_resumes_per_blocker"] = {}
+    repair_control.reset(loop_counter)
+    # Where the last auto-resume ended is only compared within one run.
+    loop_counter.pop("hitl_last_auto_resume", None)
     regen_before = dict(loop_counter.get("test_regen_attempts") or {})
     if regen_attempts_stale:
         loop_counter["test_regen_attempts"] = {}
     logger.info(
-        "[run_graph] Resume: zeroing stale gate counters %s (per_trigger "
-        "cleared=%s, per_blocker cleared=%s, test_regen_attempts cleared=%s) "
-        "so the operator's explicit resume gets a fresh repair budget. "
-        "total_repairs preserved.",
-        before, per_trigger_stale, per_blocker_stale,
+        "[run_graph] Resume: zeroing stale gate counters %s and the repair "
+        "history (test_regen_attempts cleared=%s) so the operator's explicit "
+        "resume gets a fresh repair budget. total_repairs preserved.",
+        before,
         {k.rsplit("/", 1)[-1]: v for k, v in regen_before.items()} or False,
     )
     try:
@@ -32852,16 +27971,8 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
             new_lc["rejected_search_hashes"] = {}
             new_lc["consecutive_zero_patch_rounds"] = 0
             new_lc["consecutive_all_allowlist_rejected_rounds"] = 0
-            new_lc["no_progress_repairs"] = 0
             new_lc["file_modification_history"] = {}
-            # Sibling of ``replace_block_misses_per_file`` — the
-            # per-batch recovery ledger. If the operator manually fixed
-            # the stuck file, the ledger should not veto a future
-            # recovery for the same path.
-            new_lc["stuck_rewrite_recovery_attempted"] = []
             values["loop_counter"] = new_lc
-            # Persisted by the hitl_menu update below.
-            values["stuck_rewrite_signal_paths"] = []
             logger.info(
                 "[run_graph] Resume rewind: cap-stop path cleared "
                 "per-file stuck trackers (replace_block_misses_per_file, "
@@ -33065,8 +28176,8 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
             return
 
     # Default path: HITL menu Save & Quit. Mirror the [r] Resume branch of
-    # hitl_menu_loop — clear suspend flags, mark HITL resolved, reset loop
-    # counter to allow one more repair cycle.
+    # hitl_menu_loop — clear suspend flags, mark HITL resolved, and begin a
+    # fresh repair episode.
     cleared = dict(node_state)
     cleared["hitl_suspend"] = False
     cleared["hitl_active"] = False
@@ -33077,24 +28188,15 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
     cleared.pop("hitl_terminated_reason", None)
     cleared.pop("budget_terminated", None)
 
-    gw = get_gateway()
-    max_repair = (
-        int(getattr(gw.config, "max_patch_repair_iterations", 5))
-        if gw is not None else 3
-    )
-    # total_repairs = max-1 → one more repair attempt before HITL re-triggers.
-    next_total = max(0, max_repair - 1)
-
     # Preserve the diagnostic trackers that the [r] Resume branch of
     # hitl_menu_loop deliberately keeps alive across HITL resume
     # (``replace_block_misses_per_file``,
     # ``rewrite_file_no_ops_per_file``,
-    # ``judge_persistent_files_last_round``,
-    # ``missing_dep_last_symbol``, ``file_modification_history``, ...).
-    # The pre-2026-07-07 rewind wiped ``loop_counter`` down to the 4
+    # ``file_modification_history``, ...).
+    # A rewind once wiped ``loop_counter`` down to the 4
     # iteration counters, which destroyed those trackers — so a
     # ``teane resume`` after ``[s] Save & Quit`` started fresh without
-    # the "use a different operation" / persistent-blocker directives
+    # the "use a different operation" directive
     # and the LLM's first post-resume round could walk right back into
     # the same REPLACE_BLOCK/REWRITE_FILE pattern the operator
     # suspended to escape (sessions 2d0164f0 / 19b28eff called out in
@@ -33102,16 +28204,12 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
     # both paths now use.
     from harness.cli import _reset_iteration_counters as _reset_iters
     prior_loop_counter = values.get("loop_counter") if isinstance(values, dict) else None
-    next_loop_counter = _reset_iters(
-        prior_loop_counter, total_repairs=next_total,
-    )
+    next_loop_counter = _reset_iters(prior_loop_counter)
 
     logger.info(
         "[run_graph] Resume rewind: prior session ended via Save & Quit. "
-        "Clearing hitl_suspend and resetting iteration counters "
-        "(total_repairs=%d) so the graph re-enters compiler_node. "
-        "Diagnostic trackers preserved across resume.",
-        next_total,
+        "Clearing hitl_suspend and beginning a fresh repair episode at "
+        "compiler_node. Diagnostic trackers preserved across resume.",
     )
 
     try:
@@ -33120,8 +28218,6 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
             {
                 "node_state": cleared,
                 "loop_counter": next_loop_counter,
-                "stuck_rewrite_signal_paths": list(
-                    values.get("stuck_rewrite_signal_paths") or []),
             },
             as_node="human_intervention_node",
         )
@@ -33423,8 +28519,7 @@ async def run_graph(
         # resumed run trips HITL immediately on stale counters — same
         # trigger as the prior session, no new work executed. Reset
         # gate counters here so the operator's explicit resume gets a
-        # fresh budget; total_repairs (the hard-ceiling counter) is
-        # preserved so multi-resume sessions still bound out.
+        # fresh budget; the session's token budget still bounds them all.
         #
         # Order matters: this MUST run BEFORE _rewind_suspended_checkpoint.
         # ``aupdate_state`` calls with an ``as_node=X`` argument queue

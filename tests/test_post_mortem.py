@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import pytest
 
+from harness import repair_control
+
 from harness.post_mortem import (
     _build_post_mortem_prompt,
     already_recorded,
@@ -80,20 +82,20 @@ class TestNewTriggerPrefixesGetSpecificAdvice:
             "replace_block_stuck:server/app/tests/test_x.py", _state(),
         )
         assert _GENERIC_MARKER not in r
-        assert "REPLACE_BLOCK" in r
+        assert "READ_FILE" in r
         # Detail (file path) must appear in the rule text.
         assert "server/app/tests/test_x.py" in r
 
     def test_no_progress_repairs_advice_is_specific(self):
         r = deterministic_rule("no_progress_repairs:3/3", _state())
         assert _GENERIC_MARKER not in r
-        assert "non-progress budget" in r or "stalled" in r
+        assert "several rebuilds in a row" in r
         assert "3/3" in r
 
     def test_hard_iteration_ceiling_advice_is_specific(self):
         r = deterministic_rule("hard_iteration_ceiling:12/12", _state())
         assert _GENERIC_MARKER not in r
-        assert "hard total-iteration ceiling" in r
+        assert "trading one failure for another" in r
         assert "12/12" in r
 
     def test_same_missing_dep_advice_is_specific_and_names_symbol(self):
@@ -114,7 +116,7 @@ class TestNewTriggerPrefixesGetSpecificAdvice:
         still return specific advice rather than falling back."""
         r = deterministic_rule("replace_block_stuck", _state())
         assert _GENERIC_MARKER not in r
-        assert "REPLACE_BLOCK" in r
+        assert "READ_FILE" in r
 
 
 def test_deterministic_rule_parametrised_trigger_prefix_matches():
@@ -429,24 +431,27 @@ async def test_hitl_node_emits_event_and_stages_note(monkeypatch):
         "node_state": {},
         "post_mortem_config": {"enabled": True},
     }
+    for _ in range(5):
+        state["loop_counter"][repair_control.KEY] = repair_control.record(
+            graph_mod._repair_history(state), repair_control.LANDED)
     out = await graph_mod.human_intervention_node(state)
 
     fired = [f for n, f in events if n == "hitl_fired"]
     assert len(fired) == 1
-    assert fired[0]["trigger"] == "repair_loop_limit"
+    assert fired[0]["trigger"] == "no_progress_repairs:5/5"
     assert fired[0]["total_repairs"] == 7
 
     # The structured incident record fires alongside, carrying the
     # normalized cause + cost + test-file signal the analysis groups by.
     assert len(incidents) == 1
     inc = incidents[0]
-    assert inc["trigger"] == "repair_loop_limit"
+    assert inc["trigger"] == "no_progress_repairs:5/5"
     assert inc["session_id"] == "sess-42"
     assert inc["on_test_file"] is False  # only a.py modified, not a test
     assert inc["modified_files"] == 1
 
     staged = out.get("post_mortem_note", "")
-    assert staged.startswith("[learned-rule:repair_loop_limit]")
+    assert staged.startswith("[learned-rule:no_progress_repairs")
 
 
 @pytest.mark.asyncio
@@ -516,7 +521,7 @@ class TestPromptCarriesTheDiagnostic:
             "zero_patch_loop:2",
             None,
         )
-        assert "Reflection verdict: DISTRACTION" in prompt
+        assert "DISTRACTION" not in prompt  # kept from before ADR-0023
         assert "upcoming returns empty after two POSTs" in prompt
         assert "Edit list_upcoming()" in prompt
 

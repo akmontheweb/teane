@@ -76,11 +76,8 @@
         "max_doc_review_cycles": 1,
         "max_requirement_gap_fill_cycles": 2,
         "max_patch_repair_iterations": 5,
-        "max_consecutive_distraction_rounds": 3,
         "repair_thinking_after_rounds": 2,
         "judge_source_chars": 16000,
-        "max_consecutive_patcher_blocked_rounds": 3,
-        "max_consecutive_low_signal_rounds": 5,
         "max_related_evidence_files": 6,
         "preflight_section_char_cap": 48000,
         "spec_review_product_spec_chars": 16000,
@@ -100,9 +97,8 @@
         "end_of_session_repair_diagnostic_cap": 30,
         "end_of_session_repair_inventory_cap": 150,
         "end_of_session_force_reasoning_model": true,
-        "stuck_target_limit": 3,
-        "generic_no_progress_limit": 5,
-        "same_missing_dep_limit": 3
+        "stuck_target_limit": 2,
+        "max_outside_allowlist_rounds": 2
     },
     "hitl": {
         "requirement": false,
@@ -110,15 +106,10 @@
         "repair": false,
         "deployment": true,
         "layout_divergence": true,
-        "auto_resume_cap_per_blocker": 9,
-        "auto_resume_class_cap_resets_on_progress": true,
-        "auto_resume_class_charged_to_first_owner": true,
-        "auto_resume_futile_cap": 0,
         "park_blocker_on_cap": true,
         "max_parked_blockers": 12,
         "max_parked_tests_per_blocker": 60,
         "max_parked_causes_per_blocker": 8,
-        "auto_resume_cap_per_trigger": 6,
         "auto_resume_cap": 18
     },
     "models": {

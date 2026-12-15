@@ -1,32 +1,24 @@
-"""Tests for the loud termination banner + per-trigger frequency
-tracking when the HITL auto-resume cap is exhausted in headless mode.
+"""How a headless run ends when repair has nothing left to try.
 
-Before this fix (finsearch session 5f65a887, 2026-07-09), the cap-hit
-path emitted a single WARNING line buried in verbose output. The
-operator had to reconstruct "why did the process exit" from log
-archaeology. This banner surfaces the exit reason with a visually
-distinct stderr block, the trigger that finally exhausted the cap,
-the frequency of each auto-resumed trigger this session, and copy-
-pasteable recovery hints.
+The operator of finsearch session 5f65a887 had to work out from the log why
+the process had exited. The banner says it: the reason, where to look, and how
+to go on. The work is kept.
 """
 
 from __future__ import annotations
 
-import io
 import sys
-from contextlib import redirect_stderr
 from typing import Any
 
 import pytest
 
-from harness import cli
+from harness import cli, repair_control
 
 
 def _minimal_state(*,
                    trigger: str = "zero_patch_loop",
                    resumes_taken: int = 3,
                    cap: int = 3,
-                   per_trigger: dict[str, int] | None = None,
                    session_id: str = "test-sess-abcd1234",
                    total_repairs: int = 8,
                    budget_left: float = 4.20) -> dict[str, Any]:
@@ -34,8 +26,6 @@ def _minimal_state(*,
         "hitl_auto_resumes_taken": resumes_taken,
         "total_repairs": total_repairs,
     }
-    if per_trigger is not None:
-        lc["hitl_auto_resumes_per_trigger"] = dict(per_trigger)
     return {
         "session_id": session_id,
         "budget_remaining_usd": budget_left,
@@ -66,251 +56,91 @@ def _force_headless(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "_HITL_FLAGS", {"repair": False})
 
 
-class TestCapHitBannerAndState:
-    def test_banner_printed_to_stderr(self, monkeypatch, capsys):
-        _force_headless(monkeypatch)
-        state = _minimal_state(
-            trigger="zero_patch_loop",
-            resumes_taken=3, cap=3,
-            per_trigger={
-                "zero_patch_loop": 2,
-                "persistent_build_failure": 1,
-            },
-        )
-        buf = io.StringIO()
-        with redirect_stderr(buf):
-            result = cli.hitl_menu_loop(state)
-        stderr = buf.getvalue()
-        # Banner is visually distinct.
-        assert "=" * 78 in stderr
-        assert "TERMINATED" in stderr
-        # Fix 1 (2026-07-10) split the "N/N exhausted" header into a
-        # dedicated "Cap tripped:" line so the banner can distinguish
-        # session-cap trips from per-trigger-cap trips.
-        assert "HITL auto-resume cap exhausted" in stderr
-        assert "Cap tripped:" in stderr
-        assert "session cap 3/3" in stderr
-        # Trigger context.
-        assert "zero_patch_loop" in stderr
-        assert "persistent_build_failure" in stderr
-        # Session + numbers.
-        assert "test-sess-abcd1234" in stderr
-        assert "$4.20" in stderr or "4.2" in stderr
-        # Recovery hints.
-        assert "Recovery options" in stderr
-        assert "--hitl-repair" in stderr
-        assert "auto_resume_cap" in stderr
-        # State reflects a suspend: the work is kept.
-        ns = result.get("node_state", {})
-        assert ns.get("hitl_auto_resume_cap_hit") is True
-        assert ns.get("hitl_suspend") is True
-        assert not ns.get("hitl_abandon")
-        assert ns.get("hitl_active") is False
-
-    def test_banner_survives_missing_per_trigger(self, monkeypatch):
-        """Legacy states with no per-trigger dict still get a sane
-        banner ("no per-trigger accounting recorded") — no KeyError."""
-        _force_headless(monkeypatch)
-        state = _minimal_state(
-            trigger="persistent_build_failure",
-            resumes_taken=3, cap=3,
-            per_trigger=None,
-        )
-        buf = io.StringIO()
-        with redirect_stderr(buf):
-            result = cli.hitl_menu_loop(state)
-        stderr = buf.getvalue()
-        assert "TERMINATED" in stderr
-        assert "no per-trigger accounting recorded" in stderr
-        assert result["node_state"]["hitl_auto_resume_cap_hit"] is True
+def _run(monkeypatch, capsys, stalled=5, **kw):
+    _force_headless(monkeypatch)
+    state = _minimal_state(**kw)
+    if repair_control.is_repair_stop(kw["trigger"]):
+        state["loop_counter"][repair_control.KEY] = {"stalled": stalled}
+    out = cli.hitl_menu_loop(state)
+    return out, capsys.readouterr().err
 
 
-class TestPerTriggerFrequency:
-    def test_auto_resume_increments_per_trigger_counter(self, monkeypatch):
-        _force_headless(monkeypatch)
-        state = _minimal_state(
-            trigger="zero_patch_loop",
-            resumes_taken=0, cap=3,
-            per_trigger=None,
-        )
-        result = cli.hitl_menu_loop(state)
-        lc = result["loop_counter"]
-        assert lc.get("hitl_auto_resumes_taken") == 1
-        per_trig = lc.get("hitl_auto_resumes_per_trigger", {})
-        assert per_trig.get("zero_patch_loop") == 1
-
-    def test_multiple_triggers_accumulate_independently(self, monkeypatch):
-        _force_headless(monkeypatch)
-        state = _minimal_state(
-            trigger="persistent_build_failure",
-            resumes_taken=1, cap=3,
-            per_trigger={"zero_patch_loop": 1},
-        )
-        result = cli.hitl_menu_loop(state)
-        per_trig = result["loop_counter"]["hitl_auto_resumes_per_trigger"]
-        assert per_trig.get("zero_patch_loop") == 1
-        assert per_trig.get("persistent_build_failure") == 1
+@pytest.mark.parametrize("trigger, taken, why", [
+    ("zero_patch_loop:2", 3, "session cap 3/3"),
+    ("no_progress_repairs:5/5", 0,
+     "repair has no step left (no_progress_repairs:5/5)"),
+])
+def test_the_banner_says_why_and_how_to_go_on(
+    monkeypatch, capsys, trigger, taken, why,
+):
+    out, err = _run(monkeypatch, capsys, trigger=trigger, resumes_taken=taken)
+    assert "=" * 78 in err and "STOPPED" in err
+    assert why in err and trigger in err
+    assert f"Auto-resumes taken:   {taken}/3" in err
+    assert "test-sess-abcd1234" in err and "$4.2" in err
+    assert "teane resume --session-id" in err and "--hitl-repair" in err
+    ns = out["node_state"]
+    assert ns["hitl_auto_resume_cap_hit"] is True
+    assert ns["hitl_suspend"] is True and not ns.get("hitl_abandon")
+    assert ns["hitl_active"] is False
 
 
-class TestPerTriggerCap:
-    """Fix 1 (2026-07-10): each trigger has its own auto-resume budget so
-    one exhausted failure class can't monopolize the session pool
-    (session 44c5e194: 1× test_gen + 2× zero_patch_loop = 3 session cap,
-    leaving no slack for follow-on failures). The per-trigger cap
-    defaults to the same value as the session cap so raising the
-    session cap alone doesn't quietly re-open the monopoly hole."""
+@pytest.mark.parametrize("trigger", sorted(repair_control.STOP_REASONS))
+def test_a_repair_stop_is_never_resumed_into_itself(monkeypatch, capsys, trigger):
+    """cec4d124 resumed 19 times into one failure. Repair stops after asking
+    for the file whole and after thinking, so a resume has nothing new."""
+    out, _ = _run(monkeypatch, capsys, trigger=f"{trigger}:x",
+                  resumes_taken=0, cap=18)
+    assert out["node_state"]["hitl_suspend"] is True
+    assert out["loop_counter"]["hitl_auto_resumes_taken"] == 0
 
-    def test_per_trigger_cap_trips_before_session_cap(self, monkeypatch):
-        # Session cap raised to 10, per-trigger cap left at default 3.
-        # Trigger A has already burned 3 — this call would be the 4th
-        # for that trigger, so the per-trigger cap must trip and the
-        # banner must name it (not "session cap").
-        _force_headless(monkeypatch)
-        state = _minimal_state(
-            trigger="zero_patch_loop",
-            resumes_taken=3, cap=10,
-            per_trigger={"zero_patch_loop": 3},
-        )
-        state["hitl_auto_resume_cap_per_trigger"] = 3
-        buf = io.StringIO()
-        with redirect_stderr(buf):
-            result = cli.hitl_menu_loop(state)
-        stderr = buf.getvalue()
-        assert "TERMINATED" in stderr
-        assert "per-trigger cap 3/3 for 'zero_patch_loop'" in stderr
-        # And "session cap 3/10" is NOT what tripped — session still had slack.
-        assert "session cap 3/10" not in stderr
-        # State reflects the abandon.
-        assert result["node_state"]["hitl_auto_resume_cap_hit"] is True
 
-    def test_count_suffixed_trigger_accumulates_by_class(self, monkeypatch):
-        # Regression: labels like ``security_fix_limit:8/2`` embed a
-        # per-round counter. Accounting must key on the CLASS
-        # (``security_fix_limit``) so successive rounds accumulate, instead
-        # of each ``:N/M`` label creating a fresh key that never trips the
-        # sub-cap (the security HITL ping-pong bug).
-        _force_headless(monkeypatch)
-        state = _minimal_state(
-            trigger="security_fix_limit:8/2",
-            resumes_taken=1, cap=9,
-            per_trigger={"security_fix_limit": 1},
-        )
-        result = cli.hitl_menu_loop(state)
-        per_trig = result["loop_counter"]["hitl_auto_resumes_per_trigger"]
-        assert per_trig.get("security_fix_limit") == 2
-        # The raw counted label must NOT leak in as its own key.
-        assert "security_fix_limit:8/2" not in per_trig
+def test_patching_out_of_paths_still_gives_repair_its_turn(monkeypatch, capsys):
+    """Patching stops under the same label as repair, before repair ran."""
+    out, _ = _run(monkeypatch, capsys, trigger="all_allowlist_rejected:2",
+                  resumes_taken=0, stalled=0)
+    assert out["node_state"]["hitl_resolved"] is True
+    assert not out["node_state"].get("hitl_suspend")
 
-    def test_security_pingpong_trips_per_trigger_cap(self, monkeypatch):
-        # The exact lumina-deploy failure: each security round's label
-        # differs (:2/2, :3/2, ... :9/2) yet they must share one class
-        # budget. With the class fix, the 4th security resume trips the
-        # per-trigger cap (3) and terminates — instead of running to the
-        # session cap (9) as it did before.
-        _force_headless(monkeypatch)
-        state = _minimal_state(
-            trigger="security_fix_limit:9/2",
-            resumes_taken=3, cap=10,
-            per_trigger={"security_fix_limit": 3},
-        )
-        state["hitl_auto_resume_cap_per_trigger"] = 3
-        buf = io.StringIO()
-        with redirect_stderr(buf):
-            result = cli.hitl_menu_loop(state)
-        stderr = buf.getvalue()
-        assert "TERMINATED" in stderr
-        assert "per-trigger cap 3/3 for 'security_fix_limit'" in stderr
-        assert result["node_state"]["hitl_auto_resume_cap_hit"] is True
 
-    def test_session_cap_still_trips_when_it_hits_first(self, monkeypatch):
-        # Session cap 3, per-trigger cap 10. Session cap trips first.
-        _force_headless(monkeypatch)
-        state = _minimal_state(
-            trigger="zero_patch_loop",
-            resumes_taken=3, cap=3,
-            per_trigger={"zero_patch_loop": 2, "other_trigger": 1},
-        )
-        state["hitl_auto_resume_cap_per_trigger"] = 10
-        buf = io.StringIO()
-        with redirect_stderr(buf):
-            cli.hitl_menu_loop(state)
-        stderr = buf.getvalue()
-        assert "TERMINATED" in stderr
-        assert "session cap 3/3" in stderr
-        # The per-trigger cap was NOT the thing that tripped.
-        assert "per-trigger cap" not in stderr.split("Recovery options")[0]
+def test_other_stops_are_resumed_and_counted(monkeypatch, capsys):
+    out, err = _run(monkeypatch, capsys, trigger="zero_patch_loop:2",
+                    resumes_taken=1)
+    assert out["node_state"]["hitl_resolved"] is True and "STOPPED" not in err
+    assert out["loop_counter"]["hitl_auto_resumes_taken"] == 2
 
-    def test_session_cap_default_is_3x_per_trigger(self):
-        # Class fix from finsearch session 156032347: previously the
-        # module-level session cap and per-trigger cap were both 3, which
-        # meant 3 distinct triggers each spending 1 auto-resume would
-        # trip the session kill-switch before ANY trigger came near its
-        # per-trigger cap. The session cap now defaults to 3× the
-        # per-trigger cap so up to three distinct failure classes can
-        # each exercise their full per-trigger slack before the session
-        # kill-switch fires. Locks that ratio — a future change that
-        # reverts them to equal defeats the point of having two caps.
-        assert cli._HITL_AUTO_RESUME_CAP >= (
-            3 * cli._HITL_AUTO_RESUME_CAP_PER_TRIGGER
-        ), (
-            "session cap must be at least 3× per-trigger cap so multi-"
-            "trigger runs don't trip the session kill-switch before any "
-            "single trigger reaches its own cap"
-        )
 
-    def test_multi_trigger_run_does_not_trip_session_cap_prematurely(
-        self, monkeypatch
-    ):
-        # Simulates the finsearch 156032347 shape: 2× repair_loop_limit
-        # + 1× test_generation_max_iterations previously terminated at
-        # session cap 3/3. With the new default (session cap = 9), the
-        # same shape must auto-resume rather than terminate.
-        _force_headless(monkeypatch)
-        state = _minimal_state(
-            trigger="test_generation_max_iterations",
-            resumes_taken=3,
-            # Use the module default, not the test's explicit override.
-            cap=cli._HITL_AUTO_RESUME_CAP,
-            per_trigger={
-                "repair_loop_limit": 2,
-                "test_generation_max_iterations": 0,
-            },
-        )
-        # Drop the per-session cap override so the resolver falls to
-        # ``cli._HITL_AUTO_RESUME_CAP`` (the whole point of the test).
-        del state["hitl_auto_resume_cap"]
-        buf = io.StringIO()
-        with redirect_stderr(buf):
-            cli.hitl_menu_loop(state)
-        stderr = buf.getvalue()
-        assert "TERMINATED" not in stderr, (
-            "session cap tripped prematurely on the finsearch multi-"
-            "trigger shape — session cap default is too tight"
-        )
-        # And the auto-resume counter advanced (proving we took the
-        # resume branch, not just skipped the check).
-        assert (
-            state["loop_counter"]["hitl_auto_resumes_taken"] == 4
-        )
+def test_the_same_stop_again_ends_the_run_though_its_label_counts_up(
+    monkeypatch, capsys,
+):
+    """security_fix_limit:2/2, :3/2 ... :9/2: one problem, nine labels, and
+    nothing failing to compare."""
+    state, _ = _run(monkeypatch, capsys, trigger="security_fix_limit:8/2",
+                    resumes_taken=0)
+    state["node_state"].update(hitl_trigger="security_fix_limit:9/2",
+                               hitl_active=True, hitl_awaiting_input=True)
+    out = cli.hitl_menu_loop(state)
+    assert out["node_state"]["hitl_suspend"] is True
+    assert "same stop ('security_fix_limit')" in capsys.readouterr().err
 
-    def test_config_dot_key_flows_through_state(self, monkeypatch):
-        # The banner promises `hitl.auto_resume_cap_per_trigger` as a
-        # config lever. Set it on state["harness_config"] (which
-        # create_initial_state populates from config.json) and confirm
-        # the check picks it up rather than falling to the module
-        # default of 3. Trigger has already been auto-resumed 5×;
-        # config cap is 5; so 5 >= 5 trips the per-trigger cap.
-        _force_headless(monkeypatch)
-        state = _minimal_state(
-            trigger="zero_patch_loop",
-            resumes_taken=6, cap=10,
-            per_trigger={"zero_patch_loop": 5},
-        )
-        state["harness_config"] = {
-            "hitl": {"auto_resume_cap_per_trigger": 5}
-        }
-        buf = io.StringIO()
-        with redirect_stderr(buf):
-            cli.hitl_menu_loop(state)
-        stderr = buf.getvalue()
-        assert "per-trigger cap 5/5 for 'zero_patch_loop'" in stderr
+
+def test_the_same_stop_in_another_batch_is_another_problem(monkeypatch, capsys):
+    state, _ = _run(monkeypatch, capsys, trigger="zero_patch_loop:2",
+                    resumes_taken=0)
+    state["node_state"].update(hitl_trigger="zero_patch_loop:2",
+                               hitl_active=True, hitl_awaiting_input=True)
+    state["current_batch_id"] = 7
+    out = cli.hitl_menu_loop(state)
+    assert not out["node_state"].get("hitl_suspend")
+
+
+def test_the_cap_is_read_from_the_config(monkeypatch, capsys):
+    _force_headless(monkeypatch)
+    state = _minimal_state(resumes_taken=5)
+    del state["hitl_auto_resume_cap"]
+    assert not cli.hitl_menu_loop(state)["node_state"].get("hitl_suspend")
+    state = _minimal_state(resumes_taken=5)
+    del state["hitl_auto_resume_cap"]
+    state["harness_config"] = {"hitl": {"auto_resume_cap": 5}}
+    cli.hitl_menu_loop(state)
+    assert "session cap 5/5" in capsys.readouterr().err

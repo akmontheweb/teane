@@ -262,11 +262,12 @@ def classify_incident_cause(trigger: str) -> str:
         return "patching_stuck_target"
     if tl.startswith("all_allowlist_rejected"):
         return "patching_allowlist"
+    # No longer emitted (ADR-0023); kept for earlier logs.
     if "distraction" in tl:
         return "repair_distraction"
     if tl.startswith("repair_loop") or tl.startswith("repair_limit"):
         return "repair_limit"
-    if tl.startswith("no_progress"):
+    if tl.startswith(("no_progress", "hard_iteration_ceiling", "same_missing_dep")):
         return "no_progress"
     if tl.startswith("budget"):
         return "budget_exhausted"

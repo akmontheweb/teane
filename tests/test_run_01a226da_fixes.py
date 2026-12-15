@@ -114,25 +114,9 @@ class TestAllowlistTriggerNeedsAnAllowlistRejection:
         }
         out = _infer_hitl_trigger(
             {"exit_code": 1, "loop_counter": lc, "node_state": {},
-             "budget_remaining_usd": 5.0, "security_scan_config": {}},
-            max_repair=5,
+             "budget_remaining_usd": 5.0, "security_scan_config": {}}
         )
         assert out.startswith("zero_patch_loop")
-
-    def test_the_old_miscount_would_have_produced_the_wrong_label(self):
-        # The same round, but with the counter the buggy check wrote.
-        from harness.graph import _infer_hitl_trigger
-
-        lc = {
-            "consecutive_zero_patch_rounds": 2,
-            "consecutive_all_allowlist_rejected_rounds": 2,
-        }
-        out = _infer_hitl_trigger(
-            {"exit_code": 1, "loop_counter": lc, "node_state": {},
-             "budget_remaining_usd": 5.0, "security_scan_config": {}},
-            max_repair=5,
-        )
-        assert out.startswith("all_allowlist_rejected")
 
 
 # ---------------------------------------------------------------------------

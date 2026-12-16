@@ -499,3 +499,57 @@ async def test_a_round_for_the_type_checker_is_an_ordinary_one(
     assert set(harness.models) == models
     assert len(harness.opinions) == opinions
     assert any("What has been tried" in p for p in harness.prompts) == (not gate)
+
+
+@pytest.mark.skipif(
+    __import__("shutil").which("pyright") is None,
+    reason="pyright is not installed")
+@pytest.mark.asyncio
+async def test_what_the_type_checker_finds_is_repaired_before_the_build(
+    tmp_path, harness, monkeypatch,
+):
+    """Patching's code, checked, corrected and then built: no git history, as
+    in every lumina build. The gate had never once reported there."""
+    (tmp_path / "app").mkdir()
+    (tmp_path / TARGET).write_text(
+        "class Repo:\n"
+        "    def list(self) -> list[str]:\n"
+        "        return []\n\n"
+        "    def search(self, q: str) -> list[str]:\n"
+        "        return [q]\n")
+    built = []
+
+    class _Green:
+        exit_code = 0
+        raw_output = full_output = "1 passed"
+        elapsed_seconds = 0.01
+        timed_out = log_truncated = False
+        diagnostics: list = []
+
+    class _Executor:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self, command):
+            built.append((tmp_path / TARGET).read_text())
+            return _Green()
+
+    monkeypatch.setattr("harness.sandbox.SandboxExecutor", _Executor)
+    harness.answer = (
+        "<<<REPLACE_BLOCK>>>\n"
+        f"file: {TARGET}\n"
+        "search:    def list(self) -> list[str]:\n"
+        "replace:    def all(self) -> list[str]:\n"
+        "<<<END_REPLACE_BLOCK>>>\n")
+    state = {**_state_without_files(tmp_path), "compiler_errors": [],
+             "modified_files": [TARGET], "flow": "build",
+             "diagnostics_config": {"enabled": True, "max_rounds": 2}}
+    found = await diagnostics_node(state)
+    state.update(found)
+    assert graph.route_after_diagnostics(state) == "repair_node"
+    _, rounds = await _run(harness, state)
+    assert len(rounds) == 1 and len(built) == 1
+    assert "def all(self)" in built[0]
+    prompt = "\n".join(rounds[0])
+    assert "static type checker" in prompt and "Expected class" in prompt
+    assert "The build failed" not in prompt and harness.opinions == []

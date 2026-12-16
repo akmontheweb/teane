@@ -167,7 +167,9 @@ def observe(raw: Any, failures: Iterable[str], count: int) -> dict[str, Any]:
     now = {_id(f) for f in failures} or {_UNLOCATED}
     count = max(1, int(count or 0))
     if h["failing"] is None:
-        return {**h, "failing": sorted(now), "count": count, "lowest": count}
+        # Rounds before the first failing build were the type checker's.
+        return {**h, "failing": sorted(now), "count": count, "lowest": count,
+                "pending": 0, "pending_free": 0}
     if now != set(h["failing"]):
         _uncover(h, now)
 

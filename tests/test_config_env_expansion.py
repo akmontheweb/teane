@@ -24,15 +24,15 @@ from harness.cli import (
 
 class TestExpansion:
     def test_env_value_wins(self, monkeypatch):
-        monkeypatch.setenv("TEANE_MCP_FS_ROOT", "/srv/work")
+        monkeypatch.setenv("TEANE_SOME_ROOT", "/srv/work")
         out = _expand_env_placeholders(
-            {"a": "${TEANE_MCP_FS_ROOT:-~/fallback}"},
+            {"a": "${TEANE_SOME_ROOT:-~/fallback}"},
         )
         assert out["a"] == "/srv/work"
 
     def test_default_used_when_unset(self, monkeypatch):
-        monkeypatch.delenv("TEANE_MCP_FS_ROOT", raising=False)
-        out = _expand_env_placeholders({"a": "${TEANE_MCP_FS_ROOT:-/d/efault}"})
+        monkeypatch.delenv("TEANE_SOME_ROOT", raising=False)
+        out = _expand_env_placeholders({"a": "${TEANE_SOME_ROOT:-/d/efault}"})
         assert out["a"] == "/d/efault"
 
     def test_tilde_default_expands_to_home(self, monkeypatch):
@@ -72,8 +72,8 @@ class TestExpansion:
         # `export TEANE_X=` profile line previously resolved to "" and the
         # fs MCP server got an empty root while the preflight warning
         # (guarded on truthiness) stayed silent.
-        monkeypatch.setenv("TEANE_MCP_FS_ROOT", "")
-        out = _expand_env_placeholders({"a": "${TEANE_MCP_FS_ROOT:-/d/efault}"})
+        monkeypatch.setenv("TEANE_SOME_ROOT", "")
+        out = _expand_env_placeholders({"a": "${TEANE_SOME_ROOT:-/d/efault}"})
         assert out["a"] == "/d/efault"
 
     def test_empty_env_var_without_default_raises(self, monkeypatch):
@@ -115,27 +115,12 @@ class TestExpansion:
 
 
 class TestShippedConfig:
-    def test_repo_config_requires_fs_root_with_no_env(self, monkeypatch):
-        # TEANE_MCP_FS_ROOT carries no ':-default' on purpose: filesystem
-        # MCP bypasses the build sandbox, so an unset var must fail loudly
-        # instead of silently resolving to a broad root (it used to default
-        # to '~' — the operator's whole home dir).
-        for var in list(os.environ):
-            if var.startswith(("TEANE_", "HARNESS_")):
-                monkeypatch.delenv(var)
-        with pytest.raises(ConfigError) as exc:
-            load_raw_config()
-        msg = str(exc.value)
-        assert "TEANE_MCP_FS_ROOT" in msg
-        assert "mcp.servers" in msg
-
     def test_repo_config_loads_with_no_leftovers(self, monkeypatch):
-        # With only the required override exported, every remaining
-        # placeholder in the shipped config must resolve from its default.
+        # With nothing exported, every placeholder in the shipped config
+        # must resolve from its default.
         for var in list(os.environ):
             if var.startswith(("TEANE_", "HARNESS_")):
                 monkeypatch.delenv(var)
-        monkeypatch.setenv("TEANE_MCP_FS_ROOT", "/srv/work")
         cfg = load_raw_config()
 
         def _assert_no_placeholders(node):
@@ -166,10 +151,10 @@ class TestShippedConfig:
 
 class TestDoctorEnvPlaceholders:
     def test_reports_default_and_override(self, monkeypatch):
-        monkeypatch.setenv("TEANE_MCP_FS_ROOT", "/srv/work")
+        monkeypatch.setenv("TEANE_BACKUP_PATH", "/srv/backup")
         monkeypatch.delenv("TEANE_VOLUME_ROOT", raising=False)
         rows = dict(_doctor_check_env_placeholders())
-        assert rows["env override: TEANE_MCP_FS_ROOT"][0] == "pass"
+        assert rows["env override: TEANE_BACKUP_PATH"][0] == "pass"
         assert rows["env override: TEANE_VOLUME_ROOT"][0] == "pass"
         assert "default used" in rows["env override: TEANE_VOLUME_ROOT"][1]
 
@@ -179,9 +164,9 @@ class TestDoctorEnvPlaceholders:
         # detail string lands in doctor output and every session log at
         # INFO. Names only, like _doctor_check_env_vars_from_config.
         secret = "https://user:hunter2@backups.internal/container/"
-        monkeypatch.setenv("TEANE_MCP_FS_ROOT", secret)
+        monkeypatch.setenv("TEANE_BACKUP_PATH", secret)
         rows = dict(_doctor_check_env_placeholders())
-        detail = rows["env override: TEANE_MCP_FS_ROOT"][1]
+        detail = rows["env override: TEANE_BACKUP_PATH"][1]
         assert secret not in detail
         assert "hunter2" not in detail
 
@@ -196,14 +181,18 @@ class TestDoctorEnvPlaceholders:
         assert "default used" in detail
         assert "empty" in detail
 
-    def test_defaultless_var_reported_as_failing(self, monkeypatch):
+    def test_defaultless_var_reported_as_failing(self, monkeypatch, tmp_path):
         # The other half: a placeholder with no ':-default' must surface as
         # a doctor failure naming the var, not a silent pass.
-        monkeypatch.delenv("TEANE_MCP_FS_ROOT", raising=False)
+        config = tmp_path / "config.json"
+        config.write_text('{"a": "${TEANE_SOME_ROOT}"}')
+        monkeypatch.setattr(
+            "harness.cli._get_global_config_path", lambda: str(config))
+        monkeypatch.delenv("TEANE_SOME_ROOT", raising=False)
         rows = dict(_doctor_check_env_placeholders())
-        status, detail = rows["env override: TEANE_MCP_FS_ROOT"]
+        status, detail = rows["env override: TEANE_SOME_ROOT"]
         assert status == "fail"
-        assert "export TEANE_MCP_FS_ROOT" in detail
+        assert "export TEANE_SOME_ROOT" in detail
 
 
 class TestPreflightEnvReport:
@@ -225,9 +214,9 @@ class TestPreflightEnvReport:
         with caplog.at_level("INFO", logger="harness.cli"):
             _preflight_config_env_report(config)
         text = caplog.text
-        assert "env override: TEANE_MCP_FS_ROOT" in text  # resolution lines
+        assert "env override: TEANE_VOLUME_ROOT" in text  # resolution lines
         assert "does not exist on this host" in text      # missing-root warning
-        assert "TEANE_MCP_FS_ROOT" in text
+        assert "{workspace}" in text
 
     def test_existing_root_produces_no_warning(self, caplog, tmp_path):
         from harness.cli import _preflight_config_env_report

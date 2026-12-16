@@ -251,6 +251,51 @@ RETRIEVAL_TOOLS: list[dict[str, Any]] = [
 RETRIEVAL_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in RETRIEVAL_TOOLS)
 
 
+def usable_tools(workspace: str, *, index_config: Any = None) -> list[dict[str, Any]]:
+    """The search tools that can answer in this session. One that can only say
+    "unavailable" costs the model a round each time it reaches for it."""
+    unusable: set[str] = set()
+    try:
+        from harness.lsp_client import get_active_pool
+        pool = get_active_pool()
+        navigates = pool is not None and pool.healthy()
+    except Exception:  # noqa: BLE001 — no language server is the usual case
+        navigates = False
+    if not navigates:
+        unusable |= {"find_symbol", "file_outline"}
+    if not _has_index(workspace, index_config):
+        unusable.add("semantic_search")
+    if not _in_git(workspace):
+        unusable |= {"git_blame", "git_log"}
+    return [t for t in RETRIEVAL_TOOLS if t["name"] not in unusable]
+
+
+def _has_index(workspace: str, config: Any) -> bool:
+    try:
+        from harness.repo_index import RepoIndexConfig, get_stats
+        raw = config if isinstance(config, dict) else {}
+        if raw.get("enabled", True) is False:
+            return False
+        stats = get_stats(workspace, RepoIndexConfig(**{
+            k: v for k, v in raw.items()
+            if k in RepoIndexConfig.__dataclass_fields__
+        }))
+        return stats is not None and stats.chunk_count > 0
+    except Exception:  # noqa: BLE001 — an unreadable index answers nothing
+        return False
+
+
+def _in_git(workspace: str) -> bool:
+    # ``.git`` is a file in a worktree. Looked for upwards, as git does.
+    d = os.path.abspath(workspace)
+    while not os.path.exists(os.path.join(d, ".git")):
+        parent = os.path.dirname(d)
+        if parent == d:
+            return False
+        d = parent
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

@@ -361,3 +361,12 @@ def test_settings_reach_the_decision():
     decisions, _ = play([(["a"], rc.LANDED)] * 9, limits=limits)
     assert decisions[-1].stop == "no_progress_repairs:3/3"
     assert not any(d.think for d in decisions)
+
+
+def test_rounds_before_the_first_build_are_not_counted_against_it():
+    """The type checker can ask for some before anything was built."""
+    h = rc.record(rc.record(None, rc.LANDED), rc.LANDED)
+    h = rc.observe(h, ["a"], 1)
+    assert (h["pending"], h["stalled"], h["not_lower"]) == (0, 0, 0)
+    h = rc.observe(rc.record(h, rc.LANDED), ["a"], 1)
+    assert (h["stalled"], h["not_lower"]) == (1, 1)

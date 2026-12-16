@@ -430,7 +430,10 @@
             "pyright": true,
             "mypy": true,
             "tsc": true
-        }
+        },
+        "python_version": "",
+        "fetch_packages": true,
+        "fetch_timeout_seconds": 120
     },
     "security": {
         "block_on": [
@@ -698,7 +701,7 @@
                     "npx",
                     "-y",
                     "@modelcontextprotocol/server-filesystem",
-                    "${TEANE_MCP_FS_ROOT}"
+                    "{workspace}"
                 ]
             }
         ]

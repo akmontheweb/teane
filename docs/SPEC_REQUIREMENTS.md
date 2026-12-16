@@ -452,7 +452,8 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given `mcp.enabled=true` and a valid stdio server, `teane doctor` lists the server with the count of advertised tools.
-  - Given the planner emits a `<<<MCP_CALL server="x" tool="y" args='{...}'>>>` block, the graph's `_run_tool_loop` intercepts it, dispatches via the MCP client, and feeds the result back as a user message.
+  - Given the shipped config, the filesystem server can reach the project being worked on and nothing else; builds, patches and resumes start no MCP server.
+  - Given the model in `teane chat` emits a `<<<MCP_CALL server="x" tool="y" args='{...}'>>>` block, the graph's `_run_tool_loop` intercepts it, dispatches via the MCP client, and feeds the result back as a user message.
   - Given a server command that fails the allowlist, the pool refuses to start and logs the rejection reason; one bad server never blocks the rest of the pool.
 
 ### FR-052: Provider Prompt Caching
@@ -650,10 +651,14 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a placeholder key (`STORY-NEW-1`) or a key already used in the workspace, the story gets the next free `STORY-NNN` above the highest in use, and `depends_on` entries naming another story of the same call follow it to its stored key.
 
 ### FR-075: Static Diagnostics Gate (Type-Checkers in the Repair Loop)
-- **Description:** A read-only `diagnostics_node` (`harness/diagnostics_gate.py`) MUST run between `lintgate_node` and `compiler_node` (and on the `repair_node` re-entry edge), executing fast CLI type-checkers over the batch's files plus their reverse-dependency closure: pyright (`--outputjson`, mypy fallback) for Python and `tsc --noEmit` for TS/TSX. Java is exempt (the build IS its type check). Pre-existing brownfield diagnostics MUST be suppressed via a detached HEAD-worktree fingerprint baseline keyed to the HEAD SHA (batch commits invalidate it); only NEW error-severity diagnostics route to `repair_node`, emitted through the existing `compiler_errors` channel with the mandatory `_rotate_diag_fingerprints_delta` rotation. `route_after_diagnostics` MUST never escalate to HITL (escalation stays single-sourced in `route_after_compiler`) and MUST be doubly bounded (shared `total_repairs` cap + per-compile-cycle `diagnostics.max_rounds`, default 2). Every infrastructure failure (missing tool, timeout, non-git workspace) MUST fail open to `compiler_node`.
+- **Description:** A read-only `diagnostics_node` (`harness/diagnostics_gate.py`) MUST run between `lintgate_node` and `compiler_node` (and on the `repair_node` re-entry edge), executing fast CLI type-checkers over the batch's files plus their reverse-dependency closure: pyright (`--outputjson`, mypy fallback) for Python and `tsc --noEmit` for TS/TSX. Java is exempt (the build IS its type check). Pre-existing brownfield diagnostics MUST be suppressed via a detached HEAD-worktree fingerprint baseline keyed to the HEAD SHA (batch commits invalidate it); only NEW error-severity diagnostics route to `repair_node`, emitted through the existing `compiler_errors` channel with the mandatory `_rotate_diag_fingerprints_delta` rotation. `route_after_diagnostics` MUST never escalate to HITL (escalation stays single-sourced in `route_after_compiler`) and MUST be doubly bounded (shared `total_repairs` cap + per-compile-cycle `diagnostics.max_rounds`, default 2). Every infrastructure failure (missing tool, timeout, packages that cannot be fetched) MUST fail open to `compiler_node`. Python MUST be checked for the version the application runs on and against the packages its lock names, fetched without executing anything. Only findings that raise when the code runs MUST go to repair, and each at most `max_rounds` times in a session.
 - **Priority:** Must Have
 - **Acceptance Criteria:**
   - Given a patch introducing a type error in a session-created file, the gate emits it as a NEW diagnostic and routes to `repair_node` before any compile.
+  - Given a build in a workspace without git history, a fault in any file it wrote is NEW.
+  - Given a method named `list` above an annotation `list[X]`, the gate names the annotation's line before any compile.
+  - Given an import of a package that is not installed, the gate reports nothing; given one of a workspace module that does not exist, it reports it.
+  - Given TypeScript whose `node_modules` is not on the host, `tsc` is not run and the client build checks the types.
   - Given a pre-existing type error at HEAD that merely shifted lines under a patch, the baseline suppresses it (line-insensitive fingerprints).
   - Given `diagnostics_rounds_since_compile > max_rounds`, the router falls through to `compiler_node` unconditionally.
 

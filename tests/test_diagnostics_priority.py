@@ -203,19 +203,15 @@ class TestGateRelativizesPaths:
                     semantic_context="",
                 )]
 
-        class _Spec:
-            tool = "pyright"
-            argv = ["pyright"]
-            parser = _StubParser
-            filter_output = False
-            scoped_files: list[str] = []
+        spec = dg.CheckerSpec(
+            tool="pyright", argv=["pyright"], parser=_StubParser)
 
         async def _fake_run(argv, timeout, cwd):
             return 1, b"output", b"", False
 
         monkeypatch.setattr(dg, "run_subprocess_kill_on_timeout", _fake_run)
         diags, timed_out = asyncio.run(
-            dg.run_checker(_Spec(), str(tmp_path), timeout=5.0)
+            dg.run_checker(spec, str(tmp_path), timeout=5.0)
         )
         assert not timed_out
         assert diags[0].file == "server/app/repo.py", (

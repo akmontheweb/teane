@@ -248,12 +248,12 @@ async def _run_node_with_fake_checker(tmp_path, monkeypatch, diags,
 @pytest.mark.asyncio
 async def test_node_new_diagnostics_populate_compiler_errors(tmp_path, monkeypatch):
     diag = DiagnosticObject(file="svc.py", line=1, column=10,
-                            error_code="reportAssignmentType",
+                            error_code="reportGeneralTypeIssues",
                             message="int is not str", severity="error")
     out = await _run_node_with_fake_checker(tmp_path, monkeypatch, [diag])
     summary = out["node_state"]["diagnostics"]
     assert summary["status"] == "ok" and summary["new"] == 1
-    assert out["compiler_errors"][0]["error_code"] == "reportAssignmentType"
+    assert out["compiler_errors"][0]["error_code"] == "reportGeneralTypeIssues"
     assert out["loop_counter"]["diagnostics_rounds_since_compile"] == 1
     assert out["diagnostics_baseline"]["commit"] == "deadbeefcafe"
 
@@ -262,7 +262,7 @@ async def test_node_new_diagnostics_populate_compiler_errors(tmp_path, monkeypat
 async def test_node_rotation_parity_with_shared_helper(tmp_path, monkeypatch):
     from harness.graph import _rotate_diag_fingerprints_delta
     diag = DiagnosticObject(file="svc.py", line=1, column=1,
-                            error_code="E", message="m", severity="error")
+                            error_code="reportCallIssue", message="m", severity="error")
     prior_state = {"last_diag_fingerprints": ["E::old"], "last_diag_count": 3}
     out = await _run_node_with_fake_checker(
         tmp_path, monkeypatch, [diag], state_overrides=prior_state)
@@ -289,14 +289,14 @@ async def test_node_baseline_suppresses_preexisting(tmp_path, monkeypatch):
     py = tmp_path / "svc.py"
     py.write_text("x: int = 'nope'\n")
     old = DiagnosticObject(file="svc.py", line=7, column=1,
-                           error_code="E1", message="pre-existing mess",
+                           error_code="reportCallIssue", message="pre-existing mess",
                            severity="error")
     monkeypatch.setattr(dg, "detect_checkers", lambda *a, **k: [_spec()])
 
     async def fake_run_checker(spec, workspace_path, timeout):
         # Same identity as baseline, shifted line.
         return [DiagnosticObject(file="svc.py", line=42, column=1,
-                                 error_code="E1", message="pre-existing mess",
+                                 error_code="reportCallIssue", message="pre-existing mess",
                                  severity="error")], False
     monkeypatch.setattr(dg, "run_checker", fake_run_checker)
 
@@ -360,3 +360,174 @@ def test_route_partial_status_with_new_still_repairs():
 def test_route_each_guard_independently_forces_compiler(mutation):
     from harness.graph import route_after_diagnostics
     assert route_after_diagnostics(_routing_state(**mutation)) == "compiler_node"
+
+
+# ---------------------------------------------------------------------------
+# Checked as the application runs, and only for what fails when it runs
+# ---------------------------------------------------------------------------
+
+def _finding(code, message="m", file="server/app/a.py"):
+    return DiagnosticObject(file=file, line=1, column=1, error_code=code,
+                            message=message, severity="error")
+
+
+@pytest.mark.parametrize("finding, kept", [
+    (_finding("reportUndefinedVariable"), True),
+    (_finding("reportGeneralTypeIssues"), True),
+    (_finding("pyright", "expected an expression"), True),
+    (_finding("name-defined"), True),
+    # Real errors of type, in code that runs.
+    (_finding("reportArgumentType"), False),
+    (_finding("reportOptionalCall"), False),
+    (_finding("arg-type"), False),
+    # A test leaves an argument out to see the refusal.
+    (_finding("reportCallIssue"), True),
+    (_finding("reportCallIssue", file="server/tests/test_a.py"), False),
+    (_finding("reportOptionalSubscript"), True),
+    # A package is the install step's to miss; a module of ours is not.
+    (_finding("reportMissingImports",
+              'Import "freezegun" could not be resolved'), False),
+    (_finding("reportMissingImports",
+              'Import "server.app.gone" could not be resolved'), True),
+    (_finding("import-not-found", 'Cannot find implementation or library '
+              'stub for module named "server.app.gone"'), True),
+    (_finding("reportMissingImports",
+              'Import ".gone" could not be resolved'), True),
+    (_finding("reportMissingImports", "no name in it"), False),
+    # What a module lacks is known; what an untyped object lacks is not.
+    (_finding("reportAttributeAccessIssue",
+              '"confg" is not a known attribute of module "x"'), True),
+    (_finding("reportAttributeAccessIssue",
+              '"Thing" is unknown import symbol'), True),
+    (_finding("reportAttributeAccessIssue",
+              'Cannot assign to attribute "value" for class "VBase"'), False),
+    (_finding("TS2304", file="client/src/App.tsx"), True),
+])
+def test_only_what_fails_when_run_goes_to_repair(tmp_path, finding, kept):
+    (tmp_path / "server").mkdir()
+    (tmp_path / "server" / "__init__.py").write_text("")
+    assert dg.fails_when_run(finding, {}, str(tmp_path)) is kept
+
+
+def test_the_rules_are_the_operators_to_change(tmp_path):
+    cfg = {"rules": ["reportArgumentType"], "application_rules": []}
+    assert dg.fails_when_run(_finding("reportArgumentType"), cfg, str(tmp_path))
+    for code in ("reportUndefinedVariable", "reportCallIssue"):
+        assert not dg.fails_when_run(_finding(code), cfg, str(tmp_path))
+
+
+def _pyright_config(tmp_path, monkeypatch, cfg=None, packages=""):
+    import json
+    monkeypatch.setattr(dg.shutil, "which", _which_factory({"pyright"}))
+    f = tmp_path / "a.py"
+    f.write_text("x = 1\n")
+    [spec] = detect_checkers(
+        [str(f)], cfg or {}, str(tmp_path), str(tmp_path / "s"), packages)
+    path = f"{spec.cwd}/pyrightconfig.json"
+    with open(path, encoding="utf-8") as fh:
+        return spec, json.load(fh)
+
+
+def test_pyright_is_told_how_the_application_runs(tmp_path, monkeypatch):
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    spec, config = _pyright_config(
+        tmp_path, monkeypatch, packages=str(packages))
+    assert spec.cwd != str(tmp_path)
+    assert config["pythonVersion"] == "3.12"
+    assert config["extraPaths"] == [str(tmp_path), str(packages)]
+    _, config = _pyright_config(
+        tmp_path, monkeypatch, cfg={"python_version": "3.13"})
+    assert config["pythonVersion"] == "3.13"
+
+
+def test_the_workspaces_own_setup_wins(tmp_path, monkeypatch):
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv" / "pyvenv.cfg").write_text("")
+    _, config = _pyright_config(tmp_path, monkeypatch)
+    assert config["venv"] == ".venv" and "pythonVersion" not in config
+    (tmp_path / "pyrightconfig.json").write_text("{}")
+    spec, config = _pyright_config(tmp_path, monkeypatch)
+    assert spec.cwd == str(tmp_path) and config == {}
+
+
+def test_tsc_is_left_to_the_client_build_without_node_modules(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(dg.shutil, "which", _which_factory({"tsc"}))
+    client = tmp_path / "client"
+    client.mkdir()
+    f = client / "App.tsx"
+    f.write_text("export {}\n")
+    (client / "tsconfig.json").write_text("{}")
+    (client / "package.json").write_text('{"dependencies": {"react": "18"}}')
+    args = ([str(f)], {}, str(tmp_path), str(tmp_path / "s"))
+    assert detect_checkers(*args) == []
+    (tmp_path / "node_modules").mkdir()
+    assert [s.tool for s in detect_checkers(*args)] == ["tsc"]
+
+
+@pytest.mark.asyncio
+async def test_a_notice_on_stderr_does_not_lose_pyrights_answer(monkeypatch):
+    async def fake_run(argv, **kwargs):
+        return 1, (b'{"generalDiagnostics": [{"file": "a.py", "severity": '
+                   b'"error", "message": "m", "rule": "r"}]}'), b"WARNING", False
+    monkeypatch.setattr(dg, "run_subprocess_kill_on_timeout", fake_run)
+    diags, _ = await run_checker(_spec(), "/w", timeout=1)
+    assert len(diags) == 1
+
+
+SHADOWED = '''class Repo:
+    def list(self) -> list[str]:
+        return []
+
+    def search(self, q: str) -> list[str]:
+        return [q]
+'''
+
+
+def _real_state(tmp_path, **overrides):
+    f = tmp_path / "repo.py"
+    f.write_text(SHADOWED)
+    return _base_state(tmp_path, modified_files=[str(f)], flow="build",
+                       **overrides)
+
+
+needs_pyright = pytest.mark.skipif(
+    dg.shutil.which("pyright") is None, reason="pyright is not installed")
+
+
+@needs_pyright
+@pytest.mark.asyncio
+async def test_lumina_01a27566_a_hidden_builtin_is_named_before_the_build(
+    tmp_path,
+):
+    """Ten rounds went on this one. The workspace had no git history, so all
+    the gate found was taken for old, and it looked at the wrong Python."""
+    out = await diagnostics_node(_real_state(tmp_path))
+    [error] = out["compiler_errors"]
+    assert (error["file"], error["line"]) == ("repo.py", 5)
+    assert out["node_state"]["diagnostics"]["baseline_mode"] == "build"
+
+
+@needs_pyright
+@pytest.mark.asyncio
+async def test_a_finding_is_shown_to_repair_so_often_and_no_more(tmp_path):
+    state = _real_state(tmp_path)
+    state["diagnostics_config"]["max_rounds"] = 2
+    new = []
+    for _ in range(4):
+        out = await diagnostics_node(state)
+        new.append(out["node_state"]["diagnostics"]["new"])
+        state["diagnostics_baseline"] = out.get(
+            "diagnostics_baseline", state.get("diagnostics_baseline"))
+    assert new == [1, 1, 0, 0]
+    assert out["node_state"]["diagnostics"]["settled"] == 1
+
+
+@needs_pyright
+@pytest.mark.asyncio
+async def test_a_patch_without_git_cannot_tell_old_from_new(tmp_path):
+    out = await diagnostics_node({**_real_state(tmp_path), "flow": "patch"})
+    assert out["node_state"]["diagnostics"]["new"] == 0
+    assert "compiler_errors" not in out

@@ -74,6 +74,10 @@ _DEFAULT_TOOL_CALL_TIMEOUT = 30.0
 _DEFAULT_RESULT_MAX_BYTES = 200_000
 
 
+#: In ``mcp.servers[*].command``: the project the session works on.
+WORKSPACE_PLACEHOLDER = "{workspace}"
+
+
 # ---------------------------------------------------------------------------
 # 1. Config dataclass
 # ---------------------------------------------------------------------------
@@ -122,13 +126,20 @@ class McpPoolConfig:
     servers: list[McpServerConfig] = field(default_factory=list)
 
     @classmethod
-    def from_config(cls, config: Optional[dict[str, Any]]) -> "McpPoolConfig":
+    def from_config(
+        cls, config: Optional[dict[str, Any]], workspace_path: str = "",
+    ) -> "McpPoolConfig":
+        """``{workspace}`` in a server's command becomes ``workspace_path``."""
         section = ((config or {}).get("mcp") or {})
         servers = [
             McpServerConfig.from_dict(s)
             for s in (section.get("servers") or [])
             if isinstance(s, dict)
         ]
+        for server in servers:
+            server.command = [
+                str(part).replace(WORKSPACE_PLACEHOLDER, workspace_path or os.getcwd())
+                for part in server.command]
         return cls(
             enabled=bool(section.get("enabled", False)),
             tool_call_timeout_seconds=float(

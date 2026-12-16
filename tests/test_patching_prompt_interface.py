@@ -31,8 +31,10 @@ class TestNativeToolBridge:
         for tool in ("edit_file", "create_file", "rewrite_file"):
             assert f"`{tool}`" in p, tool
         # Documents the read-only navigation tools the prompt never named.
-        for tool in ("read_file", "list_dir", "glob", "grep", "find_symbol"):
+        for tool in ("read_file", "list_dir", "glob", "grep"):
             assert tool in p, tool
+        # Offered only where a language server runs; its schema says so there.
+        assert "find_symbol" not in p and "file_outline" not in p
         # Tells the model to call tools rather than write syntax as text.
         # Whitespace-normalised: the prompt hard-wraps this sentence.
         assert "never write tool syntax as text" in " ".join(p.lower().split())

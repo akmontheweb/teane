@@ -140,6 +140,25 @@ def test_mcp_pool_config_from_dict_parses_servers():
     assert server.api_key_env == "TIME_KEY"
 
 
+def test_the_shipped_filesystem_server_is_confined_to_the_project(tmp_path):
+    from harness.cli import load_raw_config
+    cfg = McpPoolConfig.from_config(load_raw_config(), str(tmp_path))
+    roots = [s.command[-1] for s in cfg.servers
+             if any("server-filesystem" in c for c in s.command)]
+    assert roots == [str(tmp_path)]
+
+
+def test_only_chat_starts_mcp_servers():
+    """Nothing in a build, a patch or a resume can call their tools."""
+    import inspect
+    from harness import cli
+    starts = [
+        name for name, fn in vars(cli).items()
+        if name.startswith("cmd_") and inspect.isfunction(fn)
+        and "_maybe_start_mcp_pool(" in inspect.getsource(fn)]
+    assert starts == ["cmd_chat"]
+
+
 def test_mcp_pool_config_disabled_by_default():
     cfg = McpPoolConfig.from_config({})
     assert cfg.enabled is False

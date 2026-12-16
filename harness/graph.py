@@ -1749,8 +1749,8 @@ suite, a scratch file — DELETE it. Leaving it behind means it keeps being
 compiled and tested forever. Rename with `move_file`, not create+delete,
 and update the imports that named the old path.
 Read-only navigation (never changes files, available the whole turn):
-`read_file` (fetch a file's current bytes), plus `list_dir`, `glob`, `grep`,
-`find_symbol`, and `file_outline` for exploring the workspace.
+`read_file` (fetch a file's current bytes), plus `list_dir`, `glob`, `grep`
+and any other search tool you are given.
 """
 
 
@@ -4295,9 +4295,9 @@ def _resolve_read_file_call(
 
 
 def _patch_tools_for_state(state: "AgentState") -> list[dict[str, Any]]:
-    """``PATCH_TOOLS`` plus the read-only retrieval tools (grep / glob /
-    list_dir / find_symbol / file_outline / semantic_search / git_blame /
-    git_log), unless the operator set ``retrieval_tools.enabled: false``.
+    """``PATCH_TOOLS`` plus the read-only search tools that can answer in this
+    session (:func:`harness.retrieval_tools.usable_tools`), unless the
+    operator set ``retrieval_tools.enabled: false``.
 
     Exposed to the model only in native tool-use mode (``use_structured_tools``
     — the same gate ``read_file`` rides). The retrieval calls are resolved and
@@ -4308,9 +4308,12 @@ def _patch_tools_for_state(state: "AgentState") -> list[dict[str, Any]]:
     rcfg = state.get("retrieval_tools_config") or {}
     if isinstance(rcfg, dict) and rcfg.get("enabled", True) is False:
         return list(PATCH_TOOLS)
-    from harness.retrieval_tools import RETRIEVAL_TOOLS
+    from harness.retrieval_tools import usable_tools
 
-    return list(PATCH_TOOLS) + list(RETRIEVAL_TOOLS)
+    return list(PATCH_TOOLS) + usable_tools(
+        str(state.get("workspace_path") or os.getcwd()),
+        index_config=state.get("repo_index_config"),
+    )
 
 
 def _repair_tools_for_state(state: "AgentState") -> list[dict[str, Any]]:
@@ -4319,8 +4322,8 @@ def _repair_tools_for_state(state: "AgentState") -> list[dict[str, Any]]:
     cannot carry once ``tool_choice="required"`` compels a call) and, when
     it can run, ``run_tests``.
 
-    The same array every round: a tools array that changed shape between
-    rounds would move the cached prefix each time.
+    The same array every round, unless a search tool becomes usable or stops
+    being so: a change of shape moves the cached prefix.
     """
     from harness.tool_schemas import REPAIR_SIGNAL_TOOLS
 
@@ -17881,7 +17884,19 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
                 "applied.\n\n---\n\n"
             )
 
-        if is_security_repair:
+        if _in_gate_round(loop_counter):
+            repair_prompt = (
+                cr_preamble
+                + _TRACE_FIRST_DIRECTIVE
+                +"A static type checker read the code before the build and found "
+                "the following. Each is a mistake that raises when the line "
+                "runs; nothing has been built since the last edit. Generate "
+                "precise patches that correct the cause. Do not silence the "
+                "checker with a cast, an ignore comment or a looser type, and "
+                "change nothing else."
+                f"\n\n{error_summary}"
+            )
+        elif is_security_repair:
             repair_prompt = (
                 cr_preamble + eos_preamble
                 +"The deterministic security gate flagged the following vulnerabilities "

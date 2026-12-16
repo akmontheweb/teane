@@ -9,7 +9,9 @@ minutes — and gets repaired autonomously instead of burning toward HITL.
 
 Coverage follows the supported stacks:
     Python     → pyright (``--outputjson``) preferred, mypy fallback
-    TS / TSX   → ``tsc --noEmit`` against the nearest tsconfig.json
+    TS / TSX   → ``tsc --noEmit`` against the nearest tsconfig.json, when the
+                 package's ``node_modules`` is on this machine. Builds install
+                 it in a container, and the client build type-checks there.
     Java       → deliberately NOT covered: javac needs the full Maven/Gradle
                  classpath, so a "fast pre-check" degenerates into the build
                  itself, which compiler_node already runs (and JavaParser
@@ -26,7 +28,13 @@ Design invariants:
     - BASELINE-DIFFED. Pre-existing diagnostics in a brownfield repo are
       fingerprinted from a detached HEAD worktree and suppressed; only NEW
       diagnostics route to repair. Warnings are dropped entirely — the gate
-      must stay high-signal or it burns repair rounds on style noise.
+      must stay high-signal or it burns repair rounds on style noise. Without
+      git, what a build wrote is the harness's own, so all of it is checked.
+    - ONLY WHAT FAILS WHEN RUN (``RULES``). Lumina's passing code gave 26
+      pyright errors, none of them a fault. And a finding that repair was
+      shown ``max_rounds`` times is not shown again.
+    - CHECKED AS IT WILL RUN: for the application's Python version and against
+      the packages its lock names (:mod:`harness.type_packages`).
     - Emits through the EXISTING channels: new diagnostics land in
       ``compiler_errors`` (so repair_node, autofix, and the reflection judge
       consume them unchanged) together with the mandatory fingerprint
@@ -35,6 +43,7 @@ Design invariants:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -44,6 +53,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from harness import type_packages
+from harness.appbuild import TARGET_PYTHON
 from harness.observability import emit_event
 from harness.parser_registry import MypyParser, PyrightJSONParser, TypeScriptParser
 from harness.sandbox import (
@@ -70,6 +81,66 @@ _WS_RE = re.compile(r"\s+")
 _TOOLCHAIN_LINK_DIRS = ("node_modules", ".venv", "venv")
 
 
+#: What repair is asked to fix: mistakes that raise when the line runs. The
+#: names are pyright's rules and mypy's codes. Config: ``diagnostics.rules``.
+RULES = (
+    "pyright", "mypy", "syntax",
+    "reportUndefinedVariable", "name-defined",
+    "reportMissingImports", "import-not-found",
+    "reportAttributeAccessIssue", "attr-defined",
+    "reportGeneralTypeIssues", "valid-type",
+    "reportIndexIssue", "index",
+    "reportAbstractUsage", "abstract",
+)
+#: The same, but in the application only: a test does these on purpose, to see
+#: the refusal. Config: ``diagnostics.application_rules``.
+APPLICATION_RULES = (
+    "reportCallIssue", "call-arg",
+    "reportOptionalSubscript", "reportOptionalMemberAccess",
+)
+_IMPORT_RULES = ("reportMissingImports", "import-not-found")
+_ATTRIBUTE_RULES = ("reportAttributeAccessIssue", "attr-defined")
+_QUOTED_RE = re.compile(r'"([^"]+)"')
+
+
+def _is_first_party(module: str, workspace_path: str) -> bool:
+    top = module.lstrip(".").split(".")[0]
+    if module.startswith(".") or not top:
+        return True
+    return any(
+        os.path.isfile(os.path.join(base, top, "__init__.py"))
+        or os.path.isfile(os.path.join(base, f"{top}.py"))
+        for base in (workspace_path, os.path.join(workspace_path, "src"))
+    )
+
+
+def fails_when_run(
+    diag: DiagnosticObject, cfg: dict[str, Any], workspace_path: str,
+) -> bool:
+    """Whether a Python finding names something that raises when it runs."""
+    if not diag.file.endswith(_PY_EXTS):
+        return True
+    code = str(diag.error_code)
+    rules = cfg.get("rules")
+    if code not in (RULES if rules is None else rules):
+        app_rules = cfg.get("application_rules")
+        if code not in (APPLICATION_RULES if app_rules is None else app_rules):
+            return False
+        from harness.graph import _is_test_artifact
+        return not _is_test_artifact(diag.file)
+    if code in _IMPORT_RULES:
+        # A package that is not there is the install step's to report: it may
+        # be one the build adds, or one this machine could not fetch.
+        name = _QUOTED_RE.search(diag.message)
+        return bool(name) and _is_first_party(name.group(1), workspace_path)
+    if code in _ATTRIBUTE_RULES:
+        # What a module does not have is a fact. What an object does not have
+        # is often only what an untyped library did not say.
+        text = diag.message.lower()
+        return "module" in text or "unknown import symbol" in text
+    return True
+
+
 @dataclass
 class CheckerSpec:
     """A fully-resolved checker invocation produced by :func:`detect_checkers`."""
@@ -81,6 +152,7 @@ class CheckerSpec:
     # this is the post-parse filter set.
     scoped_files: list[str] = field(default_factory=list)
     filter_output: bool = False                # True → tsc: filter parsed output
+    cwd: str = ""                              # "" → the workspace
 
 
 def _norm_rel(path: str, root: str) -> str:
@@ -129,19 +201,81 @@ def _find_nearest_tsconfig(ts_file_abs: str, workspace_path: str) -> Optional[st
         d = parent
 
 
+def _node_packages_missing(tsconfig: str, workspace_path: str) -> bool:
+    """Whether the package a tsconfig belongs to names dependencies that are
+    not installed here. ``tsc`` would report every import of one."""
+    ws = os.path.abspath(workspace_path)
+    d = os.path.dirname(tsconfig)
+    declares = False
+    while True:
+        if os.path.isdir(os.path.join(d, "node_modules")):
+            return False
+        try:
+            with open(os.path.join(d, "package.json"), encoding="utf-8") as fh:
+                manifest = json.load(fh)
+            declares = declares or any(
+                manifest.get(k) for k in ("dependencies", "devDependencies"))
+        except (OSError, ValueError, AttributeError):
+            pass
+        parent = os.path.dirname(d)
+        if d == ws or parent == d:
+            return declares
+        d = parent
+
+
+def _has_own_pyright_config(workspace_path: str) -> bool:
+    if os.path.isfile(os.path.join(workspace_path, "pyrightconfig.json")):
+        return True
+    try:
+        with open(os.path.join(workspace_path, "pyproject.toml"),
+                  encoding="utf-8", errors="replace") as fh:
+            return "[tool.pyright" in fh.read()
+    except OSError:
+        return False
+
+
+def _pyright_cwd(
+    workspace_path: str, scratch_dir: str, python_version: str, packages: str,
+) -> str:
+    """The directory to start pyright in: one holding a config that says how
+    the application runs, or the workspace when it has its own."""
+    if _has_own_pyright_config(workspace_path):
+        return workspace_path
+    config: dict[str, Any] = {
+        "pythonPlatform": "Linux",
+        "extraPaths": [
+            p for p in (workspace_path, os.path.join(workspace_path, "src"),
+                        packages) if p and os.path.isdir(p)],
+    }
+    venv = type_packages.venv_in(workspace_path)
+    if venv:
+        config.update(venvPath=workspace_path, venv=venv)
+    else:
+        config["pythonVersion"] = python_version
+    home = os.path.join(scratch_dir, "pyright")
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "pyrightconfig.json"), "w",
+              encoding="utf-8") as fh:
+        json.dump(config, fh)
+    return home
+
+
 def detect_checkers(
     files: list[str],
     cfg: dict[str, Any],
     workspace_path: str,
     scratch_dir: str,
+    packages: str = "",
 ) -> list[CheckerSpec]:
     """Resolve which checkers apply to ``files`` and build their argv.
 
     Python: pyright preferred over mypy (faster cold start, structured
     output, machine-applicable positions); mypy only when pyright is not
     on PATH. TS/TSX: one tsc invocation per distinct nearest tsconfig.
-    ``.java`` never matches — see module docstring.
+    ``.java`` never matches — see module docstring. ``packages`` is where
+    :func:`harness.type_packages.fetch` put the application's packages.
     """
+    python_version = str(cfg.get("python_version") or TARGET_PYTHON)
     tools_cfg = (cfg.get("tools") or {})
     ws = os.path.abspath(workspace_path)
     py_files: list[str] = []
@@ -164,6 +298,7 @@ def detect_checkers(
                 argv=["pyright", "--outputjson", *py_files],
                 parser=PyrightJSONParser,
                 scoped_files=rels,
+                cwd=_pyright_cwd(ws, scratch_dir, python_version, packages),
             ))
         elif tools_cfg.get("mypy", True) and shutil.which("mypy"):
             cache_dir = os.path.join(scratch_dir, "mypy_cache")
@@ -173,6 +308,7 @@ def detect_checkers(
                     "mypy", "--no-error-summary", "--show-column-numbers",
                     "--show-error-codes", "--no-color-output",
                     "--follow-imports=silent", "--cache-dir", cache_dir,
+                    "--python-version", python_version, "--platform", "linux",
                     *py_files,
                 ],
                 parser=MypyParser,
@@ -194,6 +330,13 @@ def detect_checkers(
                     logger.info(
                         "[diagnostics_gate] No tsconfig.json found above %s "
                         "— skipping tsc for it.", _norm_rel(f, ws),
+                    )
+                    continue
+                if _node_packages_missing(tsconfig, ws):
+                    logger.debug(
+                        "[diagnostics_gate] node_modules is not on this "
+                        "machine — %s is left to the client build.",
+                        _norm_rel(f, ws),
                     )
                     continue
                 by_tsconfig.setdefault(tsconfig, []).append(f)
@@ -229,7 +372,7 @@ async def run_checker(
     """
     try:
         exit_code, stdout, stderr, timed_out = await run_subprocess_kill_on_timeout(
-            spec.argv, timeout=timeout, cwd=workspace_path,
+            spec.argv, timeout=timeout, cwd=spec.cwd or workspace_path,
         )
     except FileNotFoundError:
         logger.info("[diagnostics_gate] %s vanished from PATH mid-run.", spec.tool)
@@ -243,11 +386,10 @@ async def run_checker(
             "nothing this round (fail-open).", spec.tool, timeout,
         )
         return [], True
-    output = (
-        stdout.decode("utf-8", errors="replace")
-        + "\n"
-        + stderr.decode("utf-8", errors="replace")
-    )
+    output = stdout.decode("utf-8", errors="replace")
+    if spec.parser is not PyrightJSONParser:
+        # Pyright's is one JSON document; a notice on stderr would break it.
+        output += "\n" + stderr.decode("utf-8", errors="replace")
     try:
         diags = spec.parser.parse_diagnostics(output)
     except Exception as e:  # noqa: BLE001
@@ -288,6 +430,7 @@ async def capture_baseline(
     files: list[str],
     cfg: dict[str, Any],
     scratch_dir: str,
+    packages: str = "",
 ) -> tuple[Optional[set[str]], str]:
     """Fingerprint HEAD's diagnostics for ``files`` via a detached worktree.
 
@@ -334,6 +477,7 @@ async def capture_baseline(
         fingerprints: set[str] = set()
         for spec in detect_checkers(
             existing, cfg, wt_path, os.path.join(scratch_dir, "baseline"),
+            packages,
         ):
             diags, _timed_out = await run_checker(spec, wt_path, timeout)
             fingerprints.update(diagnostic_fingerprint(d, wt_path) for d in diags)
@@ -444,6 +588,7 @@ async def diagnostics_node(state: dict[str, Any]) -> dict[str, Any]:
         return {"node_state": node_state}
 
     from harness.graph import (  # deferred, mirrors lintgate's import pattern
+        FLOW_BUILD,
         _rotate_diag_fingerprints_delta,
         _scope_files_for_consumer,
     )
@@ -481,6 +626,15 @@ async def diagnostics_node(state: dict[str, Any]) -> dict[str, Any]:
     scratch_dir = os.path.join(tempfile.gettempdir(), f"teane_diag_{session_id}")
     os.makedirs(scratch_dir, exist_ok=True)
 
+    packages = ""
+    if any(f.endswith(_PY_EXTS) for f in scoped) \
+            and not type_packages.venv_in(ws):
+        packages = await type_packages.fetch(
+            ws, cfg,
+            python_version=str(cfg.get("python_version") or TARGET_PYTHON),
+            allow_network=bool(state.get("allow_network", False)),
+        ) or ""
+
     # --- Baseline -----------------------------------------------------------
     created_files, pre_existing = _classify_files_by_git_status(scoped, ws)
     created_rels = {_norm_rel(f, ws) for f in created_files}
@@ -502,13 +656,23 @@ async def diagnostics_node(state: dict[str, Any]) -> dict[str, Any]:
             baseline_fps = set(cached.get("fingerprints") or [])
             mode = "worktree"
         else:
-            fps, sha = await capture_baseline(ws, scoped, cfg, scratch_dir)
+            fps, sha = await capture_baseline(
+                ws, scoped, cfg, scratch_dir, packages)
             if fps is not None:
                 baseline_fps, head_sha, mode = fps, sha, "worktree"
+            elif not head_sha and state.get("flow", FLOW_BUILD) == FLOW_BUILD:
+                # Nothing was committed here, and a build writes what it
+                # checks: there is no older code to tell its own from.
+                baseline_fps, mode = set(), "build"
+            elif not head_sha:
+                logger.info(
+                    "[diagnostics_node] No git history in this workspace, so "
+                    "old findings cannot be told from new ones; only files "
+                    "git reports as new would be checked.")
 
     # --- Current run --------------------------------------------------------
     timeout = float(cfg.get("timeout_seconds", 120))
-    specs = detect_checkers(scoped, cfg, ws, scratch_dir)
+    specs = detect_checkers(scoped, cfg, ws, scratch_dir, packages)
     all_diags: list[DiagnosticObject] = []
     tools_run: list[str] = []
     timed_out_tools: list[str] = []
@@ -518,6 +682,8 @@ async def diagnostics_node(state: dict[str, Any]) -> dict[str, Any]:
         if timed_out:
             timed_out_tools.append(spec.tool)
         all_diags.extend(diags)
+    found = len(all_diags)
+    all_diags = [d for d in all_diags if fails_when_run(d, cfg, ws)]
 
     if baseline_fps is not None:
         new_diags = [
@@ -530,13 +696,30 @@ async def diagnostics_node(state: dict[str, Any]) -> dict[str, Any]:
             d for d in all_diags if _norm_rel(d.file, ws) in created_rels
         ]
 
+    # A finding repair could not clear in all its rounds is the checker's
+    # opinion against a build that decides. Asking again would cost a round
+    # per rebuild for the rest of the session.
+    shown = dict(cached.get("shown") or {})
+    limit = int(cfg.get("max_rounds", 2))
+    settled = len(new_diags)
+    new_diags = [
+        d for d in new_diags
+        if int(shown.get(diagnostic_fingerprint(d, ws)) or 0) < limit
+    ]
+    settled -= len(new_diags)
+    for fp in {diagnostic_fingerprint(d, ws) for d in new_diags}:
+        shown[fp] = int(shown.get(fp) or 0) + 1
+
     elapsed = round(time.monotonic() - t0, 2)
     status = "partial" if timed_out_tools else ("ok" if specs else "skipped")
     diag_summary = {
         "status": status,
         "new": len(new_diags),
         "total": len(all_diags),
-        "baseline": len(all_diags) - len(new_diags),
+        "baseline": len(all_diags) - len(new_diags) - settled,
+        "settled": settled,
+        "not_faults": found - len(all_diags),
+        "packages": bool(packages),
         "tools": tools_run,
         "timed_out": timed_out_tools,
         "baseline_mode": mode if baseline_fps is not None else "created-only",
@@ -558,7 +741,10 @@ async def diagnostics_node(state: dict[str, Any]) -> dict[str, Any]:
             "commit": head_sha,
             "mode": "worktree",
             "fingerprints": sorted(baseline_fps),
+            "shown": shown,
         }
+    elif new_diags:
+        out["diagnostics_baseline"] = {**cached, "shown": shown}
 
     if new_diags:
         errors = [d.to_dict() for d in new_diags]

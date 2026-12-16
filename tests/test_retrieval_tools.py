@@ -148,6 +148,56 @@ class TestGracefulDegradation:
 
 
 # ---------------------------------------------------------------------------
+# Only tools that can answer are offered
+# ---------------------------------------------------------------------------
+
+ALWAYS = {"grep", "glob", "list_dir"}
+
+
+def _offered(workspace, **state):
+    """As patching, repair and test writing are given them."""
+    from harness.graph import _patch_tools_for_state
+    tools = _patch_tools_for_state({"workspace_path": str(workspace), **state})
+    return {t["name"] for t in tools} & set(RETRIEVAL_TOOL_NAMES)
+
+
+class TestOfferedTools:
+    @pytest.fixture(autouse=True)
+    def _index_dir(self, tmp_path_factory):
+        self.index = {"enabled": True,
+                      "index_dir": str(tmp_path_factory.mktemp("index"))}
+
+    def test_a_build_without_git_or_index(self, ws):
+        assert _offered(ws, repo_index_config=self.index) == ALWAYS
+
+    def test_in_a_git_repository(self, git_ws):
+        assert _offered(git_ws, repo_index_config=self.index) == ALWAYS | {
+            "git_blame", "git_log"}
+        sub = os.path.join(str(git_ws), "src")
+        assert "git_log" in _offered(sub, repo_index_config=self.index)
+
+    def test_with_an_index(self, ws):
+        from harness.repo_index import RepoIndexConfig, build_index
+        build_index(str(ws), RepoIndexConfig(**self.index))
+        assert _offered(ws, repo_index_config=self.index) == ALWAYS | {
+            "semantic_search"}
+        off = {**self.index, "enabled": False}
+        assert _offered(ws, repo_index_config=off) == ALWAYS
+
+    @pytest.mark.parametrize("healthy", [True, False])
+    def test_with_a_language_server(self, ws, monkeypatch, healthy):
+        import types
+        monkeypatch.setattr(
+            "harness.lsp_client.get_active_pool",
+            lambda: types.SimpleNamespace(healthy=lambda: healthy))
+        extra = {"find_symbol", "file_outline"} if healthy else set()
+        assert _offered(ws, repo_index_config=self.index) == ALWAYS | extra
+
+    def test_switched_off(self, ws):
+        assert _offered(ws, retrieval_tools_config={"enabled": False}) == set()
+
+
+# ---------------------------------------------------------------------------
 # Schema wiring
 # ---------------------------------------------------------------------------
 

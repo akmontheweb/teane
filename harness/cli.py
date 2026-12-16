@@ -648,7 +648,7 @@ def _strip_comments(cfg: dict[str, Any]) -> dict[str, Any]:
 
 # Machine-local values in the committed config resolve from the
 # environment, the same way API keys do: the repo commits the shape
-# (`${TEANE_MCP_FS_ROOT:-~/projects/teane}`), each machine supplies its
+# (`${TEANE_VOLUME_ROOT:-~/volumes}`), each machine supplies its
 # values via exported env vars, and the default after `:-` covers the
 # common case so most machines need no setup at all. ONLY the
 # TEANE_/HARNESS_ namespaces expand — `${POSTGRES_PASSWORD}`-style
@@ -1042,6 +1042,8 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
     }),
     "diagnostics": frozenset({
         "enabled", "timeout_seconds", "max_rounds", "scope", "tools",
+        "python_version", "fetch_packages", "fetch_timeout_seconds",
+        "rules", "application_rules",
     }),
     "lsp": frozenset({
         "enabled", "enabled_flows", "request_timeout_seconds",
@@ -1626,6 +1628,11 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "model_routing.ollama_local_model": (str,),
     "model_routing.ollama_local_backup": (str,),
     "model_routing.force_local_only": (bool,),
+    "diagnostics.python_version": (str,),
+    "diagnostics.fetch_packages": (bool,),
+    "diagnostics.fetch_timeout_seconds": (int, float),
+    "diagnostics.rules": (list,),
+    "diagnostics.application_rules": (list,),
     "lintgate.format_modified_files": (bool,),
     "lintgate.strict_missing_formatter": (bool,),
     "logging.level": (str,),
@@ -8173,7 +8180,7 @@ async def _maybe_start_mcp_pool(
     except Exception as exc:  # noqa: BLE001 — MCP optional
         logger.debug("[cli:mcp] mcp_client import skipped: %s", exc)
         return None
-    pool_cfg = McpPoolConfig.from_config(config)
+    pool_cfg = McpPoolConfig.from_config(config, workspace_path or "")
     if not pool_cfg.enabled:
         return None
     if not pool_cfg.servers:
@@ -8647,13 +8654,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         logger.warning("[cli] skill registration skipped: %s", exc)
 
-    # Start the MCP client pool when ``mcp.enabled=true``. Each declared
-    # MCP server spawns as a subprocess; their tools register into the
-    # SkillRegistry under ``mcp__<server>__<tool>`` names so the graph's
-    # tool-block interceptor can dispatch them. An atexit handler tears
-    # the subprocesses down on a clean exit; Ctrl-C is handled by the
-    # outer asyncio cancel path which also triggers the same shutdown.
-    _mcp_pool = await _maybe_start_mcp_pool(config, workspace_path=workspace_path)
+    # MCP servers are not started here: only ``teane chat`` can call them.
     # Brownfield-only LSP navigation pool (no-op for flow="build").
     _lsp_pool = await _maybe_start_lsp_pool(
         config, workspace_path, flow=getattr(args, "flow", "build"),
@@ -10452,13 +10453,7 @@ async def cmd_resume(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         logger.warning("[cli] skill registration skipped: %s", exc)
 
-    # Start the MCP client pool when ``mcp.enabled=true``. Each declared
-    # MCP server spawns as a subprocess; their tools register into the
-    # SkillRegistry under ``mcp__<server>__<tool>`` names so the graph's
-    # tool-block interceptor can dispatch them. An atexit handler tears
-    # the subprocesses down on a clean exit; Ctrl-C is handled by the
-    # outer asyncio cancel path which also triggers the same shutdown.
-    _mcp_pool = await _maybe_start_mcp_pool(config, workspace_path=workspace_path)
+    # MCP servers are not started here: only ``teane chat`` can call them.
     # Brownfield-only LSP navigation pool (no-op for flow="build").
     _lsp_pool = await _maybe_start_lsp_pool(
         config, workspace_path, flow=getattr(args, "flow", "build"),
@@ -11200,6 +11195,8 @@ def _preflight_config_env_report(config: dict[str, Any]) -> None:
                     and any("server-filesystem" in str(c) for c in command)):
                 continue
             root = str(command[-1])
+            if root == "{workspace}":
+                continue
             # An empty root (only reachable via an explicitly empty
             # ':-default') is just as broken as a missing directory —
             # don't let falsiness skip the warning.
@@ -11208,8 +11205,8 @@ def _preflight_config_env_report(config: dict[str, Any]) -> None:
                     "[preflight] MCP filesystem root `%s` (server `%s`) "
                     "is empty or does not exist on this host — the fs "
                     "server will fail to start and its tools will be "
-                    "missing. Export TEANE_MCP_FS_ROOT or fix mcp.servers "
-                    "in config.json.",
+                    "missing. Fix mcp.servers in config.json; "
+                    "`{workspace}` names the project being worked on.",
                     root, server.get("name") or "fs",
                 )
     except Exception:  # noqa: BLE001 — reporting must never block startup
@@ -13350,6 +13347,7 @@ def cmd_gh_pr_comment(args: argparse.Namespace) -> int:
 
 async def _doctor_check_mcp(
     config: dict[str, Any],
+    workspace_path: str = "",
 ) -> list[tuple[str, tuple[str, str]]]:
     """Run a connectivity check against every configured MCP server.
 
@@ -13368,7 +13366,7 @@ async def _doctor_check_mcp(
         )
     except Exception as exc:  # noqa: BLE001
         return [("mcp", ("warn", f"mcp_client import failed: {exc}"))]
-    pool_cfg = McpPoolConfig.from_config(config)
+    pool_cfg = McpPoolConfig.from_config(config, workspace_path)
     if not pool_cfg.enabled:
         return []
     if not pool_cfg.servers:
@@ -13479,7 +13477,7 @@ async def collect_doctor_results(
         checks.extend(_doctor_check_config_paths(config))
         checks.extend(_doctor_check_env_placeholders())
         checks.extend(_doctor_check_env_vars_from_config(config))
-        checks.extend(await _doctor_check_mcp(config))
+        checks.extend(await _doctor_check_mcp(config, workspace_path))
     else:
         skipped_detail = "skipped — fix the config check above first"
         checks.extend([

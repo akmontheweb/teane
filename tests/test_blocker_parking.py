@@ -366,6 +366,13 @@ class TestParkingABlocker:
         # Checkpoints are JSON; the record must survive one.
         assert json.loads(json.dumps(lc)) == lc
 
+    def test_a_parked_failure_teaches_nothing(self, ws):
+        # The next build is green because the test no longer counts.
+        st = _state(ws, _diag(RATE))
+        st["loop_counter"]["learned_fixes"] = {"open": {"x": {}}}
+        self._park(st)
+        assert "learned_fixes" not in st["loop_counter"]
+
     def test_the_touched_files_join_modified_files(self, ws):
         st = _state(ws, _diag(RATE))
         self._park(st)

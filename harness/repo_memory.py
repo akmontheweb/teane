@@ -3,11 +3,9 @@
 Persists a short, accumulating markdown file per repository at
 ``~/.harness/memory/<repo_id>.md``. The file accumulates a structured
 log of past sessions on the same repository (prompt summary, modified
-files, exit status, date). The planner reads it at the start of every
-``teane run`` and injects the recent entries as an extra system
-message so subsequent sessions have context from prior work — a
-poor-person's persistent memory, complementing the (single-thread)
-LangGraph checkpoint.
+files, exit status, date). ``teane chat`` shows the model the recent
+entries as an extra system message. Builds do not read it: what they
+carry over is in ``harness.learned_fixes``.
 
 Repository identity
 ===================
@@ -83,8 +81,7 @@ class RepoMemoryConfig:
     # Compaction knobs. compact_after is the byte threshold that fires
     # deterministic in-place shrinking of older sections BEFORE the FIFO
     # trim runs. compact_keep_recent is the count of newest sections
-    # spared from compaction (so recent activity, including learned-rule
-    # notes, stays fully visible to the planner).
+    # spared from compaction, so recent activity stays fully visible.
     compact_after: int = _DEFAULT_COMPACT_AFTER
     compact_keep_recent: int = _DEFAULT_COMPACT_KEEP_RECENT
 
@@ -223,8 +220,7 @@ def _compact_old_sections(
     For each older section, keep only the heading + Prompt bullet +
     Status bullet + Modified-file COUNT line; drop the indented file-list
     bullets, the ``... (N more)`` continuation, and the ``- Notes:`` line.
-    Sections in the recent window are left untouched so learned-rule notes
-    on the last few runs stay visible to the planner.
+    Sections in the recent window are left untouched.
 
     Idempotent: an already-compacted section has no verbose bullets and
     passes through unchanged. Returns ``(compacted_text,

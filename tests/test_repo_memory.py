@@ -254,7 +254,7 @@ def _make_verbose_session(sid: str, iteration: int, n_files: int = 8) -> dict:
         "modified_files": [f"src/file_{iteration}_{k}.py" for k in range(n_files)],
         "exit_code": 0,
         "extra_notes": (
-            f"[learned-rule:iter_{iteration}] Some hypothesis text that would "
+            f"[note:iter_{iteration}] Some hypothesis text that would "
             f"normally survive across sessions."
         ),
     }
@@ -278,10 +278,10 @@ def test_compaction_strips_old_file_lists_and_notes(tmp_path):
     content = read_repo_memory(workspace, cfg)
     # First session's file bullets and Notes must have been stripped.
     assert "src/file_0_0.py" not in content
-    assert "[learned-rule:iter_0]" not in content
+    assert "[note:iter_0]" not in content
     # Recent (just-written) session keeps everything.
     assert "src/file_1_0.py" in content
-    assert "[learned-rule:iter_1]" in content
+    assert "[note:iter_1]" in content
     # Prompt + Status + Modified count for the older session are preserved.
     assert "iteration 0" in content
     assert "8 file(s) modified" in content  # count survives; list doesn't
@@ -304,8 +304,8 @@ def test_compaction_below_threshold_is_a_no_op(tmp_path):
     # Both sessions keep their file lists — nothing was compacted.
     assert "src/file_0_0.py" in content
     assert "src/file_1_0.py" in content
-    assert "[learned-rule:iter_0]" in content
-    assert "[learned-rule:iter_1]" in content
+    assert "[note:iter_0]" in content
+    assert "[note:iter_1]" in content
 
 
 def test_compaction_is_idempotent_on_already_compact_section(tmp_path):
@@ -332,7 +332,7 @@ def test_compaction_is_idempotent_on_already_compact_section(tmp_path):
     assert "iteration 0" in content
     # Most recent session (#2) is intact.
     assert "src/file_2_0.py" in content
-    assert "[learned-rule:iter_2]" in content
+    assert "[note:iter_2]" in content
 
 
 def test_compaction_emits_event(tmp_path, caplog):

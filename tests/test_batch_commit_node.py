@@ -475,3 +475,47 @@ class TestGitCommit:
 class TestRouter:
     def test_route_after_batch_commit_returns_batch_planner(self):
         assert route_after_batch_commit({}) == "batch_planner_node"
+
+
+class TestLearnedFixes:
+    """What acceptance found is proved fixed when the batch is sealed."""
+
+    def _seal(self, tmp_path, *, deferred: bool) -> list:
+        from harness import learned_fixes as lf
+
+        ws = str(tmp_path / "app")
+        Path(ws).mkdir()
+        bid, keys = _seed_batch(ws, stories=[{
+            "title": "Add login", "acceptance_criteria": ["It answers 200"]}])
+        ac_key = f"{keys[0]}.AC-1"
+        conn = story_state.open_story_db()
+        try:
+            [(ac_id, stored)] = conn.execute(
+                "SELECT id, ac_key FROM acceptance_criteria").fetchall()
+            assert stored == ac_key
+            if deferred:
+                story_state.record_acceptance_deferral(
+                    conn, _app(ws), ac_id, "deferred:over-cap", "still 404")
+                conn.commit()
+        finally:
+            conn.close()
+        gap = {"error_code": "ACCEPTANCE_GAP", "message": (
+            f"Acceptance criterion {ac_key} is not satisfied by the current "
+            'code (in-process acceptance test failed): {"detail":"Not Found"} '
+            "assert 404 == 200")}
+        led, _ = lf.observe(None, [gap], 0.0)
+        led, _, _ = lf.green(lf.changed(led, ["a.py"], "+route"), 1.0)
+        state = _state(ws, bid, learned_fixes_config={"enabled": True},
+                       batch_modified_files=["a.py"])
+        state["loop_counter"][lf.KEY] = led
+        out = batch_commit_node(state)
+        assert lf.KEY not in out["loop_counter"]
+        led, _ = lf.observe(None, [gap], 0.0)
+        return lf.Store(lf.Config(enabled=True)).hints(led, workspace="app")[1]
+
+    def test_a_criterion_that_now_holds(self, tmp_path: Path):
+        [hint] = self._seal(tmp_path, deferred=False)
+        assert hint.diff == "+route"
+
+    def test_a_criterion_that_was_set_aside(self, tmp_path: Path):
+        assert self._seal(tmp_path, deferred=True) == []

@@ -27,7 +27,9 @@ import os
 import subprocess
 from typing import Any, Optional
 
-from harness import layering, repair_control, screen_criteria, story_state
+from harness import (
+    layering, learned_fixes, repair_control, screen_criteria, story_state,
+)
 from harness.batch_sizing import DETERMINISTIC_BATCH_SIZE as DEFAULT_BATCH_SIZE
 from harness.loop_counter_keys import PER_BATCH_CAP_COUNTERS
 from harness.req_ids import STORY_NFR_ID_RE
@@ -1174,6 +1176,11 @@ def batch_commit_node(state: dict[str, Any]) -> dict[str, Any]:
             session_id=session_id,
             batch_files=classified_files,
         )
+        deferred = [
+            d["ac_key"]
+            for d in story_state.list_acceptance_deferrals(conn, workspace)
+            if d["status"] != "deferred:awaiting-screen"
+        ]
     finally:
         conn.close()
 
@@ -1201,6 +1208,12 @@ def batch_commit_node(state: dict[str, Any]) -> dict[str, Any]:
     loop_counter.pop("progress_tracker", None)
     loop_counter.pop("test_edit_refusals_per_file", None)
     repair_control.reset(loop_counter)
+    # Every gate has passed, so what a later one found and repair fixed holds.
+    from harness.graph import save_learned_fixes
+    if not blocked_count:
+        save_learned_fixes(state, learned_fixes.sealed(
+            loop_counter.get(learned_fixes.KEY), deferred))
+    learned_fixes.forget(loop_counter)
 
     # Phase K — pop the sealed batch's gate-progress entry so a future
     # batch with the same id (shouldn't happen, IDs are monotonic) or

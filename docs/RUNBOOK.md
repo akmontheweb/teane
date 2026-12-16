@@ -800,41 +800,34 @@ on brownfield → baseline capture failed, check the log for
 
 ---
 
-## 19. Learned rule is wrong — post-mortem note poisoning the planner
+## 19. An earlier fix misleads repair
 
 ### Symptom
 
-After a failed session, every subsequent run on the same repo plans
-around a `[learned-rule:<trigger>]` hypothesis that is wrong or stale
-(visible in the planner context under "Prior session memory for this
-repository").
+Repair keeps carrying over a change from another build that does not fit:
+the prompt has a `## Fixed before` section and the log says
+`[repair_node] Showing N earlier fix(es)`.
 
 ### Diagnose
 
 ```bash
-# Active + retired rules for this repo (16-char id from the workspace):
-grep -n "learned-rule" ~/.harness/memory/<repo_id>.md
-
-# Which sessions wrote / skipped / retired rules:
-grep -E '"event": "(post_mortem_written|post_mortem_skipped|post_mortem_rules_retired)"' \
+# Which fixes were shown and kept, per run:
+grep -E '"event": "(learned_fixes_shown|learned_fixes_saved|repeated_errors)"' \
   ~/.harness/logs/*.jsonl
+
+# What is stored, and how often each helped or missed:
+sqlite3 ~/.harness/learned_fixes.db \
+  "SELECT id, error, helped, missed, files FROM fixes ORDER BY missed DESC"
 ```
 
 ### Fix
 
-- **Normal case — no action:** any clean (exit-0) run on the repo
-  retires ALL active rules automatically
-  (`post_mortem.retire_on_clean_run`, default true). One green run and
-  the poison is gone.
-- **Immediate manual removal:** edit
-  `~/.harness/memory/<repo_id>.md` and delete the `- Notes:` line
-  carrying the bad rule (or rewrite its tag to
-  `[learned-rule(retired):...]` — retired rules are kept for forensics
-  but treated as inactive).
-- **Stop generating rules:** `"post_mortem": {"enabled": false}`.
-- Rules are deliberately framed as "Hypothesis from failed run <sid>"
-  and capped at one line — if you see multi-line or heading-bearing
-  notes, the sanitizer has a bug; file it.
+- **Normal case, no action:** a fix that missed
+  `learned_fixes.drop_after_misses` times more often than it helped is not
+  shown again.
+- **Remove one now:** `DELETE FROM fixes WHERE id = <id>` in that file.
+- **Keep counting but show nothing:** `"learned_fixes": {"max_hints": 0}`.
+- **Switch it off:** `"learned_fixes": {"enabled": false}`.
 
 ---
 

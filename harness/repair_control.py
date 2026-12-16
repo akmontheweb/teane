@@ -42,7 +42,7 @@ KEY = "repair_history"
 #: ``graph._detect_state_reverts`` and passed to :func:`decide` as ``cycling``.
 CYCLES_KEY = "file_revert_counts"
 #: The second opinion on the episode's failure (``harness.repair_opinion``),
-#: also read by the post-mortem and the test author.
+#: also read by the test author.
 OPINION_KEY = "last_reflection_verdict"
 
 # How a repair round ended (see :func:`record`).

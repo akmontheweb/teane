@@ -24,6 +24,7 @@ def isolated_state_db(tmp_path, monkeypatch):
     """
     db = tmp_path / "isolated-state.db"
     monkeypatch.setenv("TEANE_STATE_DB", str(db))
+    monkeypatch.setenv("TEANE_LEARNED_FIXES_DB", str(tmp_path / "learned.db"))
     yield db
     # tmp_path cleanup handles the file removal.
 

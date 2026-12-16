@@ -32,6 +32,7 @@ from typing_extensions import TypedDict
 
 from harness import (
     _platform,
+    learned_fixes,
     repair_control,
     repair_opinion,
     screen_criteria,
@@ -241,12 +242,8 @@ class AgentState(TypedDict, total=False):
     # {enabled, timeout_seconds, max_rounds, scope, tools}). Read by
     # diagnostics_node and route_after_diagnostics.
     diagnostics_config: dict[str, Any]
-    # Learning-loop config (``post_mortem`` section of config.json:
-    # {enabled, max_cost_usd, retire_on_clean_run}) and the staged rule
-    # note produced by human_intervention_node. The cli finalize path is
-    # the single writer of the note into repo memory.
-    post_mortem_config: dict[str, Any]
-    post_mortem_note: str
+    # ``learned_fixes`` section of config.json (ADR-0024). Absent = off.
+    learned_fixes_config: dict[str, Any]
     # Cached HEAD-worktree baseline for the diagnostics gate:
     # {"commit": sha, "mode": "worktree", "fingerprints": [...]}. Keyed to
     # the HEAD sha so batch commits invalidate it. MUST be declared here —
@@ -16544,6 +16541,9 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
         # counter carried over from before this green pass. See
         # :func:`_reset_stall_tripwires_on_progress` for the rationale.
         _reset_stall_tripwires_on_progress(loop_counter)
+        _learn_from_green(state, loop_counter)
+    else:
+        _learn_from_failure(state, loop_counter, compiler_errors)
 
     # Emit the loop_counter as an observability event so post-mortem grep
     # of ~/.harness/logs/<session>.jsonl surfaces the stall-tracking
@@ -16621,6 +16621,83 @@ def _reset_stall_tripwires_on_progress(loop_counter: dict[str, Any]) -> None:
     repair_control.reset(loop_counter)
 
 
+def _learned_config(state: Any) -> "learned_fixes.Config":
+    return learned_fixes.Config.from_section(state.get("learned_fixes_config"))
+
+
+def _learning_run(state: Any) -> dict[str, str]:
+    return {
+        "run": str(state.get("session_id") or "unknown"),
+        "workspace": os.path.basename(
+            os.path.normpath(str(state.get("workspace_path") or ""))),
+    }
+
+
+def _spent_so_far() -> float:
+    return float((_session_spend() or {}).get("total_cost_usd", 0.0))
+
+
+def _learn_from_failure(
+    state: Any, loop_counter: dict[str, Any], errors: Iterable[Any],
+) -> None:
+    """Follow what is failing (ADR-0024). Does nothing a second time for the
+    same build: the compiler and the repair round after it both ask."""
+    cfg = _learned_config(state)
+    if not cfg.enabled:
+        return
+    ledger, seen = learned_fixes.observe(
+        loop_counter.get(learned_fixes.KEY), errors, _spent_so_far())
+    loop_counter[learned_fixes.KEY] = ledger
+    learned_fixes.Store(cfg).note(seen, **_learning_run(state))
+
+
+def _learn_from_green(state: Any, loop_counter: dict[str, Any]) -> None:
+    """Keep the changes a green build proved."""
+    cfg = _learned_config(state)
+    if not cfg.enabled or not loop_counter.get(learned_fixes.KEY):
+        return
+    ledger, fixes, seen = learned_fixes.green(
+        loop_counter[learned_fixes.KEY], _spent_so_far())
+    loop_counter[learned_fixes.KEY] = ledger
+    learned_fixes.Store(cfg).note(seen, **_learning_run(state))
+    save_learned_fixes(state, fixes)
+
+
+def save_learned_fixes(state: Any, fixes: "list[learned_fixes.Fix]") -> None:
+    """Store proved fixes and say so in the run's log."""
+    if not fixes:
+        return
+    new = learned_fixes.Store(_learned_config(state)).save(
+        fixes, **_learning_run(state))
+    helped = sum(1 for f in fixes if f.hint)
+    logger.info(
+        "[learned_fixes] %d error(s) fixed: %d new fix(es) kept, %d with the "
+        "help of an earlier one.", len(fixes), new, helped)
+    from harness.observability import emit_event
+    emit_event("learned_fixes_saved", errors=[f.error for f in fixes],
+               new=new, helped=helped)
+
+
+def _earlier_fixes(
+    state: Any, loop_counter: dict[str, Any],
+) -> "list[learned_fixes.Hint]":
+    """Fixes earlier builds proved for what is failing now."""
+    cfg = _learned_config(state)
+    ledger = loop_counter.get(learned_fixes.KEY)
+    if not cfg.enabled or not ledger:
+        return []
+    ledger, hints = learned_fixes.Store(cfg).hints(
+        ledger, workspace=_learning_run(state)["workspace"])
+    loop_counter[learned_fixes.KEY] = ledger
+    if hints:
+        logger.info("[repair_node] Showing %d earlier fix(es): %s", len(hints),
+                    "; ".join(h.error for h in hints))
+        from harness.observability import emit_event
+        emit_event("learned_fixes_shown", errors=[h.error for h in hints],
+                   fix_ids=[h.id for h in hints])
+    return hints
+
+
 async def _second_opinion(
     state: AgentState,
     loop_counter: dict[str, Any],
@@ -16631,7 +16708,7 @@ async def _second_opinion(
     The notice is what the harness recorded about the rounds so far. The
     opinion is a cheap model's reading of the failing code, kept under
     ``loop_counter[repair_control.OPINION_KEY]`` for the next round, the test
-    author and the post-mortem. Both are empty while repair is making progress.
+    author. Both are empty while repair is making progress.
     """
     budget = float(state.get("budget_remaining_usd", 0.0) or 0.0)
     gateway = get_gateway()
@@ -16755,10 +16832,20 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
     # ended, it counts as one that changed nothing.
     history = _repair_history(state)
     decision = _repair_decision(state, history)
+    earlier_fixes: list[learned_fixes.Hint] = []
     if _in_gate_round(loop_counter):
         # The last edits' type errors, not the failure that has not moved:
         # neither thinking nor a second opinion on that one helps here.
         decision = repair_control.Decision(rewrite=decision.rewrite)
+    else:
+        _learn_from_failure(
+            state, loop_counter, state.get("compiler_errors") or [])
+        earlier_fixes = _earlier_fixes(state, loop_counter)
+    # Until the round lands something, it changed nothing.
+    before_learning = loop_counter.get(learned_fixes.KEY)
+    if before_learning:
+        loop_counter[learned_fixes.KEY] = learned_fixes.changed(
+            before_learning, [], "")
     loop_counter[repair_control.KEY] = repair_control.record(
         history, repair_control.UNLANDED)
 
@@ -17938,7 +18025,10 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
             )
         # What has been tried, and the second opinion, close the prompt: in the
         # middle of the diagnostics they went unread.
-        repair_prompt += stuck_text + repair_opinion.as_advice(opinion)
+        repair_prompt += (
+            learned_fixes.as_hints(earlier_fixes)
+            + stuck_text + repair_opinion.as_advice(opinion)
+        )
 
         # Append the repair prompt first
         messages.append(MessageDict(role="user", content=repair_prompt))
@@ -18534,6 +18624,9 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         _bp.remember_before_patch(
             loop_counter, workspace, [b.file for b in _blocks_kept],
         )
+        _round_before = learned_fixes.contents(
+            workspace, [f for b in _blocks_kept for f in (b.file, b.dest)],
+        ) if before_learning else {}
         patch_results, modified_files = await apply_patch_blocks(
             _blocks_kept,
             workspace,
@@ -18728,6 +18821,12 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             _bp.remember_before_patch(
                 loop_counter, workspace, [b.file for b in _retry_kept],
             )
+            if before_learning:
+                _round_before = {
+                    **learned_fixes.contents(workspace, [
+                        f for b in _retry_kept for f in (b.file, b.dest)]),
+                    **_round_before,
+                }
             _retry_results, modified_files = await apply_patch_blocks(
                 _retry_kept,
                 workspace,
@@ -19281,6 +19380,11 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         loop_counter[repair_control.KEY] = repair_control.record(
             history, _outcome, rewrite=decision.rewrite, missing=rb_misses,
         )
+        if before_learning:
+            loop_counter[learned_fixes.KEY] = learned_fixes.changed(
+                before_learning, *learned_fixes.diff_since(
+                    workspace, _round_before,
+                    limit=_learned_config(state).max_change_chars))
 
         # Audit §6.4: surface cross-file impact warnings after repair
         # patches too. Best-effort.
@@ -19688,39 +19792,6 @@ async def human_intervention_node(state: AgentState) -> dict[str, Any]:
             logger.info(
                 "[human_intervention_node] LLM escalation summary attached (%d chars).",
                 len(summary),
-            )
-
-    # Learning loop (Hook A): distill this failure into a durable rule and
-    # STAGE it in state — the cli finalize path is the single writer, so a
-    # run that HITLs and then fails records exactly one note. Staged before
-    # the menu loop so the headless cap stop and [q] paths carry the
-    # note out without any cli-side involvement. Fail-open: a post-mortem
-    # problem must never break the HITL breakpoint itself.
-    post_mortem_cfg: dict[str, Any] = dict(state.get("post_mortem_config") or {})
-    if post_mortem_cfg.get("enabled", True) and not state_dict.get("post_mortem_note"):
-        try:
-            from harness.post_mortem import generate_post_mortem
-            note, pm_cost = await generate_post_mortem(
-                state_dict,
-                trigger=trigger_reason,
-                escalation_summary=state_dict["node_state"].get(
-                    "hitl_escalation_summary"
-                ),
-                config=post_mortem_cfg,
-            )
-            state_dict["post_mortem_note"] = note
-            if pm_cost > 0:
-                state_dict["budget_remaining_usd"] = (
-                    float(state_dict.get("budget_remaining_usd") or 0.0) - pm_cost
-                )
-            logger.info(
-                "[human_intervention_node] Post-mortem rule staged "
-                "(%d chars, $%.4f).", len(note), pm_cost,
-            )
-        except Exception as pm_exc:  # noqa: BLE001
-            logger.warning(
-                "[human_intervention_node] Post-mortem staging failed: %s",
-                pm_exc,
             )
 
     # Delegate to the CLI layer's interactive menu loop.
@@ -27804,6 +27875,7 @@ async def _reset_stale_gate_counters_on_resume(
     for k in gate_keys:
         loop_counter[k] = 0
     repair_control.reset(loop_counter)
+    learned_fixes.forget(loop_counter)
     # Where the last auto-resume ended is only compared within one run.
     loop_counter.pop("hitl_last_auto_resume", None)
     regen_before = dict(loop_counter.get("test_regen_attempts") or {})
@@ -27837,7 +27909,7 @@ async def _reset_stale_gate_counters_on_resume(
 _CONFIG_STATE_CHANNELS: tuple[str, ...] = (
     "lintgate_config",
     "diagnostics_config",
-    "post_mortem_config",
+    "learned_fixes_config",
     "deployment_config",
     "deployment_defaults",
     "test_generation_config",
@@ -28364,7 +28436,7 @@ async def run_graph(
     is_resume: bool = False,
     lintgate_config: Optional[dict[str, Any]] = None,
     diagnostics_config: Optional[dict[str, Any]] = None,
-    post_mortem_config: Optional[dict[str, Any]] = None,
+    learned_fixes_config: Optional[dict[str, Any]] = None,
     deployment_config: Optional[dict[str, Any]] = None,
     deployment_defaults: Optional[dict[str, Any]] = None,
     sandbox_config: Optional[dict[str, Any]] = None,
@@ -28464,8 +28536,8 @@ async def run_graph(
         initial_state["lintgate_config"] = lintgate_config
     if diagnostics_config is not None:
         initial_state["diagnostics_config"] = diagnostics_config
-    if post_mortem_config is not None:
-        initial_state["post_mortem_config"] = post_mortem_config
+    if learned_fixes_config is not None:
+        initial_state["learned_fixes_config"] = learned_fixes_config
     if deployment_config is not None:
         initial_state["deployment_config"] = deployment_config
     if deployment_defaults is not None:

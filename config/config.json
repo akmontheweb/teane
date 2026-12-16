@@ -416,10 +416,14 @@
         "format_modified_files": true,
         "strict_missing_formatter": true
     },
-    "post_mortem": {
+    "learned_fixes": {
         "enabled": true,
-        "max_cost_usd": 0.1,
-        "retire_on_clean_run": true
+        "path": "~/.harness/learned_fixes.db",
+        "max_hints": 2,
+        "max_change_chars": 3000,
+        "max_fixes_per_error": 3,
+        "drop_after_misses": 2,
+        "report_after_runs": 3
     },
     "diagnostics": {
         "enabled": true,

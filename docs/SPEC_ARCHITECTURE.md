@@ -139,6 +139,7 @@ harness/
 │   ├── cmd_cache_clear()         # `teane cache clear`
 │   ├── cmd_chat()                # `teane chat` REPL launcher (see chat.py)
 │   ├── cmd_web_start / cmd_web_stop  # `teane web start|stop` (single-instance marker ~/.harness/web.lock)
+│   ├── cmd_learned / _report_repeats  # `teane learned`; repeated errors at the end of a run (learned_fixes)
 │   ├── cmd_index_build / cmd_index_status / cmd_index_clear  # `teane index ...` (repo_index)
 │   ├── cmd_gh_issue / cmd_gh_pr_create / cmd_gh_pr_comment   # `teane gh ...` (github_integration)
 │   ├── cmd_schedule_run / _list / _validate / _once / _history  # Handlers for the daemon; NOT routed (teane schedule removed from CLI)
@@ -522,11 +523,12 @@ harness/
 │   └── _expand_with_impacted_lsp()  # LSP tier of impact expansion; None → DependencyGraph fallback (FR-077)
 ├── type_packages.py      # The application's locked packages as wheels, for the type checker (FR-075)
 │   └── fetch() / venv_in()       # ~/.harness/type_packages/<workspace>/<lock hash>; None when they cannot be had
-├── post_mortem.py        # Automated failure post-mortems — the HITL learning loop (FR-076)
-│   ├── generate_post_mortem()    # JUDGMENT-model distillation on a synthetic budget floor; deterministic template fallback
-│   ├── deterministic_rule() / sanitize_rule() / rule_fingerprint() / parse_rule_note() / already_recorded()
-│   └── format_rule_note() / _build_post_mortem_prompt()
-│   └── retire_learned_rules()    # Clean run retires all active [learned-rule:*] notes
+├── learned_fixes.py      # Fixes a green build proved, shown to repair when the same error fails again (FR-076, ADR-0024)
+│   ├── signature()               # One error as it reads in any build; "" when it says too little
+│   ├── observe() / changed() / green() / sealed()  # The ledger of one failing episode (pure)
+│   ├── contents() / diff_since() # What a repair round changed
+│   ├── Store                     # SQLite: note() / save() / hints() / repeats(); a fault is logged, never raised
+│   └── as_hints() / as_report()  # Prompt section; text for `teane learned` and the end of a run
 ├── lsp_client.py         # Brownfield LSP navigation pool (FR-077) — Content-Length JSON-RPC clone of mcp_client.py
 │   ├── StdioLspClient            # initialize/initialized handshake; 3-way msg classification (answers server→client requests)
 │   ├── LspClientPool             # Tag-selected servers behind probe_workspace_health (venv / tsconfig+node_modules)
@@ -1310,7 +1312,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | `code_review_node` | graph.code_review_node | Independent reviewer LLM critiques the batch-scoped files; patcher may re-patch. **PASS-THROUGH (`ns.skipped=True`) when `code_reviewer_primary` is unset, no gateway, cycle cap (`max_code_review_cycles`, default 1) reached, budget below `low_budget_skip_usd`, or no modified files in scope** | `modified_files`, `batch_modified_files`, `pending_mutations`, `reviewer_comments_code`, `token_tracker`, `budget_remaining_usd`, `batch_gate_progress` (`review_passed`, ONLY on the zero-findings path; skip paths do not stamp it), lc{review_code}, ns{current_node, skipped, repatched, findings_count, repatch_success, repatch_real_success, repatch_no_ops, repatch_total, code_review_revert_snapshot} |
 | `security_scan_node` | security.security_scan_node | SAST + secrets (gitleaks/bandit/semgrep/trivy) + deterministic autofix; block-severity findings become `compiler_errors`. **Returns `{}` when `security_scan.enabled` is false** (default true) | `compiler_errors`, `modified_files` (autofix), `pending_mutations` (autofix appends), `arch_summary`, `messages`, `prior_diag_*`/`last_diag_*` (via fingerprint rotation), lc{security}, ns{security_scan:{passed, attempt, max_attempts, autofix_applied, autofix_needs_reverify, autofix_files, warnings, crashed_scanners, ...}} |
 | `end_of_session_regression_node` | graph.end_of_session_regression_node | Phase G: ONE extra full build/test run after the first clean security scan; delegates by direct call to `compiler_node` (not via an edge) | everything `compiler_node` writes, plus lc{end_of_session_regression_repair}+=1, ns{current_node="end_of_session_regression", end_of_session_phase=True} |
-| `human_intervention_node` | graph.human_intervention_node | HITL breakpoint: LLM escalation summary, post-mortem staging, then blocking `cli.hitl_menu_loop` (view/resume/hint/manual/budget/abandon/suspend). Returns the FULL state dict | `budget_remaining_usd` (post-mortem cost, `[b]` increase), `post_mortem_note`, `loop_counter` (iteration/trip counters reset, no-progress reset, `hitl_auto_resumes_*`), `messages` (injected hint), ns{hitl_trigger, hitl_escalation_summary, hitl_active, hitl_awaiting_input, hitl_resolved, hitl_suspend, hitl_abandon, hitl_auto_resume_cap_hit, hitl_terminated_reason, budget_terminated} |
+| `human_intervention_node` | graph.human_intervention_node | HITL breakpoint: LLM escalation summary, then blocking `cli.hitl_menu_loop` (view/resume/hint/manual/budget/abandon/suspend). Returns the FULL state dict | `budget_remaining_usd` (`[b]` increase), `loop_counter` (iteration/trip counters reset, no-progress reset, `hitl_auto_resumes_*`), `messages` (injected hint), ns{hitl_trigger, hitl_escalation_summary, hitl_active, hitl_awaiting_input, hitl_resolved, hitl_suspend, hitl_abandon, hitl_auto_resume_cap_hit, hitl_terminated_reason, budget_terminated} |
 
 ### End-of-session / deployment nodes
 
@@ -1319,7 +1321,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | `deployment_node` | deploy.deployment_node | No model. Sync owned files → locks → build image → verify as a throwaway stack → (if `dev_deployment`) approval → promote (FR-095) | `compiler_errors` (application failures only), `messages`, lc{deployment}, ns{deployment:{success|skipped, phase, image, evidence, blueprint,...}} |
 | `installation_doc_node` | graph.installation_doc_node | Synthesises `docs/INSTALLATION.md`; then runs the v5 traceability audit and sets `traceability_blocked`. **PASS-THROUGH (`{}`) unless `state["install_doc"]` is true** (= `--install-doc`, else `--new-build`; `teane patch` defaults it on). NB the traceability audit lives inside this node, so it is skipped too when `install_doc` is false | `installation_doc_path`, `budget_remaining_usd`, `exit_code` (on audit block), `loop_counter`{traceability_block_cycles}, ns{traceability_blocked, ...} |
 
-**Fields not tied to one node.** `run_graph()` / `create_initial_state()` seed the configuration snapshots (`sandbox_config`, `lintgate_config`, `deployment_config`, `diagnostics_config`, `post_mortem_config`, `test_generation_config`, `acceptance_config`, `decomposition_config`, `speculative_config`, `compiler_config`, `repo_index_config`, `llm_dispatch_config`, `harness_config`, `full_config`, `change_requests_config`, `deployment_defaults`) and the run flags (`flow`, `generate_specs`, `commit_on_story`, `story_batch_size`, `story_repair_cap`, `dev_deployment`, `change_request_mode`, `change_requests_dir_abs`, `archive_target_dir`, `install_doc`). `compiler_node` also overwrites `build_command`, `sandbox_config` and `allow_network` when it adapts the toolchain or image. `loop_counter` is written by most nodes (not by `lintgate_node`, `speculative_node`, `decomposition_node`, `spec_reconciler_node`, `traceability_node`, `batch_planner_node`, the discovery nodes or `test_node`); `node_state` by nearly all.
+**Fields not tied to one node.** `run_graph()` / `create_initial_state()` seed the configuration snapshots (`sandbox_config`, `lintgate_config`, `deployment_config`, `diagnostics_config`, `learned_fixes_config`, `test_generation_config`, `acceptance_config`, `decomposition_config`, `speculative_config`, `compiler_config`, `repo_index_config`, `llm_dispatch_config`, `harness_config`, `full_config`, `change_requests_config`, `deployment_defaults`) and the run flags (`flow`, `generate_specs`, `commit_on_story`, `story_batch_size`, `story_repair_cap`, `dev_deployment`, `change_request_mode`, `change_requests_dir_abs`, `archive_target_dir`, `install_doc`). `compiler_node` also overwrites `build_command`, `sandbox_config` and `allow_network` when it adapts the toolchain or image. `loop_counter` is written by most nodes (not by `lintgate_node`, `speculative_node`, `decomposition_node`, `spec_reconciler_node`, `traceability_node`, `batch_planner_node`, the discovery nodes or `test_node`); `node_state` by nearly all.
 
 **Declared-key caveat.** LangGraph silently drops a returned key that is not declared on the `AgentState` TypedDict. Several keys that nodes return or read are not declared (see §6.1), so they do not persist across nodes.
 
@@ -1711,7 +1713,7 @@ A run stopped at a question records the answers given as `person, to apply` and 
 
 ### 5.42 Per-Repository Session Memory (FR-057)
 
-**Decision**: `harness/repo_memory.py` writes a flat markdown log per repository at `~/.harness/memory/<repo_id>.md`, where `repo_id` is the first 16 hex chars of `sha256(git remote get-url origin)` (or the workspace path when no remote). Each session ends with an append (prompt summary, modified files, exit code) atomically via `tempfile + os.replace`. `teane chat` reads it into its session as an extra system message and the post-mortem rules read it; the build and patch prompts do not. FIFO trim by `## Session` boundary keeps the file under `memory.max_bytes`.
+**Decision**: `harness/repo_memory.py` writes a flat markdown log per repository at `~/.harness/memory/<repo_id>.md`, where `repo_id` is the first 16 hex chars of `sha256(git remote get-url origin)` (or the workspace path when no remote). Each session ends with an append (prompt summary, modified files, exit code) atomically via `tempfile + os.replace`. `teane chat` reads it into its session as an extra system message; the build and patch prompts do not. FIFO trim by `## Session` boundary keeps the file under `memory.max_bytes`.
 
 **Rationale**: LangGraph checkpoints resume one thread only — there's no per-repo "what we learned last time". A small markdown log gives the planner continuity across sessions for free. The `git remote get-url origin` identity makes the log portable across clones of the same repo so cross-machine continuity works without operator config.
 
@@ -1875,13 +1877,13 @@ Three things decide whether the checker says anything useful. **What is new:** i
 
 **Trade-off**: One extra checker pass per patch/repair round (1.3 s on lumina, plus one fetch of about 13 s per lock). The rules leave out real type errors that only sometimes raise; the tests are there for those. Whole-project `tsc` may exceed its timeout on large repos — fail-open by design; the gate then contributes nothing for TS and the event log says so loudly.
 
-### 5.58 HITL Learning Loop — Automated Failure Post-Mortems (FR-076)
+### 5.58 Fixes Proved by Earlier Builds (FR-076, ADR-0024)
 
-**Decision**: `human_intervention_node` emits `hitl_fired` (closing the console/headless observability gap) and stages a distilled one-line `[learned-rule:<trigger>] fp=<hash>` hypothesis in `state["post_mortem_note"]` before the menu loop, so headless direct-abandon paths carry it out. The cli finalize path (`_post_mortem_finalize`) is the single writer: it generates a note for failed runs that never reached HITL, fingerprint-dedupes repeat classes, appends via `append_session_note(extra_notes=...)` (per-repo memory, auto-injected into the next run's planner prompt), and on any exit-0 run retires ALL active rules (`[learned-rule(retired):...]`). Distillation runs on the cheap JUDGMENT model with a synthetic budget floor (`post_mortem.max_cost_usd`, $0.10) so it works when the session budget is exhausted; a deterministic per-trigger template guarantees the loop never no-ops. Rules pass a sanitizer (fence/heading strip — a note must not be able to forge a `## Session` memory section — single-line collapse, 600-char cap) and are framed as "Hypothesis from failed run <sid>".
+**Decision**: `harness/learned_fixes.py` follows each failing error under `loop_counter["learned_fixes"]`: `compiler_node` and `repair_node` report what is failing (`graph._learn_from_failure`), `repair_node` the diff of each round. On a green build the edits after which an error was gone are stored as its fix (`graph._learn_from_green`); what acceptance or the security scan found waits for `batch_commit_node`, and is dropped when its criterion was deferred. `repair_node` shows stored fixes for what is failing now (`## Fixed before`, at the end of the prompt) and counts whether they helped. The end of a run and `teane learned` list errors that came up in several runs.
 
-**Rationale**: Automates the manual post-mortem discipline (incident cec4d124 → auto-resume cap + anti-drift screen) so every escalation makes the harness monotonically harder to trip. Retire-on-clean-run bounds the poisoning risk of injecting LLM output into future prompts: a wrong rule survives at most until the first green run.
+**Rationale**: 28 % of the repair prompts of 18 logged runs held an error an earlier run had already worked on. The one-line post-mortem guesses this replaces were read by no build.
 
-**Trade-off**: Planner-only injection in v1 — repair-class rules don't reach the repair prompt (its live state is usually richer; the hook point is documented for v2 if cross-session repeat failures prove otherwise). One extra cheap LLM call per failed session.
+**Trade-off**: errors that say too little to be recognised are not learned from; a stored change can hold more than the fix; one application's code can be shown while repairing another's, unless each has its own `learned_fixes.path`. Parking a blocker and resuming a session discard the ledger: the errors did not end by being fixed.
 
 ### 5.59 Brownfield LSP Navigation Pool (FR-077)
 
@@ -2317,8 +2319,7 @@ AgentState                            (TypedDict, total=False — 80 fields)
 ├── lintgate_config: dict[str, Any]          # config["lintgate"]
 ├── diagnostics_config: dict[str, Any]       # config["diagnostics"] — static diagnostics gate (FR-075)
 ├── diagnostics_baseline: dict       # cached HEAD baseline for the diagnostics gate {commit, mode, fingerprints, shown}; shown = times repair was given each finding
-├── post_mortem_note: str            # staged learning-loop rule note; the cli finalize path writes it to repo memory
-├── post_mortem_config: dict[str, Any]       # config["post_mortem"] — learning loop (FR-076)
+├── learned_fixes_config: dict[str, Any]     # config["learned_fixes"] — fixes proved by earlier builds (FR-076); absent = off
 ├── deployment_config: dict[str, Any]        # config["deployment"]
 ├── deployment_defaults: dict[str, Any]      # config["deployment_defaults"]; empty when absent (FR-048)
 ├── test_generation_config: dict[str, Any]   # config["test_generation"]
@@ -2764,7 +2765,7 @@ Relationship summary: `features 1─* stories`; `features 1─* batches`; `batch
 | `diagnostics` | Static type-checker gate (pyright/mypy/tsc), rounds, scope |
 | `lsp` | Brownfield LSP navigation pool |
 | `security` | Scanner set, block/warn thresholds, allowlist rules, diff-approval gate, ceiling multiplier |
-| `post_mortem` | Automated failure post-mortems (learning loop) |
+| `learned_fixes` | Fixes proved by earlier builds, shown to repair; repeated errors (ADR-0024) |
 | `test_generation` | Unit-test generation + gates (triage, spec-consistency review, characterization unit tier, birth caps) |
 | `test_regeneration` | Test-author regeneration (code linkage, coverage non-regression) |
 | `acceptance` | ADR-0006 in-build acceptance verification (scenario/seed caps, repair rounds, birth check) |
@@ -2853,6 +2854,7 @@ Harness-home files (`~/.harness/…`):
 | `checkpoints.db` (+ `-wal`, `-shm`) | LangGraph checkpointer (§6.2) |
 | `state.db` (+ `-wal`, `-shm`) | story/traceability store (§6.7) |
 | `web.db`, `schedule.db`, `repo_index/repo_index.db` | dashboard store, schedule history, retrieval index (§6.4–6.6) |
+| `learned_fixes.db` | fixes proved by builds, and the errors of each run (`learned_fixes`; `TEANE_LEARNED_FIXES_DB` overrides the path) |
 | `logs/<session-id>.jsonl[.N]`, `logs/latest.jsonl` (symlink) | `observability` — per-session structured JSONL, rotated; pruned by `logging.retention_days` / `max_session_logs` |
 | `debug/<sid>_<seqno>_<role>_<model>[__<tag>].txt` | gateway LLM-call dumps when `debug.dump_llm_calls` is on (capped by `dump_max_files`) |
 | `stalls/stall_<UTC>_<label>_NN.txt` | `stall_watchdog` thread/task stack dumps |

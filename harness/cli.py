@@ -26,7 +26,7 @@ import sys
 from dataclasses import asdict, dataclass
 from typing import Any, Optional
 
-from harness import _platform, repair_control
+from harness import _platform, learned_fixes, repair_control
 from harness.loop_counter_keys import PER_BATCH_CAP_COUNTERS, STALL_TRIPWIRE_KEYS
 from harness.spec_files import (
     SPEC_FILE_EXTS,
@@ -852,10 +852,9 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset({
     # an environment-health probe; DependencyGraph stays the fallback.
     # See harness/lsp_client.py.
     "lsp",
-    # Automated failure post-mortems — the HITL learning loop. On HITL or
-    # failed exit, a [learned-rule:<trigger>] note lands in per-repo
-    # memory and reaches the next run's planner. See harness/post_mortem.py.
-    "post_mortem",
+    # Fixes that turned a failing build green, shown to repair when the same
+    # error fails again. See harness/learned_fixes.py (ADR-0024).
+    "learned_fixes",
     # Coverage gate for generated apps (FR-080). Operator override for the
     # minimum-line-coverage threshold the LLM writes into each generated
     # Makefile / package.json test target. Templated into the skills at
@@ -1050,8 +1049,9 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "python_require_venv", "prefetch_budget_seconds",
         "prefetch_budget_seconds_max",
     }),
-    "post_mortem": frozenset({
-        "enabled", "max_cost_usd", "retire_on_clean_run",
+    "learned_fixes": frozenset({
+        "enabled", "path", "max_hints", "max_change_chars",
+        "max_fixes_per_error", "drop_after_misses", "report_after_runs",
     }),
     "logging": frozenset({
         "level", "log_dir", "json_stderr", "langsmith",
@@ -1631,6 +1631,13 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "diagnostics.python_version": (str,),
     "diagnostics.fetch_packages": (bool,),
     "diagnostics.fetch_timeout_seconds": (int, float),
+    "learned_fixes.enabled": (bool,),
+    "learned_fixes.path": (str,),
+    "learned_fixes.max_hints": (int,),
+    "learned_fixes.max_change_chars": (int,),
+    "learned_fixes.max_fixes_per_error": (int,),
+    "learned_fixes.drop_after_misses": (int,),
+    "learned_fixes.report_after_runs": (int,),
     "diagnostics.rules": (list,),
     "diagnostics.application_rules": (list,),
     "lintgate.format_modified_files": (bool,),
@@ -4029,6 +4036,7 @@ def _reset_iteration_counters(
         if key in base:
             base[key] = 0
     repair_control.reset(base)
+    learned_fixes.forget(base)
     base["missing_dep_consecutive_same"] = 0
     base["missing_dep_last_symbol"] = ""
     return base
@@ -8047,7 +8055,6 @@ def _append_repo_memory_safely(
     modified_files: list[str],
     exit_code: int,
     config: dict[str, Any],
-    extra_notes: Optional[str] = None,
 ) -> None:
     """Append a one-line session entry to the per-repo memory file.
 
@@ -8067,92 +8074,9 @@ def _append_repo_memory_safely(
             modified_files=modified_files,
             exit_code=exit_code,
             cfg=mem_cfg,
-            extra_notes=extra_notes,
         )
     except Exception as exc:  # noqa: BLE001
         logger.debug("[cli] repo memory append skipped: %s", exc)
-
-
-async def _post_mortem_finalize(
-    final_state: dict[str, Any],
-    exit_code: int,
-    config: dict[str, Any],
-    workspace_path: str,
-) -> str:
-    """Learning-loop finalize (Hook B — the single write decision point).
-
-    Returns the ``[learned-rule:...]`` note to append to repo memory via
-    ``extra_notes`` ("" = nothing to record). Clean runs record nothing and
-    retire every active rule instead — a green run is proof the recorded
-    failure classes no longer bite. Failed runs use the note staged by
-    human_intervention_node when present, else generate one here (covers
-    failed runs that never reached HITL). Duplicate failure classes are
-    fingerprint-deduped against the existing memory file.
-
-    Fail-open like every other post-mortem surface: any exception logs
-    and returns "" so finalization is never blocked.
-    """
-    try:
-        from harness import post_mortem
-        from harness.repo_memory import RepoMemoryConfig, read_repo_memory
-
-        pm_cfg: dict[str, Any] = dict(config.get("post_mortem") or {})
-        mem_cfg = RepoMemoryConfig.from_config(config)
-
-        if exit_code == 0:
-            if pm_cfg.get("retire_on_clean_run", True):
-                retired = post_mortem.retire_learned_rules(workspace_path, mem_cfg)
-                if retired:
-                    from harness.observability import emit_event
-                    emit_event("post_mortem_rules_retired", count=retired)
-            return ""
-
-        note = str(final_state.get("post_mortem_note") or "").strip()
-        deterministic = False
-        cost = 0.0
-        if not note and pm_cfg.get("enabled", True):
-            trigger = (
-                str((final_state.get("node_state") or {}).get("hitl_trigger") or "")
-                or f"exit_{exit_code}"
-            )
-            from harness import infra as _infra_pm
-            try:
-                note, cost = await post_mortem.generate_post_mortem(
-                    final_state,
-                    trigger=trigger,
-                    escalation_summary=None,
-                    config=pm_cfg,
-                )
-            except _infra_pm.InfrastructureUnavailable as exc:
-                # The run is over; an outage must not turn its outcome into
-                # "suspended" just because the optional note could not be written.
-                logger.warning("[post-mortem] skipped — %s unavailable.", exc.kind)
-                return ""
-            deterministic = cost == 0.0
-        if not note:
-            return ""
-
-        parsed = post_mortem.parse_rule_note(note)
-        if parsed is not None:
-            trigger, fp = parsed
-            existing = read_repo_memory(workspace_path, mem_cfg)
-            if post_mortem.already_recorded(existing, trigger, fp):
-                from harness.observability import emit_event
-                emit_event("post_mortem_skipped", reason="duplicate",
-                           trigger=trigger, fingerprint=fp)
-                return ""
-        from harness.observability import emit_event
-        emit_event(
-            "post_mortem_written",
-            trigger=parsed[0] if parsed else "unknown",
-            rule_chars=len(note),
-            cost_usd=cost,
-            deterministic=deterministic,
-        )
-        return note
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("[cli] post-mortem finalize skipped: %s", exc)
-        return ""
 
 
 async def _maybe_start_mcp_pool(
@@ -9412,7 +9336,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
             story_repair_cap=getattr(args, "story_repair_cap", 3),
             lintgate_config=config.get("lintgate", {}),
             diagnostics_config=config.get("diagnostics", {}),
-            post_mortem_config=config.get("post_mortem", {}),
+            learned_fixes_config=config.get("learned_fixes", {}),
             deployment_config=config.get("deployment", {}),
             deployment_defaults=load_deployment_defaults(config),
             sandbox_config=config.get("sandbox", {}),
@@ -9556,6 +9480,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
         final_state, workspace_path, getattr(args, "flow", "build"),
     )
     _report_spec_check(workspace_path, config, getattr(args, "flow", "build"))
+    _report_repeats(config, session_id)
 
     # Archive consumed change-request files (.txt / .md / .pdf) into
     # <change_requests_dir>/applied/<session-id>/ along with a manifest.json.
@@ -9581,13 +9506,8 @@ async def cmd_run(args: argparse.Namespace) -> int:
     await checkpointer.conn.close()
     await _drain_mcp_pools()
 
-    # Persist a one-line entry to the per-repo memory file so the next
-    # `teane run` against this workspace sees the prior outcome in
-    # the planner context. Wrapped: failures must not change the
-    # exit code.
-    pm_note = await _post_mortem_finalize(
-        final_state, exit_code, config, workspace_path,
-    )
+    # Persist a one-line entry to the per-repo memory file, which
+    # `teane chat` reads. Wrapped: failures must not change the exit code.
     _append_repo_memory_safely(
         workspace_path=workspace_path,
         session_id=session_id,
@@ -9595,7 +9515,6 @@ async def cmd_run(args: argparse.Namespace) -> int:
         modified_files=modified_files,
         exit_code=exit_code,
         config=config,
-        extra_notes=pm_note or None,
     )
 
     # Record completion marker so `teane test`'s prereq gate can see this
@@ -9743,6 +9662,41 @@ def _report_layers(
     if any(state != "completed" for _n, state, _d, _t in rows):
         logger.warning("[cli] Not every layer is complete — the run is partial.")
         final_state["node_state"] = {**node_state, "layers_incomplete": True}
+
+
+def _report_repeats(config: dict[str, Any], session_id: str) -> None:
+    """Name this run's errors that other runs had too (ADR-0024). They are
+    worth a check or standard guidance in teane, for every application."""
+    cfg = learned_fixes.Config.from_section(config.get("learned_fixes"))
+    repeats = learned_fixes.Store(cfg).repeats(run=session_id)
+    if not repeats:
+        return
+    print()
+    print(f"Errors of this run that keep coming back ({len(repeats)}); each "
+          "deserves a check or standard guidance in teane:")
+    print(learned_fixes.as_report(repeats[:5]))
+    if len(repeats) > 5:
+        print("  The rest: teane learned")
+    from harness.observability import emit_event
+    emit_event("repeated_errors", errors=[r.error for r in repeats],
+               runs=[r.runs for r in repeats])
+
+
+def cmd_learned(args: argparse.Namespace) -> int:
+    """`teane learned`: errors that came up in several runs."""
+    cfg = learned_fixes.Config.from_section(
+        load_raw_config().get("learned_fixes"))
+    if not cfg.enabled:
+        print("learned_fixes is switched off in config.json.")
+        return 0
+    at_least = args.runs or cfg.report_after_runs
+    repeats = learned_fixes.Store(cfg).repeats(at_least=at_least)
+    if not repeats:
+        print(f"No error has come up in {at_least} or more runs yet.")
+        return 0
+    print(f"Errors that came up in {at_least} or more runs, costliest first:")
+    print(learned_fixes.as_report(repeats))
+    return 0
 
 
 def _report_screen_criteria(
@@ -10602,7 +10556,7 @@ async def cmd_resume(args: argparse.Namespace) -> int:
             is_resume=True,
             lintgate_config=config.get("lintgate", {}),
             diagnostics_config=config.get("diagnostics", {}),
-            post_mortem_config=config.get("post_mortem", {}),
+            learned_fixes_config=config.get("learned_fixes", {}),
             deployment_config=config.get("deployment", {}),
             deployment_defaults=load_deployment_defaults(config),
             sandbox_config=config.get("sandbox", {}),
@@ -10673,12 +10627,10 @@ async def cmd_resume(args: argparse.Namespace) -> int:
         final_state, workspace_path, str(final_state.get("flow") or ""),
     )
     _report_spec_check(workspace_path, config, str(final_state.get("flow") or ""))
+    _report_repeats(config, args.session_id)
 
     await checkpointer.conn.close()
     await _drain_mcp_pools()
-    pm_note = await _post_mortem_finalize(
-        final_state, exit_code, config, workspace_path,
-    )
     _append_repo_memory_safely(
         workspace_path=workspace_path,
         session_id=args.session_id,
@@ -10686,7 +10638,6 @@ async def cmd_resume(args: argparse.Namespace) -> int:
         modified_files=modified_files,
         exit_code=exit_code,
         config=config,
-        extra_notes=pm_note or None,
     )
     return _resolve_cli_exit_code(
         graph_exit_code=exit_code,
@@ -14820,6 +14771,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional per-session budget cap in USD. Falls back to token_budget.hard_cap_usd.",
     )
 
+    # --- `teane learned` ---
+    learned_parser = subparsers.add_parser(
+        "learned",
+        help="Errors that came up in several runs, with what they cost and "
+             "what fixed them (learned_fixes.*).",
+    )
+    learned_parser.add_argument(
+        "--runs", type=int, default=0,
+        help="Runs an error must have come up in. Defaults to "
+             "learned_fixes.report_after_runs.",
+    )
+
     # --- `teane index <action>` ---
     index_parser = subparsers.add_parser(
         "index",
@@ -15194,6 +15157,9 @@ def _dispatch_command() -> int:
             return 1
         # `teane schedule` was removed from the CLI surface — the daemon
         # module remains importable for web-driven invocation later.
+        elif args.command == "learned":
+            return cmd_learned(args)
+
         elif args.command == "index":
             action = getattr(args, "index_action", None)
             if action == "build":

@@ -553,3 +553,94 @@ async def test_what_the_type_checker_finds_is_repaired_before_the_build(
     prompt = "\n".join(rounds[0])
     assert "static type checker" in prompt and "Expected class" in prompt
     assert "The build failed" not in prompt and harness.opinions == []
+
+
+# ---------------------------------------------------------------------------
+# What one build learned, the next is shown (ADR-0024)
+# ---------------------------------------------------------------------------
+
+BOOL_ERROR = "'bool' object is not subscriptable"
+
+
+@pytest.fixture
+def fails_until_two(tmp_path, monkeypatch):
+    """A build that is red until the target returns 2."""
+    class _Executor:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self, command):
+            result = _Result()
+            result.diagnostics = []
+            if "return 2" in (tmp_path / TARGET).read_text():
+                result.exit_code = 0
+            else:
+                diag = _Result._Diag().to_dict()
+                diag |= {"error_code": "TypeError", "message": BOOL_ERROR}
+                result.diagnostics = [type("D", (), {"to_dict": lambda s: diag})()]
+            return result
+
+    monkeypatch.setattr("harness.sandbox.SandboxExecutor", _Executor)
+
+
+def _edit(old, new):
+    return (f"<<<REPLACE_BLOCK>>>\nfile: {TARGET}\nsearch:    return {old}\n"
+            f"replace:    return {new}\n<<<END_REPLACE_BLOCK>>>\n")
+
+
+def _learning_state(tmp_path, run):
+    state = _state(tmp_path)
+    state["compiler_errors"] = [{
+        **_Result._Diag().to_dict(), "error_code": "TypeError",
+        "message": BOOL_ERROR}]
+    return {**state, "session_id": run, "exit_code": 1,
+            "learned_fixes_config": {"enabled": True}}
+
+
+@pytest.mark.asyncio
+async def test_a_fix_one_build_proved_is_shown_to_the_next(
+    tmp_path, harness, fails_until_two,
+):
+    from harness import learned_fixes
+
+    answers = [_edit(1, 5), _edit(5, 2)]
+    dispatch = harness.dispatch
+
+    async def in_turn(**kwargs):
+        before = len(harness.prompts)
+        harness.answer = answers[0] if answers else _edit(1, 2)
+        out = await dispatch(**kwargs)
+        if len(harness.prompts) > before and answers:
+            answers.pop(0)
+        return out
+
+    harness.dispatch = in_turn
+    final, rounds = await _run(harness, _learning_state(tmp_path, "run-1"))
+    assert final["exit_code"] == 0 and len(rounds) == 2
+    assert not any("## Fixed before" in p for r in rounds for p in r)
+    assert not final["loop_counter"].get(learned_fixes.KEY)
+
+    final, rounds = await _run(harness, _learning_state(tmp_path, "run-2"))
+    assert final["exit_code"] == 0 and len(rounds) == 1
+    [prompt] = rounds[0]
+    # The change that worked, not the one before it that did not.
+    assert "## Fixed before" in prompt and "+    return 2" in prompt
+    assert "+    return 5" not in prompt
+
+    store = learned_fixes.Store(learned_fixes.Config(enabled=True))
+    [repeat] = store.repeats(at_least=2)
+    assert (repeat.runs, repeat.rounds, repeat.fixed) == (2, 3, 2)
+
+
+@pytest.mark.asyncio
+async def test_without_the_setting_nothing_is_learned(
+    tmp_path, harness, fails_until_two,
+):
+    from harness import learned_fixes
+
+    harness.answer = _edit(1, 2)
+    state = _learning_state(tmp_path, "run-1")
+    del state["learned_fixes_config"]
+    final, _ = await _run(harness, state)
+    assert final["exit_code"] == 0
+    assert learned_fixes.KEY not in final["loop_counter"]

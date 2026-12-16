@@ -389,12 +389,6 @@ class TestRouterEscalatesBuildEnvTimeout:
         }
         assert route_after_compiler(state) == "human_intervention_node"
 
-    def test_post_mortem_has_advice_for_it(self):
-        from harness.post_mortem import _TRIGGER_ADVICE
-        advice = _TRIGGER_ADVICE["build_env_timeout"]
-        assert "no code defect" in advice
-        assert "sandbox.timeout_seconds" in advice
-
     def test_counts_as_infrastructure_failure(self):
         """Exit code must say 'something outside the harness must change',
         not 'the build failed'."""

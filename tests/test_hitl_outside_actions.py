@@ -287,9 +287,7 @@ class TestPhase7TraceabilityAndNonToolchainSymbols:
 
 # ---------------------------------------------------------------------------
 # Post-finsearch-156032347 additions. Each new HITL trigger must produce a
-# SPECIFIC action bullet (not the generic catch-all). Symmetric with the
-# post_mortem.py tests: the operator UX and the learned-rule text must
-# both know about every new trigger prefix.
+# SPECIFIC action bullet (not the generic catch-all).
 # ---------------------------------------------------------------------------
 
 

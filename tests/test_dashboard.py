@@ -1150,9 +1150,9 @@ def test_run_page_renders_per_flag_inputs(tmp_path, monkeypatch):
         "flag.spec_review_cycles", "flag.code_review_cycles",
         # Legacy run-only flags dropped from the schema.
         "flag.new_build", "flag.deploy_dev",
-        # Patch/test/deploy-only flags don't appear on the build form.
+        # Patch/deploy-only flags don't appear on the build form.
         "flag.generate_specs", "flag.install_doc",
-        "flag.hitl_deployment", "flag.scope", "flag.retries", "flag.no_cleanup",
+        "flag.hitl_deployment",
     ):
         assert absent not in body, f"unexpected flag input {absent!r} on Run page"
     # CLI flag names are echoed so operators learn the vocabulary.

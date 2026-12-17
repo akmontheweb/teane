@@ -163,12 +163,16 @@ def _run(argv: list, cwd: str, timeout: int, stage: str) -> None:
         raise Unverified(stage, (proc.stdout + proc.stderr)[-_LOG_CHARS:])
 
 
-def lay_out(workspace: str, root: str, timeout: int) -> str:
+def lay_out(workspace: str, root: str, timeout: int, built: str = "") -> str:
     """Build the frontend and arrange the app as the image does. Returns the
-    directory to run the server from."""
+    directory to run the server from. ``built`` is an app already laid out,
+    taken from an image: it is used as it is."""
+    app = os.path.join(root, "app")
+    if built:
+        shutil.copytree(os.path.join(workspace, built), app)
+        return app
     ignore = shutil.ignore_patterns(
         "node_modules", "dist", ".git", "__pycache__", ".venv", "*.db", "*.sqlite*")
-    app = os.path.join(root, "app")
     client = os.path.join(root, "client-build")
     shutil.copytree(os.path.join(workspace, "server"), os.path.join(app, "server"), ignore=ignore)
     os.makedirs(os.path.join(app, ".teane"))
@@ -419,7 +423,8 @@ def _read_text(path: str) -> str:
         return ""
 
 
-def run_one(test: dict, app: str, screen_dir: str, log_dir: str, timeout: int) -> dict:
+def run_one(test: dict, app: str, screen_dir: str, log_dir: str, timeout: int,
+            extra: tuple = ()) -> dict:
     """One test in its own pytest process, so a hang or a crash costs one test."""
     shutil.rmtree(log_dir, ignore_errors=True)
     os.makedirs(log_dir)
@@ -428,7 +433,7 @@ def run_one(test: dict, app: str, screen_dir: str, log_dir: str, timeout: int) -
                PYTHONDONTWRITEBYTECODE="1")
     argv = [sys.executable, "-m", "pytest", f"{test['file']}::{test['function']}",
             "-c", "pytest.ini", "--rootdir", ".", "-p", "no:cacheprovider", "-q",
-            f"--junitxml={report}"]
+            f"--junitxml={report}", *extra]
     proc = subprocess.Popen(
         argv, cwd=screen_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, errors="replace", start_new_session=True,
@@ -474,7 +479,10 @@ def run_tests(config: dict, emit) -> dict:
     started = time.monotonic()
     result: dict = {"status": "unverified", "tests": []}
     try:
-        app = lay_out(workspace, root, int(config.get("build_timeout_seconds", 600)))
+        app = lay_out(workspace, root, int(config.get("build_timeout_seconds", 600)),
+                      str(config.get("app_dir") or ""))
+        # A test set aside by the build runs here as if it had not been.
+        extra = ("--runxfail",) if config.get("run_quarantined") else ()
         screen_dir = os.path.join(root, "screen")
         shutil.copytree(
             os.path.join(workspace, "tests", "screen"), screen_dir,
@@ -490,11 +498,13 @@ def run_tests(config: dict, emit) -> dict:
                 result["tests"].append({
                     "file": test["file"], "function": test["function"],
                     "outcome": "unverified", "attempts": 0, "evidence": "",
-                    "message": "not run: over acceptance.screen_timeout_seconds"})
+                    "message": "not run: over "
+                               + str(config.get("deadline_setting")
+                                     or "acceptance.screen_timeout_seconds")})
                 continue
             result["tests"].append(run_with_retries(
                 test, int(config.get("retries", 1)),
-                lambda t: run_one(t, app, screen_dir, log_dir, timeout)))
+                lambda t: run_one(t, app, screen_dir, log_dir, timeout, extra)))
             emit({**result, **usage.report_so_far()})
     except Unverified as exc:
         result.update(status="unverified", stage=exc.stage, detail=exc.detail)

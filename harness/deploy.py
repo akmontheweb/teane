@@ -731,9 +731,15 @@ async def deployment_node(state: dict[str, Any]) -> dict[str, Any]:
     out = await _deploy(state)
     result = (out.get("node_state") or {}).get("deployment") or {}
     out["deployment_status"] = {
-        k: result[k] for k in ("success", "skipped", "reason", "phase") if k in result
+        k: result[k] for k in (
+            "success", "skipped", "reason", "phase", "image", "verified_only") if k in result
     }
     workspace_path = str(state.get("workspace_path", "") or "")
+    if result.get("success") and result.get("image"):
+        from harness.screen_probe import source_hash
+
+        # What the image was made from, for `teane test` to compare with.
+        out["deployment_status"]["source"] = source_hash(workspace_path)
     if workspace_path and ab.is_harness_owned(workspace_path):
         out["modified_files"] = sorted(
             set(state.get("modified_files") or []) | set(ab.owned_files_present(workspace_path)))
@@ -845,6 +851,9 @@ async def _deploy(state: dict[str, Any]) -> dict[str, Any]:
             "passed" if verification.ok else "FAILED", verification.summary()[:400], evidence)
         if not verification.ok:
             return _failure(state, ad.verification_diagnostics(verification), phase="verification")
+        from harness import screen_suite
+
+        await screen_suite.run_at_end_of_build(state, workspace_path, image)
 
     blueprint = _build_hints_blueprint(shape, cfg)
     if not promote:

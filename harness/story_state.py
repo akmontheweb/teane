@@ -1516,6 +1516,16 @@ def link_test_to_ac(
     return bool(cur.rowcount)
 
 
+def unlink_ac_tests(
+    conn: sqlite3.Connection, workspace: str, ac_id: int, provenance: str,
+) -> None:
+    """Drop a criterion's proof of one kind: the check no longer passes."""
+    conn.execute(
+        "DELETE FROM test_verifies_ac WHERE workspace = ? AND ac_id = ? AND provenance = ?",
+        (workspace, int(ac_id), provenance))
+    conn.commit()
+
+
 def acs_verified_with_provenance(
     conn: sqlite3.Connection, workspace: str, provenance: str,
 ) -> set[str]:

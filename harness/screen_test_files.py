@@ -70,6 +70,10 @@ def function_name(ac_key: str, name: str) -> str:
     return f"test_{ac}_{tail}"[:120].rstrip("_")
 
 
+#: Heads the server's traceback in a failure's evidence (the last part of it).
+SERVER_ERROR = "--- server error ---"
+
+
 def is_screen_test_path(path: str) -> bool:
     parts = str(path).replace("\\", "/").split("/")
     return any(parts[i:i + 2] == ["tests", "screen"] for i in range(len(parts) - 1))
@@ -441,7 +445,8 @@ def pytest_runtest_makereport(item, call):
     except Exception as exc:
         shown = f"(not captured: {{exc}})"
     log = server.log.read_text(errors="replace")
-    trace = log[log.rfind("Traceback"):][-1500:] if "Traceback" in log else ""
+    trace = ("{server_error}\\n" + log[log.rfind("Traceback"):][-1500:]
+             if "Traceback" in log else "")
     _note(getattr(item, "originalname", item.name) + ".page", "\\n".join(
         ["Address: " + page.url.replace(server.url, ""), "Page:", shown,
          "Seen: " + "; ".join(seen[:10]), trace]))
@@ -458,7 +463,7 @@ def render_conftest(
             "sqlite:///{data}/app.db" if db_override.kind == ag.DB_VALUE_URL
             else "{data}/app.db")
     return _CONFTEST.format(
-        db_env=repr(db_env),
+        db_env=repr(db_env), server_error=SERVER_ERROR,
         secret_env=repr(list(secret_env)),
         auth_env=repr(auth.env_var if auth else ""),
         auth_header=repr(auth.header if auth else "Authorization"),

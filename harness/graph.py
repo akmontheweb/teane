@@ -102,8 +102,7 @@ class MessageDict(TypedDict, total=False):
 FLOW_BUILD = "build"
 FLOW_PATCH = "patch"
 FLOW_DEPLOY = "deploy"
-FLOW_TEST = "test"
-_VALID_FLOWS = frozenset({FLOW_BUILD, FLOW_PATCH, FLOW_DEPLOY, FLOW_TEST})
+_VALID_FLOWS = frozenset({FLOW_BUILD, FLOW_PATCH, FLOW_DEPLOY})
 
 
 class AgentState(TypedDict, total=False):
@@ -23018,7 +23017,6 @@ def route_after_start(state: AgentState) -> Literal[
     "ingest_change_requests_node",
     "reverse_spec_node",
     "deployment_node",
-    "test_node",
 ]:
     """START edge router. Module-level so tests can call it directly.
 
@@ -23038,9 +23036,6 @@ def route_after_start(state: AgentState) -> Literal[
       5. Default → requirements_discovery_node (greenfield discovery).
     """
     flow = state.get("flow", FLOW_BUILD)
-    if flow == FLOW_TEST:
-        logger.info("[router] flow=test. Routing START → test_node.")
-        return "test_node"
     if flow == FLOW_DEPLOY:
         logger.info("[router] flow=deploy. Routing START → deployment_node.")
         return "deployment_node"
@@ -26035,34 +26030,21 @@ async def installation_doc_node(state: AgentState) -> dict[str, Any]:
             # ``untested_acs`` produced the unfixable headless auto-resume
             # loop finsearch session 156032347 ended on.
             flow = str(state.get("flow") or "")
-            # enforce_reqs / enforce_acs can be overridden independently in the
-            # config `traceability` section to soften one dimension without
-            # disabling the whole gate; both default to the coarse `enforce`
-            # knob. AC enforcement stays hard-gated to the `test` flow
-            # regardless of config, for the same reason.
+            # enforce_reqs can be overridden in the config `traceability`
+            # section; it defaults to the coarse `enforce` knob. enforce_acs
+            # is read by `teane test`, the one command that enforces criteria.
             enforce_reqs = bool(tr_cfg.get("enforce_reqs", enforce))
-            enforce_acs = bool(tr_cfg.get("enforce_acs", enforce)) and flow == "test"
             block_on_reqs = enforce_reqs and report.has_req_gap()
-            block_on_acs = enforce_acs and report.has_ac_gap()
-            # Scope of the current teane-test run (if any) — used to steer the
-            # operator to --scope full when a touched run left ACs outside the
-            # changed set unverified.
             if report_text:
                 print()
-                if block_on_reqs or block_on_acs:
+                if block_on_reqs:
                     print("==================== TRACEABILITY BLOCK ====================")
                     print(report_text)
-                    if block_on_acs:
-                        print(
-                            f"{len(report.untested_acs)} of {report.total_acs} "
-                            f"acceptance criteria have no passing verifying test "
-                            f"({report.ac_coverage_pct:.0f}% covered)."
-                        )
                     print("Set traceability.enforce=false (or enforce_reqs=false) in")
                     print("the harness config (config/config.json) to downgrade this")
                     print("to an advisory and ship anyway (NOT RECOMMENDED).")
                     print("==========================================================")
-                elif report.has_ac_gap() and flow != "test":
+                elif report.has_ac_gap():
                     # Build / patch REPORT the gap loudly — this is the exact
                     # point a run would otherwise ship silently with 0%
                     # acceptance verification (the lumina failure) — but do
@@ -26083,16 +26065,15 @@ async def installation_doc_node(state: AgentState) -> dict[str, Any]:
                     print(report_text)
                 logger.info(
                     "[traceability] reqs %d/%d (%.0f%%), ACs %d/%d (%.0f%%); "
-                    "untraced=%d, untested=%d; flow=%s enforce_reqs=%s "
-                    "enforce_acs=%s",
+                    "untraced=%d, untested=%d; flow=%s enforce_reqs=%s",
                     report.traced_reqs, report.total_reqs,
                     report.req_coverage_pct,
                     report.verified_acs, report.total_acs,
                     report.ac_coverage_pct,
                     len(report.untraced), len(report.untested_acs),
-                    flow or "?", enforce_reqs, enforce_acs,
+                    flow or "?", enforce_reqs,
                 )
-            if block_on_reqs or block_on_acs:
+            if block_on_reqs:
                 traceability_blocked = True
     except Exception as exc:  # noqa: BLE001 — audit must never break the run
         logger.debug("[traceability] Audit failed (%s); skipping report.", exc)
@@ -27234,12 +27215,6 @@ def build_graph() -> Any:
     add_node("batch_commit_node", _batch_commit_node)  # type: ignore[type-var]
     add_node("traceability_node", _traceability_node)  # type: ignore[type-var]
 
-    # `teane test` entry node — verifies prereqs (clean deploy + build|patch
-    # markers via harness/flow_state.py) then exits straight to END. Phases
-    # 2-6 will expand the body to generate scenarios + run them + emit CRs.
-    from harness.test_target import test_node
-    add_node("test_node", test_node)
-
     # =====================================================================
     # Discovery pipeline (exhaustive zero-unknowns protocol):
     # START → requirements_discovery_node → discovery_interview_loop
@@ -27278,16 +27253,8 @@ def build_graph() -> Any:
             # flow=deploy entry edges: skip discovery / planning / patching
             # entirely and enter the deployment chain directly.
             "deployment_node": "deployment_node",
-            # flow=test entry edge: prereq-gated no-op (Phase 1); later
-            # phases bolt the e2e pipeline behind this same edge.
-            "test_node": "test_node",
         },
     )
-
-    # `teane test` exits straight to END for now. Phase 5 may rewire this
-    # to a conditional edge that loops back through compile/repair when
-    # generated scenarios fail to parse — TBD.
-    graph.add_edge("test_node", END)
 
     # reverse_spec_node feeds its synthesised drafts into the standard
     # requirements/architecture discovery chain so spec_review_node still

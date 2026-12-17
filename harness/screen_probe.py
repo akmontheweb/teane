@@ -52,6 +52,8 @@ PROBE_DIR = os.path.join(".teane", "screen_probe")
 STATE_FILE = os.path.join(".teane", "screen_probe.json")
 _INSTALL_OK_MARKER = "__SCREEN_INSTALL_OK__"
 _SKIP_DIRS = {"node_modules", "dist", "__pycache__", ".venv", ".git"}
+#: Left beside the source by running the app or its checks.
+_NOT_SOURCE = (".pyc", ".tsbuildinfo", ".log", ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3")
 _APP_FILE = "server/app/main.py"
 _ROOT_COMPONENT = "client/src/App.tsx"
 
@@ -116,11 +118,16 @@ def applicability(workspace: str) -> tuple[Optional[appbuild.AppShape], str]:
             or not os.path.isfile(os.path.join(workspace, _ROOT_COMPONENT))
             or app_shell.untouched(workspace, _ROOT_COMPONENT)):
         return None, "no frontend yet"
-    missing = [s for s in shape.services
-               if not (s == "postgres" and _runs_on_sqlite(workspace))]
+    missing = unserved(workspace, shape)
     if missing:
         return None, f"the app needs {', '.join(missing)}, which the probe does not run"
     return shape, ""
+
+
+def unserved(workspace: str, shape: appbuild.AppShape) -> list[str]:
+    """Backing services the app needs and a screen run does not provide."""
+    return [s for s in shape.services
+            if not (s == "postgres" and _runs_on_sqlite(workspace))]
 
 
 def _runs_on_sqlite(workspace: str) -> bool:
@@ -180,8 +187,10 @@ def source_hash(workspace: str) -> str:
         else:
             paths = []
             for root, dirs, files in os.walk(base):
-                dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
-                paths.extend(os.path.join(root, f) for f in sorted(files))
+                dirs[:] = sorted(
+                    d for d in dirs if d not in _SKIP_DIRS and not d.startswith("."))
+                paths.extend(
+                    os.path.join(root, f) for f in sorted(files) if not f.endswith(_NOT_SOURCE))
         for path in paths:
             h.update(os.path.relpath(path, workspace).encode())
             try:

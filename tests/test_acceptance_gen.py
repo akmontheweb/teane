@@ -549,7 +549,6 @@ from harness.acceptance_gen import SeedContext  # noqa: E402
 
 def _seed_ctx() -> SeedContext:
     return SeedContext(
-        flow_kind="agile",
         table_schemas=[{
             "table": "contacts",
             "ddl": "CREATE TABLE contacts (id INTEGER PRIMARY KEY, first_name TEXT NOT NULL, date_of_birth TEXT NOT NULL);",

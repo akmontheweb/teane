@@ -849,7 +849,7 @@ grep '"event": "lsp_pool_started"' ~/.harness/logs/<session>.jsonl
 which pyright-langserver typescript-language-server
 
 # Remember the gate conditions: pool ONLY starts when
-#   flow != "build"  AND  flow ∈ lsp.enabled_flows (default patch/test)
+#   flow != "build"  AND  flow ∈ lsp.enabled_flows (default patch)
 #   AND the workspace stack tags include python/typescript/node.
 ```
 

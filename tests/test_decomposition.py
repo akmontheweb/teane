@@ -2264,7 +2264,7 @@ def test_no_node_is_left_without_a_way_out():
 
     g = build_graph()
     has_out = {s for s, _ in g.edges} | set(g.branches)
-    terminal = {"test_node", "installation_doc_node"}
+    terminal = {"installation_doc_node"}
     stuck = sorted(n for n in g.nodes if n not in has_out and n not in terminal)
     assert stuck == [], stuck
 

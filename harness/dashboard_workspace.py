@@ -7,8 +7,8 @@ Three concerns live here:
    (written by :mod:`harness.flow_state`) plus a "Run test" gate driven
    by :func:`harness.flow_state.check_test_prereqs`.
 2. **CR-DEFECT file serving** — a path-traversal-safe endpoint that
-   serves the attachments emitted by ``teane test``'s defect bundles
-   so the operator can review them from the session-detail page.
+   serves the change requests ``teane test`` writes, so the operator can
+   read them from the session-detail page.
 3. **Standalone traceability page** — ``/workspaces/<app>/traceability``
    linked from the dashboards landing for operators who want the
    workspace audit without opening a specific session.
@@ -18,12 +18,10 @@ Read-only; no writes land through this module.
 
 from __future__ import annotations
 
-import glob
 import html
 import logging
 import mimetypes
 import os
-import re
 from typing import Any, Optional
 from urllib.parse import quote
 
@@ -164,42 +162,15 @@ def render_workspace_traceability_page(workspace_path: str) -> str:
 # CR-DEFECT file serving (Phase 4.4)
 # ---------------------------------------------------------------------------
 
-# Operators can download these files via the dashboard's
-# /api/workspace-file route. Anything else gets a 403 — defending
-# against a malicious ``relpath`` that climbs out of change_requests/
-# even after the realpath check passes.
-_CR_DEFECT_ALLOWED_BASENAMES = frozenset({
-    "narrative.txt",
-    "source_spec.md",
-    "cluster_evidence.json",
-    "screenshot.png",
-    "trace.zip",
-    "dom.html",
-})
-
-# Matches the directory name `teane test` emits per
-# :func:`harness.test_defects.emit_defect_cr`. The pattern is broad on
-# purpose (date / slug / hash all enforced by emit_defect_cr); we only
-# need to confirm the dirname prefix here so the operator can't ask
-# for files under an arbitrary change_requests/* sibling.
-_CR_DEFECT_DIR_RE = re.compile(r"^CR-DEFECT-")
-
-
 def workspace_file_payload(
-    workspace_path: str, relpath: str,
+    workspace_path: str, relpath: str, *, change_requests_dir: str = "change_requests",
 ) -> tuple[int, str, bytes]:
     """Return ``(status, content_type, body)`` for the workspace-file
     GET endpoint.
 
-    Two defenses against path-traversal:
-
-    1. Resolve both ``workspace_path`` and the joined target via
-       :func:`os.path.realpath` and verify the target stays under
-       ``<workspace>/change_requests/``.
-    2. Walk the resolved path: it must traverse
-       ``change_requests/CR-DEFECT-<...>/`` exactly once, and the
-       leaf basename must be in the allowlist
-       :data:`_CR_DEFECT_ALLOWED_BASENAMES`.
+    Serves only the change requests ``teane test`` writes: the resolved
+    target must lie directly in the workspace's change request folder and be named
+    as :mod:`harness.test_defects` names them.
 
     Returns ``(404, "text/plain", b"...")`` for any rejection so a
     malicious caller can't distinguish "file missing" from "denied".
@@ -216,20 +187,11 @@ def workspace_file_payload(
         return 404, "text/plain", b"not found\n"
 
     target = os.path.realpath(os.path.join(ws_root, relpath))
-    cr_root = os.path.realpath(os.path.join(ws_root, "change_requests"))
-    # Defense 1: still under change_requests/
-    if not (target == cr_root or target.startswith(cr_root + os.sep)):
-        return 404, "text/plain", b"not found\n"
+    cr_root = os.path.realpath(os.path.join(ws_root, change_requests_dir))
+    from harness.test_defects import FILE_RE
 
-    # Walk: split into (change_requests, CR-DEFECT-..., basename).
-    relative_to_cr = os.path.relpath(target, cr_root)
-    parts = relative_to_cr.split(os.sep)
-    if len(parts) < 2:
-        return 404, "text/plain", b"not found\n"
-    if not _CR_DEFECT_DIR_RE.match(parts[0]):
-        return 404, "text/plain", b"not found\n"
-    basename = parts[-1]
-    if basename not in _CR_DEFECT_ALLOWED_BASENAMES:
+    basename = os.path.basename(target)
+    if os.path.dirname(target) != cr_root or not FILE_RE.match(basename):
         return 404, "text/plain", b"not found\n"
 
     # All checks passed; serve the file.
@@ -242,23 +204,3 @@ def workspace_file_payload(
         return 404, "text/plain", b"not found\n"
     ctype, _ = mimetypes.guess_type(basename)
     return 200, ctype or "application/octet-stream", data
-
-
-def list_cr_defects(workspace_path: str) -> list[str]:
-    """Return the CR-DEFECT-* directory names directly under
-    ``<workspace>/change_requests/``.
-
-    Convenience helper for renderers that want to enumerate the
-    available defect bundles without parsing a JSONL log.
-    """
-    if not workspace_path or not os.path.isdir(workspace_path):
-        return []
-    cr_root = os.path.join(workspace_path, "change_requests")
-    if not os.path.isdir(cr_root):
-        return []
-    matches = []
-    for entry in glob.glob(os.path.join(cr_root, "CR-DEFECT-*")):
-        if os.path.isdir(entry):
-            matches.append(os.path.basename(entry))
-    matches.sort()
-    return matches

@@ -133,7 +133,7 @@ harness/
 │   ├── find_missing_api_keys()   # {env_var: [model_keys]} for models referenced by model_routing
 │   ├── resolve_build_command() / resolve_core_languages()  # Auto-wire build command from workspace; core_languages block
 │   ├── build_parser() / main()   # argparse tree and console-script entry (dispatch → cmd_*)
-│   ├── cmd_build / cmd_patch / cmd_deploy / cmd_test  # Flow entry points; pin args.flow/new_build and delegate to cmd_run (greenfield wipe / brownfield reconcile / deploy / e2e)
+│   ├── cmd_build / cmd_patch / cmd_deploy / cmd_test  # Entry points; the first three pin args.flow/new_build and delegate to cmd_run (greenfield wipe / brownfield reconcile / deploy), cmd_test does not (§5.125)
 │   ├── cmd_pre_flight()          # `teane pre-flight` — static checklist (human or JSON), exit 1 on FAIL rows
 │   ├── cmd_audit()               # `teane audit` — standalone v5 traceability audit
 │   ├── cmd_cache_clear()         # `teane cache clear`
@@ -630,15 +630,15 @@ harness/
 │   ├── test_regeneration_node()    # Function (not a graph node): rewrite one defective test file against its code contract
 │   ├── build_regeneration_messages() / salvage_canonical_rewrite()
 │   └── coverage_nonregression_ok() / count_test_functions / count_assertion_sites / symbol_coverage / public_symbols / has_code_linkage  # Non-regression guards
-├── test_target.py        # `teane test` — Playwright e2e vs deployed compose stack (FR-073)
-│   └── test_node()                 # Graph entry for the test flow: prereq gate (flow_state) → test_runtime.run_test_pipeline
-├── playwright_gen.py     # Playwright spec writer plumbing for the test target (FR-073). No scenario writer exists (ADR-0016); removed when screen tests move into the build
-│   ├── gather_scenario_context / generate_scenarios (generator required) / write_scenarios / cached_scenarios_dir
-│   ├── ScenarioContext / Scenario / SpecFile / compute_scenario_cache_key
-│   └── ensure_chromium_installed()
-├── test_defects.py       # e2e failures → CR-DEFECT-* change-request files consumable by `teane patch` (FR-073)
-│   ├── parse_playwright_json() / FailureRecord
-│   └── cluster_failures() / Cluster / emit_defect_cr()  # N failures → one CR-DEFECT-* dir per cluster
+├── test_target.py        # `teane test`: the build's screen tests against the deployed image (FR-073, §5.125)
+│   ├── run()                       # (exit code, report): prerequisites, the suite, change requests, criteria still unverified
+│   └── format_report() / deployed_image_of()
+├── screen_suite.py       # Every screen test against one application image: `teane test`, and the last step of a build (§5.125)
+│   ├── extract_app()               # `docker create` + `docker cp <cid>:/app`; the image is not started, the deployed app not touched
+│   ├── run() / SuiteResult         # passed, failed, unchecked (no answer), untested (no test), flaky, problem
+│   └── record() / run_at_end_of_build()
+├── test_defects.py       # Unmet criteria → one `change_requests/CR-DEFECT-*.md` per cause, for `teane patch` (FR-073)
+│   └── group() / write()
 ├── flow_state.py         # Cross-flow completion markers (`teane test` prereq gate reads these)
 │   └── record_flow_completion() / read_flow_completion() / check_test_prereqs()  # <workspace>/.teane/last_<flow>.json markers
 ├── web_forms.py          # Form schema derivation (FR-064)
@@ -752,7 +752,7 @@ harness/
 │   ├── resolve_workspace_from_log()   # Workspace path from the log's first session_start event
 │   ├── render_session_features_card() # "Features & stories" card (grouped by feature, build_kind / CR-id badges)
 │   ├── render_session_batches_card()  # Batches of this session with commit SHA and build_kind
-│   ├── render_session_test_results_card()  # Verdict from the last node_state.test event + CR-DEFECT attachment links; prereq_failed → link to /run/deploy
+│   ├── render_session_test_results_card()  # Verdict from the last teane_test event + links to the CR-DEFECT files; prereq_failed → link to /run/deploy
 │   ├── render_traceability_card()     # Coverage percentages + untraced / untested lists from traceability.audit_workspace()
 │   ├── render_stories_index_page()    # GET /stories — one row per workspace with feature/story/batch/defect rollups
 │   ├── render_stories_workspace_page()# GET /stories/<workspace_basename> — feature rollups, recent batches, defects
@@ -760,8 +760,7 @@ harness/
 ├── dashboard_workspace.py # Workspace-scoped dashboard views (read-only)
 │   ├── render_workspace_status_widget()  # Build / Patch / Deploy tiles from <ws>/.teane/last_*.json + a "Run test" gate tile via flow_state.check_test_prereqs()
 │   ├── render_workspace_traceability_page()  # Standalone /workspaces/<app>/traceability page (wraps render_traceability_card)
-│   ├── workspace_file_payload()       # Path-traversal-safe server for /api/workspace-file (CR-DEFECT attachments only)
-│   └── list_cr_defects()              # CR-DEFECT-* directory names under <ws>/change_requests/
+│   └── workspace_file_payload()       # Path-traversal-safe server for /api/workspace-file (the CR-DEFECT-*.md files only)
 ├── decomposition.py      # decomposition_node: approved SPEC_REQUIREMENTS.md -> features + stories in state.db (entry point of the story pipeline)
 │   ├── decomposition_node()      # Read spec, ingest requirements, prompt planner, validate, persist, regenerate STORIES.md
 │   ├── _ingest_requirements()    # Parse spec headings (req_ids) and UPSERT the requirements table before the planner runs
@@ -823,7 +822,7 @@ harness/
 │   ├── probe_python / probe_git / probe_home_writable / probe_temp_writable / probe_disk_space / probe_outbound_https  # REQUIRED
 │   ├── probe_docker / probe_docker_buildx / probe_harness_builder_image / probe_unshare / probe_taskkill  # SANDBOX
 │   ├── probe_xcode_cli / probe_long_paths / probe_git_longpaths_config  # Per-OS required checks
-│   ├── probe_posix_sh / probe_curl / probe_uvx / probe_playwright / probe_security_scanners / probe_formatters / probe_typecheckers / probe_lsp_servers  # RECOMMENDED
+│   ├── probe_posix_sh / probe_curl / probe_uvx / probe_security_scanners / probe_formatters / probe_typecheckers / probe_lsp_servers  # RECOMMENDED
 │   ├── probe_gh_cli / probe_node / probe_language_toolchains  # OPTIONAL
 │   ├── probe_llm_api_keys()      # ENV, informational
 │   ├── run_all()                 # Select the probe set by detected or overridden platform; quick=True skips the network probe
@@ -973,26 +972,12 @@ harness/
 │   ├── _TestFnScanner.state_dependent_sigs()    # A signature seen both bare and under pytest.raises in one test is state-dependent and proves nothing
 │   ├── is_raises_call()           # Shared pytest.raises predicate (also used by contract_tests)
 │   └── immutable_patch_reason()   # `patch()` targets on immutable built-in types (datetime.date, builtins.str ...) can never run
-├── test_data_gen.py      # Synthetic seed-data generator for `teane test`
-│   ├── detect_flow_kind()         # "agile" when the harness built the workspace (story_state.workspace_is_agile_managed), else "waterfall" (a workspace it did not build); defaults to waterfall on error
-│   ├── SchemaContext / gather_schema_context()  # Spec files verbatim plus, for agile workspaces, per-story acceptance criteria
-│   ├── compute_cache_key()        # sha256 of the normalised context (workspace_path excluded)
-│   ├── generate_seed_data() / fallback_seed()   # Pluggable generator, shape-validated; offline fallback emits a single meta table
-│   ├── write_seed_fixture() / cached_fixture_path()  # tests/e2e/fixtures/seed.json + seed.cache_key marker
-│   └── apply_seed_to_sqlite() / reset_sqlite_db()    # SQLite-only lifecycle; `_`-prefixed convention keys (e.g. _verifies) stripped before INSERT
 ├── test_guides/          # Per-stack test-generation guidance (java, javascript, python, typescript)
 │   └── <lang>.md                # `applies_to: [<stack>]` frontmatter; loaded by test_generation.py through the style-guides loader
 ├── test_hygiene.py       # Static checks on generated tests whose defects make correct production code look wrong
 │   ├── module_level_client_diagnostics()  # TestClient(...) built at import in an env-configured app -> TEST_CLIENT_BOUND_AT_IMPORT
 │   ├── naive_date_diagnostics()   # Standard-library date.today()/datetime.today()/now()/utcnow() (resolved through the file's imports, never an app's own clock) in tests against a UTC app -> NAIVE_LOCAL_DATE_IN_TEST, one per line; files using freezegun/time_machine are skipped
 │   └── run_test_hygiene_checks()  # Both checks; never raises; advisory only (run_static_preflight and the test-author gate)
-├── test_runtime.py       # End-to-end orchestration for `teane test` (Playwright)
-│   ├── PipelineResult             # exit_code (EXIT_OK 0 / EXIT_INFRA 1 / EXIT_DEFECTS 2), pass/fail counts, cluster_count, cr_paths, reason
-│   ├── PipelineOverrides          # Injection seams for every external touchpoint
-│   ├── run_test_pipeline()        # with no scenario writer: stops, reason no_screen_tests (ADR-0016). Otherwise base URL -> scenarios (cache-aware) -> seed -> reachability -> chromium -> Playwright -> cluster -> CR-DEFECT emission
-│   ├── discover_base_url()        # First localhost-style URL in INSTALLATION.md, else a fallback
-│   ├── run_playwright()           # `npx playwright test --reporter=json --retries=N`; no JSON means infra failure
-│   └── _write_last_test_marker()  # .teane/last_test.json for status/observability; write failure never changes the exit code
 ├── test_selfcheck.py     # Reviewer pass over a generated test's own computed expectations (ADR-0007 review-and-remediate shape)
 │   ├── Finding                    # file, test, expectation, verdict, rule, correction
 │   ├── build_selfcheck_messages() # Reviewer prompt: tests, mapped module sources, cross-cutting spec rules
@@ -1058,7 +1043,6 @@ harness/
 
 ```
 route_after_start (START, first match wins)
-  flow=test ............................... test_node ──────────────► END
   flow=deploy ............................. deployment_node ─► installation_doc_node ─► END
   flow=patch + generate_specs ............. reverse_spec_node ────────┐│
   change_request_mode ..................... ingest_change_requests ──┐││
@@ -1151,7 +1135,6 @@ Fixed edges (`add_edge`):
 
 
 ```
-test_node                           -> END
 reverse_spec_node                   -> requirements_discovery_node
 ingest_change_requests_node         -> reverse_engineer_architecture_node
 reverse_engineer_architecture_node  -> requirements_discovery_node
@@ -1170,12 +1153,11 @@ Conditional edges (router → target: condition):
 
 
 **START** — `route_after_start` (module-level; precedence is first-match, top to bottom)
-1. `flow == test` -> `test_node`
-2. `flow == deploy` -> `deployment_node`
-3. `flow == patch` and `generate_specs` -> `reverse_spec_node`
-4. `change_request_mode` -> `ingest_change_requests_node`
-5. `skip_discovery` -> `decomposition_node` (a patch never reaches this step: `teane patch` refuses to start without change requests, so a patch is taken by step 3 or 4)
-6. default -> `requirements_discovery_node`
+1. `flow == deploy` -> `deployment_node`
+2. `flow == patch` and `generate_specs` -> `reverse_spec_node`
+3. `change_request_mode` -> `ingest_change_requests_node`
+4. `skip_discovery` -> `decomposition_node` (a patch never reaches this step: `teane patch` refuses to start without change requests, so a patch is taken by step 2 or 3)
+5. default -> `requirements_discovery_node`
 (`story_reopen_node` is not a START target; it is reached through the gatekeeper below.)
 
 **discovery_interview_loop** — `route_after_discovery`
@@ -1254,7 +1236,7 @@ Edges present only in some modes/flows:
 - `test_generation_node` re-entry from `acceptance_node`: only batch mode + `acceptance.enabled` + `test_generation.characterization_unit_tier`.
 - `story_complete_node`: legacy; reached only if `current_batch_id == 0` and `current_story_id` set.
 - Deploy flow: START -> `deployment_node` -> `installation_doc_node` -> END; application failures branch to `repair_node` -> `diagnostics_node` -> `compiler_node` -> ... which re-enters the post-compile tail, ending in `deployment_node` again.
-- Test flow: START -> `test_node` -> END (nothing else).
+- `teane test` does not enter the graph (§5.125).
 
 > **Patch preconditions:** `teane patch` stops with an error (exit 2) when the workspace holds no source code, and (exit 1) when `change_requests/` holds no pending file, before any run starts.
 
@@ -1270,7 +1252,6 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | `reverse_engineer_architecture_node` | graph.reverse_engineer_architecture_node | One-shot synthesis of SPEC_ARCHITECTURE.md for a repo that lacks one (CR mode). PASS-THROUGH (file-stat only) when `docs/SPEC_ARCHITECTURE.md` already exists; budget-gated by `change_requests.reverse_engineer_budget_usd` | `spec_architecture_path`, `budget_remaining_usd` |
 | `reverse_spec_node` | graph.reverse_spec_node | flow=patch + `generate_specs`: reverse-engineer SPEC drafts from the codebase and the product specification folder (`spec_files.read_product_spec`) via planning LLM; appended to messages as a system note, NOT written to disk | `messages`, `budget_remaining_usd`, ns{error} |
 | `story_reopen_node` | graph.story_reopen_node | Patch: LLM re-classifies existing DONE stories (unaffected / reopen / new) against the revised spec; flips DONE→REOPENED in the DB | `budget_remaining_usd`, ns{story_reopen_verdicts, story_reopen_reopened} |
-| `test_node` | test_target.test_node | flow=test entry: checks prereqs (`flow_state.check_test_prereqs`), runs `test_runtime.run_test_pipeline` (scenario gen + run + CR emission), self-reports AC coverage, then END | `exit_code`, ns{test: {skipped, reason, passed, failed, cluster_count, cr_paths, base_url, scope, infra_reason, ac_coverage_pct, ac_verified, ac_total, uncovered_acs}} |
 
 ### Discovery / spec / gate nodes
 
@@ -1322,7 +1303,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | `deployment_node` | deploy.deployment_node | No model. Sync owned files → locks → build image → verify as a throwaway stack → (if `dev_deployment`) approval → promote (FR-095) | `compiler_errors` (application failures only), `messages`, lc{deployment}, ns{deployment:{success|skipped, phase, image, evidence, blueprint,...}} |
 | `installation_doc_node` | graph.installation_doc_node | Synthesises `docs/INSTALLATION.md`; then runs the v5 traceability audit and sets `traceability_blocked`. **PASS-THROUGH (`{}`) unless `state["install_doc"]` is true** (= `--install-doc`, else `--new-build`; `teane patch` defaults it on). NB the traceability audit lives inside this node, so it is skipped too when `install_doc` is false | `installation_doc_path`, `budget_remaining_usd`, `exit_code` (on audit block), `loop_counter`{traceability_block_cycles}, ns{traceability_blocked, ...} |
 
-**Fields not tied to one node.** `run_graph()` / `create_initial_state()` seed the configuration snapshots (`sandbox_config`, `lintgate_config`, `deployment_config`, `diagnostics_config`, `learned_fixes_config`, `test_generation_config`, `acceptance_config`, `decomposition_config`, `speculative_config`, `compiler_config`, `repo_index_config`, `llm_dispatch_config`, `harness_config`, `full_config`, `change_requests_config`, `deployment_defaults`) and the run flags (`flow`, `generate_specs`, `commit_on_story`, `story_batch_size`, `story_repair_cap`, `dev_deployment`, `change_request_mode`, `change_requests_dir_abs`, `archive_target_dir`, `install_doc`). `compiler_node` also overwrites `build_command`, `sandbox_config` and `allow_network` when it adapts the toolchain or image. `loop_counter` is written by most nodes (not by `lintgate_node`, `speculative_node`, `decomposition_node`, `spec_reconciler_node`, `traceability_node`, `batch_planner_node`, the discovery nodes or `test_node`); `node_state` by nearly all.
+**Fields not tied to one node.** `run_graph()` / `create_initial_state()` seed the configuration snapshots (`sandbox_config`, `lintgate_config`, `deployment_config`, `diagnostics_config`, `learned_fixes_config`, `test_generation_config`, `acceptance_config`, `decomposition_config`, `speculative_config`, `compiler_config`, `repo_index_config`, `llm_dispatch_config`, `harness_config`, `full_config`, `change_requests_config`, `deployment_defaults`) and the run flags (`flow`, `generate_specs`, `commit_on_story`, `story_batch_size`, `story_repair_cap`, `dev_deployment`, `change_request_mode`, `change_requests_dir_abs`, `archive_target_dir`, `install_doc`). `compiler_node` also overwrites `build_command`, `sandbox_config` and `allow_network` when it adapts the toolchain or image. `loop_counter` is written by most nodes (not by `lintgate_node`, `speculative_node`, `decomposition_node`, `spec_reconciler_node`, `traceability_node`, `batch_planner_node` or the discovery nodes); `node_state` by nearly all.
 
 **Declared-key caveat.** LangGraph silently drops a returned key that is not declared on the `AgentState` TypedDict. Several keys that nodes return or read are not declared (see §6.1), so they do not persist across nodes.
 
@@ -1897,7 +1878,7 @@ Three things decide whether the checker says anything useful. **What is new:** i
 
 ### 5.60 Four-Target CLI + Closed-Loop E2E Testing (FR-072 / FR-073)
 
-**Decision**: The legacy `run` verb is split into four targets that pin `args.flow` before delegating to the shared engine: `build` (greenfield reset), `patch` (brownfield reconcile; story decomposition on the same flow), `deploy` (compose synthesis + health checks), `test` (Playwright e2e against the deployed stack, prereq-gated on a prior clean tracked flow via `flow_state`). E2e failures emit `CR-DEFECT-*` change-request files, making `build → deploy → test → patch` a closed loop with no operator authorship in between. `_resolve_cli_exit_code` maps outcomes to deterministic exit codes (0/1/2/3/4) for CI chaining.
+**Decision**: The legacy `run` verb is split into four targets. Three pin `args.flow` before delegating to the shared engine: `build` (greenfield reset), `patch` (brownfield reconcile; story decomposition on the same flow), `deploy` (compose synthesis + health checks). `test` is a command of its own (§5.125), gated on a deploy of the current source. Its failures become `CR-DEFECT-*` change-request files, making `build → deploy → test → patch` a closed loop with no operator authorship in between. `_resolve_cli_exit_code` maps outcomes to deterministic exit codes (0/1/2/3/4) for CI chaining.
 
 **Rationale**: `flow` is now the single dimension the harness branches on for target-specific behavior (deployment edges, test prereqs, brownfield-only subsystems like the LSP pool) — every flow that builds decomposes into stories.
 
@@ -2130,7 +2111,7 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 **Trade-off**: The allowed-subcommand set is duplicated from the CLI parser rather than derived from it, and the audit subparser's narrower argument set is encoded as a special case.
 
 ### 5.102 Read-Only Story-Model Views and a Closed Allowlist for Defect Attachments (`dashboard_v5views.py`, `dashboard_workspace.py`)
-**Decision**: The session-detail page and the `/stories` pages render from the global `state.db` opened with a SQLite `mode=ro` URI (a missing database yields an empty-state card, not a 500) and from the session JSONL (last `node_state.test` event). Nothing in these two modules writes. `/api/workspace-file` is served by `workspace_file_payload()`: the realpath must stay under `<workspace>/change_requests/`, the first path component must match `CR-DEFECT-*`, the leaf name must be in a fixed allowlist (`narrative.txt`, `source_spec.md`, `cluster_evidence.json`, `screenshot.png`, `trace.zip`, `dom.html`), and every rejection returns the same 404 so "denied" is indistinguishable from "missing".
+**Decision**: The session-detail page and the `/stories` pages render from the global `state.db` opened with a SQLite `mode=ro` URI (a missing database yields an empty-state card, not a 500) and from the session JSONL (last `teane_test` event). Nothing in these two modules writes. `/api/workspace-file` is served by `workspace_file_payload()`: the realpath must lie directly in `<workspace>/change_requests/` and its name match `test_defects.FILE_RE` (`CR-DEFECT-*.md`), and every rejection returns the same 404 so "denied" is indistinguishable from "missing".
 **Rationale**: The dashboard must be able to inspect a workspace while a build holds the write path, and defect bundles contain screenshots and traces that need to be reachable from the browser without exposing the filesystem.
 **Trade-off**: Views are tied to the state.db schema; adding a defect artefact type requires editing the allowlist.
 
@@ -2235,7 +2216,7 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 
 ### 5.117 Screen Criteria Are Tested in a Browser Inside the Build (FR-098, ADR-0016 phase 3)
 
-**Decision**: `acceptance_node` runs `screen_tests.run` after the probe, unless a repair is pending. It takes the screen criteria with no `screen` edge (this batch's stories, plus earlier ones still waiting or parked only for their API check) and holds those whose screen cannot exist yet: a planned client file missing and not yet asked for, or, for a story that plans none, an unbuilt story that does; also all of them when the probe could not run or the app did not start. `screen_test_writer` writes one Playwright test per remaining criterion from its text, with the component source and screen outlines as the way to find elements; `screen_test_files` refuses one that could pass falsely and keeps it in `tests/screen/test_story_NNN_screen.py`, rewritten only when the criterion's text changes (`criteria.json`). The harness-written `tests/screen/conftest.py` serves a fresh app and database per test, gives `page` no credential and `api` one for arranging data, and ignores or skips the tests in every other pytest run; the silent-drop guard and the `@verifies` sweep leave them alone. The probe's runner, in its test mode, runs each test in its own pytest process with retries. A first failure is reviewed by the writer, and a rewrite stands only with identical expectations; a failure only test code can raise removes the test. A pass is recorded with `screen` provenance. A failure goes to `repair_node` as `SCREEN_ACCEPTANCE_GAP` under its own per-batch cap, then is quarantined. A screen suite ruled impossible is handled by `test_regeneration` by removing the failing tests, which are written again on the next pass.
+**Decision**: `acceptance_node` runs `screen_tests.run` after the probe, unless a repair is pending. It takes the screen criteria with no `screen` edge (this batch's stories, plus earlier ones waiting for anything but a failed screen test) and holds those whose screen cannot exist yet: a planned client file missing and not yet asked for, or, for a story that plans none, an unbuilt story that does; also all of them when the probe could not run or the app did not start. `screen_test_writer` writes one Playwright test per remaining criterion from its text, with the component source and screen outlines as the way to find elements; `screen_test_files` refuses one that could pass falsely and keeps it in `tests/screen/test_story_NNN_screen.py`, rewritten only when the criterion's text changes (`criteria.json`). The harness-written `tests/screen/conftest.py` serves a fresh app and database per test, gives `page` no credential and `api` one for arranging data, and ignores or skips the tests in every other pytest run; the silent-drop guard and the `@verifies` sweep leave them alone. The probe's runner, in its test mode, runs each test in its own pytest process with retries. A first failure is reviewed by the writer, and a rewrite stands only with identical expectations; a failure only test code can raise removes the test. A pass is recorded with `screen` provenance. A failure goes to `repair_node` as `SCREEN_ACCEPTANCE_GAP` under its own per-batch cap, then is quarantined. A screen suite ruled impossible is handled by `test_regeneration` by removing the failing tests, which are written again on the next pass.
 
 **Rationale**: only a browser can show that a user sees what the criterion says. Writing the test after the screen exists means it need not guess names, and writing it from the criterion keeps the code from deciding what is correct.
 
@@ -2647,7 +2628,7 @@ Relationship summary: `features 1─* stories`; `features 1─* batches`; `batch
 ### The three tables the spec most needs to explain
 - **`defects`** — queryable record of stories that did not cleanly complete. `status` is `open` until a later seal resolves it (`resolve_defects_for_story`, or `seal_batch_atomically` when the story finally seals `done`). `severity` is a free-form category string. Values written today: `repair_cap_exceeded` (story_loop, legacy non-batch story mode, also marks the story `blocked`), `empty_batch_seal` (batch sealed with zero modified files; stories `blocked`), `nfr_deferred_to_functional_pack` (NFR/enabler story in an empty batch is sealed `done` with an open low-severity note; verification owed to `teane test`), `traceability_rollback` (stories sealed `done` with no `file_links` downgraded to `blocked` when the traceability gate fails the session), `parked_at_hitl_cap` (ADR-0010 step 1, `blocker_parking`: failing-test blocker quarantined at a headless HITL cap), `failed_at_birth` (ADR-0010 step 3, `unit_birth`: unit test failing at birth). `diagnostic_json` carries structured context (compiler errors, exit code, repair total).
 - **`acceptance_deferrals`** — written by `acceptance_node` for ACs it could not verify without failing them (prerequisite not built, needs a screen check, not runtime-testable, collection error, quarantined, no test could be written) and by `blocker_parking` (`deferred:quarantined`). Those blocked by a dependency are tried again by the first batch after their routes exist, those of a suite that did not collect by the next one (`acceptance_node._standing_scenarios`); the tests of every other unverified criterion run along, and one that passes verifies its criterion; a pass clears the row (`clear_acceptance_deferral`), except that an API pass on a criterion that also needs the screen leaves it `deferred:awaiting-screen`; TRACEABILITY renders them as pending-not-failed. `status` takes `acceptance_run.STATUS_*` values: `passed`, `attributable`, `deferred:blocked-by-dependency`, `deferred:collection-error`, `deferred:awaiting-screen`, `deferred:not-runtime`, `test-bug`, `deferred:quarantined`, `deferred:no-test`. (Rows persisted are the deferral/attributable statuses; passes go to `test_verifies_ac`.)
-- **`test_verifies_ac`** — the edge from a test (file or function) to the acceptance criterion it verifies. Written by `acceptance_node` for passing in-build scenarios (provenance `'build'`, `INSERT OR IGNORE` so an existing edge is not overwritten; `acs_verified_with_provenance(…,"build")` lets later batches skip already-verified ACs). A screen criterion counts as verified only with a `'screen'` edge (`_AC_VERIFIED_SQL`, ADR-0016). `screen_tests` writes provenance `'screen'` for a passing screen test. A `@verifies` marker in a file links nothing by itself: only a passing run writes an edge, and unit tests never do (they carry `@tests`). Nothing writes `''` or `'test'` now (unit-test markers and an older `teane test` pass did); both are still read.
+- **`test_verifies_ac`** — the edge from a test (file or function) to the acceptance criterion it verifies. Written by `acceptance_node` for passing in-build scenarios (provenance `'build'`, `INSERT OR IGNORE` so an existing edge is not overwritten; `acs_verified_with_provenance(…,"build")` lets later batches skip already-verified ACs). A screen criterion counts as verified only with a `'screen'` edge (`_AC_VERIFIED_SQL`, ADR-0016). `screen_tests` writes provenance `'screen'` for a passing screen test; `screen_suite.record` writes it again after the final run or `teane test`, and removes it (`unlink_ac_tests`) when the test fails there. A `@verifies` marker in a file links nothing by itself: only a passing run writes an edge, and unit tests never do (they carry `@tests`). Nothing writes `''` or `'test'` now (unit-test markers and an older `teane test` pass did); both are still read.
 
 ### Purge / lifecycle details
 `purge_state_db` deletes child tables first (`test_verifies_ac`, `story_satisfies_req`, `acceptance_criteria`, `file_links`, `test_runs`, `defects`, `commits`, `batch_stories`) then `batches`, `stories`, `requirements`, `features`, all scoped by workspace; `acceptance_deferrals` is not named in either purge list and relies on `ON DELETE CASCADE` from `acceptance_criteria` (foreign keys are ON per connection). `seal_batch_atomically` performs the whole batch seal (story status, defect resolve, `file_links` upsert, batch status/`committed_sha`, `commits` row) in ONE `BEGIN IMMEDIATE` transaction; the git commit itself happens first, outside it.
@@ -2707,7 +2688,6 @@ Relationship summary: `features 1─* stories`; `features 1─* batches`; `batch
 - **docker compose V2** (`docker compose …`); `deploy._compose_argv` falls back to the legacy `docker-compose` binary with an EOL warning when the V2 plugin is absent, and `teane doctor` still accepts either. (The spec's claim that V1 "is no longer probed" is incorrect.)
 - **gh** (GitHub CLI; `github.gh_path` or PATH) — `teane gh …`, issue ingest, PR creation
 - **git** (2.x+) — branch lifecycle, batch commits, worktrees for speculative / best-of-N
-- **npx playwright** (chromium; cache `~/.cache/ms-playwright` or `%LOCALAPPDATA%\ms-playwright`) — `teane test`
 - **MCP servers** — stdio transport only, JSON-RPC 2.0 over subprocess stdin/stdout, spawned from `mcp.servers` through a command allowlist (npx, node, python*, uvx, docker + `mcp.command_allowlist`); tools registered as `mcp__<server>__<tool>`
 - **Web research** (`web_tools`, default off): DuckDuckGo HTML endpoint by default (no key); extra backends via `web_tools.backends` / `api_key_env`; SSRF guard (`trust` URL checks, `allow_private_ips`)
 - **LangSmith** (optional `langsmith` package; `logging.langsmith`) — see §8.3
@@ -2823,7 +2803,6 @@ Operator-facing environment variables the harness reads (verified by grepping ev
 | `TEANE_SWALLOWED_MAX`, `TEANE_SWALLOWED_TB_LINES` | same plugin | Swallowed-exception report caps. **Set by the harness** from `sandbox.swallowed_exception_report_max` / `swallowed_exception_traceback_lines`. |
 | `${TEANE_*}` / `${HARNESS_*}` placeholders in config.json | `cli._expand_env_placeholders` | Any variable in those two namespaces can parametrise a config string (`${VAR:-default}`). Shipped: `TEANE_VOLUME_ROOT` (default `~/.harness/deploy/volumes`), `TEANE_BACKUP_PATH` (default `~/.harness/deploy/backup`). |
 | Config-named variables | `cli` doctor / dashboard / mcp / web_tools | The *names* are config values: `dashboard.token_env` (bearer token; server refuses to start if named var is empty), `dashboard.csrf_token_env`, `web_tools.api_key_env` / `web_tools.backends[].api_key_env` (e.g. `TAVILY_API_KEY`), `mcp.servers[].api_key_env`, `acceptance.db_path_env` (the app's database-URL variable the acceptance conftest overrides). |
-| `LOCALAPPDATA` | `playwright_gen` | Windows Playwright browser-cache probe. |
 | `PYTEST_CURRENT_TEST` | `cli`, `graph` | Detect a running pytest session (skip watchdog / test-only branches). |
 
 Not read but relevant: build subprocesses (sandbox, speculative, skills) run with credential variables scrubbed (`trust.SCRUBBED_BUILD_ENV_VARS`: provider API keys, `AWS_*`, `GITHUB_TOKEN`/`GH_TOKEN`, `DATABASE_URL`, `SSH_AUTH_SOCK`, `KUBECONFIG`, … and the `*_PROXY` family), so an LLM-generated test cannot read the operator's secrets.
@@ -2844,9 +2823,8 @@ Workspace files (`<workspace>/…`):
 | Generated code, tests, `.gitignore` etc. | patching / repair / test_generation nodes (LLM-authored, applied by the patcher) |
 | `tests/acceptance/` (`conftest.py` + per-story scenario tests) | `acceptance_node` (ADR-0006; dir is `acceptance.integration_dir`) |
 | `<workspace>/.harness_session.lock` | single-writer lock (`fcntl`/`msvcrt`); holder pid line, truncated on exit |
-| `<workspace>/.teane/last_build.json`, `last_patch.json`, `last_deploy.json` | `flow_state.record_flow_completion` (success markers only; absence == not completed) |
-| `<workspace>/.teane/last_test.json`, `.teane/test_app.db` | `teane test` (`test_runtime`) |
-| `<workspace>/change_requests/` | operator-authored `CR-N-<name>.txt` inputs (FR-045); `teane test` also writes `CR-DEFECT-<yyyymmdd>-<slug>/` directories (`test_defects`) |
+| `<workspace>/.teane/last_build.json`, `last_patch.json`, `last_deploy.json` | `flow_state.record_flow_completion` (success markers only; absence == not completed). The deploy marker names the deployed image, and a build or patch that deploys writes one too |
+| `<workspace>/change_requests/` | operator-authored `CR-N-<name>.txt` inputs (FR-045); `teane test` also writes `CR-DEFECT-<criterion>.md` files (`test_defects`) |
 | `<workspace>/change_requests/applied/<session-id>/` | archive of consumed CR files + `manifest.json` (`status` success/cancelled/failed-build, linked modified files) |
 
 Harness-home files (`~/.harness/…`):
@@ -2914,3 +2892,11 @@ Note: `~/.harness/runs/` and `~/.harness/snapshots/` may exist on a machine but 
 **Rationale**: the 2026-12-16 review reproduced each of these giving the model a false or missing fact, which it then spent rounds on.
 
 **Trade-off**: the checks add hashing and a little prompt text to every round.
+
+### 5.125 The Built Image Is Tested With the Build's Own Tests (FR-073, ADR-0016 phase 4)
+
+**Decision**: `screen_suite.run` takes every screen criterion (`screen_tests.every_criterion`), sets apart those with no test or a test for an earlier wording, copies `/app` out of an image into `.teane/screen_probe/app`, and has the probe's runner serve that copy and run the tests in one sandbox container, with the image's `server/requirements.lock` installed. `--runxfail` makes set-aside tests count. `record` writes or removes the `screen` edge; a failure becomes `deferred:awaiting-screen` with its test no longer set aside, which `screen_tests.select` picks up in the next patch. It has two callers. `deploy._deploy` runs it after `verify_stack` in a build or patch, where it only records (`run_at_end_of_build`). `cli.cmd_test` calls `test_target.run`, which first asks `flow_state.check_test_prereqs` (a clean deploy naming its image, whose recorded source hash is still the workspace's), then writes the failures with `test_defects.write` and decides the exit code from them and from `traceability`'s unverified criteria. The result is the `teane_test` event (`screen_suite` for the final run), which the session page shows.
+
+**Rationale**: the earlier command had no tests to run, went through the whole build graph to say so (with no specification on disk it began writing one), and wrote its defects where `teane patch` does not look. The tests exist since phase 3; what remained was to run them on what ships.
+
+**Trade-off**: the application comes from the image but runs in the sandbox's operating system, on an empty SQLite database. `verify_stack` covers the image's own start; the data in a deployment is covered by nothing. Editing the set-aside tests changes the source hash, so the next deploy builds the image again.

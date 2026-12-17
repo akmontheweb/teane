@@ -9,9 +9,8 @@ and the per-session JSONL log to surface:
 - **Batch panel**: per-session batches with their commit SHA and
   build_kind, tying a ``teane build``/``patch`` session to the
   feature-first decomposition rows it produced.
-- **Test-results panel**: the verdict (``passed``/``failed``/
-  ``cluster_count``) plus links to each CR-DEFECT-* directory's
-  attachments, served via the ``/api/workspace-file`` route in
+- **Test-results panel**: what ``teane test`` found, plus links to the
+  change requests it wrote, served via the ``/api/workspace-file`` route in
   :mod:`harness.dashboard_workspace`.
 - **Traceability panel**: per-workspace coverage gauges plus the
   untraced / untested lists from :func:`harness.traceability.audit_workspace`.
@@ -333,11 +332,10 @@ def render_session_batches_card(
     )
 
 
-def _read_last_node_state_test(log_path: str) -> Optional[dict[str, Any]]:
-    """Walk ``log_path`` for the most recent event whose ``node_state.test``
-    is non-empty. Returns the test dict (per ``test_target.py`` shape) or
-    None when no test event is present.
-    """
+def _read_last_test_event(log_path: str) -> Optional[dict[str, Any]]:
+    """The last ``teane_test`` event of the session's log, or None."""
+    from harness.test_target import EVENT
+
     if not log_path or not os.path.isfile(log_path):
         return None
     found: Optional[dict[str, Any]] = None
@@ -345,14 +343,8 @@ def _read_last_node_state_test(log_path: str) -> Optional[dict[str, Any]]:
         with open(log_path, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 evt = _safe_json_line(line)
-                if not evt:
-                    continue
-                ns = evt.get("node_state") or {}
-                if not isinstance(ns, dict):
-                    continue
-                test_dict = ns.get("test")
-                if isinstance(test_dict, dict) and test_dict:
-                    found = test_dict
+                if evt and evt.get("event") == EVENT:
+                    found = evt
     except OSError:
         return None
     return found
@@ -361,105 +353,52 @@ def _read_last_node_state_test(log_path: str) -> Optional[dict[str, Any]]:
 def render_session_test_results_card(
     workspace_path: str, log_path: str,
 ) -> str:
-    """Render the "Test results" card from the run's last
-    ``node_state.test`` event.
-
-    For ``skipped=True`` + ``reason=prereq_failed`` we render an
-    empty-state with a link to ``/run/deploy`` — that's the typical
-    case where ``teane test`` exited because no clean prior deploy
-    exists.
-
-    Successful runs render the verdict plus per-CR-DEFECT rows
-    linking to the screenshot / trace / DOM / cluster-evidence
-    attachments via the ``/api/workspace-file`` route.
-    """
-    test = _read_last_node_state_test(log_path)
+    """Render the "Test results" card from the run's ``teane_test`` event."""
+    test = _read_last_test_event(log_path)
     if not test:
         return ""
-
-    skipped = bool(test.get("skipped"))
-    reason = str(test.get("reason") or "")
-    if skipped:
-        if reason == "prereq_failed":
-            detail = _esc(test.get("detail") or "test prerequisites not met")
-            return (
-                "<div class='card'><h2>Test results</h2>"
-                f"<p>Test run was skipped: {detail}.</p>"
-                "<p><a href='/run/deploy' class='bx--btn bx--btn--tertiary'>"
-                "Go to deploy</a></p></div>"
-            )
+    if test.get("reason") == "prereq_failed":
+        detail = _esc(test.get("detail") or "there is nothing to test yet")
         return (
             "<div class='card'><h2>Test results</h2>"
-            f"<p class='muted'>Skipped: {_esc(reason or 'unknown')}</p>"
-            "</div>"
+            f"<p>Nothing was tested: {detail}.</p>"
+            "<p><a href='/run/deploy' class='bx--btn bx--btn--tertiary'>"
+            "Go to deploy</a></p></div>"
         )
 
-    passed = int(test.get("passed") or 0)
-    failed = int(test.get("failed") or 0)
-    clusters = int(test.get("cluster_count") or 0)
-    scope = str(test.get("scope") or "—")
-    base_url = str(test.get("base_url") or "")
-    cr_paths = test.get("cr_paths") or []
-    verdict_tag = (
-        "<span class='bx--tag bx--tag--green'>green</span>"
-        if failed == 0 else
-        "<span class='bx--tag bx--tag--red'>red</span>"
+    passed = list(test.get("passed") or [])
+    failed = list(test.get("failed") or [])
+    not_run = {**(test.get("untested") or {}), **(test.get("unchecked") or {})}
+    tag = (
+        "<span class='bx--tag bx--tag--green'>verified</span>"
+        if test.get("exit_code") == 0 else
+        "<span class='bx--tag bx--tag--red'>failed</span>" if failed else
+        "<span class='bx--tag bx--tag--gray'>not verified</span>"
     )
-    summary = (
-        f"<p>{verdict_tag} "
-        f"Passed: <strong>{passed}</strong>, "
-        f"Failed: <strong>{failed}</strong>, "
-        f"Clusters: <strong>{clusters}</strong> "
-        f"(scope: <code>{_esc(scope)}</code>"
-        + (f", base: <code>{_esc(base_url)}</code>" if base_url else "")
-        + ")</p>"
-    )
-
-    defects_block = ""
-    if cr_paths and workspace_path:
-        rows = []
-        for cr_path in cr_paths:
-            cr_path_str = str(cr_path)
-            try:
-                relpath = os.path.relpath(cr_path_str, workspace_path)
-            except ValueError:
-                # Different drive letters on Windows etc — fall back to
-                # the basename so the link still works.
-                relpath = os.path.basename(cr_path_str)
-            ws_q = quote(workspace_path, safe="")
-            # Render one row per CR-DEFECT directory with quick links
-            # to each attachment basename. The dashboard_workspace
-            # /api/workspace-file route enforces the basename allowlist.
-            links = []
-            for name in (
-                "narrative.txt", "screenshot.png", "trace.zip",
-                "cluster_evidence.json", "dom.html", "source_spec.md",
-            ):
-                file_relpath = quote(
-                    os.path.join(relpath, name), safe="/",
-                )
-                links.append(
-                    f"<a href='/api/workspace-file?workspace={ws_q}"
-                    f"&relpath={file_relpath}'>{name}</a>"
-                )
-            rows.append(
-                "<tr>"
-                f"<td><code>{_esc(os.path.basename(cr_path_str.rstrip('/')))}</code></td>"
-                f"<td>{' · '.join(links)}</td>"
-                "</tr>"
-            )
-        defects_block = (
-            "<h3>Defect bundles</h3>"
-            "<div class='table-wrap'><table class='w-100'>"
-            "<thead><tr><th>CR-DEFECT</th><th>Attachments</th></tr></thead>"
-            "<tbody>" + "".join(rows) + "</tbody></table></div>"
-        )
-
-    return (
-        "<div class='card'><h2>Test results</h2>"
-        + summary + defects_block +
-        "</div>"
-    )
+    parts = [
+        "<div class='card'><h2>Test results</h2>",
+        f"<p>{tag} Passed: <strong>{len(passed)}</strong>, "
+        f"Failed: <strong>{len(failed)}</strong>, "
+        f"Not checked: <strong>{len(not_run)}</strong> "
+        f"(image: <code>{_esc(test.get('image') or '—')}</code>)</p>",
+    ]
+    if test.get("detail"):
+        parts.append(f"<p>Nothing was tested: {_esc(test['detail'])}</p>")
+    if failed:
+        parts.append("<p>Not met: " + ", ".join(
+            f"<code>{_esc(k)}</code>" for k in failed) + "</p>")
+    if not_run:
+        parts.append("<ul>" + "".join(
+            f"<li><code>{_esc(k)}</code> {_esc(why)}</li>"
+            for k, why in sorted(not_run.items())) + "</ul>")
+    if test.get("defects") and workspace_path:
+        ws_q = quote(workspace_path, safe="")
+        parts.append("<h3>Change requests for <code>teane patch</code></h3><ul>" + "".join(
+            f"<li><a href='/api/workspace-file?workspace={ws_q}"
+            f"&relpath={quote(str(rel), safe='/')}'>{_esc(os.path.basename(str(rel)))}</a></li>"
+            for rel in test["defects"]) + "</ul>")
+    parts.append("</div>")
+    return "".join(parts)
 
 
 def render_traceability_card(workspace_path: str) -> str:

@@ -17,7 +17,8 @@ Marker shape::
       "session_id": "abc123",
       "completed_at": "2026-06-30T17:42:11+00:00",
       "exit_code": 0,
-      "summary": {"modified_files": 12, "loop_counters": {...}}  # optional
+      "summary": {"modified_files": 12, "image": "app:1f0c…",
+                  "source": "9a41…"}  # optional; the last two for a deploy
     }
 """
 
@@ -107,23 +108,32 @@ def read_flow_completion(
     return data
 
 
+def deployed_image(workspace_path: str) -> str:
+    """The image the last clean deploy put in place, or ``""``."""
+    marker = read_flow_completion(workspace_path, "deploy") or {}
+    return str((marker.get("summary") or {}).get("image") or "")
+
+
 def check_test_prereqs(workspace_path: str) -> tuple[bool, str]:
-    """Verify ``teane test`` prerequisites: a clean build OR patch, plus a clean deploy.
+    """Whether ``teane test`` has something to test: a clean deploy of an image
+    teane built, from the application source the workspace holds now.
 
-    Returns (ok, reason). ``reason`` is a short human-readable string suitable
-    for logging or surfacing in node_state.
+    The source is compared, not the dates of the runs: a patch that stopped
+    half way leaves changed code and no marker.
 
-    The prerequisite shape mirrors the discussion plan:
-      - At least one of build / patch must have completed cleanly (so the app exists)
-      - deploy must have completed cleanly (so something is up to test against)
+    Returns ``(ok, reason)``; ``reason`` says what to do, for the operator.
     """
+    from harness.screen_probe import source_hash
+
     deploy = read_flow_completion(workspace_path, "deploy")
     if deploy is None:
-        return False, "no clean `teane deploy` on record for this workspace"
-
-    build = read_flow_completion(workspace_path, "build")
-    patch = read_flow_completion(workspace_path, "patch")
-    if build is None and patch is None:
-        return False, "no clean `teane build` or `teane patch` on record"
-
+        return False, "no clean `teane deploy` on record for this workspace; run it first"
+    source = str((deploy.get("summary") or {}).get("source") or "")
+    if not deployed_image(workspace_path) or not source:
+        return False, (
+            "the last deploy does not say which image it put in place (it was made by "
+            "an earlier version, or from your own Dockerfile); run `teane deploy` again")
+    if source != source_hash(workspace_path):
+        return False, (
+            "the application has changed since it was deployed; run `teane deploy` first")
     return True, "ok"

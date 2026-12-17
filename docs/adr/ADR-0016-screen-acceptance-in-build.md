@@ -1,6 +1,6 @@
 # ADR-0016: A Screen Criterion Is Verified on a Screen, Inside the Build
 
-**Status:** Accepted 2026-12-04, with the three questions below decided as recommended. Phase 1 implemented 2026-12-04, not yet proven by a live build; phase 2 implemented the same day and checked against real Docker, also not yet proven by a live build; phase 3 implemented 2026-12-04, checked against real Docker with a scripted model, not yet proven by a live build; phase 4 not started.
+**Status:** Accepted 2026-12-04, with the three questions below decided as recommended. Phase 1 implemented 2026-12-04, not yet proven by a live build; phase 2 implemented the same day and checked against real Docker, also not yet proven by a live build; phase 3 implemented 2026-12-04, checked against real Docker with a scripted model, not yet proven by a live build; phase 4 implemented 2026-12-17, not yet run against real Docker or a live build.
 **Date:** 2026-12-04
 **Related:** [[ADR-0006]] (in-build acceptance; this reverses its decision 1 for screen criteria), [[ADR-0010]] (contain and park), [[ADR-0011]] (infrastructure failures), [[ADR-0013]] (app-contract conventions), [[ADR-0014]] (client build gate), [[ADR-0015]] (one built image).
 
@@ -184,6 +184,18 @@ New settings, all under `acceptance`: screen repair rounds per batch, test retri
 - Memory and processes: about 530 MB and 82 processes, as the probe.
 
 Not yet shown: the phasing table's "done when" (a lumina batch writes, runs and repairs screen tests) needs a live build, in particular what a real model writes and how repair responds.
+
+## As implemented: phase 4 (2026-12-17)
+
+- `harness/screen_suite.py` (every screen test against one image), `test_target.py` (`teane test`), `test_defects.py` (change requests). FR-073, FR-081, SPEC_ARCHITECTURE §5.125. Setting: `acceptance.screen_suite_timeout_seconds`.
+- **The final run** comes right after `verify_stack` has checked the image of a build or patch. It repairs nothing. A failure takes back the criterion's earlier proof, so the build exits partial and names it. The set-aside test of a criterion the build had given up on is run for real (`--runxfail`); if it passes, the criterion is verified.
+- **`teane test`** does the same with the deployed image, no longer enters the build graph, and calls no model. It refuses when the application source has changed since the deploy; comparing dates would miss a patch that stopped half way. Exit codes: 0 verified, 1 failed or unverified, 2 nothing to test yet, 4 the machine could not run it.
+- **Changed from decision 4 and 8:** the tests do not run against the disposable stack or the running deployment. The application is copied out of the image (`docker cp`) and served in the sandbox container, where the browser is, with the dependencies the image locked. Each test then has its own empty database, and nothing touches the operator's data. What this does not exercise is the image's own operating system layer, its PostgreSQL or Redis, and the data in the deployment; `verify_stack` starts the first two.
+- **Failures become change requests**: one Markdown file per cause, directly in the change request folder. The earlier format was a folder per failure, which `teane patch` did not read.
+- **Found on the way:** the server's error is the last part of a failure's evidence, and both repair and the birth check were given only the first part of it. The page is now cut, never the error.
+- **Deleted:** `playwright_gen`, `test_runtime`, `test_data_gen`, the `test` flow and its `test_node`, the flags `--scope`, `--retries` and `--no-cleanup`, the `npx playwright` check of `teane doctor`.
+
+Checked with the real command, runner, web server and database, with `docker` and the browser stood in for (Docker was not running). Not yet shown: a run against a real image and Chromium, and the phasing table's "done when".
 
 ## Risks
 

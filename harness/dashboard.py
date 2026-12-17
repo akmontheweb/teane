@@ -2420,11 +2420,9 @@ def _render_run_flag_input(flag: Any) -> str:
 def _render_run_flag_rows(subcommand: str = "build") -> str:
     """CLI-flag rows for the Run Harness form table.
 
-    When ``subcommand`` is one of {build, patch, deploy, test}, only
-    the flags whose ``RunFlag.applies_to`` matches are rendered — so
-    the Test page surfaces ``--scope``/``--retries``/``--no-cleanup``
-    and hides ``--spec-discovery`` etc. ``audit`` returns an empty
-    string (the audit subparser accepts only --workspace).
+    When ``subcommand`` is one of {build, patch, deploy}, only the flags
+    whose ``RunFlag.applies_to`` matches are rendered. ``test`` and
+    ``audit`` return an empty string: they accept only a workspace.
     """
     from harness.web_forms import run_flags_for
     flags = run_flags_for(subcommand)
@@ -3691,15 +3689,21 @@ def make_request_handler(
                 status, ctype, body = _browse_response(requested)
                 self._send(status, ctype, body)
                 return
-            # /api/workspace-file — CR-DEFECT-* attachment server. Lives
+            # /api/workspace-file — the CR-DEFECT-* files of `teane test`. Lives
             # here (not in the dispatch table) so binary bodies don't
             # round-trip through dispatch's str-only typing.
             if urllib.parse.unquote(parsed_url.path) == "/api/workspace-file":
+                from harness.cli import load_raw_config
                 from harness.dashboard_workspace import workspace_file_payload
                 q = urllib.parse.parse_qs(parsed_url.query)
                 ws = (q.get("workspace", [""])[0] or "").strip()
                 rp = (q.get("relpath", [""])[0] or "").strip()
-                status, ctype, body = workspace_file_payload(ws, rp)
+                try:
+                    cr_dir = str(load_raw_config().get("change_requests_dir") or "")
+                except Exception:  # noqa: BLE001 — an unreadable config: the usual folder
+                    cr_dir = ""
+                status, ctype, body = workspace_file_payload(
+                    ws, rp, change_requests_dir=cr_dir or "change_requests")
                 self._send(status, ctype, body)
                 return
             # /workspaces/<app>/traceability also takes ?path= so route
@@ -4166,8 +4170,8 @@ def make_request_handler(
                 )
                 return
 
-            # `audit` takes only --workspace; skip prompt validation.
-            wants_prompt = subcommand != "audit"
+            from harness.web_forms import PROMPTLESS_SUBCOMMANDS
+            wants_prompt = subcommand not in PROMPTLESS_SUBCOMMANDS
             if wants_prompt and not prompt and not spec_file_path:
                 self._send(
                     400, "text/plain",
@@ -4183,7 +4187,7 @@ def make_request_handler(
                 )
                 return
 
-            # `teane test` requires a clean prior deploy + build|patch.
+            # `teane test` needs a deployed image that is not out of date.
             # Block early so the operator doesn't spawn a doomed run
             # whose first action is to exit with "prereq_failed".
             if subcommand == "test":
@@ -6685,7 +6689,7 @@ _SUBCOMMAND_LABELS = {
     "build": ("Build", "Greenfield build — wipe the workspace (preserving product_spec/ + .git/) and generate from scratch."),
     "patch": ("Patch", "Brownfield patch — read the existing code + specs + change_requests/* and reconcile."),
     "deploy": ("Deploy", "Synthesize deployment artifacts (Dockerfile + compose), bring up the dev container, run health checks."),
-    "test": ("Test", "Run the e2e verification pack against the dev compose stack. Requires a prior clean deploy + build|patch."),
+    "test": ("Test", "Run the build's screen tests against the deployed image, in a separate copy with an empty database. Needs a deploy that is not older than the last build or patch."),
     "audit": ("Audit", "Run the SQL-backed traceability audit against the workspace's state.db. Exits non-zero on traceability failures."),
 }
 
@@ -6717,9 +6721,10 @@ def _render_run_subcommand_page(
         "</fieldset>"
     ) if flag_rows else ""
 
-    # Audit takes only --workspace; hide the prompt + spec-upload row.
+    from harness.web_forms import PROMPTLESS_SUBCOMMANDS
+
     prompt_html = ""
-    if subcommand != "audit":
+    if subcommand not in PROMPTLESS_SUBCOMMANDS:
         prompt_html = (
             "<input type='hidden' id='spec-file-path' name='spec_file_path' value=''>"
             "<div class='field'>"
@@ -6734,7 +6739,7 @@ def _render_run_subcommand_page(
         warning_html = (
             "<div class='card hitl-alert'>"
             f"<p><strong>Prerequisite not met:</strong> {_esc(prereq_warning)}</p>"
-            "<p>Run <a href='/run/deploy'>deploy</a> (and build or patch) first.</p>"
+            "<p><a href='/run/deploy'>Go to deploy</a></p>"
             "</div>"
         )
 
@@ -6878,7 +6883,7 @@ def _route_run_subcommand(
     if not is_valid_subcommand(subcommand):
         return 404, "text/plain", "404 not found\n"
     prereq_warning = ""
-    # /run/test is gated on a prior clean deploy + build|patch — surface
+    # /run/test needs a deployed image that is not out of date — surface
     # the gap as a banner so the operator knows what to do first.
     if subcommand == "test":
         try:

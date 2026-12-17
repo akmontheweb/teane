@@ -162,9 +162,8 @@ def _preview_seed(workspace: str, source: str, cfg: dict, *, write: bool) -> Non
     print(f"\n[seed context] tables discovered: {sorted(seed_ctx.table_names())}; "
           f"stories: {len(seed_ctx.stories)}")
     if source == "fallback":
-        from harness.test_data_gen import fallback_seed, SchemaContext
-        seed = fallback_seed(SchemaContext(workspace_path=workspace, flow_kind=seed_ctx.flow_kind))
-        dropped: list = []
+        print("  (no offline seed writer — pass --source llm)", file=sys.stderr)
+        return
     else:
         from harness.graph import get_gateway
         gateway = get_gateway() or _build_gateway_from_config()

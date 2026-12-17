@@ -426,7 +426,7 @@ class RunFlag:
     choices: tuple[str, ...] = ()  # FORM_KIND_SELECT
     min_value: Optional[int] = None  # FORM_KIND_NUMBER_INT bounds
     max_value: Optional[int] = None
-    subcommands: tuple[str, ...] = ()  # empty = all non-audit subcommands
+    subcommands: tuple[str, ...] = ()  # empty = build, patch and deploy
 
     @property
     def field_id(self) -> str:
@@ -434,14 +434,13 @@ class RunFlag:
 
     def applies_to(self, subcommand: str) -> bool:
         if not self.subcommands:
-            # Empty tuple = all non-audit subcommands.
-            return subcommand in ("build", "patch", "deploy", "test")
+            return subcommand in ("build", "patch", "deploy")
         return subcommand in self.subcommands
 
 
 # Operator-facing schema of every flag the Run page surfaces. Workspace +
 # prompt have dedicated inputs at the top of the form; the per-flag
-# inputs below mirror the build/patch/deploy/test argparse surfaces in
+# inputs below mirror the build/patch/deploy argparse surfaces in
 # ``harness.cli`` (the legacy ``run`` subparser was removed). Operators
 # still reach text-only flags (verbose, force-lock, session-id, etc.)
 # from the terminal.
@@ -452,8 +451,11 @@ class RunFlag:
 _TRI_DEFAULT = "(default)"
 _TRI_CHOICES = (_TRI_DEFAULT, "false", "true")
 
+#: They read the workspace and nothing else: no prompt, no options.
+PROMPTLESS_SUBCOMMANDS = ("test", "audit")
+
 _RUN_FLAGS: tuple[RunFlag, ...] = (
-    # --- shared by build / patch / deploy / test ---
+    # --- shared by build / patch / deploy ---
     RunFlag(
         name="git",
         label="Git mode",
@@ -547,38 +549,6 @@ _RUN_FLAGS: tuple[RunFlag, ...] = (
         choices=_TRI_CHOICES,
         subcommands=("deploy",),
     ),
-    # --- test only ---
-    RunFlag(
-        name="scope",
-        label="Test scope",
-        description="Which scenarios to run. 'touched' (default) — only scenarios whose source spec touches a service in the last deploy's CR attribution. 'full' — run every scenario in tests/e2e/.",
-        kind=FORM_KIND_SELECT,
-        flag="--scope",
-        default="touched",
-        choices=("touched", "full"),
-        subcommands=("test",),
-    ),
-    RunFlag(
-        name="retries",
-        label="Per-scenario retries",
-        description="Playwright per-scenario retry count for flake suppression. Defaults to 2; set 0 to disable.",
-        kind=FORM_KIND_NUMBER_INT,
-        flag="--retries",
-        default=2,
-        min_value=0,
-        max_value=10,
-        subcommands=("test",),
-    ),
-    RunFlag(
-        name="no_cleanup",
-        label="Keep synthetic data",
-        description="Skip teardown of generated synthetic data after the run. Useful when debugging a failed scenario against the live compose stack.",
-        kind=FORM_KIND_YES_NO,
-        flag="--no-cleanup",
-        default="no",
-        yes_emits_flag=True,
-        subcommands=("test",),
-    ),
 )
 
 
@@ -590,11 +560,8 @@ def run_flags() -> tuple[RunFlag, ...]:
 def run_flags_for(subcommand: str) -> tuple[RunFlag, ...]:
     """The subset of flags applicable to ``subcommand``.
 
-    Audit takes only ``--workspace`` (per ``cli.py:9080``), so this
-    returns an empty tuple when ``subcommand == "audit"``.
+    Test and audit have none: they take only a workspace.
     """
-    if subcommand == "audit":
-        return ()
     return tuple(f for f in _RUN_FLAGS if f.applies_to(subcommand))
 
 
@@ -627,8 +594,8 @@ def build_subcommand_argv_from_form(
     a list of CLI tokens and a list of per-flag operator-facing error
     strings suitable for re-rendering the form.
     """
-    if subcommand == "audit":
-        # Audit accepts only --workspace; the spawner emits that itself.
+    if subcommand in PROMPTLESS_SUBCOMMANDS:
+        # They accept only --workspace; the spawner emits that itself.
         # Nothing in the flag schema applies.
         return [], []
 

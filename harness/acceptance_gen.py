@@ -3925,12 +3925,10 @@ def gather_story_acceptance_context(
 # LLM seed-data generator (ADR-0006 Phase 0)
 # ---------------------------------------------------------------------------
 #
-# The Phase-3 ``test_data_gen.fallback_seed`` emits a single ``_teane_test_meta``
-# stub row — useless for exercising an acceptance criterion. This produces
-# schema-typed rows grounded in the workspace's ACTUAL ``CREATE TABLE`` DDL (not
+# Produces schema-typed rows grounded in the workspace's ACTUAL ``CREATE TABLE`` DDL (not
 # a spec doc, which may be absent — lumina has no SPEC_DATA_MODEL.md), tagged
 # with ``_verifies`` so a scenario can find the row that supports its criterion.
-# Output is the same ``{"tables": {...}}`` shape ``apply_seed_to_sqlite`` expects.
+# Output is ``{"tables": {name: [row, ...]}}``.
 
 _DEFAULT_MAX_SEED_ROWS_PER_TABLE = 20
 
@@ -3945,7 +3943,6 @@ _CREATE_TABLE_RE = re.compile(
 class SeedContext:
     """Grounding for the seed generator: real schema + the ACs to exercise."""
 
-    flow_kind: str = ""
     table_schemas: list[dict[str, str]] = field(default_factory=list)
     """Each item: ``{"table": "contacts", "ddl": "CREATE TABLE contacts (...);"}``."""
     data_model_excerpt: str = ""
@@ -4066,8 +4063,6 @@ def validate_seed(
     Drops unknown tables, empty tables, and rows with no real (non-``_``) column;
     caps rows per table; keeps only ``{"tables": {...}}``. Never raises.
     """
-    from harness.test_data_gen import _validate_seed_shape
-
     dropped: list[dict[str, str]] = []
     tables_out: dict[str, list[dict[str, Any]]] = {}
     known = ctx.table_names()
@@ -4102,10 +4097,6 @@ def validate_seed(
             dropped.append({"table": name, "reason": "no valid rows"})
 
     seed = {"tables": tables_out}
-    try:
-        _validate_seed_shape(seed)
-    except ValueError:
-        return {"tables": {}}, dropped + [{"table": "*", "reason": "failed shape validation"}]
     return seed, dropped
 
 
@@ -4151,10 +4142,7 @@ def gather_seed_context(
     from harness import story_state  # lazy
 
     stories: list[dict[str, Any]] = []
-    flow_kind = ""
     try:
-        from harness.test_data_gen import detect_flow_kind
-        flow_kind = detect_flow_kind(workspace_path)
         app = story_state.app_name_for_workspace(workspace_path)
         conn = story_state.open_story_db(workspace_path=workspace_path)
         try:
@@ -4177,7 +4165,6 @@ def gather_seed_context(
         logger.warning("[acceptance_gen] seed context story gather failed: %s", exc)
 
     return SeedContext(
-        flow_kind=flow_kind,
         table_schemas=discover_table_schemas(workspace_path),
         data_model_excerpt=_read_excerpt(workspace_path, "docs/SPEC_DATA_MODEL.md", max_chars=excerpt_chars),
         stories=stories,

@@ -1048,9 +1048,8 @@ async def _generate_seed(
 ) -> tuple[dict[str, Any], float]:
     """Generate schema-typed baseline seed rows (LLM). Empty when not enabled.
 
-    Only the LLM seed generator produces useful rows; the ``test_data_gen``
-    fallback is a stub, so ``seed_source != 'llm'`` (or no gateway) yields no
-    seed and the conftest relies on self-contained scenarios.
+    Only the LLM writes rows, so ``seed_source != 'llm'`` (or no gateway)
+    yields no seed and the conftest relies on self-contained scenarios.
     """
     if str(cfg.get("seed_source", "fallback")) != "llm" or gateway is None:
         return {"tables": {}}, budget

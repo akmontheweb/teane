@@ -1492,9 +1492,9 @@ class TestRunParserSurface:
         assert rc == 2
         assert "--spec-discovery true asks a person" in capsys.readouterr().err
 
-    def test_deploy_and_test_reuse_specs_and_never_overwrite(self, tmp_path, monkeypatch):
-        # deploy/test operate on an already-built workspace: the docs/ specs
-        # are authoritative and must NEVER be overwritten. Both must set
+    def test_deploy_reuses_specs_and_never_overwrites(self, tmp_path, monkeypatch):
+        # deploy operates on an already-built workspace: the docs/ specs are
+        # authoritative and must NEVER be overwritten. It must set
         # args.reuse_docs=True when a spec exists, so the requirements +
         # architecture nodes reuse (read) them instead of regenerating —
         # regeneration is wasteful, lossy, and the fragile network step that
@@ -1515,13 +1515,9 @@ class TestRunParserSurface:
 
         monkeypatch.setattr(cli_mod, "cmd_run", spy_cmd_run)
 
-        for cmd in (cli_mod.cmd_deploy, cli_mod.cmd_test):
-            a = argparse.Namespace(workspace=str(tmp_path))
-            rc = asyncio.run(cmd(a))
-            assert rc == 0
-            assert getattr(captured["args"], "reuse_docs") is True, (
-                f"{cmd.__name__} must reuse existing specs, not regenerate them"
-            )
+        a = argparse.Namespace(workspace=str(tmp_path))
+        assert asyncio.run(cli_mod.cmd_deploy(a)) == 0
+        assert getattr(captured["args"], "reuse_docs") is True
 
     def test_deploy_regenerates_only_when_no_prior_spec(self, tmp_path, monkeypatch):
         # With no prior build (no spec on disk) reuse resolves False — that is

@@ -18,7 +18,7 @@ Scope of Phase 1
   harness is *diagnostics*, which the compiler pipeline already covers for
   Java, not navigation.
 - Brownfield only: the cli starts the pool for ``flow != "build"``
-  (``lsp.enabled_flows``, default patch/test). Greenfield behaviour is
+  (``lsp.enabled_flows``, default patch). Greenfield behaviour is
   byte-identical — no pool, no prompt section, heuristics unchanged.
 - Environment-health probe: a server is only spawned when the workspace can
   actually resolve imports (builds run inside Docker, so host-side deps may
@@ -127,7 +127,7 @@ _TYPESCRIPT_SERVER = LspServerConfig(
 @dataclass
 class LspPoolConfig:
     enabled: bool = True
-    enabled_flows: list[str] = field(default_factory=lambda: ["patch", "test"])
+    enabled_flows: list[str] = field(default_factory=lambda: ["patch"])
     request_timeout_seconds: float = _DEFAULT_REQUEST_TIMEOUT
     python_require_venv: bool = True
     prefetch_budget_seconds: float = 20.0
@@ -142,7 +142,7 @@ class LspPoolConfig:
         return cls(
             enabled=bool(section.get("enabled", True)),
             enabled_flows=[
-                str(f) for f in (section.get("enabled_flows") or ["patch", "test"])
+                str(f) for f in (section.get("enabled_flows") or ["patch"])
             ],
             request_timeout_seconds=max(
                 1.0, float(section.get("request_timeout_seconds", _DEFAULT_REQUEST_TIMEOUT)),

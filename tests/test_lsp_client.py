@@ -847,4 +847,4 @@ def test_pool_config_from_config():
     assert cfg.python_require_venv is False
     assert cfg.prefetch_budget_seconds == 5.0
     assert LspPoolConfig.from_config({}).enabled is True
-    assert LspPoolConfig.from_config(None).enabled_flows == ["patch", "test"]
+    assert LspPoolConfig.from_config(None).enabled_flows == ["patch"]

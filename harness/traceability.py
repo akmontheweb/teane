@@ -136,7 +136,7 @@ class TraceabilityReport:
     def has_req_gap(self) -> bool:
         """True when at least one requirement lacks a satisfying story.
 
-        Gated in every flow (build / patch / test) — an untraced
+        Gated in every build and patch — an untraced
         requirement means the story-planner never covered it, and no
         later test pass can close the gap.
         """
@@ -146,9 +146,9 @@ class TraceabilityReport:
         """True when at least one acceptance criterion lacks a linked
         test in ``test_verifies_ac``.
 
-        Only enforced when ``flow == "test"``. A build or patch cannot
-        always close it — an unmet dependency, or a screen check the build
-        does not run yet (ADR-0016) — and blocking those flows on it creates
+        Only ``teane test`` enforces it. A build or patch cannot always
+        close it — an unmet dependency, or a screen that cannot be tested
+        (ADR-0016) — and blocking those flows on it creates
         an unfixable auto-resume loop (finsearch session 156032347 hit this:
         25/124 ACs untested at end-of-build, headless resume ping-pongs
         through ``traceability_node`` with no way to add markers).

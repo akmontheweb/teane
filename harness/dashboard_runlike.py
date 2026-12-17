@@ -70,9 +70,7 @@ def spawn_harness_subcommand(
         [harness_binary, subcommand, "-w", workspace, "-p", prompt,
          "--session-id", session_id, *extra_args]
 
-    ``audit`` skips the ``-p`` pair (the audit subparser at
-    ``cli.py:9080`` only accepts ``--workspace``); pass an empty
-    ``prompt`` for audit.
+    ``test`` and ``audit`` take no prompt, so they get no ``-p`` pair.
 
     Sets ``HARNESS_HITL_WEBHOOK_URL`` so the harness's HttpChannel
     POSTs HITL prompts back to this dashboard, mirroring the legacy
@@ -85,6 +83,8 @@ def spawn_harness_subcommand(
     import shutil as _shutil
     import subprocess as _sub
     import uuid as _uuid
+
+    from harness.web_forms import PROMPTLESS_SUBCOMMANDS
 
     if not is_valid_subcommand(subcommand):
         raise ValueError(
@@ -113,9 +113,7 @@ def spawn_harness_subcommand(
         harness_binary, subcommand,
         "-w", workspace,
     ]
-    if subcommand != "audit":
-        # The audit subparser accepts only --workspace; passing -p
-        # would argparse-error before the audit can run.
+    if subcommand not in PROMPTLESS_SUBCOMMANDS:
         argv.extend(["-p", prompt or ""])
     argv.extend(["--session-id", session_id])
     argv.extend(list(extra_args or []))

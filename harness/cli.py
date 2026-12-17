@@ -1127,6 +1127,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "screen_probe_max_pages", "screen_page_timeout_seconds",
         "screen_tests", "screen_test_retries", "screen_test_timeout_seconds",
         "screen_wait_timeout_seconds", "screen_source_max_chars",
+        "screen_suite_timeout_seconds",
     }),
     # ADR-0015 — deterministic build and deploy (harness/appbuild.py).
     "build": frozenset({
@@ -1751,6 +1752,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "acceptance.screen_test_timeout_seconds": (int,),
     "acceptance.screen_wait_timeout_seconds": (int,),
     "acceptance.screen_source_max_chars": (int,),
+    "acceptance.screen_suite_timeout_seconds": (int,),
     "acceptance.db_path_env": (str,),
     # ADR-0015 deterministic build and deploy.
     "build.python_image": (str,),
@@ -7246,8 +7248,7 @@ def _resolve_change_requests_dir(workspace_path: str, config_value: Optional[str
 # The one and only flow that consumes change requests. `teane patch` reads
 # every spec file under change_requests/, turns each into a CR-N, and runs it
 # through the gatekeeper. Every other target is exempt: `build` uses
-# product_spec_dir; `deploy` synthesizes artifacts + brings up the dev stack;
-# `test` runs the e2e pack against that stack — none of them read
+# product_spec_dir; `deploy` builds and starts the image — neither reads
 # change_requests/, so requiring a CR would wrongly block them.
 _FLOW_CONSUMES_CHANGE_REQUESTS = "patch"
 
@@ -8539,30 +8540,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     set_active_session_id(session_id)
 
     # Configure structured logging / per-session log file
-    from harness.observability import (
-        DEFAULT_LOG_RETENTION_DAYS,
-        DEFAULT_MAX_SESSION_LOGS,
-        configure_logging,
-    )
-    log_cfg = config.get("logging", {})
-    configure_logging(
-        session_id=session_id,
-        log_dir=log_cfg.get("log_dir", "~/.harness/logs"),
-        level=log_cfg.get("level", "INFO"),
-        langsmith_enabled=bool(log_cfg.get("langsmith", False)),
-        json_stderr=bool(log_cfg.get("json_stderr", False)),
-        max_bytes=int(log_cfg.get("max_bytes", 10_000_000)),
-        backup_count=int(log_cfg.get("backup_count", 5)),
-        console_level=log_cfg.get("console_level"),
-        retention_days=int(
-            log_cfg.get("retention_days", DEFAULT_LOG_RETENTION_DAYS)),
-        max_session_logs=int(
-            log_cfg.get("max_session_logs", DEFAULT_MAX_SESSION_LOGS)),
-        # Declares this process a real run, which emits ``session_start``.
-        # ``teane web start`` calls configure_logging too and deliberately
-        # does NOT pass this — its boot log must not read as a session.
-        workspace_path=workspace_path,
-    )
+    _configure_session_logging(config, session_id, workspace_path)
 
     # Extract budget and sandbox settings
     from harness.gateway import (
@@ -8890,10 +8868,6 @@ async def cmd_run(args: argparse.Namespace) -> int:
             spec_arch_path = os.path.join(
                 workspace_path, "docs", "SPEC_ARCHITECTURE.md",
             )
-            # `teane test` verifies an application already built from these
-            # documents: it neither corrects the specification nor rewrites
-            # the architecture (review of cf14b7b).
-            _verifying = getattr(args, "flow", "build") == "test"
             _ask = bool(getattr(args, "spec_discovery", False))
             from harness import spec_questions
             from harness.hitl import HitlChannelUnavailable
@@ -8901,7 +8875,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
             # What is answered about the reused requirements must reach the
             # architecture kept beside them.
             _answers: list[Any] = []
-            if not _verifying and _ask:
+            if _ask:
                 # A reused document was answered when it was written; a person
                 # asked for now is shown what is still undecided in it.
                 try:
@@ -8917,7 +8891,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 except (spec_questions.Stopped, HitlChannelUnavailable) as stop:
                     logger.warning("[spec_questions] %s. Nothing is built.", stop)
                     return 1
-            elif not _verifying:
+            else:
                 budget_usd = await _check_requirements_spec(
                     spec_req_path, gateway, config, budget_usd,
                     product_spec=preloaded_consolidated_spec or "",
@@ -8945,24 +8919,23 @@ async def cmd_run(args: argparse.Namespace) -> int:
                 _read_spec_file(spec_arch_path)
                 if os.path.exists(spec_arch_path) else ""
             )
-            if not _verifying:
-                try:
-                    arch_content, budget_usd = await _reusable_architecture(
-                        arch_content,
-                        requirements_path=spec_req_path,
-                        output_dir=os.path.dirname(spec_arch_path),
-                        gateway=gateway,
-                        budget_usd=budget_usd,
-                        config=config,
-                        low_budget_skip_usd=low_budget_skip_usd,
-                        user_goal=_derive_user_goal(
-                            getattr(args, "prompt", None), preloaded_consolidated_spec,
-                        ),
-                        ask_person=_ask, carried=_answers,
-                    )
-                except (spec_questions.Stopped, HitlChannelUnavailable) as stop:
-                    logger.warning("[spec_questions] %s. Nothing is built.", stop)
-                    return 1
+            try:
+                arch_content, budget_usd = await _reusable_architecture(
+                    arch_content,
+                    requirements_path=spec_req_path,
+                    output_dir=os.path.dirname(spec_arch_path),
+                    gateway=gateway,
+                    budget_usd=budget_usd,
+                    config=config,
+                    low_budget_skip_usd=low_budget_skip_usd,
+                    user_goal=_derive_user_goal(
+                        getattr(args, "prompt", None), preloaded_consolidated_spec,
+                    ),
+                    ask_person=_ask, carried=_answers,
+                )
+            except (spec_questions.Stopped, HitlChannelUnavailable) as stop:
+                logger.warning("[spec_questions] %s. Nothing is built.", stop)
+                return 1
             if arch_content:
                 spec_override = (
                     f"{spec_override}\n\n"
@@ -9553,16 +9526,23 @@ def _finish_run(
     # that build's exit code 0.
     if suspended or node_state.get("hitl_abandon"):
         return
-    from harness import flow_state
+    from harness import flow_state, test_target
 
-    flow_state.record_flow_completion(
-        workspace_path=workspace_path, flow=flow, session_id=session_id,
-        exit_code=exit_code,
-        summary={
-            "modified_files": len(modified_files),
-            "loop_counters": final_state.get("loop_counter", {}),
-        },
-    )
+    summary = {
+        "modified_files": len(modified_files),
+        "loop_counters": final_state.get("loop_counter", {}),
+    }
+    if flow != "deploy":
+        flow_state.record_flow_completion(
+            workspace_path=workspace_path, flow=flow, session_id=session_id,
+            exit_code=exit_code, summary=summary)
+    # A build or patch run with --deploy-dev deploys too. Written last, so the
+    # deploy is not older than what it deployed.
+    deployed = test_target.deployed_by(final_state)
+    if flow == "deploy" or deployed:
+        flow_state.record_flow_completion(
+            workspace_path=workspace_path, flow="deploy", session_id=session_id,
+            exit_code=exit_code, summary={**summary, **deployed})
 
 
 def _report_screen_probe(final_state: dict[str, Any], workspace_path: str) -> None:
@@ -10220,44 +10200,87 @@ async def cmd_deploy(args: argparse.Namespace) -> int:
     return await cmd_run(args)
 
 
-async def cmd_test(args: argparse.Namespace) -> int:
-    """`teane test` — e2e verification pack against the dev compose stack.
+def _configure_session_logging(
+    config: dict[str, Any], session_id: str, workspace_path: str,
+) -> None:
+    """The session's log file and console, as ``config["logging"]`` says."""
+    from harness.observability import (
+        DEFAULT_LOG_RETENTION_DAYS,
+        DEFAULT_MAX_SESSION_LOGS,
+        configure_logging,
+    )
+    log_cfg = config.get("logging", {})
+    configure_logging(
+        session_id=session_id,
+        log_dir=log_cfg.get("log_dir", "~/.harness/logs"),
+        level=log_cfg.get("level", "INFO"),
+        langsmith_enabled=bool(log_cfg.get("langsmith", False)),
+        json_stderr=bool(log_cfg.get("json_stderr", False)),
+        max_bytes=int(log_cfg.get("max_bytes", 10_000_000)),
+        backup_count=int(log_cfg.get("backup_count", 5)),
+        console_level=log_cfg.get("console_level"),
+        retention_days=int(
+            log_cfg.get("retention_days", DEFAULT_LOG_RETENTION_DAYS)),
+        max_session_logs=int(
+            log_cfg.get("max_session_logs", DEFAULT_MAX_SESSION_LOGS)),
+        # Declares this process a real run, which emits ``session_start``.
+        # ``teane web start`` calls configure_logging too and deliberately
+        # does NOT pass this — its boot log must not read as a session.
+        workspace_path=workspace_path,
+    )
 
-    Pins args.flow="test" and disables every discovery / planning / build
-    side-effect — this target ONLY runs the e2e pipeline against an
-    already-deployed app and emits CR-DEFECT-* on failures. cmd_run's
-    existing edge router (route_after_start) sees flow="test" and routes
-    straight to harness.test_target.test_node, which gates on
-    `<workspace>/.teane/last_{build,patch,deploy}.json` markers.
+
+async def cmd_test(args: argparse.Namespace) -> int:
+    """``teane test`` — the build's screen tests against the deployed image.
+
+    Its own short path, not a ``cmd_run`` flow: it needs no model, no
+    specification, no git branch and no graph. See :mod:`harness.test_target`.
     """
-    args.flow = "test"
-    args.new_build = False
-    args.deploy_dev = False
-    args.install_doc = False
-    args.assume_yes = False
-    args.spec_discovery = False
-    args.generate_specs = False
-    args.commit_on_story = False
-    args.story_batch_size = 5
-    args.story_foundation_batch_size = 2
-    args.story_repair_cap = 3
-    # Test-specific HITL gates: none are exposed; pin to false so cmd_run's
-    # resolver doesn't surprise an operator. The test target is a pure
-    # verification step — no interactive interview points belong here.
-    for dest in (
-        "hitl_requirement", "hitl_architecture", "hitl_repair",
-        "hitl_layout_divergence", "hitl_deployment",
-    ):
-        if not hasattr(args, dest):
-            setattr(args, dest, False)
-    # Test runs on an already-built/deployed workspace: the docs/ specs are
-    # authoritative and MUST NOT be overwritten here. Reuse them so the
-    # requirements + architecture nodes skip synthesis instead of clobbering
-    # the build's specs with regenerated ones. Only creates a spec if none
-    # exists (no prior build) — creation, never overwrite.
     workspace_path = os.path.abspath(getattr(args, "workspace", None) or os.getcwd())
-    args.reuse_docs = _resolve_reuse_docs(workspace_path, reuse_specs_override=True)
-    return await cmd_run(args)
+    if not os.path.isdir(workspace_path):
+        logger.error("Workspace path does not exist: %s", workspace_path)
+        return EXIT_CONFIG_ERROR
+    if _refuse_if_workspace_is_harness_root(workspace_path):
+        return EXIT_CONFIG_ERROR
+    dep_exit = _preflight_dependency_guard()
+    if dep_exit is not None:
+        return dep_exit
+    config = discover_config(workspace_path)
+    _preflight_config_env_report(config)
+    _init_infra(config, args)
+    lock = _acquire_workspace_lock(
+        workspace_path, force=getattr(args, "force_lock", False))
+    if lock is False:
+        return EXIT_PARTIAL_SUCCESS
+
+    from harness import infra, test_target
+    from harness.observability import emit_event, set_active_session_id
+    from harness.redactor import create_redactor_from_config
+    from harness.security import (
+        create_command_validator_from_config, set_command_validator,
+    )
+    from harness.storage import generate_session_id
+
+    session_id = generate_session_id(getattr(args, "session_id", None))
+    set_active_session_id(session_id)
+    _configure_session_logging(config, session_id, workspace_path)
+    create_redactor_from_config(config)
+    set_command_validator(create_command_validator_from_config(config))
+
+    try:
+        exit_code, report = await test_target.run(workspace_path, config)
+    except infra.InfrastructureUnavailable as exc:
+        # Nothing to resume: the command is simply run again.
+        logger.error("\n%s", infra.format_suspension(exc, "", workspace_path))
+        exit_code = EXIT_INFRASTRUCTURE_FAILURE
+        report = {"reason": test_target.REASON_NOT_RUN, "image": "",
+                  "detail": f"{exc.kind}: {exc.detail[:300]}", "passed": [], "failed": [],
+                  "unchecked": {}, "untested": {}, "flaky": [], "defects": [],
+                  "unverified": {}, "criteria": 0}
+    print(test_target.format_report(report))
+    emit_event(test_target.EVENT, exit_code=exit_code, **report)
+    logger.info("[teane test] exit %d (%s).", exit_code, report["reason"])
+    return exit_code
 
 
 def _resume_build_command(
@@ -10372,30 +10395,7 @@ async def cmd_resume(args: argparse.Namespace) -> int:
     # and never lands in ~/.harness/logs/<session>.jsonl — leaving
     # `teane metrics`, the dashboard, and any post-hoc log grep blind
     # to the entire resumed run. Mirror cmd_run's block verbatim.
-    from harness.observability import (
-        DEFAULT_LOG_RETENTION_DAYS,
-        DEFAULT_MAX_SESSION_LOGS,
-        configure_logging,
-    )
-    log_cfg = config.get("logging", {})
-    configure_logging(
-        session_id=args.session_id,
-        log_dir=log_cfg.get("log_dir", "~/.harness/logs"),
-        level=log_cfg.get("level", "INFO"),
-        langsmith_enabled=bool(log_cfg.get("langsmith", False)),
-        json_stderr=bool(log_cfg.get("json_stderr", False)),
-        max_bytes=int(log_cfg.get("max_bytes", 10_000_000)),
-        backup_count=int(log_cfg.get("backup_count", 5)),
-        console_level=log_cfg.get("console_level"),
-        retention_days=int(
-            log_cfg.get("retention_days", DEFAULT_LOG_RETENTION_DAYS)),
-        max_session_logs=int(
-            log_cfg.get("max_session_logs", DEFAULT_MAX_SESSION_LOGS)),
-        # Declares this process a real run, which emits ``session_start``.
-        # ``teane web start`` calls configure_logging too and deliberately
-        # does NOT pass this — its boot log must not read as a session.
-        workspace_path=workspace_path,
-    )
+    _configure_session_logging(config, args.session_id, workspace_path)
 
     persistence_cfg = config.get("persistence", {})
     db_path = persistence_cfg.get("db_path", "~/.harness/checkpoints.db")
@@ -14429,45 +14429,37 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    # --- `teane test` (e2e verify pack on the dev container) ---
+    # --- `teane test` (the screen tests against the deployed image) ---
     test_parser = subparsers.add_parser(
         "test",
         help=(
-            "Run the e2e verification pack against the dev compose stack. "
-            "Requires a clean prior `teane deploy` and `teane build|patch`. "
-            "Teane has no screen tests to run yet (ADR-0016): the command "
-            "says so and exits 1."
-        ),
-    )
-    _add_runlike_common(test_parser)
-    test_parser.add_argument(
-        "--scope",
-        choices=("touched", "full"),
-        default="touched",
-        help=(
-            "Which scenarios to run. 'touched' (default) — only scenarios "
-            "whose source spec touches a service in the last deploy's CR "
-            "attribution. 'full' — run every scenario in tests/e2e/."
+            "Run the build's screen tests against the image the last "
+            "`teane deploy` put in place, in a separate copy with its own "
+            "empty database. Calls no model. Writes a change request for each "
+            "defect, for `teane patch`. Exits 0 when every acceptance "
+            "criterion is verified, 1 when one failed or is unverified, 2 "
+            "when there is nothing to test yet, 4 when the machine could not "
+            "run the tests."
         ),
     )
     test_parser.add_argument(
-        "--retries",
-        type=int,
-        default=2,
-        metavar="N",
-        help=(
-            "Playwright per-scenario retry count for flake suppression. "
-            "Defaults to 2; pass 0 to disable retries."
-        ),
+        "--workspace", "-w", default=None,
+        help="Path to the target repository root. Defaults to the current directory.",
     )
     test_parser.add_argument(
-        "--no-cleanup",
-        action="store_true",
-        default=False,
+        "--verbose", "-v", action="store_true", default=False,
+        help="Enable debug-level logging.",
+    )
+    test_parser.add_argument(
+        "--session-id", default=None,
+        help="Human-readable session identifier. UUIDv4 if omitted.",
+    )
+    _add_force_lock(test_parser)
+    test_parser.add_argument(
+        "--wait-for-infra", action="store_true", default=False, dest="wait_for_infra",
         help=(
-            "Skip teardown of generated synthetic data after the run. "
-            "Useful when debugging a failed scenario against the live "
-            "compose stack."
+            "When Docker, the network or the disk fails, wait until it clears "
+            "instead of giving up after infra.in_place_wait_seconds."
         ),
     )
 

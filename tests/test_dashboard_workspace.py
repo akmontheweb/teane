@@ -1,11 +1,8 @@
 """Tests for the workspace-status + CR-DEFECT file-serving module.
 
-The path-traversal defenses on ``workspace_file_payload`` are the
-load-bearing piece here: a buggy filter would let an authed operator
-read arbitrary files under the workspace, or worse, anywhere on the
-filesystem via ``..`` escapes. The tests below confirm both layers
-of the defense (realpath containment + basename allowlist) reject
-the classic attacks while the happy-path bytes still flow through.
+``workspace_file_payload`` serves one kind of file to an operator: a change
+request ``teane test`` wrote. A loose check would let them read any file of the
+workspace, or of the machine through ``..``.
 """
 
 from __future__ import annotations
@@ -22,68 +19,36 @@ import pytest
 
 @pytest.fixture
 def workspace_with_defect(tmp_path):
-    """Build a workspace layout that mimics what ``teane test`` emits."""
+    """What ``teane test`` leaves, among files that are not its own."""
     ws = tmp_path / "ws"
-    cr_dir = ws / "change_requests" / "CR-DEFECT-20260601-login-deadb1"
-    cr_dir.mkdir(parents=True)
-    (cr_dir / "narrative.txt").write_text("login redirect failed\n")
-    (cr_dir / "screenshot.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
-    (cr_dir / "cluster_evidence.json").write_text(json.dumps({"a": 1}))
-    # Decoy that lives in change_requests/ but is NOT under a
-    # CR-DEFECT-* subdirectory. Even with the realpath check passing
-    # (it's still under change_requests/), the directory-prefix check
-    # must reject it.
-    decoy_cr = ws / "change_requests" / "CR-7" / "narrative.txt"
-    decoy_cr.parent.mkdir(parents=True)
-    decoy_cr.write_text("real CR, not a defect")
-    # Sensitive file outside change_requests/ to confirm the realpath
-    # check catches a `..` escape.
-    secret = ws / ".env"
-    secret.write_text("API_KEY=hunter2")
+    crs = ws / "change_requests"
+    (crs / "applied").mkdir(parents=True)
+    (crs / "CR-DEFECT-STORY-001-AC-1.md").write_text("badge is missing\n")
+    (crs / "CR-7.md").write_text("the operator's own")
+    (crs / "CR-DEFECT-evil.sh").write_text("rm -rf /\n")
+    (crs / "applied" / "CR-DEFECT-STORY-002-AC-1.md").write_text("old")
+    (ws / ".env").write_text("API_KEY=hunter2")
+    (crs / "CR-DEFECT-link.md").symlink_to(ws / ".env")
     return ws
 
 
-def test_workspace_file_payload_serves_allowlisted_basename(workspace_with_defect):
+def test_workspace_file_payload_serves_a_defect(workspace_with_defect):
     from harness.dashboard_workspace import workspace_file_payload
-    relpath = (
-        "change_requests/CR-DEFECT-20260601-login-deadb1/narrative.txt"
-    )
     status, ctype, body = workspace_file_payload(
-        str(workspace_with_defect), relpath,
-    )
+        str(workspace_with_defect), "change_requests/CR-DEFECT-STORY-001-AC-1.md")
     assert status == 200
-    assert ctype.startswith("text/plain")
-    assert b"login redirect failed" in body
+    assert ctype.startswith("text/")
+    assert b"badge is missing" in body
 
 
-def test_workspace_file_payload_serves_binary_attachment(workspace_with_defect):
+@pytest.mark.parametrize("relpath", [
+    "change_requests/CR-7.md", "change_requests/CR-DEFECT-evil.sh",
+    "change_requests/applied/CR-DEFECT-STORY-002-AC-1.md",
+    "change_requests/CR-DEFECT-link.md", "change_requests", ".env",
+])
+def test_workspace_file_payload_serves_nothing_else(workspace_with_defect, relpath):
     from harness.dashboard_workspace import workspace_file_payload
-    relpath = (
-        "change_requests/CR-DEFECT-20260601-login-deadb1/screenshot.png"
-    )
-    status, ctype, body = workspace_file_payload(
-        str(workspace_with_defect), relpath,
-    )
-    assert status == 200
-    assert ctype.startswith("image/")
-    assert body.startswith(b"\x89PNG")
-
-
-def test_workspace_file_payload_rejects_non_allowlisted_basename(
-    workspace_with_defect,
-):
-    """A basename that isn't in the allowlist (random file inside a
-    CR-DEFECT directory) is rejected even though everything else looks
-    legitimate. Defense in depth: the directory layout filter alone
-    wouldn't catch a malicious in-place rename."""
-    bogus = workspace_with_defect / "change_requests" / "CR-DEFECT-20260601-login-deadb1" / "evil.sh"
-    bogus.write_text("rm -rf /\n")
-    from harness.dashboard_workspace import workspace_file_payload
-    relpath = "change_requests/CR-DEFECT-20260601-login-deadb1/evil.sh"
-    status, ctype, body = workspace_file_payload(
-        str(workspace_with_defect), relpath,
-    )
-    assert status == 404
+    assert workspace_file_payload(str(workspace_with_defect), relpath)[0] == 404
 
 
 def test_workspace_file_payload_rejects_traversal_with_dotdot(
@@ -95,18 +60,6 @@ def test_workspace_file_payload_rejects_traversal_with_dotdot(
     status, ctype, body = workspace_file_payload(
         str(workspace_with_defect),
         "../../../etc/passwd",
-    )
-    assert status == 404
-
-
-def test_workspace_file_payload_rejects_non_defect_cr(workspace_with_defect):
-    """A change_requests/ sibling that isn't a CR-DEFECT-* directory
-    is rejected. The dashboard's defect-serving endpoint must NOT
-    leak operator-authored CR narratives or other artefacts."""
-    from harness.dashboard_workspace import workspace_file_payload
-    status, ctype, body = workspace_file_payload(
-        str(workspace_with_defect),
-        "change_requests/CR-7/narrative.txt",
     )
     assert status == 404
 
@@ -169,16 +122,3 @@ def test_render_workspace_status_widget_renders_completed_marker(tmp_path):
     html = render_workspace_status_widget(str(ws))
     assert "abc123" in html
     assert "2026-06-30" in html
-
-
-# ---------------------------------------------------------------------------
-# list_cr_defects
-# ---------------------------------------------------------------------------
-
-
-def test_list_cr_defects_finds_only_defect_dirs(workspace_with_defect):
-    """Only ``CR-DEFECT-*`` subdirectories of ``change_requests/`` are
-    returned. The CR-7 directory in the fixture must NOT appear."""
-    from harness.dashboard_workspace import list_cr_defects
-    names = list_cr_defects(str(workspace_with_defect))
-    assert names == ["CR-DEFECT-20260601-login-deadb1"]

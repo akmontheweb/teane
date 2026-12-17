@@ -20,7 +20,7 @@ A Makefile you own (harness-built workspaces generate it) already resolves the f
 - One behaviour per test — a failing test tells you exactly what broke.
 
 ### What ISN'T a unit test (do NOT write these during build/patch)
-- End-to-end user journeys (`teane test` owns those — Playwright against the deployed compose stack).
+- End-to-end user journeys — the harness writes those itself, as browser tests in `tests/screen/`.
 - Live-database or live-network integration checks — flaky in the sandbox and out of scope for the compile+repair gate.
 - Manual smoke scripts, benchmark scripts, one-off REPL debugging.
 

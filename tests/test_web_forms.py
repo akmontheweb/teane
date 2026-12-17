@@ -296,7 +296,7 @@ def test_all_sections_returns_known_sections():
 
 def test_run_flags_covers_run_parser_bools():
     """The Run page surfaces every flag mirrored from the current
-    build/patch/deploy/test argparse surfaces (besides workspace +
+    build/patch/deploy argparse surfaces (besides workspace +
     prompt, which have dedicated inputs).
 
     The legacy ``run`` subparser has been removed; ``new_build`` /
@@ -315,30 +315,23 @@ def test_run_flags_covers_run_parser_bools():
         "hitl_repair",
         "hitl_layout_divergence",
         "hitl_deployment",
-        "scope",
-        "retries",
-        "no_cleanup",
     }
 
 
 def test_run_flags_for_subcommand_partitions_correctly():
     """The per-subcommand flag subsets must match the CLI subparsers.
 
-    `audit` is the only run-like that takes no per-flag inputs (it
-    accepts only --workspace).
+    `test` and `audit` take no per-flag inputs, only a workspace.
     """
     from harness.web_forms import run_flags_for
     build_names = {f.name for f in run_flags_for("build")}
     patch_names = {f.name for f in run_flags_for("patch")}
     deploy_names = {f.name for f in run_flags_for("deploy")}
-    test_names = {f.name for f in run_flags_for("test")}
-    audit_flags = run_flags_for("audit")
 
     # Shared baseline.
     assert "git" in build_names
     assert "git" in patch_names
     assert "git" in deploy_names
-    assert "git" in test_names
 
     # Patch-only.
     assert "generate_specs" in patch_names
@@ -349,12 +342,7 @@ def test_run_flags_for_subcommand_partitions_correctly():
     assert "hitl_deployment" in deploy_names
     assert "hitl_deployment" not in build_names
 
-    # Test-only.
-    assert test_names >= {"scope", "retries", "no_cleanup"}
-    assert "scope" not in build_names
-
-    # Audit takes no per-flag inputs.
-    assert audit_flags == ()
+    assert run_flags_for("test") == () == run_flags_for("audit")
 
 
 def test_build_run_argv_empty_form_produces_no_args():
@@ -438,27 +426,13 @@ def test_build_run_argv_deploy_hitl_deployment_emits_on_deploy_subcommand():
     assert "--git=true" in argv
 
 
-def test_build_run_argv_test_scope_and_retries():
-    """`teane test --scope full --retries 0` emits the right tokens."""
-    from harness.web_forms import build_subcommand_argv_from_form
-    argv, errors = build_subcommand_argv_from_form({
-        "flag.scope": "full",
-        "flag.retries": "0",
-        "flag.no_cleanup": "yes",
-    }, subcommand="test")
-    assert errors == []
-    assert "--scope=full" in argv
-    assert "--retries" in argv and "0" in argv
-    assert "--no-cleanup" in argv
-
-
-def test_build_run_argv_audit_yields_no_flags():
-    """`audit` takes only --workspace; per-flag form fields are ignored."""
+@pytest.mark.parametrize("subcommand", ["test", "audit"])
+def test_build_run_argv_workspace_only_commands_yield_no_flags(subcommand):
+    """They take only a workspace; per-flag form fields are ignored."""
     from harness.web_forms import build_subcommand_argv_from_form
     argv, errors = build_subcommand_argv_from_form({
         "flag.git": "true",
-        "flag.scope": "full",
-    }, subcommand="audit")
+    }, subcommand=subcommand)
     assert errors == []
     assert argv == []
 

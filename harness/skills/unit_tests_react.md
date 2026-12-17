@@ -21,7 +21,7 @@ The `package.json` you emit already resolves the threshold block correctly for t
 - Runs in milliseconds under jsdom.
 
 ### What ISN'T a unit test (do NOT write here)
-- End-to-end user journeys through the deployed app — `teane test` owns those (Playwright against the compose stack).
+- End-to-end user journeys — the harness writes those itself, as browser tests in `tests/screen/`.
 - Cross-component integration tests that spin the entire app tree — a smell that the components are too coupled.
 - Screenshot / visual-regression tests.
 

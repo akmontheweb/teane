@@ -1,23 +1,15 @@
-"""``teane test`` — E2E verification pack runner.
+"""``teane test``: run the build's screen tests against the deployed image
+(FR-073, ADR-0016 decision 8).
 
-LangGraph entry node for the ``test`` flow. The node:
+It calls no model, writes no specification and changes no application code. It
+reads which image the last deploy put in place, runs ``tests/screen/`` against
+that image (:mod:`harness.screen_suite`), records what each criterion did, and
+writes a change request for each defect. ``teane patch`` is left to the
+operator: ``teane test || teane patch``.
 
-  1. Reads the prerequisite markers (deploy + build|patch) via
-     ``flow_state.check_test_prereqs``. Refuses with exit_code=1 if
-     not satisfied.
-  2. Delegates to :func:`harness.test_runtime.run_test_pipeline` for
-     scenario generation, seed data, Playwright execution, and CR
-     emission.
-  3. Sets ``node_state.test`` with structured outcome data and
-     propagates ``exit_code`` so cmd_run returns the right shell code:
-       0 — all scenarios passed
-       1 — prereq failed or infra problem (no screen tests to run,
-           chromium missing, runner exited non-zero with no JSON)
-       2 — defects emitted (CI-friendly "tests ran but failed" signal)
-
-The target intentionally does NOT auto-invoke ``teane patch``. Operators
-or CI scripts chain ``teane test && teane patch`` themselves (or with
-``||`` to enable an auto-fix loop) — keeps the primitives composable.
+Exit codes are the CLI's own: 0 every criterion is verified; 1 something failed
+or is still unverified; 2 there is nothing to test yet; 4 the machine could not
+run the check.
 """
 
 from __future__ import annotations
@@ -25,123 +17,117 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from harness import flow_state
-from harness import test_runtime
+from harness import flow_state, screen_suite, test_defects
 
 logger = logging.getLogger(__name__)
 
-
-REASON_PREREQ_FAILED = "prereq_failed"
-REASON_NOT_IMPLEMENTED = "not_implemented"  # legacy from Phase 1; kept for tests
 REASON_OK = "ok"
-REASON_INFRA = "infra_failure"
-REASON_DEFECTS = "defects_emitted"
+REASON_PREREQ_FAILED = "prereq_failed"
+REASON_DEFECTS = "defects"
+REASON_UNVERIFIED = "unverified"
+REASON_NOT_RUN = "not_run"
+
+EVENT = "teane_test"
 
 
-async def test_node(state: dict[str, Any]) -> dict[str, Any]:
-    """LangGraph entry node for ``flow == "test"``.
+async def run(workspace: str, config: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """``(exit code, what to report)``. An outage raises (ADR-0011)."""
+    from harness.cli import (
+        EXIT_CLEAN, EXIT_CONFIG_ERROR, EXIT_INFRASTRUCTURE_FAILURE, EXIT_PARTIAL_SUCCESS,
+    )
 
-    State keys consumed:
-      - ``workspace_path``        — required
-      - ``test_scope``            — "touched" (default) or "full"
-      - ``test_retries``          — Playwright per-scenario retry count
-      - ``test_no_cleanup``       — skip teardown of seeded test DB
-      - ``test_overrides``        — :class:`test_runtime.PipelineOverrides`
-                                    instance (tests inject runners here)
-    """
-    workspace_path = state.get("workspace_path") or ""
-    logger.info("[test_node] entry. Workspace=%s", workspace_path)
-
-    ok, prereq_reason = flow_state.check_test_prereqs(workspace_path)
+    ok, why = flow_state.check_test_prereqs(workspace)
     if not ok:
-        logger.error("[test_node] prerequisite check failed: %s", prereq_reason)
-        return {
-            "exit_code": 1,
-            "node_state": {
-                "test": {
-                    "skipped": True,
-                    "reason": REASON_PREREQ_FAILED,
-                    "detail": prereq_reason,
-                },
-            },
-        }
+        return EXIT_CONFIG_ERROR, {"reason": REASON_PREREQ_FAILED, "detail": why}
 
-    scope = state.get("test_scope", "touched")
-    retries = int(state.get("test_retries", 2))
-    no_cleanup = bool(state.get("test_no_cleanup", False))
-    overrides = state.get("test_overrides")
+    from harness.cli import _resolve_change_requests_dir
+    from harness.graph import _apply_toolchain_adaptation
 
-    result = await test_runtime.run_test_pipeline(
-        workspace_path,
-        scope=scope,
-        retries=retries,
-        no_cleanup=no_cleanup,
-        overrides=overrides,
-    )
+    image = flow_state.deployed_image(workspace)
+    # The container a build runs these tests in: its command is `make`.
+    sandbox = _apply_toolchain_adaptation("make test", config.get("sandbox") or {}, True)[0]
+    result = await screen_suite.run(
+        workspace, image, acceptance_config=config.get("acceptance") or {},
+        sandbox_config=sandbox)
+    screen_suite.record(workspace, result, reopen=True)
+    checked = {c.ac_key for c, _ in (*result.passed, *result.failed)}
+    defects = test_defects.write(
+        workspace, result.failed, checked=checked, image=image,
+        directory=_resolve_change_requests_dir(workspace, config.get("change_requests_dir")))
 
-    reason: str
-    if result.exit_code == test_runtime.EXIT_OK:
-        reason = REASON_OK
-    elif result.exit_code == test_runtime.EXIT_DEFECTS:
-        reason = REASON_DEFECTS
-    else:
-        reason = REASON_INFRA
+    gap = _unverified(workspace, config)
+    report: dict[str, Any] = {**screen_suite.as_event(result), "defects": defects,
+                              "unverified": gap["open"], "criteria": gap["total"]}
+    if result.problem:
+        return EXIT_INFRASTRUCTURE_FAILURE, {
+            **report, "reason": REASON_NOT_RUN, "detail": result.problem}
+    if result.failed:
+        return EXIT_PARTIAL_SUCCESS, {**report, "reason": REASON_DEFECTS}
+    if result.unchecked or (gap["open"] and gap["enforced"]):
+        return EXIT_PARTIAL_SUCCESS, {**report, "reason": REASON_UNVERIFIED}
+    return EXIT_CLEAN, {**report, "reason": REASON_OK}
 
-    logger.info(
-        "[test_node] complete. passed=%d failed=%d clusters=%d crs=%d exit=%d",
-        result.passed, result.failed, result.cluster_count,
-        len(result.cr_paths), result.exit_code,
-    )
 
-    # Self-report acceptance-criteria completeness. The end-of-run
-    # traceability gate is what BLOCKS on uncovered ACs (flow == "test"),
-    # but surfacing coverage here — right after generation + execution —
-    # gives the operator an immediate, per-run signal of how many ACs this
-    # pass actually verified, and flags when a `--scope touched` run left
-    # criteria outside the changed set unverified.
-    ac_coverage_pct = 100.0
-    ac_verified = ac_total = 0
-    uncovered_ac_keys: list[str] = []
-    try:
-        from harness.traceability import audit_workspace
-        report = audit_workspace(workspace_path)
-        if report is not None:
-            ac_coverage_pct = report.ac_coverage_pct
-            ac_verified, ac_total = report.verified_acs, report.total_acs
-            uncovered_ac_keys = [u.ac_key for u in report.untested_acs]
-            if uncovered_ac_keys:
-                logger.warning(
-                    "[test_node] AC coverage %d/%d (%.0f%%) after --scope=%s. "
-                    "%d criteria still unverified: %s%s",
-                    ac_verified, ac_total, ac_coverage_pct, scope,
-                    len(uncovered_ac_keys), ", ".join(uncovered_ac_keys[:8]),
-                    " …" if len(uncovered_ac_keys) > 8 else "",
-                )
-            else:
-                logger.info(
-                    "[test_node] AC coverage %d/%d (100%%) — every acceptance "
-                    "criterion has a verifying test.", ac_verified, ac_total,
-                )
-    except Exception as exc:  # noqa: BLE001 — coverage report must never break the run
-        logger.debug("[test_node] AC coverage self-report skipped: %s", exc)
+def _unverified(workspace: str, config: dict[str, Any]) -> dict[str, Any]:
+    """The criteria, of every kind, that nothing has verified (FR-081)."""
+    from harness.traceability import audit_workspace
 
-    return {
-        "exit_code": result.exit_code,
-        "node_state": {
-            "test": {
-                "skipped": False,
-                "reason": reason,
-                "passed": result.passed,
-                "failed": result.failed,
-                "cluster_count": result.cluster_count,
-                "cr_paths": list(result.cr_paths),
-                "base_url": result.base_url,
-                "scope": result.scope,
-                "infra_reason": result.reason if reason == REASON_INFRA else "",
-                "ac_coverage_pct": ac_coverage_pct,
-                "ac_verified": ac_verified,
-                "ac_total": ac_total,
-                "uncovered_acs": uncovered_ac_keys,
-            },
-        },
-    }
+    cfg = config.get("traceability") or {}
+    enforced = bool(cfg.get("enforce_acs", cfg.get("enforce", True)))
+    audit = audit_workspace(workspace)
+    if audit is None:
+        # No story database to ask: nothing here shows the criteria are met.
+        return {"open": {"(all)": "this workspace has no record of its criteria"},
+                "total": 0, "enforced": enforced}
+    return {"open": {u.ac_key: u.text for u in audit.untested_acs},
+            "total": audit.total_acs, "enforced": enforced}
+
+
+def format_report(report: dict[str, Any]) -> str:
+    reason = report["reason"]
+    if reason == REASON_PREREQ_FAILED:
+        return f"teane test: nothing was tested — {report['detail']}."
+    lines = ["", f"===== teane test: image {report['image']} ====="]
+    if reason == REASON_NOT_RUN:
+        lines.append(f"NOTHING WAS TESTED: {report['detail']}")
+    lines.append(
+        f"Screen tests: {len(report['passed'])} passed, {len(report['failed'])} failed, "
+        f"{len(report['unchecked'])} not run, {len(report['untested'])} without a test.")
+    if report["flaky"]:
+        lines.append(f"Passed only on a retry: {', '.join(report['flaky'])}")
+    for key in report["failed"]:
+        lines.append(f"  FAILED   {key}")
+    for key, why in sorted(report["unchecked"].items()):
+        lines.append(f"  NOT RUN  {key}: {why}")
+    for key, why in sorted(report["untested"].items()):
+        lines.append(f"  NO TEST  {key}: {why}")
+    other = [k for k in report["unverified"]
+             if k not in report["failed"] and k not in report["untested"]
+             and k not in report["unchecked"]]
+    if other:
+        lines.append(
+            f"Criteria of any kind that nothing has verified, besides those above: "
+            f"{len(other)} of {report['criteria']}")
+        lines += [f"  {k}: {str(report['unverified'][k])[:100]}" for k in other[:20]]
+        if len(other) > 20:
+            lines.append(f"  … and {len(other) - 20} more")
+    if report["defects"]:
+        lines.append("Change requests written; `teane patch` will fix them:")
+        lines += [f"  {p}" for p in report["defects"]]
+    if reason == REASON_OK:
+        lines.append("Every acceptance criterion is verified."
+                     if not report["unverified"] else
+                     "Nothing failed. Unverified criteria are not enforced "
+                     "(traceability.enforce_acs=false).")
+    lines.append("=" * 46)
+    return "\n".join(lines)
+
+
+def deployed_by(final_state: dict[str, Any]) -> dict[str, str]:
+    """The image a run put in place and the source it holds, for the deploy
+    marker; empty when the run deployed nothing. Read from
+    ``deployment_status``: later nodes replace ``node_state``."""
+    found = final_state.get("deployment_status") or {}
+    if not found.get("success") or found.get("verified_only"):
+        return {}
+    return {k: str(found.get(k) or "") for k in ("image", "source")}

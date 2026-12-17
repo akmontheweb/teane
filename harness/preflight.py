@@ -992,63 +992,6 @@ def probe_docker_buildx() -> CheckResult:
     )
 
 
-def probe_playwright() -> CheckResult:
-    """``teane test`` synthesises Playwright scenarios and drives them
-    against the deployed compose stack. Playwright is spawned via
-    ``npx playwright``; probe cheaply. WARN when absent — only `teane
-    test` needs this; the core build/patch/deploy loops don't."""
-    feature = "Playwright (teane test scenarios)"
-    npx_path = shutil.which("npx")
-    if npx_path is None:
-        return CheckResult(
-            name="playwright",
-            status=STATUS_WARN,
-            detail=(
-                f"npx not on PATH — cannot check Playwright ({feature}). "
-                f"Install Node.js first"
-            ),
-            install_cmd=_install_recipe("node", _detected_platform_name()),
-            section="RECOMMENDED",
-            feature=feature,
-        )
-    try:
-        proc = subprocess.run(
-            ["npx", "--no-install", "playwright", "--version"],
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=10,
-        )
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        return CheckResult(
-            name="playwright",
-            status=STATUS_WARN,
-            detail=f"probe failed: {type(exc).__name__}: {exc}",
-            install_cmd="npm install -g playwright",
-            section="RECOMMENDED",
-            feature=feature,
-        )
-    if proc.returncode != 0:
-        return CheckResult(
-            name="playwright",
-            status=STATUS_WARN,
-            detail=(
-                "npx cannot resolve `playwright` — `teane test` will need "
-                "to install it on first run (chromium ~120MB)"
-            ),
-            install_cmd="npm install -g playwright && npx playwright install chromium",
-            section="RECOMMENDED",
-            feature=feature,
-        )
-    version_line = (proc.stdout or "").strip().splitlines()[:1]
-    version = version_line[0] if version_line else "installed"
-    return CheckResult(
-        name="playwright",
-        status=STATUS_PASS,
-        detail=f"{version} ({feature})",
-        section="RECOMMENDED",
-        feature=feature,
-    )
-
-
 # ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
@@ -1120,7 +1063,6 @@ def run_all(*, platform_override: Optional[str] = None,
         results.extend(probe_formatters())
         results.extend(probe_typecheckers())
         results.extend(probe_lsp_servers())
-        results.append(probe_playwright())
 
         # Optional.
         results.append(probe_gh_cli())

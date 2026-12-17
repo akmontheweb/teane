@@ -41,6 +41,7 @@ from harness import acceptance_birth as abirth
 from harness import acceptance_gen as ag
 from harness import acceptance_run as ar
 from harness import contract_probe as cp
+from harness import infra
 from harness import layering
 from harness import screen_criteria
 from harness import screen_probe as sp
@@ -250,16 +251,25 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
             if ac["ac_key"] in screen_passed
             and ac.get("checks") == {screen_criteria.CHECK_SCREEN}
         }
-        # Re-queue: previously dependency-blocked ACs — and ACs whose suite
-        # merely failed to collect/provision last time (Fix B) — get another
-        # attempt now that more of the app (and its deps) may be in place.
-        deferred_before = {
-            d["ac_key"]: d["ac_id"]
+        # Criteria of any story that wait for something to be built, or whose
+        # suite could not be collected. They are tried again below.
+        waiting = {
+            d["ac_key"]: d["status"]
             for d in story_state.list_acceptance_deferrals(conn, app_name)
             if d["status"] in (
                 ar.STATUS_DEFERRED_DEP, ar.STATUS_DEFERRED_COLLECTION,
             )
         }
+        batch_criteria: set[str] = set()
+        criterion_texts: dict[str, str] = {}
+        for story in story_state.list_stories(conn, app_name):
+            for ac in story_state.list_acceptance_criteria(conn, app_name, story["id"]):
+                if ac.get("manual"):
+                    continue
+                criterion_texts[ac["ac_key"]] = (
+                    f"{ac.get('text') or ''}\n{ac.get('detail') or ''}")
+                if story["story_key"] in story_keys:
+                    batch_criteria.add(ac["ac_key"])
     finally:
         _close(conn)
 
@@ -395,6 +405,15 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
                 ", ".join(sorted({f.probe for f in _contract_findings})),
             )
 
+    # A criterion that already has a test is judged by that test. A new one for
+    # the same text costs a dispatch and moves the target repair was aiming at.
+    routes = ag.discover_routes(workspace)
+    planned = _planned_endpoints(workspace)
+    standing, others = _standing_scenarios(
+        workspace, integ_dir_rel, batch_criteria - already_passed,
+        {k: v for k, v in waiting.items() if k not in already_passed},
+        {k: v for k, v in criterion_texts.items() if k not in already_passed},
+        routes, planned)
     scenarios, not_runtime, declared, budget = await _generate_batch_scenarios(
         workspace, story_keys, cfg, gateway=gateway, budget=budget,
         db_isolated=db_override is not None,
@@ -405,13 +424,20 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
         # so generating them was pure waste — about half of run 11's wall
         # clock. See _generate_batch_scenarios.
         already_passed=already_passed,
+        has_test={s.verifies for s in standing},
     )
+    scenarios = standing + scenarios
+    for s in standing + others:
+        declared.setdefault(s.verifies, set()).add(screen_criteria.CHECK_API)
     # A criterion that needs the screen stays unverified whatever its API
     # scenario reports. Those with no scenario at all — screen only, or already
     # passed through the API — are parked here (ADR-0016).
+    # An earlier batch's criterion tried again here is held to its screen too.
+    earlier = {s.verifies for s in standing + others} - batch_criteria
     screen_acs = screen_criteria.sync_checks(
-        workspace, story_keys=story_keys, declared=declared,
-    )
+        workspace, declared=declared,
+        story_keys={*story_keys, *(k.split(".")[0] for k in earlier)},
+    ) & (batch_criteria | earlier)
     # The screen requirement holds whatever the model answered, including
     # "not-runtime" for a criterion that describes a page.
     for ac_key in sorted(screen_acs & set(not_runtime)):
@@ -420,7 +446,7 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
             "— kept as a screen criterion.", ac_key,
         )
     not_runtime = {k: v for k, v in not_runtime.items() if k not in screen_acs}
-    _with_scenario = {s.verifies for s in scenarios}
+    _with_scenario = {s.verifies for s in scenarios + others}
     screen_owed = screen_acs - screen_passed
     _screen_only = screen_owed - _with_scenario - already_passed
     _persist_screen_deferrals(
@@ -428,10 +454,14 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
     )
     _persist_not_runtime_deferrals(workspace, app_name, not_runtime)
     _unverifiable = _unverifiable_in_build(_screen_only, not_runtime)
+    _unverifiable.update(_persist_untested(
+        workspace, app_name,
+        batch_criteria - already_passed - _with_scenario - _screen_only
+        - set(not_runtime)))
 
     runnable = ar.select_runnable(scenarios, already_passed=already_passed)
     # Include re-queued dependency-blocked ACs whose scenario is in this set.
-    if not runnable:
+    if not runnable and not others:
         # A batch of nothing but ui criteria is not a batch with nothing in
         # it, and this path used to report exactly that.
         return _passthrough(
@@ -444,9 +474,9 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
 
     # --- 2. write conftest + integration files ---------------------------------
     written = _write_integration_suite(
-        workspace, integ_dir_rel, runnable, cfg, seed=seed_dict,
+        workspace, integ_dir_rel, runnable + others, cfg, seed=seed_dict,
         db_override=db_override, clock_override=clock_override,
-        auth=auth_contract,
+        auth=auth_contract, criterion_texts=criterion_texts,
     )
     if not written:
         return _passthrough(state, reason="could not write integration suite / no app client")
@@ -456,6 +486,7 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
     result = ar.run_acceptance(
         runnable, written, workspace, runner=runner, story_keys=story_keys,
         already_passed=already_passed, unverifiable=_unverifiable,
+        routes=routes, planned=planned, others=others,
     )
     def _report(r: ar.AcceptanceRunResult) -> dict[str, Any]:
         return ar.summarize(ar.hold_for_screen(r, screen_owed))
@@ -474,9 +505,9 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
 
     def _rerun_suite(new_runnable):
         _w = _write_integration_suite(
-            workspace, integ_dir_rel, new_runnable, cfg, seed=seed_dict,
+            workspace, integ_dir_rel, new_runnable + others, cfg, seed=seed_dict,
             db_override=db_override, clock_override=clock_override,
-            auth=auth_contract,
+            auth=auth_contract, criterion_texts=criterion_texts,
         )
         if not _w:
             return None
@@ -484,6 +515,7 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
         return ar.run_acceptance(
             new_runnable, _w, workspace, runner=runner, story_keys=story_keys,
             already_passed=already_passed, unverifiable=_unverifiable,
+            routes=routes, planned=planned, others=others,
         )
 
     async def _regenerate_defects(defects):
@@ -538,9 +570,10 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
                 pass
 
     # --- 4. record outcomes ----------------------------------------------------
-    _record_outcomes(workspace, app_name, result, integ_dir_rel, runnable,
-                     deferred_before=deferred_before, screen_acs=screen_owed)
+    _record_outcomes(workspace, app_name, result, integ_dir_rel, runnable + others,
+                     screen_acs=screen_owed)
     _unquarantine_passed(result, written)
+    _hold_until_built(result, written)
 
     # --- 5. route --------------------------------------------------------------
     attributable = result.attributable()
@@ -587,6 +620,68 @@ async def _verify_criteria(state: dict) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Generation
 # ---------------------------------------------------------------------------
+
+
+def _planned_endpoints(workspace: str) -> list[dict[str, Any]]:
+    """The endpoints the architecture's contract lists (ADR-0018), if any."""
+    from harness import api_contract
+
+    try:
+        return api_contract.endpoints(api_contract.block_in_workspace(workspace))
+    except Exception as exc:  # noqa: BLE001 — a document without one is normal
+        logger.debug("[acceptance] no API contract to read: %s", exc)
+        return []
+
+
+def _standing_scenarios(
+    workspace: str, integ_dir_rel: str, batch_criteria: set[str],
+    waiting: dict[str, str], texts: dict[str, str],
+    routes: list[dict[str, str]], planned: list[dict[str, Any]],
+) -> tuple[list[ag.AcceptanceScenario], list[ag.AcceptanceScenario]]:
+    """The tests on disk for the criteria not verified yet (``texts``), unless
+    the criterion was reworded since: those this pass answers for, and the rest.
+
+    This pass answers for those of the batch, and for those of ``waiting``
+    (criterion → its deferral), whichever batch they came from, once the routes
+    they ask for exist. The marker that held such a test back
+    (:func:`_hold_until_built`) comes off, so that it counts again. The rest run
+    too, and one that passes verifies its criterion.
+    """
+    suite = os.path.join(workspace, integ_dir_rel)
+    written_from = ag.load_criterion_texts(suite)
+    wanted = batch_criteria | set(waiting)
+    mine: list[ag.AcceptanceScenario] = []
+    others: list[ag.AcceptanceScenario] = []
+    for story in sorted({k.split(".")[0] for k in texts}):
+        path = os.path.join(suite, ag.suite_file_name(story))
+        try:
+            with open(path, encoding="utf-8") as fh:
+                source = fh.read()
+        except OSError:
+            continue
+        tests: dict[str, list[ag.AcceptanceScenario]] = {}
+        for sc in ag.scenarios_in(source):
+            if sc.verifies in texts and (
+                    written_from.get(sc.verifies) == ag.text_digest(texts[sc.verifies])):
+                tests.setdefault(sc.verifies, []).append(sc)
+        released = source
+        for key, held in tests.items():
+            take = key in wanted
+            if waiting.get(key) == ar.STATUS_DEFERRED_DEP:
+                if not any(ag.requests_unbuilt_route(sc.body, routes, planned)
+                           for sc in held):
+                    released = ag.unquarantine_criterion(released, key) or released
+                elif key not in batch_criteria:
+                    take = False
+            if take and key not in batch_criteria:
+                logger.info(
+                    "[acceptance] %s was deferred in an earlier batch — trying "
+                    "it again.", key)
+            (mine if take else others).extend(held)
+        if released != source:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(released)
+    return mine, others
 
 
 async def _regenerate_birth_defects(
@@ -651,6 +746,7 @@ async def _regenerate_birth_defects(
     spent = 0.0
     for ctx, res in zip(jobs, results):
         if isinstance(res, BaseException):
+            infra.raise_if_not_a_failure(res)
             logger.warning(
                 "[acceptance] birth-check regeneration failed for %s: %s",
                 ctx.story_key, res,
@@ -765,6 +861,7 @@ async def _generate_batch_scenarios(
     clock_available: bool = False,
     auth: Optional[ag.AuthContract] = None,
     already_passed: Optional[set[str]] = None,
+    has_test: Optional[set[str]] = None,
 ) -> tuple[
     list[ag.AcceptanceScenario], dict[str, str], dict[str, set[str]], float,
 ]:
@@ -775,8 +872,9 @@ async def _generate_batch_scenarios(
     criterion needs (AC key → ``api`` / ``screen``).
 
     ``already_passed`` names criteria verified in an earlier pass. They are
-    SKIPPED, and a story with nothing left to verify costs no dispatch at
-    all. This used to generate every criterion of every story on every
+    SKIPPED, as are those in ``has_test``, which the suite already tests, and
+    a story with nothing left to write costs no dispatch at all. A criterion the
+    generator returns no usable test for is asked for once more. This used to generate every criterion of every story on every
     entry, and the node is re-entered on every green build, so the work was
     redone from scratch each time and then thrown away:
     :func:`acceptance_run.select_runnable` filtered by ``already_passed``
@@ -795,7 +893,7 @@ async def _generate_batch_scenarios(
     all_scen: list[ag.AcceptanceScenario] = []
     not_runtime: dict[str, str] = {}
     declared: dict[str, set[str]] = {}
-    _passed = set(already_passed or ())
+    _passed = set(already_passed or ()) | set(has_test or ())
     use_llm = str(cfg.get("scenario_source", "fallback")) == "llm" and gateway is not None
     _skipped_stories = 0
     _skipped_criteria = 0
@@ -827,8 +925,8 @@ async def _generate_batch_scenarios(
             if not ctx.acceptance_criteria:
                 _skipped_stories += 1
                 logger.info(
-                    "[acceptance] %s: every criterion already verified in an "
-                    "earlier pass — no scenario generation needed.", sk,
+                    "[acceptance] %s: every criterion already verified or "
+                    "already tested — no scenario generation needed.", sk,
                 )
                 continue
         if layering.layer_of_story(workspace, sk) == layering.FOUNDATION:
@@ -854,8 +952,9 @@ async def _generate_batch_scenarios(
     #
     # Bounded by ``scenario_gen_concurrency`` so a wide batch cannot open an
     # unbounded number of 32k-token requests at one provider.
-    _results: list[Any] = []
-    if _jobs and use_llm:
+    async def _dispatch(_jobs: list[tuple[str, ag.StoryAcceptanceContext]]) -> list[Any]:
+        if not use_llm:
+            return [ag.fallback_acceptance_scenarios(c) for _sk, c in _jobs]
         _conc = max(1, int(
             cfg.get("scenario_gen_concurrency", _DEFAULT_SCENARIO_GEN_CONCURRENCY)
         ))
@@ -876,39 +975,60 @@ async def _generate_batch_scenarios(
         )
         # gather preserves INPUT order, so the scenario list — and therefore
         # the rendered suite — does not depend on which call finished first.
-        _results = await asyncio.gather(
+        return await asyncio.gather(
             *(_one(c) for _sk, c in _jobs), return_exceptions=True,
         )
-    else:
-        _results = [ag.fallback_acceptance_scenarios(c) for _sk, c in _jobs]
 
-    # --- Phase 3: fold results in a deterministic order --------------------
-    # Budget is summed from per-call DELTAS rather than chained: every
-    # concurrent call is handed the same starting figure, so the remainder one
-    # of them reports is not the remainder after all of them.
-    _spent = 0.0
-    for (sk, _ctx), res in zip(_jobs, _results):
-        if isinstance(res, BaseException):
-            # One story's failure must not cost the batch the others. The
-            # criteria it would have covered simply have no scenario, which
-            # the caller already reports as unverified rather than passed.
+    for _ask in range(2):
+        if not _jobs:
+            break
+        # Budget is summed from per-call DELTAS rather than chained: every
+        # concurrent call is handed the same starting figure, so the remainder
+        # one of them reports is not the remainder after all of them.
+        _spent = 0.0
+        _again: list[tuple[str, ag.StoryAcceptanceContext]] = []
+        for (sk, _ctx), res in zip(_jobs, await _dispatch(_jobs)):
+            if isinstance(res, BaseException):
+                infra.raise_if_not_a_failure(res)
+                # One story's failure must not cost the batch the others.
+                logger.warning(
+                    "[acceptance] scenario generation failed for %s (%s) — "
+                    "continuing with the rest of the batch.", sk, res,
+                )
+                _again.append((sk, _ctx))
+                continue
+            all_scen.extend(res.scenarios)
+            not_runtime.update(res.not_runtime)
+            for ac_key, checks in res.checks.items():
+                declared.setdefault(ac_key, set()).update(checks)
+            for sc in res.scenarios:
+                declared.setdefault(sc.verifies, set()).add(screen_criteria.CHECK_API)
+            _spent += max(0.0, budget - float(res.budget_remaining_usd))
+            _answered = ({s.verifies for s in res.scenarios} | set(res.not_runtime)
+                         | {k for k, c in res.checks.items()
+                            if c == {screen_criteria.CHECK_SCREEN}})
+            _silent = [a for a in _ctx.acceptance_criteria
+                       if a.get("ac_key") not in _answered]
+            if _silent:
+                _ctx.acceptance_criteria = _silent
+                for d in res.dropped:
+                    logger.info("[acceptance] a scenario for %s was refused: %s",
+                                d["verifies"], d["reason"])
+                    _ctx.scenario_feedback.setdefault(d["verifies"], []).append(
+                        f"refused before it was run: {d['reason']}")
+                _again.append((sk, _ctx))
+        budget = max(0.0, budget - _spent)
+        # The fallback gives the same answer however often it is asked.
+        _jobs = _again if use_llm else []
+        if _jobs and _ask == 0:
             logger.warning(
-                "[acceptance] scenario generation failed for %s (%s) — "
-                "continuing with the rest of the batch.", sk, res,
-            )
-            continue
-        all_scen.extend(res.scenarios)
-        not_runtime.update(res.not_runtime)
-        for ac_key, checks in res.checks.items():
-            declared.setdefault(ac_key, set()).update(checks)
-        for sc in res.scenarios:
-            declared.setdefault(sc.verifies, set()).add(screen_criteria.CHECK_API)
-        _spent += max(0.0, budget - float(res.budget_remaining_usd))
-    budget = max(0.0, budget - _spent)
+                "[acceptance] no usable scenario for %s — asking once more.",
+                sorted(str(a.get("ac_key")) for _sk, c in _jobs
+                       for a in c.acceptance_criteria))
     if _skipped_criteria or _skipped_stories:
         logger.info(
-            "[acceptance] Scenario generation skipped %d already-verified "
-            "criterion/criteria and %d whole story/stories. Each skipped "
+            "[acceptance] Scenario generation skipped %d verified or already "
+            "tested criterion/criteria and %d whole story/stories. Each skipped "
             "story is one LLM dispatch not made; in run 11 those ran 5-6 "
             "minutes each.", _skipped_criteria, _skipped_stories,
         )
@@ -968,8 +1088,12 @@ def _write_integration_suite(
     db_override: Optional[ag.DbOverride] = None,
     clock_override: Optional[dict[str, Any]] = None,
     auth: Optional[ag.AuthContract] = None,
+    criterion_texts: Optional[dict[str, str]] = None,
 ) -> list[str]:
     """Write one pytest module per story + a shared conftest. Return abs paths.
+
+    A module keeps its tests for the story's other criteria, and a scenario
+    that is already ``on_disk`` is left as it stands there.
 
     Returns [] when no app client can be built (no ``client`` fixture ⇒ nothing
     can run ⇒ the caller safely passes through rather than emitting failures).
@@ -1010,20 +1134,46 @@ def _write_integration_suite(
 
     by_story: dict[str, list[ag.AcceptanceScenario]] = {}
     for sc in runnable:
-        story = sc.verifies.split(".")[0] if "." in sc.verifies else sc.verifies
-        by_story.setdefault(story, []).append(sc)
+        by_story.setdefault(sc.verifies.split(".")[0], []).append(sc)
+
+    new = [sc for sc in runnable if not sc.on_disk]
+    replaced = {sc.verifies for sc in new}
+    modules: dict[str, str] = {}
+    taken: set[str] = set()
+    for fname in sorted(os.listdir(out_dir)):
+        if fname.startswith("test_") and fname.endswith(".py"):
+            try:
+                with open(os.path.join(out_dir, fname), encoding="utf-8") as fh:
+                    modules[fname] = fh.read()
+            except (OSError, UnicodeDecodeError):
+                continue
+            taken |= {fn for fn, (ac, _f, _l)
+                      in ag.verifies_by_function(modules[fname]).items()
+                      if ac not in replaced}
+    ag.claim_function_names(new, taken)
 
     written: list[str] = []
     for story, scen in by_story.items():
-        content = ag.render_integration_file(story, scen)
-        fname = f"test_{story.lower().replace('-', '_')}_acceptance.py"
+        fname = ag.suite_file_name(story)
         path = os.path.join(out_dir, fname)
+        fresh = [sc for sc in scen if not sc.on_disk]
         try:
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(content)
+            if fresh:
+                content = ag.merge_integration_scenarios(
+                    modules.get(fname, ""), story, fresh)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
             written.append(path)
         except OSError as exc:
             logger.warning("[acceptance] could not write %s: %s", path, exc)
+            continue
+        for sc in fresh:
+            sc.on_disk = True
+    try:
+        ag.record_criterion_texts(
+            out_dir, {k: v for k, v in (criterion_texts or {}).items() if k in replaced})
+    except OSError as exc:
+        logger.warning("[acceptance] could not note the criteria's texts: %s", exc)
     return written
 
 
@@ -1304,10 +1454,11 @@ def _record_outcomes(
     integ_dir_rel: str,
     runnable: list[ag.AcceptanceScenario],
     *,
-    deferred_before: dict[str, int],
     screen_acs: Optional[set[str]] = None,
 ) -> None:
     """Persist passes (build provenance) + deferrals; clear resolved deferrals.
+
+    A criterion whose test is held back keeps the deferral that says why.
 
     A pass on a criterion in ``screen_acs`` is recorded, so it is not run
     again, and the criterion stays parked until its screen is checked.
@@ -1319,15 +1470,17 @@ def _record_outcomes(
         logger.warning("[acceptance] cannot open DB to record outcomes: %s", exc)
         return
     try:
+        on_record = {d["ac_key"] for d in
+                     story_state.list_acceptance_deferrals(conn, app_name)}
         for o in result.outcomes:
             ac = story_state.get_ac_by_key(conn, app_name, o.ac_key)
-            if ac is None:
+            if ac is None or (o.status == ar.STATUS_DEFERRED_QUARANTINED
+                              and o.ac_key in on_record):
                 continue
             ac_id = int(ac["id"])
             if o.status == ar.STATUS_PASSED:
-                story = o.ac_key.split(".")[0]
                 test_path = os.path.join(
-                    integ_dir_rel, f"test_{story.lower().replace('-', '_')}_acceptance.py")
+                    integ_dir_rel, ag.suite_file_name(o.ac_key.split(".")[0]))
                 story_state.link_test_to_ac(
                     conn, app_name, test_path, ac_id,
                     test_function_name=func_by_ac.get(o.ac_key, ""),
@@ -1403,6 +1556,30 @@ def _persist_screen_deferrals(
         _close(conn)
 
 
+def _persist_untested(
+    workspace: str, app_name: str, ac_keys: set[str],
+) -> dict[str, tuple[str, str]]:
+    """Record criteria no test could be written for, and return them for the
+    batch's result. Nothing said so before: they were in no count at all."""
+    if not ac_keys:
+        return {}
+    why = "no usable test could be written for this criterion"
+    logger.warning("[acceptance] %s: %s", why, sorted(ac_keys))
+    try:
+        conn = story_state.open_story_db(workspace_path=workspace)
+        try:
+            for ac_key in sorted(ac_keys):
+                ac = story_state.get_ac_by_key(conn, app_name, ac_key)
+                if ac is not None:
+                    story_state.record_acceptance_deferral(
+                        conn, app_name, int(ac["id"]), ar.STATUS_DEFERRED_NO_TEST, why)
+        finally:
+            _close(conn)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[acceptance] could not record untested criteria: %s", exc)
+    return {k: (ar.STATUS_DEFERRED_NO_TEST, why) for k in sorted(ac_keys)}
+
+
 def _persist_not_runtime_deferrals(
     workspace: str, app_name: str, not_runtime: dict[str, str],
 ) -> None:
@@ -1470,6 +1647,22 @@ def _park_over_cap(
             ),
             action="quarantined",
         )
+
+
+def _hold_until_built(
+    result: ar.AcceptanceRunResult, written: Optional[list[str]],
+) -> None:
+    """Carry a test that asks for a route of a later story as an expected
+    failure, so that it does not turn the next build red. It is released once
+    the route is there (:func:`_standing_scenarios`)."""
+    for o in result.outcomes:
+        if o.waits_for_route:
+            _rewrite_suite(
+                o.ac_key, written or [],
+                lambda src, key=o.ac_key: ag.quarantine_criterion(
+                    src, key, "waits for a route that is not built yet"),
+                action="held back",
+            )
 
 
 def _unquarantine_passed(
@@ -1554,7 +1747,7 @@ def _acceptance_diagnostics(
 def _locate_ac_test(ac_key: str, written: list[str]) -> tuple[str, int]:
     """``(file, def_line)`` of the generated test verifying ``ac_key``."""
     story = ac_key.rsplit(".AC", 1)[0]
-    fname = f"test_{story.lower().replace('-', '_')}_acceptance.py"
+    fname = ag.suite_file_name(story)
     candidates = [p for p in written if os.path.basename(p) == fname] or list(written)
     for path in candidates:
         try:

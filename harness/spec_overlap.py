@@ -200,14 +200,14 @@ def question(spec_text: str, similarity_percent: int, product_spec: str = "") ->
 
 def parse(content: str) -> list[Proposal]:
     """The proposals in a reply; a row that is not one is skipped."""
-    from harness.spec_check import _salvage_rows
+    from harness.spec_check import salvage_rows
     from harness.trust import strip_code_fences
 
     text = strip_code_fences(content or "")
     try:
         rows = json.loads(text)["overlaps"]
     except (ValueError, KeyError, TypeError):
-        rows = _salvage_rows(text, "overlaps")
+        rows = salvage_rows(text, "overlaps")
     out: list[Proposal] = []
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict):

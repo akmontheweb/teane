@@ -153,7 +153,7 @@ class TestMissingImportPython:
         }
         block = _try_missing_import(diag, str(tmp_path))
         assert block is not None, "single-def workspace should auto-import"
-        assert block.operation in (OperationType.INSERT_AT_BLOCK, OperationType.CREATE_FILE)
+        assert block.operation is OperationType.INSERT_AT_LINE
         if block.operation == OperationType.INSERT_AT_BLOCK:
             assert "from foo.bar import baz" in block.content
         else:
@@ -280,27 +280,13 @@ class TestSecurityBanditB602:
 
 class TestSecurityGitleaks:
 
-    def test_deletes_offending_line(self, tmp_path):
+    @pytest.mark.parametrize("scanner", ["GITLEAKS", "GITLEAKS-FALLBACK"])
+    def test_a_secret_is_left_to_repair(self, tmp_path, scanner):
         src = tmp_path / "config.py"
-        _write(
-            str(src),
-            "DEBUG = True\nAWS_KEY = 'AKIAIOSFODNN7EXAMPLE'\nFOO = 1\n",
-        )
-        diag = {
-            "file": str(src),
-            "line": 2,
-            "error_code": "GITLEAKS:aws-access-key",
-            "message": "[SECURITY HIGH] gitleaks/aws-access-key",
-        }
-        block = _try_security_autofix(diag, str(tmp_path))
-        assert block is not None
-        # Gitleaks now emits REPLACE_LINE_RANGE with empty replace
-        # (line-coordinate based) rather than a substring DELETE_BLOCK —
-        # the old shape left a stray blank line behind and overcounted
-        # when the secret string appeared as a substring of another line.
-        assert block.operation == OperationType.REPLACE_LINE_RANGE
-        assert block.line == 2 and block.end_line == 2
-        assert block.replace == ""
+        _write(str(src), "SIGNING_KEY = 'AKIAIOSFODNN7EXAMPLE'\nuse(SIGNING_KEY)\n")
+        diag = {"file": str(src), "line": 1, "error_code": f"{scanner}:aws-access-key",
+                "message": "[SECURITY HIGH] gitleaks/aws-access-key"}
+        assert _try_security_autofix(diag, str(tmp_path)) is None
 
 
 class TestSecurityTrivy:

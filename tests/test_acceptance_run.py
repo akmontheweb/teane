@@ -6,6 +6,8 @@ Pure — the sandbox runner is a fake callable.
 from __future__ import annotations
 
 from harness.acceptance_gen import AcceptanceScenario
+import pytest
+
 from harness import acceptance_run as ar
 from harness.acceptance_run import (
     STATUS_ATTRIBUTABLE,
@@ -39,7 +41,7 @@ class TestClassify:
 
     def test_404_is_dependency_blocked(self):
         assert ar.classify_acceptance_failure(
-            "assert response.status_code == 200\nE assert 404 == 200") == STATUS_DEFERRED_DEP
+            "assert response.status_code == 200\nE assert 404 == 200", route_missing=True) == STATUS_DEFERRED_DEP
 
     def test_missing_client_fixture_is_dependency_blocked(self):
         assert ar.classify_acceptance_failure("fixture 'client' not found") == STATUS_DEFERRED_DEP
@@ -63,7 +65,7 @@ class TestClassify:
 
     def test_bare_assert_on_404_stays_dependency_blocked(self):
         msg = "assert 404 == 201 +  where 404 = <Response [404 Not Found]>.status_code"
-        assert ar.classify_acceptance_failure(msg) == STATUS_DEFERRED_DEP
+        assert ar.classify_acceptance_failure(msg, route_missing=True) == STATUS_DEFERRED_DEP
 
     def test_indexing_an_envelope_as_a_list_is_test_bug(self):
         # lumina run 11: body[0]['first_name'] against {"birthdays": [...], ...}
@@ -82,14 +84,41 @@ class TestClassify:
         msg = "AssertionError: assert 2 == 1 +  where 2 = len([{'first_name': 'Alice'}, {'first_name': 'Bob'}])"
         assert ar.classify_acceptance_failure(msg) == STATUS_ATTRIBUTABLE
 
-    def test_string_key_error_stays_deferred(self):
-        # Could be a field the app omitted, not a shape the test invented.
-        assert ar.classify_acceptance_failure("KeyError: 'items'") == STATUS_DEFERRED_DEP
+    def test_a_field_the_response_lacks_is_the_apps_fault(self):
+        # A missing field was filed as "a prerequisite is not built yet", so
+        # nobody was ever asked to add it.
+        assert ar.classify_acceptance_failure("KeyError: 'items'") == STATUS_ATTRIBUTABLE
+
+    def test_an_attribute_the_response_object_lacks_is_the_tests_fault(self):
+        assert ar.classify_acceptance_failure(
+            "AttributeError: 'Response' object has no attribute 'data'") == STATUS_TEST_BUG
+
+    def test_a_404_from_a_route_that_exists_is_the_apps_answer(self):
+        msg = "assert 404 == 200 +  where 404 = <Response [404 Not Found]>.status_code"
+        assert ar.classify_acceptance_failure(msg, route_missing=False) == STATUS_ATTRIBUTABLE
+
+    def test_success_where_a_404_was_due_waits_for_nothing(self):
+        msg = "AssertionError: assert 200 == 404 +  where 200 = <Response [200 OK]>.status_code"
+        assert ar.classify_acceptance_failure(msg) == STATUS_ATTRIBUTABLE
 
     def test_dep_wins_over_assertion_when_both_present(self):
         # A 404 assertion must NOT be mistaken for an attributable code defect.
         msg = "AssertionError: assert 404 == 201"
-        assert ar.classify_acceptance_failure(msg) == STATUS_DEFERRED_DEP
+        assert ar.classify_acceptance_failure(msg, route_missing=True) == STATUS_DEFERRED_DEP
+
+    @pytest.mark.parametrize("msg", [
+        "KeyError: 'id'", "KeyError: 0", "StopIteration",
+        "AssertionError: assert False +  where False = <Response [404 Not Found]>.is_success",
+        "AssertionError: assert {404} == {201}",
+        "TypeError: string indices must be integers, not 'str'",
+    ])
+    def test_reading_the_404_of_a_missing_route_waits_for_the_route(self, msg):
+        assert ar.classify_acceptance_failure(msg, route_missing=True) == STATUS_DEFERRED_DEP
+        assert ar.classify_acceptance_failure(msg) != STATUS_DEFERRED_DEP
+
+    def test_a_wrong_value_waits_for_nothing(self):
+        assert ar.classify_acceptance_failure(
+            "assert 1 == 2", route_missing=True) == STATUS_ATTRIBUTABLE
 
 
 # ---------------------------------------------------------------------------
@@ -336,3 +365,27 @@ class TestSummarize:
         assert s["counts"][STATUS_PASSED] == 1
         assert s["counts"][STATUS_ATTRIBUTABLE] == 1
         assert s["passed_acs"] == ["STORY-1.AC-1"]
+
+
+def test_a_cut_summary_row_is_read_from_the_full_message():
+    raw = (
+        "____ test_owners ____\n"
+        "E   assert 404 == 200\n"
+        "E    +  where 404 = <Response [404 Not Found]>.status_code\n"
+        "____ test_chained ____\n"
+        "E   ValueError: first\n"
+        "E   KeyError: 'id'\n"
+        "FAILED tests/acceptance/test_a.py::test_owners - assert 40...\n"
+        "FAILED tests/acceptance/test_a.py::test_chained - KeyError: 'id'\n")
+    owners, chained = ar.parse_pytest_outcomes(raw)
+    assert owners.message.startswith("assert 404 == 200") and "where 404" in owners.message
+    assert chained.message == "KeyError: 'id'"
+
+
+def test_a_criterion_with_two_tests_needs_both():
+    scen = [_int_scen("STORY-1.AC-1", "test_a"), _int_scen("STORY-1.AC-1", "test_b")]
+    result = ar.run_acceptance(scen, ["x"], "/w", runner=lambda p, w: [
+        ar.TestOutcome("t.py::test_a", True, pytest_status="PASSED"),
+        ar.TestOutcome("t.py::test_b", False, "assert 1 == 2", "FAILED")])
+    assert [(o.ac_key, o.status) for o in result.outcomes] == [
+        ("STORY-1.AC-1", STATUS_ATTRIBUTABLE)]

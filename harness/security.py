@@ -27,9 +27,11 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Optional, Sequence
+
+from harness import learned_fixes
 
 logger = logging.getLogger(__name__)
 
@@ -1114,6 +1116,7 @@ _ALWAYS_IGNORE_DIRS: tuple[str, ...] = (
     ".venv", "venv", "node_modules", "vendor", ".git", "__pycache__",
     ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache",
     "build", "dist", "target", ".next", ".nuxt", ".svelte-kit",
+    ".teane",  # what the harness keeps in the workspace
 )
 
 # Multiplier on `max_security_fix_attempts`. When the same finding has
@@ -1141,10 +1144,10 @@ SCANNER_INSTALL_HINTS: dict[str, str] = {
 class SecurityScanPolicy:
     """Config-driven gate policy.
 
-    Loaded from .harness_config.json under ``security_scan``:
+    Loaded from the ``security`` section of config.json:
 
         {
-          "security_scan": {
+          "security": {
             "block_on": ["critical", "high"],
             "warn_on": ["medium"],
             "ignore_below": "low",
@@ -1335,7 +1338,7 @@ def _fallback_secret_scan(workspace_path: str) -> list[SecurityFinding]:
         (r'\b(gh[pousr]_[A-Za-z0-9]{20,})\b', "github-token"),
         (r'\b(AKIA[0-9A-Z]{16})\b', "aws-access-key"),
         (r'\b(eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b', "jwt-token"),
-        (r'-----BEGIN (?:RSA|EC|DSA|OPENSSH|ENCRYPTED) PRIVATE KEY-----', "private-key"),
+        (r'-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----', "private-key"),
         (r'(?:postgres|mysql|mongodb|redis)://[^:]+:[^@\s]+@', "database-connection-string"),
         (r'\b(sk_live_[A-Za-z0-9]{24,})\b', "stripe-live-key"),
         (r'\b(xox[bpras]-[A-Za-z0-9-]{10,})\b', "slack-token"),
@@ -1343,17 +1346,11 @@ def _fallback_secret_scan(workspace_path: str) -> list[SecurityFinding]:
 
     findings: list[SecurityFinding] = []
     ignore_dirs = {".git", "__pycache__", "node_modules", "vendor", "target", "build", "dist", ".tox", ".venv", "venv"}
-    # Files we never scan: .env-style secret files (these intentionally
-    # carry secrets; flagging them creates noise) AND the harness's own
-    # operational files (managed by _is_harness_owned_path so both the
-    # fallback and real-gitleaks code paths share one definition).
-    env_basenames = {".env", ".env.local", ".env.production"}
-
     try:
         for root, dirs, files in os.walk(workspace_path):
             dirs[:] = [d for d in dirs if d not in ignore_dirs and not d.startswith(".")]
-            for filename in files[:100]:
-                if filename in env_basenames or _is_harness_owned_path(filename):
+            for filename in files:
+                if _holds_secrets_by_design(filename):
                     continue
                 filepath = os.path.join(root, filename)
                 try:
@@ -1403,22 +1400,34 @@ async def run_gitleaks_scan(
         status = ScannerStatus.FOUND if findings else ScannerStatus.OK
         return ScannerOutcome(scanner="gitleaks-fallback", status=status, findings=findings)
 
-    cmd = [
-        resolved, "detect",
-        "--source", workspace_path,
-        "--no-git",
-        "--report-format", "json",
-        "--exit-code", "0",  # don't fail on findings; we own the parsing
-    ]
-    exit_code, stdout, stderr = await _run_subprocess_scanner(
-        cmd, timeout_seconds=timeout_seconds, label="gitleaks",
-    )
+    # gitleaks writes its findings to a file and nothing to stdout: without
+    # ``--report-path`` every scan read as clean, secrets or not.
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="teane_gitleaks_") as out_dir:
+        report_path = os.path.join(out_dir, "report.json")
+        cmd = [
+            resolved, "detect",
+            "--source", workspace_path,
+            "--no-git",
+            "--report-format", "json",
+            "--report-path", report_path,
+            "--exit-code", "0",  # don't fail on findings; we own the parsing
+        ]
+        exit_code, _stdout, stderr = await _run_subprocess_scanner(
+            cmd, timeout_seconds=timeout_seconds, label="gitleaks",
+        )
+        try:
+            with open(report_path, encoding="utf-8", errors="replace") as fh:
+                report = fh.read()
+        except OSError:
+            report = ""
 
     if exit_code == -1 and "timed out" in stderr:
         # _run_subprocess_scanner already logged the timeout.
         return ScannerOutcome(scanner="gitleaks", status=ScannerStatus.TIMEOUT, error=stderr)
-    if exit_code != 0 and not stdout.strip():
-        # No output AND non-zero exit = genuine crash, not findings.
+    if not report.strip():
+        # A finished scan always leaves a report, ``[]`` when it is clean.
         logger.warning(
             "[security_scan] gitleaks crashed (exit=%d). Falling back to regex.",
             exit_code,
@@ -1430,8 +1439,17 @@ async def run_gitleaks_scan(
             error=f"gitleaks crashed: {stderr[:200]}",
         )
 
-    findings = _parse_gitleaks_json(stdout)
-    findings = [f for f in findings if not _is_harness_owned_path(f.file)]
+    findings = _in_workspace(_parse_gitleaks_json(report), workspace_path)
+    findings = [f for f in findings if not _holds_secrets_by_design(f.file)]
+    # "generic-api-key" goes by the name and the randomness of any string, so a
+    # test's made-up signing key is one. A provider's own key format still blocks.
+    from harness.graph import _is_test_artifact
+
+    findings = [
+        replace(f, severity="medium")
+        if f.rule_id == "generic-api-key" and _is_test_artifact(f.file) else f
+        for f in findings
+    ]
     # gitleaks has no clean --exclude flag for ad-hoc paths (it wants a
     # full config file). Filter post-hoc so the same exclude_paths list
     # applies uniformly across all four scanners.
@@ -1448,11 +1466,30 @@ async def run_gitleaks_scan(
     )
 
 
+def _in_workspace(
+    findings: list[SecurityFinding], workspace_path: str,
+) -> list[SecurityFinding]:
+    """The findings with workspace-relative paths.
+
+    A scanner given an absolute folder answers with absolute paths, which no
+    ``exclude_paths`` entry matches.
+    """
+    roots = {os.path.abspath(workspace_path), os.path.realpath(workspace_path)}
+    out: list[SecurityFinding] = []
+    for finding in findings:
+        root = next((r for r in roots if finding.file.startswith(r + os.sep)), None)
+        out.append(replace(finding, file=os.path.relpath(finding.file, root))
+                   if root else finding)
+    return out
+
+
 def _path_under_excludes(rel_path: str, exclude_paths: Sequence[str]) -> bool:
     """True when ``rel_path`` is inside one of the excluded directories.
 
     The path comparison is path-component-wise (so ``docs2/x.md`` is NOT
-    excluded by ``docs``) and case-sensitive (workspaces are POSIX-style)."""
+    excluded by ``docs``) and case-sensitive (workspaces are POSIX-style).
+    A dependency or build folder is excluded at any depth: the frontend's
+    ``node_modules`` is under ``client/``."""
     if not rel_path:
         return False
     norm = rel_path.replace("\\", "/").lstrip("/")
@@ -1462,27 +1499,28 @@ def _path_under_excludes(rel_path: str, exclude_paths: Sequence[str]) -> bool:
         prefix = ex.rstrip("/") + "/"
         if norm == ex or norm.startswith(prefix):
             return True
+        if ex in _ALWAYS_IGNORE_DIRS and f"/{prefix}" in norm:
+            return True
     return False
 
 
-# Files the harness owns / writes into the workspace that legitimately
-# carry API keys and similar operator-side state. Centralised here so the
-# fallback scanner (above) and the real-gitleaks post-filter (below) both
-# use the same list. Match on basename so any directory the harness writes
-# them into is covered.
 _HARNESS_OWNED_BASENAMES: frozenset[str] = frozenset({
     ".harness_config.json",
     ".harness_session.lock",
 })
+_ENV_EXAMPLES = (".example", ".sample", ".template", ".dist")
 
 
-def _is_harness_owned_path(rel_path: str) -> bool:
-    """True when ``rel_path`` is one of the harness's own operational
-    files inside the workspace and should NOT be reported by the
-    security scan."""
-    if not rel_path:
-        return False
-    return os.path.basename(rel_path) in _HARNESS_OWNED_BASENAMES
+def _holds_secrets_by_design(rel_path: str) -> bool:
+    """Whether a secret in this file is where it belongs: the harness's own
+    files, and a ``.env``, which ``teane deploy`` fills with generated ones.
+    An ``.env.example`` is for everyone to read and must hold none.
+
+    Both secret scans go by this, the harness's own and gitleaks.
+    """
+    name = os.path.basename(rel_path or "")
+    return name in _HARNESS_OWNED_BASENAMES or (
+        (name == ".env" or name.startswith(".env.")) and not name.endswith(_ENV_EXAMPLES))
 
 
 def _scan_workspace_languages(workspace_path: str) -> tuple[bool, bool, bool]:
@@ -1679,19 +1717,21 @@ async def run_bandit_scan(
         return ScannerOutcome(scanner="bandit", status=ScannerStatus.NOT_INSTALLED)
 
     cmd = [resolved, "-r", "-f", "json", "-ll", "-q"]
-    # Bandit's -x accepts comma-separated paths AND can be passed
-    # multiple times. Use one --exclude per path so a path containing a
-    # literal comma can't silently corrupt the list, and Windows
-    # ``C:\…`` paths aren't reinterpreted. Skip any path that contains
-    # a comma defensively — bandit treats commas as delimiters even in
-    # the single-arg form so embedded commas would still break.
+    # One comma-separated list: of several ``--exclude`` bandit keeps the last,
+    # and it went on to scan node_modules and the virtualenv. A path with a
+    # comma in it cannot be given to it at all.
     abs_excludes = [
-        os.path.join(workspace_path, ex)
+        pattern
         for ex in exclude_paths
         if ex and "," not in ex
+        for pattern in (
+            os.path.join(workspace_path, ex, "*"),
+            *([os.path.join(workspace_path, "*", ex, "*")]
+              if ex in _ALWAYS_IGNORE_DIRS else []),
+        )
     ]
-    for ex in abs_excludes:
-        cmd.extend(["--exclude", ex])
+    if abs_excludes:
+        cmd.extend(["--exclude", ",".join(abs_excludes)])
     cmd.append(workspace_path)
     exit_code, stdout, stderr = await _run_subprocess_scanner(
         cmd, timeout_seconds=timeout_seconds, label="bandit",
@@ -1983,26 +2023,22 @@ def _apply_stuck_suppressions(
     back to the normal escalation instead of looping.
     """
     applied: list[dict[str, Any]] = []
-    seen: set[tuple[str, int]] = set()
+    by_line: dict[tuple[str, int], dict[str, list[str]]] = {}
     for d in diagnostics:
         rel = str(d.get("file") or "")
         line = int(d.get("line") or 0)
-        code = str(d.get("error_code") or "")  # "SCANNER:rule_id"
-        if not rel or line < 1 or ":" not in code:
-            continue
-        scanner, _, rule_id = code.partition(":")
+        scanner, _, rule_id = str(d.get("error_code") or "").partition(":")
         scanner = scanner.lower()
-        if scanner not in ("semgrep", "bandit"):
-            continue  # never auto-suppress secrets / CVEs
-        ext = os.path.splitext(rel)[1].lower()
-        prefix = _SUPPRESS_COMMENT_PREFIX.get(ext)
-        if prefix is None:
-            continue  # unknown language — no safe inline comment
-        key = (rel, line)
-        marker = (
-            f"nosec {rule_id}" if scanner == "bandit"
-            else f"nosemgrep: {rule_id}"
-        )
+        # Never auto-suppress secrets / CVEs, nor in a language with no safe
+        # inline comment.
+        if (not rel or line < 1 or scanner not in ("semgrep", "bandit")
+                or os.path.splitext(rel)[1].lower() not in _SUPPRESS_COMMENT_PREFIX):
+            continue
+        rules = by_line.setdefault((rel, line), {}).setdefault(scanner, [])
+        if rule_id not in rules:
+            rules.append(rule_id)
+    for (rel, line), by_scanner in by_line.items():
+        prefix = _SUPPRESS_COMMENT_PREFIX[os.path.splitext(rel)[1].lower()]
         abs_path = os.path.join(workspace_path, rel)
         try:
             with open(abs_path, "r", encoding="utf-8") as fh:
@@ -2013,20 +2049,29 @@ def _apply_stuck_suppressions(
             continue
         body = lines[line - 1].rstrip("\n")
         newline = "\n" if lines[line - 1].endswith("\n") else ""
-        if key in seen or "nosemgrep" in body or "nosec" in body:
-            applied.append({"file": rel, "line": line, "scanner": scanner,
-                            "rule_id": rule_id, "already": True})
+        marked = [{"file": rel, "line": line, "scanner": scanner, "rule_id": rule}
+                  for scanner, rules in by_scanner.items() for rule in rules]
+        if "nosemgrep" in body or "nosec" in body:
+            applied.extend({**m, "already": True} for m in marked)
             continue
-        lines[line - 1] = f"{body}  {prefix} {marker}{newline}"
+        # One mark per scanner. Bandit's goes first: semgrep reads everything
+        # after its own as rule ids.
+        for scanner, mark in (("bandit", "nosec "), ("semgrep", "nosemgrep: ")):
+            if scanner in by_scanner:
+                body += f"  {prefix} {mark}{', '.join(by_scanner[scanner])}"
+        lines[line - 1] = body + newline
         try:
             with open(abs_path, "w", encoding="utf-8") as fh:
                 fh.writelines(lines)
         except OSError:
             continue
-        seen.add(key)
-        applied.append({"file": rel, "line": line, "scanner": scanner,
-                        "rule_id": rule_id})
+        applied.extend(marked)
     return applied
+
+
+def _finding_key(diagnostic: dict[str, Any]) -> str:
+    """One finding across scans: repair moves the line it is on."""
+    return f"{diagnostic.get('file') or ''}|{diagnostic.get('error_code') or ''}"
 
 
 async def security_scan_node(state: dict[str, Any]) -> dict[str, Any]:
@@ -2051,10 +2096,10 @@ async def security_scan_node(state: dict[str, Any]) -> dict[str, Any]:
     NOT count as a clean pass — log + continue, the user can rerun
     with stricter config when they understand why.
 
-    Configuration via .harness_config.json::
+    Configuration: the ``security`` section of config.json::
 
         {
-          "security_scan": {
+          "security": {
             "enabled": true,
             "block_on": ["critical", "high"],
             "warn_on": ["medium"],
@@ -2151,7 +2196,7 @@ async def security_scan_node(state: dict[str, Any]) -> dict[str, Any]:
             not_installed.append(raw.scanner)
             continue
         ran_clean.append(raw.scanner)
-        all_findings.extend(raw.findings)
+        all_findings.extend(_in_workspace(raw.findings, workspace_path))
 
     # Partition by policy: block (route to repair), warn (log), drop.
     block, warn = apply_policy(all_findings, policy)
@@ -2179,6 +2224,12 @@ async def security_scan_node(state: dict[str, Any]) -> dict[str, Any]:
             for w in warn[:25]  # cap warn-list snapshot
         ],
     }
+    # What was silenced stays on record through the scans that follow.
+    _before = (state.get("node_state") or {}).get("security_scan")
+    stuck_suppressed = list(
+        (_before.get("stuck_suppressed") if isinstance(_before, dict) else None) or [])
+    if stuck_suppressed:
+        summary["stuck_suppressed"] = stuck_suppressed
 
     if not block:
         if warn:
@@ -2195,22 +2246,37 @@ async def security_scan_node(state: dict[str, Any]) -> dict[str, Any]:
                 "Treat as INCOMPLETE coverage, not as a pass.",
                 [name for name, _ in crashed], timed_out,
             )
-        return {
+        passed: dict[str, Any] = {
             "node_state": {
                 "security_scan": {"passed": True, **summary},
             },
         }
+        counters = dict(state.get("loop_counter") or {})
+        if counters.get("security"):
+            counters["security"] = 0  # nothing is at its limit any more
+            passed["loop_counter"] = counters
+        if counters.get(learned_fixes.KEY):
+            from harness.graph import learn_from_gate
+            learn_from_gate(
+                state, counters, learned_fixes.SECURITY, scanners=ran_clean)
+            passed["loop_counter"] = counters
+        return passed
 
     # Findings to block on. Route to patching via compiler_errors.
+    # ``security_tries`` is the repair rounds each finding has had, ``security``
+    # the most any finding still here has had, and ``security_scans`` the scans
+    # that found something, which the router's hard ceiling bounds.
     loop_counter = dict(state.get("loop_counter") or {})
-    loop_counter["security"] = loop_counter.get("security", 0) + 1
+    loop_counter["security_scans"] = int(loop_counter.get("security_scans") or 0) + 1
+    loop_counter["security"] = 0
+    tries: dict[str, int] = dict(loop_counter.get("security_tries") or {})
     max_attempts = int(sec_cfg.get("max_security_fix_attempts", 2))
 
     diagnostics = _findings_to_diagnostics(block)
 
     # --- Deterministic autofix pass (R3) ---
     # Attempt to resolve known-safe security findings (bandit B201/B602,
-    # gitleaks line removal, trivy dep-vuln bumps with FixedVersion)
+    # trivy dep-vuln bumps with FixedVersion)
     # without spending an LLM call. Anything still unhandled falls
     # through to the LLM-driven repair loop exactly as before.
     from harness.autofix import apply_autofixes, autofix_system_message
@@ -2234,7 +2300,7 @@ async def security_scan_node(state: dict[str, Any]) -> dict[str, Any]:
     # If the autofix pass cleared every blocking finding, the gate passes
     # for this round — but the fixes EDITED SOURCE on a workspace that was
     # green when it reached this node, and nothing downstream re-compiles it.
-    # Removing a secret-bearing line, bumping a pinned dependency, or
+    # Bumping a pinned dependency or
     # rewriting a subprocess call can all break the build, and until now that
     # breakage could ship: the only re-verify path in
     # ``route_after_security_scan`` is the ``pre_exit_verify`` branch, which
@@ -2247,7 +2313,8 @@ async def security_scan_node(state: dict[str, Any]) -> dict[str, Any]:
     # ``autofix_needs_reverify`` makes it true: the router sends this back to
     # compiler_node, exactly as ``repatched`` does for code_review's
     # re-patch. compiler_node clears the flag on the next pass, so one batch
-    # of autofixes buys exactly one re-verify and the path cannot loop. The
+    # of autofixes buys exactly one re-verify, and the router's hard ceiling
+    # ends the case where repair keeps undoing the fix. The
     # files also go into ``pending_mutations`` so the opt-in pre-exit check
     # sees them for the first time.
     if applied_fixes and not unhandled_diagnostics:
@@ -2277,57 +2344,72 @@ async def security_scan_node(state: dict[str, Any]) -> dict[str, Any]:
     # Otherwise hand the unhandled tail to the LLM repair path.
     diagnostics = unhandled_diagnostics
 
-    # Last-resort escape: once the LLM repair loop has exhausted its attempts
-    # on these findings, thrashing to the HITL hard ceiling and abandoning an
-    # otherwise-green build is worse than silencing the specific rule@line and
-    # surfacing it for human audit — the same "unfixable → escalate, don't
-    # thrash" philosophy as the UNSATISFIABLE_TEST escape (8014620). Only fires
-    # for suppressible scanners (semgrep/bandit); secrets/CVEs are never
-    # auto-silenced. Gated by ``security.suppress_stuck_findings`` (default
-    # True). ``newly`` guards against a suppression that isn't taking effect
-    # (already-marked line still flagged) — in that case fall through to the
-    # normal escalation rather than loop (lumina 019fed44: a semgrep raw-query
-    # false positive on a hardcoded-column dynamic UPDATE abandoned the build).
-    if (
-        loop_counter["security"] >= max_attempts
-        and bool(sec_cfg.get("suppress_stuck_findings", True))
-        and diagnostics
-    ):
-        suppressed = _apply_stuck_suppressions(diagnostics, workspace_path)
-        newly = [s for s in suppressed if not s.get("already")]
+    # Last-resort escape: a finding that has had every repair round it gets is
+    # silenced at its line and surfaced for human audit, instead of thrashing
+    # to the HITL hard ceiling and abandoning an otherwise-green build. Only for
+    # suppressible scanners (semgrep/bandit): secrets and CVEs are never
+    # silenced and keep the gate shut. Gated by
+    # ``security.suppress_stuck_findings`` (default True).
+    worn_out = [d for d in diagnostics if tries.get(_finding_key(d), 0) >= max_attempts]
+    if worn_out and bool(sec_cfg.get("suppress_stuck_findings", True)):
+        # An already-marked line that is still flagged is left to escalate:
+        # marking it again changes nothing (lumina 019fed44).
+        newly = [s for s in _apply_stuck_suppressions(worn_out, workspace_path)
+                 if not s.get("already")]
         if newly:
+            silenced = {(s["file"], s["line"], f"{s['scanner'].upper()}:{s['rule_id']}")
+                        for s in newly}
+            if loop_counter.get(learned_fixes.KEY):
+                loop_counter[learned_fixes.KEY] = learned_fixes.given_up(
+                    loop_counter[learned_fixes.KEY], worn_out)
             for sf in sorted({s["file"] for s in newly}):
                 if sf not in autofix_modified_files:
                     autofix_modified_files.append(sf)
+            diagnostics = [
+                d for d in diagnostics
+                if (d["file"], d["line"], d["error_code"]) not in silenced]
+            summary["stuck_suppressed"] = stuck_suppressed + newly
             logger.warning(
-                "[security_scan_node] Security fix loop exhausted (%d/%d) on "
-                "%d finding(s); applied %d SCOPED inline suppression(s) and "
-                "PASSING for human audit rather than abandoning the build: %s",
-                loop_counter["security"], max_attempts, len(diagnostics),
-                len(newly),
+                "[security_scan_node] %d finding(s) survived %d repair round(s); "
+                "applied SCOPED inline suppression(s) for human audit rather than "
+                "abandoning the build: %s. %d finding(s) remain.",
+                len(newly), max_attempts,
                 ", ".join(
                     f"{s['scanner']}/{s['rule_id']}@{s['file']}:{s['line']}"
                     for s in newly[:8]
-                ),
+                ), len(diagnostics),
             )
-            return {
-                "modified_files": autofix_modified_files,
-                "loop_counter": loop_counter,
-                "node_state": {
-                    "security_scan": {
-                        "passed": True,
-                        "stuck_suppressed": newly,
-                        "autofix_applied": len(applied_fixes),
-                        **summary,
+            if not diagnostics:
+                # The next scan says whether the gate passes: whether the marks
+                # took, and what the cap on findings per round left unseen.
+                return {
+                    "modified_files": autofix_modified_files,
+                    "loop_counter": loop_counter,
+                    "node_state": {
+                        "security_scan": {
+                            "passed": True,
+                            "autofix_applied": len(applied_fixes),
+                            "autofix_needs_reverify": True,
+                            "autofix_files": sorted({s["file"] for s in newly}),
+                            **summary,
+                        },
                     },
-                },
-            }
+                }
+
+    _left = {(d["file"], d["line"], d["error_code"]) for d in diagnostics}
+    block = [f for f, d in zip(block, _findings_to_diagnostics(block))
+             if (d["file"], d["line"], d["error_code"]) in _left]
+    loop_counter["security"] = max(tries.get(_finding_key(d), 0) for d in diagnostics)
+    for key in {_finding_key(d) for d in diagnostics}:
+        tries[key] = tries.get(key, 0) + 1
+    loop_counter["security_tries"] = tries
+    attempt = loop_counter["security"] + 1
 
     logger.warning(
         "[security_scan_node] %d blocking finding(s) (warn=%d, dropped=%d). "
-        "Security fix attempt %d/%d.",
+        "Repair rounds had: %d/%d.",
         len(block), len(warn),
-        len(all_findings) - len(block) - len(warn),
+        len(all_findings) - summary["block_count"] - len(warn),
         loop_counter["security"], max_attempts,
     )
 
@@ -2338,7 +2420,7 @@ async def security_scan_node(state: dict[str, Any]) -> dict[str, Any]:
         by_scanner.setdefault(f.scanner, []).append(f)
     status_lines = [
         f"[Security Scan] {len(block)} blocking finding(s) detected "
-        f"(attempt {loop_counter['security']}/{max_attempts}):",
+        f"(repair rounds had: {loop_counter['security']}/{max_attempts}):",
     ]
     for scanner, items in by_scanner.items():
         status_lines.append(f"  {scanner} ({len(items)}):")
@@ -2392,7 +2474,7 @@ async def security_scan_node(state: dict[str, Any]) -> dict[str, Any]:
         "node_state": {
             "security_scan": {
                 "passed": False,
-                "attempt": loop_counter["security"],
+                "attempt": attempt,
                 "max_attempts": max_attempts,
                 "autofix_applied": len(applied_fixes),
                 **summary,

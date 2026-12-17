@@ -491,7 +491,8 @@ class TestSecurityScanNode:
         })
         assert result["node_state"]["security_scan"]["passed"] is False
         assert result["node_state"]["security_scan"]["block_count"] == 1
-        assert result["loop_counter"]["security"] == 1
+        assert result["loop_counter"]["security"] == 0  # repair rounds it has had
+        assert result["loop_counter"]["security_scans"] == 1
         assert len(result["compiler_errors"]) == 1
         assert "BANDIT:B201" in result["compiler_errors"][0]["error_code"]
         assert "CWE-94" in result["compiler_errors"][0]["message"]
@@ -1135,7 +1136,7 @@ class TestScannerExcludeFlagWiring:
         assert "--exclude" not in capture_cmd["cmd"]
 
     @pytest.mark.asyncio
-    async def test_bandit_passes_one_exclude_per_path(
+    async def test_bandit_gets_one_list_of_excludes(
         self, capture_cmd, monkeypatch,
     ):
         # Bandit only runs when .py files are detected; stub that out so
@@ -1150,16 +1151,9 @@ class TestScannerExcludeFlagWiring:
             exclude_paths=("docs", "product_spec"),
         )
         cmd = capture_cmd["cmd"]
-        # Bandit now receives one ``--exclude <path>`` per excluded
-        # directory. The previous "comma-joined absolute paths into a
-        # single -x" shape silently dropped paths containing commas and
-        # corrupted Windows ``C:\…`` paths.
-        excludes = [
-            cmd[i + 1] for i, v in enumerate(cmd) if v == "--exclude"
-        ]
-        assert "/ws/docs" in excludes
-        assert "/ws/product_spec" in excludes
-        assert len(excludes) == 2
+        # Of several ``--exclude`` bandit keeps only the last.
+        assert cmd.count("--exclude") == 1
+        assert cmd[cmd.index("--exclude") + 1] == "/ws/docs/*,/ws/product_spec/*"
 
     @pytest.mark.asyncio
     async def test_bandit_no_excludes_omits_exclude_flag(
@@ -1204,7 +1198,9 @@ class TestScannerExcludeFlagWiring:
         ])
 
         async def fake_run(cmd, timeout_seconds=15, label="scanner"):
-            return 0, gitleaks_json, ""
+            with open(cmd[cmd.index("--report-path") + 1], "w") as fh:
+                fh.write(gitleaks_json)
+            return 0, "", ""
 
         monkeypatch.setattr(sec, "_run_subprocess_scanner", fake_run)
         monkeypatch.setattr(sec, "shutil", _StubShutil())
@@ -1243,7 +1239,8 @@ class TestRouterHardCeiling:
             cfg["hard_security_loop_ceiling"] = hard_ceiling
         return {
             "budget_remaining_usd": 5.0,
-            "loop_counter": {"security": attempts},
+            "loop_counter": {"security": min(attempts, max_attempts),
+                             "security_scans": attempts},
             "security_scan_config": cfg,
             "compiler_errors": [
                 {"file": "x.py", "line": 1, "message": "stub"}
@@ -1351,6 +1348,17 @@ class TestApplyStuckSuppressions:
         )
         assert applied == []          # neither suppressed
         assert p.read_text() == original  # file untouched
+
+    def test_one_line_takes_every_mark_it_needs(self, tmp_path):
+        from harness.security import _apply_stuck_suppressions
+        p = tmp_path / "routes.py"
+        p.write_text("run(q)\n")
+        applied = _apply_stuck_suppressions([
+            self._diag("routes.py", 1, "semgrep", "py.raw"),
+            self._diag("routes.py", 1, "bandit", "B608"),
+            self._diag("routes.py", 1, "semgrep", "py.sqli")], str(tmp_path))
+        assert p.read_text() == "run(q)  # nosec B608  # nosemgrep: py.raw, py.sqli\n"
+        assert len(applied) == 3 and not any(a.get("already") for a in applied)
 
     def test_already_suppressed_line_reports_already(self, tmp_path):
         from harness.security import _apply_stuck_suppressions

@@ -241,6 +241,17 @@ def _read_text(path: str) -> Optional[str]:
         return None
 
 
+def _is_module(target: str) -> bool:
+    """Whether an import without an extension names something: ``./App`` is
+    ``App.tsx``, ``./pages`` is ``pages/index.ts``, and TypeScript writes
+    ``./api.js`` for ``api.ts``."""
+    bases = [target, os.path.join(target, "index")]
+    stem, ext = os.path.splitext(target)
+    if ext in _JS_EXTS:
+        bases.append(stem)
+    return any(os.path.isfile(base + e) for base in bases for e in (*_JS_EXTS, ".json", ".d.ts"))
+
+
 def scan_web_asset_references(
     workspace_path: str,
     changed_files: Optional[list[str]] = None,
@@ -312,7 +323,8 @@ def scan_web_asset_references(
                 continue
             if target_rel.startswith(".."):
                 continue
-            if os.path.exists(target_abs):
+            if os.path.exists(target_abs) or (
+                    ext in _JS_EXTS and _is_module(target_abs)):
                 continue
             suggested = _suggest_path(clean_ref, basename_index)
             diagnostics.append(AssetRefDiagnostic(

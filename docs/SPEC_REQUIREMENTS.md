@@ -124,6 +124,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a message containing `sk-...` (OpenAI key format), it is replaced with `[REDACTED:sha256:xxxx]`.
   - Given a message containing `ghp_...` (GitHub token), it is replaced.
   - Given a message with no secrets, it passes through unchanged.
+  - Given `password = Field(...)`, `token: str` or `api_key = os.environ["KEY"]`, the line passes through unchanged; given `api_key = "<20 or more random characters>"`, only the value is replaced.
 
 ### FR-011: Git Lifecycle Management
 - **Description:** Every harness session MUST create an isolated `agent/patch-{session_id[:8]}` branch. On build success, changes are committed. On failure, the branch is deleted and the working tree is rolled back.
@@ -171,6 +172,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a corrupted checkpoint blob, `cmd_resume` exits with an operator-readable message offering fresh-start / restore-backup / purge-session options.
   - Given a checkpoint stamped with a future schema version, `cmd_resume` refuses with an upgrade-or-purge message.
   - Given a non-existent session ID, resume exits with error code 1.
+  - `teane resume` takes `--force-lock` and the `--hitl-*` flags of the command that began the run, applies the `hitl`, `security` and other sections of config.json as they are now, and at its end does what a first run does (`cli._finish_run`): reports, change requests put away, completion marker.
   - Given a prompt containing an API-key-shaped secret, the byte sequence is absent from the on-disk SQLite checkpoint blob.
 
 ### FR-017: Read-Only Status Inspection
@@ -190,7 +192,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a session whose log file cannot be removed (permissions, race), the checkpoint deletion still completes and the failure is logged at WARNING.
 
 ### FR-019: Lint Gate (Deterministic Format Verification)
-- **Description:** Before each build, modified files MUST be auto-formatted and linted using language-specific tools. Lintgate ships specs for `.py` / `.pyi` (ruff), `.ts` / `.tsx` / `.js` / `.jsx` / `.css` / `.html` / `.json` / `.yaml` / `.yml` / `.md` (prettier), and `.java` (google-java-format). Lint errors are surfaced in the build output. By default, formatting only runs on files actually patched this session (`lintgate.format_modified_files=false`); linters run on all modified files.
+- **Description:** Before each build, modified files MUST be auto-formatted and linted using language-specific tools. Lintgate ships specs for `.py` / `.pyi` (ruff), `.ts` / `.tsx` / `.js` / `.jsx` / `.css` / `.html` / `.json` / `.yaml` / `.yml` / `.md` (prettier), and `.java` (google-java-format). These tools MUST NOT load code or a config that can name code from the workspace, and MUST NOT be given API keys. Lint errors are surfaced in the build output; one about a file that has changed since is not shown to repair. By default, formatting only runs on files actually patched this session (`lintgate.format_modified_files=false`); linters run on all modified files.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given modified `.py` files, ruff format + ruff check are executed.
@@ -214,10 +216,16 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given containers are starting, health polling confirms readiness within `build.verify_timeout_seconds`.
 
 ### FR-022: Security Scanning Gate
-- **Description:** After successful build, the system MUST run gitleaks (secret detection) and bandit/semgrep (SAST) on the workspace. Findings route to patching for fix, with a limit of 2 security fix attempts.
+- **Description:** After successful build, the system MUST run gitleaks (secret detection) and bandit/semgrep (SAST) on the workspace. Findings route to patching for fix, with at most `security.max_security_fix_attempts` (2) repair rounds for each finding.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
-  - Given a workspace with hardcoded secrets, gitleaks detects them.
+  - Given a workspace with hardcoded secrets, gitleaks detects them; a scan that leaves no report is not a clean one. A secret goes to repair, never to a deterministic fix.
+  - Given gitleaks' `generic-api-key` in a test file, it is a warning; a provider's key format blocks there too.
+  - Given a repair that keeps undoing a deterministic security fix, the run stops at the hard ceiling.
+  - Given a semgrep or bandit finding that outlived its rounds and a secret found beside it, the finding is silenced at its line and the secret still keeps the gate shut. A finding that was silenced passes the gate only after another scan.
+  - Given a finding that first appears after others used up their rounds, it gets its own.
+  - Given config.json's `security` section, its thresholds, scanners, allowlist and attempt limit are the ones the scan of a new or resumed build uses.
+  - Given a dependency or build folder at any depth (`client/node_modules`), no scanner reports on it.
   - Given security findings and < 2 prior security fix attempts, the system routes to patching_node.
   - Given 2 failed security fix attempts, HITL is triggered.
 
@@ -300,7 +308,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a green pytest + ruff-check run on all blocking targets, the workflow reports `success`.
 
 ### FR-032: Cost-Metrics Aggregation (`teane metrics`)
-- **Description:** The CLI MUST expose `teane metrics`, which reads `<id>.jsonl` plus rotated backups (`<id>.jsonl.*`) under `logging.log_dir`, aggregates `llm_call` cost / tokens, counts tracked failure events (`token_budget_exhausted`, `llm_empty_response`, `llm_circuit_open`, `sandbox_start_failed`, `hitl_gate_blocked`), computes a trailing-window burn-rate in USD/min, and projects exhaustion against `token_budget.hard_cap_usd`. Flags: `--session-id`, `--all`, `--json`, `--prometheus`, `--output` (path or `-` for stdout), `--window-minutes`. Human-readable output goes to stdout; machine-readable outputs (`--json` / `--prometheus`) write atomically (`<dest>.tmp` → `os.replace`) into `metrics.metrics_dir` (default `~/.harness/metrics/`).
+- **Description:** The CLI MUST expose `teane metrics`, which reads `<id>.jsonl` plus rotated backups (`<id>.jsonl.*`) under `logging.log_dir`, aggregates `llm_call` cost / tokens, counts tracked failure events (`token_budget_exhausted`, `llm_empty_response`, `sandbox_start_failed`, `hitl_gate_blocked`), computes a trailing-window burn-rate in USD/min, and projects exhaustion against `token_budget.hard_cap_usd`. Flags: `--session-id`, `--all`, `--json`, `--prometheus`, `--output` (path or `-` for stdout), `--window-minutes`. Human-readable output goes to stdout; machine-readable outputs (`--json` / `--prometheus`) write atomically (`<dest>.tmp` → `os.replace`) into `metrics.metrics_dir` (default `~/.harness/metrics/`).
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given a session log with three `llm_call` records (cost $0.10, $0.20, $0.05), `teane metrics --session-id <id>` prints `Total cost: $0.3500` and a non-zero burn rate.
@@ -337,18 +345,20 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - **Acceptance Criteria:**
   - Given three consecutive empty responses, `EmptyLLMResponseError` is raised and the `llm_empty_response` event is recorded.
   - Given an empty-then-successful sequence, the call returns the second content without raising.
+  - Every empty reply is charged to the session and to the budget, also when the call ends in an error or at the fallback model.
 
-### FR-037: Rate-Limit Circuit Breaker
-- **Description:** The gateway MUST track HTTP 429 / 5xx failures in a 5-minute sliding window. When the count reaches 3, `_circuit_is_open()` MUST return True and the next `dispatch()` MUST force `force_local=True` (Ollama). A WARNING with the cooldown duration MUST be logged when the breaker opens.
+### FR-037: An Overloaded Provider Is Waited For
+- **Description:** When a provider answers HTTP 429 or 5xx after the fast retries, the gateway MUST ask again with the `infra.*` backoff for `infra.in_place_wait_seconds`, and MUST then suspend the session (FR-091, kind `provider_overloaded`). It MUST NOT divert the call to a local model, nor change the model because the budget is low.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
-  - Given 3 rate-limit failures within 5 minutes, the next call is routed to the local Ollama backend.
-  - Given the window expiring, subsequent failures restart the count.
+  - Given a provider that answers 503 for part of the window and then recovers, the call returns the provider's answer.
+  - Given a provider that answers 429 for the whole window, `Gateway.dispatch` raises `InfrastructureUnavailable(kind="provider_overloaded")`.
 
 ### FR-038: Workspace Single-Writer Lock
 - **Description:** `cmd_run` MUST acquire an `fcntl.flock(LOCK_EX | LOCK_NB)` on `<workspace>/.harness_session.lock` at startup. On `BlockingIOError` (another session holds the lock), the CLI MUST exit 1 unless `--force-lock` is passed; with `--force-lock`, a WARNING MUST be logged and the lock acquired. The handle MUST be pinned in a module-level slot so the OS holds the lock for the process lifetime. Platforms without `fcntl` (native Windows) MUST log a DEBUG message and skip locking.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
+  - Given `--new-build true`, the workspace reset keeps the lock file, so a second run started while this one builds is still refused.
   - Given two `teane run` invocations against the same workspace, the second exits with a clear "lock held by PID X" message.
   - Given `--force-lock`, the second invocation proceeds after logging a WARNING.
   - Given a Windows native run, lock acquisition is skipped without error.
@@ -669,6 +679,8 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given an error fixed by the second of two edits, the stored fix is the second edit, and the next build with the same error is shown it in its first repair round.
   - Given an error that came back, the edit after which it had first disappeared is not stored.
   - Given an acceptance gap whose repair rounds ran out, nothing is stored for it when the batch is sealed.
+  - Given a security finding, the green build after its repair stores nothing; the next clean scan does, unless the change only silenced the scanner.
+  - Given an edit that broke an import and so hid the failing test, that edit is not stored as the test's fix.
   - Given failing tests that were parked, or a session that was resumed, nothing is stored for what was failing.
   - Given an error whose text would match unrelated failures (`assert 3 == 2`, a 500), nothing is stored or looked up.
   - Given an unusable store file, the build runs as if nothing had been learned and one warning is logged per attempt.
@@ -700,6 +712,8 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - **Acceptance Criteria:**
   - Given a patcher round that rejects an INSERT_AT_BLOCK on a non-existent file, the next LLM system message contains the file path AND the "use CREATE_FILE" directive.
   - Given a mixed rejection round (search miss + file missing), the LLM sees a per-file classification tag on each entry, capped at 5 entries.
+  - Given a batch in which one edit of a file fails, the edits of that file that do not depend on it are applied, and the report says which were rolled back.
+  - Given a deletion whose target text is not found, it is reported as missed and not as already done.
   - Given `patching_node` and `repair_node` in the same session, both nodes emit status messages via `compose_patch_feedback` — the helper is not duplicated.
 
 ### FR-080: Line-Coverage Gate for Generated Apps (Operator-Configurable)
@@ -807,18 +821,20 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a Python workspace, the skill text is part of the loaded skills; given a workspace with no Python tag it is not.
 
 ### FR-091: Infrastructure Failures Suspend the Session Instead of Being Repaired
-- **Description:** A failure caused by the machine, the network or the LLM account — DNS/connectivity, a full or read-only disk, a stopped Docker daemon, a provider 401/402, the host sleeping — MUST NOT be presented to the repair model, MUST NOT consume a repair round, and MUST NOT open a HITL menu. It MUST be waited out in place for `infra.in_place_wait_seconds` (probing with backoff) and, if it does not clear, MUST suspend the session: commit the checkpoint, leave the workspace unchanged, write a marker under `infra.marker_dir`, log one message naming the cause, the probe evidence and the exact `teane resume` command, and exit `infra.suspend_exit_code` (default 75). `teane resume` MUST probe the recorded cause first and refuse while it persists, or wait under `--wait-for-infra`. A signature that is only plausibly infrastructure MUST be confirmed by an active probe; a failure the probe does not corroborate (a bad version pin, failing tests) stays an ordinary failure.
+- **Description:** A failure caused by the machine, the network or the LLM account — DNS/connectivity, a full or read-only disk, a stopped Docker daemon, a provider 401/402, a provider that keeps answering 429/5xx, the host sleeping — MUST NOT be presented to the repair model, MUST NOT consume a repair round, and MUST NOT open a HITL menu. It MUST be waited out in place for `infra.in_place_wait_seconds` (probing with backoff) and, if it does not clear, MUST suspend the session: commit the checkpoint, leave the workspace unchanged, write a marker under `infra.marker_dir`, log one message naming the cause, the probe evidence and the exact `teane resume` command, and exit `infra.suspend_exit_code` (default 75). `teane resume` MUST probe the recorded cause first and refuse while it persists, or wait under `--wait-for-infra`. A signature that is only plausibly infrastructure MUST be confirmed by an active probe; a failure the probe does not corroborate (a bad version pin, failing tests) stays an ordinary failure.
 - **Priority:** Must Have
 - **Acceptance Criteria:**
   - Given sandbox output containing `dns error` and a network probe that never succeeds, `SandboxExecutor.run` raises `InfrastructureUnavailable(kind="network")` and no `PROD_IMPORT_SMOKE` diagnostic is produced.
   - Given the same output and a probe that succeeds on its second attempt, the command is re-run and its result returned.
+  - Given an application that cannot resolve the host in its own database URL, or that writes to a read-only path, while the machine's network and disk are fine, the failure is returned to repair unchanged.
   - Given uv output for a nonexistent version pin, or a failing pytest session that mentions `Connection refused`, the failure is returned to repair unchanged.
   - Given a persistent `ConnectError` from the provider and no reachable fallback, `Gateway.dispatch` raises `InfrastructureUnavailable`; given HTTP 401/402 it raises `InfrastructureUnavailable(kind="provider_account")`; given HTTP 404 it still raises `HarnessConfigError`.
   - Given a hung read while the network probe fails, the dispatch is infrastructure; given the same read on a healthy network it is not.
   - Given `ENOSPC` from the patcher's atomic write, or free space below `infra.min_free_disk_mb`, the session suspends with `kind="disk"`.
   - Given a suspended session, `teane resume` exits with `infra.suspend_exit_code` while the probe fails, clears the marker and proceeds once it passes, and with `--wait-for-infra` waits instead of refusing.
   - Given a provider call that is open when the wall clock advances by more than `infra.clock_jump_seconds` with no monotonic advance, the call is cancelled and re-sent as a connection failure.
-  - Given a LangGraph run that raises `InfrastructureUnavailable` in a node, resuming from the checkpoint re-runs that node and no earlier node.
+  - Given a LangGraph run that raises `InfrastructureUnavailable` in a node, resuming from the checkpoint re-runs that node and no earlier node, and the budget is charged for what the interrupted node had spent.
+  - Given several calls in flight at once, one that ends in `InfrastructureUnavailable` suspends the run; it is not counted as one failed call among the others.
 
 ### FR-092: Tool Calls and Tool Results Always Pair Up in a Dispatched History
 - **Description:** A conversation history sent to any provider MUST have every assistant `tool_use` answered by a `tool_result` in the next message, and no `tool_result` without its call. A compaction that keeps an assistant turn but drops the results that followed it MUST render that turn's tool calls as text (`graph._detach_tool_blocks`). `Gateway.dispatch` MUST heal any history that still violates the invariant (`gateway._heal_tool_pairing`): an unanswered call gets an explicit placeholder result, an unmatched result is dropped, and a well-formed history is returned unchanged.
@@ -1017,7 +1033,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - Cost-metrics aggregation (`teane metrics`) with human / JSON / Prometheus output, sliding-window burn rate, and projected exhaustion against `token_budget.hard_cap_usd`
 - Per-session JSONL log file with `RotatingFileHandler` (10 MB × 5 backups by default), configurable via `logging.max_bytes` / `logging.backup_count`
 - fcntl-based workspace lock (`.harness_session.lock`) preventing concurrent sessions on the same workspace; `--force-lock` for stale-lock recovery
-- Pre-flight LLM-budget refusal (`BudgetTooLowError`), empty-response retry with `EmptyLLMResponseError` route-to-HITL short-circuit, and a rate-limit circuit breaker that diverts to local Ollama after 3 hits in 5 min
+- Pre-flight LLM-budget refusal (`BudgetTooLowError`), empty-response retry with `EmptyLLMResponseError` route-to-HITL short-circuit, and waiting for an overloaded provider
 - Structured failure-event catalogue (`log_failure(name, **fields)`)
 - Lint gate with auto-detected formatters per language (Python, Java, JS/TS, markdown, YAML, JSON, HTML, CSS)
 - Multi-variant speculative compilation in parallel git worktrees
@@ -1127,7 +1143,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - **Token budget exhausted:** Gateway raises `RuntimeError` and emits `token_budget_exhausted` event.
 - **Pre-flight budget too low for next call:** Gateway raises `BudgetTooLowError` without contacting the provider; emits a WARNING.
 - **LLM returns empty content:** Gateway retries up to 2x; on exhaustion raises `EmptyLLMResponseError` and emits `llm_empty_response`. `repair_node` sets `llm_silent=True`; the graph short-circuits to HITL.
-- **Rate-limit circuit opens:** After 3 HTTP 429/5xx failures in 5 minutes, gateway diverts the next call to `force_local=True` (Ollama) and logs a WARNING.
+- **Provider overloaded (HTTP 429/5xx after retries):** the gateway waits for it, then suspends the session (FR-037).
 - **Workspace lock held by another session:** `cmd_run` exits 1 with a "lock held by PID X" message unless `--force-lock` is passed.
 - **Checkpoint corrupted:** `cmd_resume` raises `CheckpointCorruptedError`; the operator is offered fresh-start / restore-backup / purge-session options.
 - **Checkpoint schema mismatch:** `cmd_resume` raises `CheckpointSchemaMismatchError` and refuses to load if the stamped `_harness_schema_version` is higher than `CHECKPOINT_SCHEMA_VERSION`. Legacy (unstamped, pre-P2.4) checkpoints warn-and-allow.
@@ -1183,7 +1199,6 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - **Log file rotation:** 10 MB live size, 5 backups (default; `logging.max_bytes` / `logging.backup_count`; `0` disables rotation)
 - **Discovery JSON byte cap:** 1 MB (`_MAX_DISCOVERY_BYTES`)
 - **Discovery JSON depth cap:** 10 (`_MAX_DISCOVERY_DEPTH`)
-- **Rate-limit circuit breaker threshold:** 3 failures in 5-minute sliding window
 - **Empty-LLM-response retry budget:** 2 extra retries after the transport-retry loop
 - **Pre-flight budget approach WARNING threshold:** within 20% of remaining cap
 - **Burn-rate window for `teane metrics`:** 10 minutes (default; `metrics.burn_rate_window_minutes`, clamped to `[1, 1440]`)
@@ -1225,7 +1240,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 
 ### Recovery Scenarios
 - **Process killed mid-graph:** Next `teane run` loads from latest checkpoint; LangGraph replays from the boundary.
-- **Network timeout during LLM call:** Gateway retries with exponential backoff + jitter (up to 3 attempts), then the rate-limit circuit breaker may divert to Ollama if the failure pattern persists.
+- **Network timeout during LLM call:** Gateway retries with exponential backoff + jitter (up to 3 attempts), then treats it as an infrastructure failure (FR-091).
 - **Build timeout in sandbox:** PGID-based `kill(-pgid, SIGKILL)` → `SIGTERM` escalation after 5s.
 - **Single corrupted session:** `teane purge --session-id <id>` removes only that thread's checkpoints AND its JSONL log + rotated backups; other sessions are unaffected.
 - **Corrupted checkpoint DB across the board:** `teane purge --all` wipes and recreates; sessions are lost but the workspace is untouched.

@@ -19,14 +19,14 @@ Three dispatchers, dispatched per-diagnostic by apply_autofixes():
 
     R3 (security)  — _try_security_autofix
         Fires only when the diagnostic's error_code carries a scanner
-        prefix (BANDIT:, GITLEAKS:, TRIVY:). Dispatched data-driven via
+        prefix (BANDIT:, SEMGREP:, TRIVY:). Dispatched data-driven via
         the _SECURITY_FIX_TABLE registry. Initial coverage:
             - bandit B201 (Flask debug=True) → flip to False
             - bandit B602 (shell=True with list args) → flip to False
-            - gitleaks any rule → DELETE the offending line + add
-              <RULE_ID>=<placeholder> to .env.example
             - trivy dep-vuln with FixedVersion → bump pin in the
               manifest file (requirements.txt / package.json)
+        A secret has no fix here: what the code should read instead is a
+        decision, and deleting its line broke the file or the name's uses.
 
     R6 (web asset) — _try_asset_reference_fix
         Fires when error_code == "WEB_ASSET_REF" (produced by the
@@ -592,6 +592,18 @@ def _known_import_statement(
     return stmt if _module_available_to_workspace(module, workspace_path) else None
 
 
+def _datetime_import(tree: ast.Module) -> str:
+    """The module when the file reaches through it (``datetime.date.today()``),
+    else the class of the same name (``datetime.now``)."""
+    used = {n.attr for n in ast.walk(tree)
+            if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+            and n.value.id == "datetime"}
+    only_module = {"datetime", "timedelta", "timezone", "tzinfo", "UTC"}
+    # ``date`` and ``time`` are methods of the class too.
+    through_module = bool(used & only_module) or bool(used) and used <= {"date", "time"}
+    return "import datetime" if through_module else "from datetime import datetime"
+
+
 def _try_missing_import(
     diag: dict[str, Any],
     workspace_path: str,
@@ -657,6 +669,23 @@ def _try_missing_import(
         return None
     if import_stmt.strip() in head:
         return None
+
+    if language == "python":
+        try:
+            tree = ast.parse(head)
+        except (SyntaxError, ValueError):
+            return None
+        if symbol == "datetime" and not candidates:
+            import_stmt = _datetime_import(tree)
+        # After the docstring and any ``__future__`` import: before them, the
+        # docstring stops being one and the file stops compiling.
+        from harness.lintgate import _typing_import_insertion_point
+
+        at = _typing_import_insertion_point(tree, head.splitlines(keepends=True))
+        return PatchBlock(
+            operation=OperationType.INSERT_AT_LINE, file=rel_file,
+            line=at + 1, content=import_stmt,
+        )
 
     # Emit CREATE_FILE for "insert at start" semantics? No — we want to
     # INSERT_AT_BLOCK but there is no named anchor at the file top. The
@@ -1977,62 +2006,6 @@ def _fix_bandit(
     return None
 
 
-def _fix_gitleaks(
-    rule_id: str,
-    diag: dict[str, Any],
-    workspace_path: str,
-) -> Optional[PatchBlock]:
-    """Gitleaks autofix: delete the offending line.
-
-    NOTE: the plan also calls for adding ``<RULE_ID>=<placeholder>`` to
-    .env.example. The patch-application API only supports one PatchBlock
-    per dispatcher return, so we delete the line here; a follow-up
-    enhancement could chain a second patch via apply_autofixes itself.
-    Deleting is the security-critical move; the .env.example placeholder
-    is a developer-experience nicety.
-    """
-    file = str(diag.get("file", "") or "")
-    if not file:
-        return None
-    rel_file = _relative_to_workspace(file, workspace_path)
-    if rel_file is None:
-        return None
-    file_abs = os.path.join(workspace_path, rel_file)
-    if not os.path.isfile(file_abs):
-        return None
-    # errors="replace" so a Unicode-decode failure doesn't dynamite the
-    # autofix path (audit §6.6).
-    try:
-        with open(file_abs, "r", encoding="utf-8", errors="replace") as fh:
-            source = fh.read()
-    except OSError:
-        return None
-
-    line_no = int(diag.get("line", 0) or 0)
-    if line_no <= 0:
-        return None
-    lines = source.splitlines(keepends=True)
-    if line_no > len(lines):
-        return None
-
-    target = lines[line_no - 1]
-    naked = target.rstrip("\n").rstrip("\r")
-    if not naked.strip():
-        return None
-    # Use REPLACE_LINE_RANGE with empty content to delete the line by
-    # coordinate. The earlier substring-based DELETE_BLOCK approach (a)
-    # left a stray blank line behind because ``naked`` excluded the EOL
-    # but the EOL was never deleted, and (b) overcounted when ``naked``
-    # appeared as a substring inside another line.
-    return PatchBlock(
-        operation=OperationType.REPLACE_LINE_RANGE,
-        file=rel_file,
-        line=line_no,
-        end_line=line_no,
-        replace="",
-    )
-
-
 _TRIVY_FIXED_VERSION_RE = re.compile(r"upgrade to\s+([0-9][\w.\-+]*)")
 # Trivy's SecurityFinding.message starts with "<pkg> <installed>: <title>".
 # At fix time the diagnostic is usually wrapped with a "[SECURITY ...] ...
@@ -2251,8 +2224,6 @@ def _fix_semgrep(
 
 _SECURITY_FIX_TABLE: dict[str, Any] = {
     "BANDIT": _fix_bandit,
-    "GITLEAKS": _fix_gitleaks,
-    "GITLEAKS-FALLBACK": _fix_gitleaks,
     "TRIVY": _fix_trivy,
     "SEMGREP": _fix_semgrep,
 }

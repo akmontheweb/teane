@@ -206,7 +206,7 @@ class TestGateRelativizesPaths:
         spec = dg.CheckerSpec(
             tool="pyright", argv=["pyright"], parser=_StubParser)
 
-        async def _fake_run(argv, timeout, cwd):
+        async def _fake_run(argv, timeout, cwd, env=None):
             return 1, b"output", b"", False
 
         monkeypatch.setattr(dg, "run_subprocess_kill_on_timeout", _fake_run)

@@ -129,12 +129,12 @@ class TestFormatterSpec:
         spec = FormatterSpec(
             command="prettier",
             args=["--write"],
-            linter_command="eslint",
+            linter_command="stylelint",
             linter_args=["--fix"],
         )
         assert spec.command == "prettier"
         assert spec.args == ["--write"]
-        assert spec.linter_command == "eslint"
+        assert spec.linter_command == "stylelint"
         assert spec.linter_args == ["--fix"]
 
 

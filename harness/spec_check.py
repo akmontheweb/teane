@@ -378,7 +378,7 @@ def _source(spec: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _salvage_rows(text: str, key: str) -> list[Any]:
+def salvage_rows(text: str, key: str) -> list[Any]:
     """The complete objects at the start of the ``key`` list of a JSON reply
     that does not parse, usually because it was cut off at the output limit.
 
@@ -472,7 +472,7 @@ class _Model:
         try:
             data = json.loads(raw)
         except ValueError as exc:
-            rows = _salvage_rows(raw, rows_key) if rows_key else []
+            rows = salvage_rows(raw, rows_key) if rows_key else []
             if not rows:
                 logger.warning("[spec-check] %s call failed: %s", family, exc)
                 self.failed += essential

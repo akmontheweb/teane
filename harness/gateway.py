@@ -32,6 +32,7 @@ from typing import Any, Awaitable, Callable, Optional, Union
 import httpx
 
 from harness import infra as _infra
+from harness.no_progress import NO_PROGRESS_BUDGET_THRESHOLD_USD
 
 logger = logging.getLogger(__name__)
 
@@ -603,11 +604,6 @@ def can_roles_call_tools(
     covers: ``force_local_only`` (select_model short-circuits to the local
     Ollama key, which may well be tool-less) and the ``*_fallback`` models
     dispatched on a primary's empty-content exhaustion.
-
-    The budget-triggered local fallback (``force_local_below_usd``) is NOT
-    covered and cannot be: it fires mid-run on a prompt that was anchored
-    long before. ``dispatch`` logs a warning when it strips tools, which is
-    the only signal available for that case.
     """
     cfg = config_dict or {}
     patcher_cfg = cfg.get("patcher") or {}
@@ -2655,7 +2651,6 @@ async def retry_with_backoff(
     base_delay: float = 1.0,
     max_delay: float = 60.0,
     max_total_seconds: float = 300.0,
-    rate_limit_observer: Optional[Callable[[], None]] = None,
     **kwargs: Any,
 ) -> LLMResponse:
     """
@@ -2674,10 +2669,6 @@ async def retry_with_backoff(
     backoffs don't collapse to ~max_delay-floor with zero variance —
     that produced synchronized retry storms across concurrent dispatches.
 
-    ``rate_limit_observer`` (audit §4.2): invoked once per 429 received,
-    not just once per fully-exhausted dispatch — the gateway uses this
-    to drive the circuit breaker on individual 429s.
-
     Backoff: ``delay = min(base_delay * 2^attempt, max_delay)``
              then jittered via ``delay * (0.5 + random * 0.5)``.
     """
@@ -2689,11 +2680,6 @@ async def retry_with_backoff(
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             if status == 429:
-                if rate_limit_observer is not None:
-                    try:
-                        rate_limit_observer()
-                    except Exception:  # noqa: BLE001
-                        pass
                 delay = _delay_from_rate_limit_headers(exc.response.headers, base_delay, attempt)
                 logger.warning("[gateway] Rate limited (429). Attempt %d/%d. Delay=%.2fs",
                                 attempt + 1, max_retries + 1, delay)
@@ -2734,6 +2720,12 @@ async def retry_with_backoff(
             await asyncio.sleep(jittered)
 
     raise last_exception  # type: ignore[misc]
+
+
+def _is_provider_outage(exc: httpx.HTTPStatusError) -> bool:
+    """The provider is overloaded or down; the request itself is fine."""
+    status = exc.response.status_code
+    return status == 429 or status >= 500
 
 
 def _delay_from_rate_limit_headers(
@@ -2831,7 +2823,6 @@ DEFAULT_HARD_CAP_USD = 2.00               # fallback total run budget
 DEFAULT_SYNTHESIS_ENVELOPE_USD = 2.00     # local budget for doc/spec synthesis
 DEFAULT_INSTALLATION_DOC_FLOOR_USD = 1.00 # floor for the terminal install-doc synth
 DEFAULT_FANOUT_BUDGET_USD = 1.00          # default $ budget for the fanout tool
-DEFAULT_FORCE_LOCAL_BELOW_USD = 0.05      # switch to local model below this
 DEFAULT_REFUSE_EST_COST_FRACTION = 0.80   # warn/refuse when est_cost > frac × remaining
 DEFAULT_LOW_BUDGET_SKIP_USD = 0.10        # skip optional review / node work below this
 # Product-spec characters the requirements reviewer reads
@@ -2852,6 +2843,9 @@ DEFAULT_SPEC_CONTRACT_REWRITE_PASSES = 1
 # the characters of "Already built" a story's prompts carry
 # (``node_throttle.layer_outline_chars``).
 DEFAULT_SPEC_LAYERING_REWRITE_PASSES = 2
+# Findings the code reviewer may report about one batch
+# (``node_throttle.code_review_max_findings``).
+DEFAULT_CODE_REVIEW_MAX_FINDINGS = 20
 # Times the requirements are asked again for what the review listed as dropped
 # and its rewrite did not restore
 # (``node_throttle.spec_dropped_restore_passes``; 0 turns the check off).
@@ -2986,6 +2980,10 @@ class GatewayConfig:
     code_reviewer_fallback: str = ""
     code_reviewer_fallback_mode: str = ""
     max_code_review_cycles: int = 1
+    code_review_max_findings: int = DEFAULT_CODE_REVIEW_MAX_FINDINGS
+    # What patching and repair may spend without one edit landing before the
+    # run stops for a person (``node_throttle.no_progress_budget_usd``).
+    no_progress_budget_usd: float = NO_PROGRESS_BUDGET_THRESHOLD_USD
     # Requirement gap-fill (P2). decomposition_primary is defaulted to
     # planning_primary at load when left empty, so gap-fill generation always
     # resolves to a model without extra config. decomposition_reviewer_primary
@@ -3074,7 +3072,6 @@ class GatewayConfig:
     synthesis_envelope_usd: float = DEFAULT_SYNTHESIS_ENVELOPE_USD
     installation_doc_floor_usd: float = DEFAULT_INSTALLATION_DOC_FLOOR_USD
     fanout_default_budget_usd: float = DEFAULT_FANOUT_BUDGET_USD
-    force_local_below_usd: float = DEFAULT_FORCE_LOCAL_BELOW_USD
     refuse_if_est_cost_fraction_over: float = DEFAULT_REFUSE_EST_COST_FRACTION
     low_budget_skip_usd: float = DEFAULT_LOW_BUDGET_SKIP_USD
     min_call_budget_usd: float = DEFAULT_MIN_CALL_BUDGET_USD
@@ -3527,27 +3524,6 @@ class Gateway:
         # look free and let the real account drain while the harness
         # reported budget to spare.
         self._unread_attempt_debt_usd: float = 0.0
-        # 429/503 circuit breaker (P1.9). When too many rate-limit / server
-        # failures pile up in a short window, fall the next call back to
-        # local Ollama instead of burning retries with no chance of
-        # success. Kept in-memory only — resets when the process restarts.
-        #
-        # 2026-07-10 fix: per-provider tracking. Session 44c5e194 exposed
-        # a real bug — Google Gemini free-tier 429s tripped a GLOBAL
-        # circuit, diverting the NEXT Deepseek dispatch (patching) to
-        # Ollama even though Deepseek's own rate-limit was healthy.
-        # Ollama's 32K context couldn't hold the 56K prompt → hard crash.
-        # Splitting per-provider means a Google rate-limit no longer
-        # burns a healthy Deepseek call.
-        from collections import defaultdict as _defaultdict
-        from collections import deque as _deque
-        self._rate_limit_failures: "dict[str, _deque[float]]" = (
-            _defaultdict(lambda: _deque(maxlen=64))
-        )
-        self._circuit_window_seconds: float = 300.0   # 5-minute rolling window
-        self._circuit_failure_threshold: int = 3       # open after 3 hits in-window
-        # Per-provider open-until timestamps; 0 (or missing) = closed.
-        self._circuit_open_until: "dict[str, float]" = _defaultdict(float)
         # Per-call dump counters (one monotonic seqno per session). asyncio.Lock
         # serializes increment so concurrent dispatches from speculative
         # variants get distinct filenames.
@@ -3612,63 +3588,6 @@ class Gateway:
             provider.prompt_cache_enabled = bool(self.config.prompt_cache_enabled)  # type: ignore[attr-defined]
             self._providers[model_key] = provider
         return self._providers[model_key]
-
-    def _provider_from_model_key(self, model_key: str) -> str:
-        """Return the provider name for ``model_key`` (e.g. ``"deepseek"``,
-        ``"google"``, ``"ollama"``). Falls back to the leading colon-
-        segment of the key when the model isn't in the registry — enough
-        for the circuit breaker's bucket key without depending on the
-        registry always being populated."""
-        spec = _MODEL_REGISTRY.get(model_key)
-        if spec is not None and spec.provider:
-            return str(spec.provider)
-        if ":" in model_key:
-            return model_key.split(":", 1)[0]
-        return model_key or "unknown"
-
-    def _circuit_is_open(self, provider: str) -> bool:
-        """Return True when recent 429/503 failures against ``provider``
-        should force a fall-back to local Ollama for the next call
-        targeting that same provider. Other providers' circuits stay
-        closed regardless. The breaker auto-closes after
-        ``_circuit_window_seconds`` of cool-down."""
-        import time as _t
-        now = _t.monotonic()
-        open_until = self._circuit_open_until.get(provider, 0.0)
-        if open_until and now < open_until:
-            return True
-        # Trim failures outside the rolling window (per-provider).
-        failures = self._rate_limit_failures.get(provider)
-        if failures is None:
-            return False
-        window_start = now - self._circuit_window_seconds
-        while failures and failures[0] < window_start:
-            failures.popleft()
-        if len(failures) >= self._circuit_failure_threshold:
-            # Open THIS provider's circuit for the rest of the window
-            # plus a short buffer. Other providers unaffected.
-            self._circuit_open_until[provider] = (
-                now + max(60.0, self._circuit_window_seconds / 2)
-            )
-            logger.warning(
-                "[gateway] Rate-limit circuit breaker OPEN for provider "
-                "'%s': %d failures in last %ds. Forcing local fallback "
-                "for %s-targeted roles until %.0fs from now. Other "
-                "providers unaffected.",
-                provider, len(failures),
-                int(self._circuit_window_seconds),
-                provider,
-                self._circuit_open_until[provider] - now,
-            )
-            return True
-        return False
-
-    def _record_rate_limit_failure(self, provider: str) -> None:
-        """Record a 429/503 failure against ``provider`` so THAT
-        provider's circuit breaker can detect a burst without tripping
-        every other provider along with it."""
-        import time as _t
-        self._rate_limit_failures[provider].append(_t.monotonic())
 
     async def _next_dump_seqno(self, session_id: str) -> int:
         """Allocate the next monotonic seqno for ``session_id`` dumps."""
@@ -3832,18 +3751,17 @@ class Gateway:
             raw = raw[len("ollama:"):].lstrip()
         return f"ollama:{raw}"
 
-    def select_model(self, role: NodeRole, force_local: bool = False) -> str:
+    def select_model(self, role: NodeRole) -> str:
         """
         Select the appropriate model for a given node role based on config.
 
         Args:
             role: The graph node making the request.
-            force_local: If True (or config.force_local_only), use local Ollama only.
 
         Returns:
             The canonical model key to use.
         """
-        if force_local or self.config.force_local_only:
+        if self.config.force_local_only:
             return self._normalized_ollama_local_key()
 
         if role == NodeRole.PLANNING:
@@ -3931,7 +3849,7 @@ class Gateway:
 
     async def _fallback_dispatch(
         self, *, reason: str, role: NodeRole, model_key: str,
-        model_override: Optional[str], force_local: bool,
+        model_override: Optional[str],
         messages: list[dict[str, Any]], budget_remaining_usd: float,
         accumulated_cost: float, tools: Any, cache_family: Any,
         llm_kwargs: dict[str, Any], stable_messages: int = 2,
@@ -3947,7 +3865,7 @@ class Gateway:
         fallback both unavailable needs another model or external handling.
         """
         _fb_model, _fb_thinking = self._role_fallback(role)
-        if (model_override is None and not force_local
+        if (model_override is None
                 and _fb_model and _fb_model != model_key):
             logger.warning(
                 "[gateway] %s (role=%s, model=%s); falling back to %s "
@@ -3958,7 +3876,6 @@ class Gateway:
                 messages=messages,
                 role=role,
                 budget_remaining_usd=max(0.0, budget_remaining_usd - accumulated_cost),
-                force_local=force_local,
                 model_override=_fb_model,
                 tools=tools,
                 cache_family=cache_family,
@@ -3973,6 +3890,42 @@ class Gateway:
             + " — primary and fallback both unavailable; needs another model "
             "or external handling."
         )
+
+    async def _outlast_provider(
+        self, call: Callable[[], Awaitable[LLMResponse]], *,
+        cause: httpx.HTTPStatusError, model_key: str, role: NodeRole,
+    ) -> LLMResponse:
+        """Keep asking a provider that answers 429 or 5xx after the fast
+        retries, with the ``infra.*`` backoff and window; then suspend.
+
+        Nothing about the prompt is wrong, so no repair round may be spent on
+        it, and no other model stands in: the local model this used to divert
+        to has a 32K window, and a build's prompts are twice that. A TCP probe
+        proves nothing here (the front door answers), so the call is the probe.
+        """
+        if not _infra.get_config().enabled:
+            raise cause
+        detail = f"{model_key}: provider answered HTTP {cause.response.status_code} after retries"
+        answer: list[LLMResponse] = []
+
+        async def _ask() -> tuple[bool, list[_infra.ProbeResult]]:
+            try:
+                answer.append(await call())
+            except httpx.HTTPStatusError as exc:
+                if not _is_provider_outage(exc):
+                    raise
+                return False, [_infra.ProbeResult(
+                    model_key, False, f"HTTP {exc.response.status_code}")]
+            return True, [_infra.ProbeResult(model_key, True, "ok")]
+
+        answered, probes = await _infra.wait_until_healthy(
+            _infra.KIND_PROVIDER, detail, node=f"llm:{role.value}", probe=_ask)
+        if not answered:
+            raise _infra.InfrastructureUnavailable(
+                _infra.KIND_PROVIDER, detail, node=f"llm:{role.value}",
+                probes=[p.as_dict() for p in probes],
+            ) from cause
+        return answer[0]
 
     async def _infra_recover(
         self, *, kind: str, detail: str, provider: Any, role: NodeRole,
@@ -4339,7 +4292,6 @@ class Gateway:
         messages: list[dict[str, Any]],
         role: NodeRole,
         budget_remaining_usd: float,
-        force_local: bool = False,
         model_override: Optional[str] = None,
         tools: Optional[list[dict[str, Any]]] = None,
         tool_choice: Optional[str] = None,
@@ -4355,7 +4307,6 @@ class Gateway:
             messages: The conversation messages array.
             role: Which graph node is making the call.
             budget_remaining_usd: Current remaining budget. If <= 0, the call is refused.
-            force_local: If True, force local Ollama inference.
             model_override: Optional model key to use for this call only,
                 bypassing `select_model(role)`. Use this for one-shot
                 escalation (e.g., repair attempt 3 → reasoning model) instead
@@ -4424,72 +4375,17 @@ class Gateway:
                 _unread_debt, budget_remaining_usd,
             )
 
-        # P1.9: 429/503 circuit breaker — if recent rate-limit bursts have
-        # piled up FOR THE SPECIFIC PROVIDER this role would target,
-        # divert this call to local Ollama. Other providers' calls are
-        # untouched (2026-07-10 fix: session 44c5e194's Google rate-
-        # limit was blowing up Deepseek-role dispatches too).
-        #
-        # We must resolve the tentative model_key BEFORE the circuit
-        # check so we know which provider's bucket to consult. If the
-        # circuit is open for that provider, we then flip force_local
-        # and re-select (which returns the Ollama key).
-        if model_override and not force_local:
-            _tentative_model_key = model_override
-        else:
-            _tentative_model_key = self.select_model(role, force_local=force_local)
-        _tentative_provider = self._provider_from_model_key(_tentative_model_key)
-        if (
-            not force_local
-            and not self.config.force_local_only
-            and _tentative_provider != "ollama"
-            and self._circuit_is_open(_tentative_provider)
-        ):
-            logger.warning(
-                "[gateway] Rate-limit circuit OPEN for provider '%s' — "
-                "diverting role=%s to local Ollama. Other providers "
-                "still healthy.",
-                _tentative_provider, role.value,
-            )
-            force_local = True
-
         # Select model + provider — explicit override wins over role-based routing.
-        if model_override and not force_local:
-            model_key = model_override
-        else:
-            model_key = self.select_model(role, force_local=force_local)
+        model_key = model_override or self.select_model(role)
         _fb_key, _fb_thinks = self._role_fallback(role)
         if _thinking_override is not None:
             thinking = _thinking_override
-        elif model_override and not force_local and model_override == _fb_key:
+        elif model_override and model_override == _fb_key:
             # Asking for the role's fallback model means asking for it the way
             # it is configured, thinking mode included.
             thinking = bool(_fb_thinks)
         else:
             thinking = self.should_use_thinking(role)
-
-        # If budget is low and not forcing local, fall back to ollama to preserve budget
-        if budget_remaining_usd < self.config.force_local_below_usd and not force_local and not self.config.force_local_only:
-            # Audit §4.8: skip the rewrite when ``ollama_local_model`` isn't
-            # configured. Without the guard, ``model_key = "ollama:"``
-            # crashed in ``_get_provider`` with a cryptic ValueError exactly
-            # when the operator most needed graceful degradation. Let the
-            # dispatch continue with the originally-selected model and
-            # surface a clear BudgetTooLowError if it ultimately fails.
-            if not (self.config.ollama_local_model or "").strip():
-                logger.warning(
-                    "[gateway] Budget low ($%.4f) but ollama_local_model "
-                    "is unset — staying on %s rather than crashing.",
-                    budget_remaining_usd, model_key,
-                )
-            else:
-                logger.info(
-                    "[gateway] Budget low ($%.4f). Switching to local Ollama to preserve remaining budget.",
-                    budget_remaining_usd,
-                )
-                model_key = self._normalized_ollama_local_key()
-                force_local = True
-                thinking = False
 
         provider = await self._get_provider(model_key)
 
@@ -4949,61 +4845,32 @@ class Gateway:
                     tools=_tools, tool_choice=_tc, **_kw,
                 )
 
-        # P1.9: instrument the retry path so a 429/503 burst that exhausts
-        # retries gets recorded for the circuit breaker. Non-rate-limit
-        # exceptions propagate unchanged.
-        #
-        # Audit §4.2: count EVERY 429 we encounter, not just full
-        # exhaustion. The rate_limit_observer hook fires per-429 inside
-        # retry_with_backoff so the breaker can trip on much shorter
-        # bursts than the old (3 fully-exhausted dispatches) threshold
-        # ever permitted (effectively ~18 actual 429s with max_retries=5).
-        # Per-provider observer binding (2026-07-10): the callback needs
-        # to know WHICH provider took the 429 so it goes into the right
-        # circuit bucket. Bind the current provider name here.
-        _current_provider = provider.spec.provider or self._provider_from_model_key(model_key)
-
-        def _observer() -> None:
-            self._record_rate_limit_failure(_current_provider)
+        async def _send() -> LLMResponse:
+            """The call with its fast retries; past those, a provider that
+            answers 429 or 5xx is waited for."""
+            try:
+                return await retry_with_backoff(
+                    _call,
+                    max_retries=self.config.max_retries,
+                    base_delay=self.config.base_delay,
+                    max_delay=self.config.retry_max_delay_seconds,
+                    max_total_seconds=self.config.retry_max_total_seconds,
+                )
+            except httpx.HTTPStatusError as exc:
+                if not _is_provider_outage(exc):
+                    raise
+                return await self._outlast_provider(
+                    _call, cause=exc, model_key=model_key, role=role)
 
         try:
-            response = await retry_with_backoff(
-                _call,
-                max_retries=self.config.max_retries,
-                base_delay=self.config.base_delay,
-                max_delay=self.config.retry_max_delay_seconds,
-                max_total_seconds=self.config.retry_max_total_seconds,
-                rate_limit_observer=_observer,
-            )
+            response = await _send()
         except httpx.HTTPStatusError as exc:
             try:
                 status = int(exc.response.status_code)
             except Exception:  # noqa: BLE001
                 status = 0
-            if status in (502, 503, 504):
-                # The provider's front door is down after the retries were
-                # spent: nothing about the prompt is wrong. Infrastructure.
-                self._record_rate_limit_failure(_current_provider)
-                return await self._infra_recover(
-                    kind=_infra.KIND_NETWORK,
-                    detail=f"{model_key}: provider answered HTTP {status} after retries",
-                    provider=provider, role=role, cause=exc,
-                    redispatch=lambda: self.dispatch(
-                        messages=messages, role=role,
-                        budget_remaining_usd=budget_remaining_usd,
-                        force_local=force_local, model_override=model_override,
-                        tools=tools, tool_choice=tool_choice,
-                        cache_family=cache_family,
-                        stable_messages=stable_messages,
-                        _thinking_override=_thinking_override, **llm_kwargs,
-                    ),
-                )
             if status == 429 or status >= 500:
-                # _record_rate_limit_failure may have already been called
-                # via the observer hook above; one extra record on full
-                # exhaustion is fine — the deque is bounded.
-                self._record_rate_limit_failure(_current_provider)
-                raise
+                raise  # only with ``infra.enabled`` off; see _outlast_provider
             # 4xx-except-429: fundamentally a configuration error — auth
             # failure, unknown model, malformed schema, etc. These will
             # NEVER succeed on retry, so retry_with_backoff already
@@ -5072,14 +4939,7 @@ class Gateway:
                 if cool > 0:
                     await asyncio.sleep(cool)
                 try:
-                    response = await retry_with_backoff(
-                        _call,
-                        max_retries=self.config.max_retries,
-                        base_delay=self.config.base_delay,
-                        max_delay=self.config.retry_max_delay_seconds,
-                        max_total_seconds=self.config.retry_max_total_seconds,
-                        rate_limit_observer=_observer,
-                    )
+                    response = await _send()
                 except (
                     httpx.TimeoutException, httpx.ConnectError, httpx.ReadError,
                     httpx.WriteError, httpx.RemoteProtocolError,
@@ -5096,7 +4956,7 @@ class Gateway:
                 _fb_model, _ = self._role_fallback(role)
                 if (
                     self.config.fallback_on_timeout and model_override is None
-                    and not force_local and _fb_model and _fb_model != model_key
+                    and _fb_model and _fb_model != model_key
                 ):
                     return await self._fallback_dispatch(
                         reason=(
@@ -5104,7 +4964,7 @@ class Gateway:
                             f"({type(exc).__name__})"
                         ),
                         role=role, model_key=model_key, model_override=model_override,
-                        force_local=force_local, messages=messages,
+                        messages=messages,
                         budget_remaining_usd=budget_remaining_usd, accumulated_cost=0.0,
                         tools=tools, cache_family=cache_family, llm_kwargs=llm_kwargs,
                 stable_messages=stable_messages,
@@ -5119,7 +4979,7 @@ class Gateway:
                     redispatch=lambda: self.dispatch(
                         messages=messages, role=role,
                         budget_remaining_usd=budget_remaining_usd,
-                        force_local=force_local, model_override=model_override,
+                        model_override=model_override,
                         tools=tools, tool_choice=tool_choice,
                         cache_family=cache_family,
                         stable_messages=stable_messages,
@@ -5151,7 +5011,7 @@ class Gateway:
                     redispatch=lambda: self.dispatch(
                         messages=messages, role=role,
                         budget_remaining_usd=budget_remaining_usd,
-                        force_local=force_local, model_override=model_override,
+                        model_override=model_override,
                         tools=tools, tool_choice=tool_choice,
                         cache_family=cache_family,
                         stable_messages=stable_messages,
@@ -5168,7 +5028,7 @@ class Gateway:
                     f"({type(exc).__name__})"
                 ),
                 role=role, model_key=model_key, model_override=model_override,
-                force_local=force_local, messages=messages,
+                messages=messages,
                 budget_remaining_usd=budget_remaining_usd, accumulated_cost=0.0,
                 tools=tools, cache_family=cache_family, llm_kwargs=llm_kwargs,
                 stable_messages=stable_messages,
@@ -5197,7 +5057,46 @@ class Gateway:
         # provider charges for every attempt server-side; the earlier
         # code deducted only the LAST response's cost so up to 2x of
         # the cost-per-call slipped past the local budget enforcer.
+        # Each response goes into the session tracker and the log as it is
+        # billed; one thrown away for being empty used to reach neither when
+        # the call then went to the fallback or raised.
         accumulated_cost = float(getattr(response.usage, "cost_usd", 0.0) or 0.0)
+
+        def _bill(r: LLMResponse, *, left: float, elapsed_ms: int = 0, discarded: bool = False) -> None:
+            self.aggregate_tokens(self.session_tracker, r.usage, role=role)
+            try:
+                from harness.observability import emit_event
+                emit_event(
+                    "llm_call",
+                    model=r.model,
+                    role=role.value,
+                    # tokens_in is the CANONICAL full-rate slice (cache misses
+                    # only) — metrics.cache_hit_rate divides by
+                    # cached + tokens_in and needs them disjoint. prompt_tokens
+                    # carries the total for anything that wants prompt size.
+                    tokens_in=r.usage.input_tokens,
+                    prompt_tokens=r.usage.prompt_tokens,
+                    tokens_out=r.usage.output_tokens,
+                    cached_tokens=r.usage.cached_tokens,
+                    cache_creation_tokens=r.usage.cache_creation_tokens,
+                    cost_usd=r.usage.cost_usd,
+                    unread_attempt_debt_usd=_unread_debt,
+                    budget_remaining_usd=left,
+                    elapsed_ms=elapsed_ms,
+                    finish_reason=r.finish_reason,
+                    discarded=discarded,
+                )
+            except Exception:  # noqa: BLE001 — observability must never break dispatch
+                pass
+
+        _discarded: list[LLMResponse] = []
+
+        def _discard(r: LLMResponse) -> None:
+            if any(r is d for d in _discarded):
+                return  # its retry raised, so it is still the latest response
+            _discarded.append(r)
+            _bill(r, left=max(0.0, budget_remaining_usd - accumulated_cost), discarded=True)
+
         empty_retry_attempts = self.config.empty_content_retries
         # An empty response with finish_reason=="length" is a TRUNCATION, not a
         # provider null: the model used its whole max_tokens output budget
@@ -5272,6 +5171,7 @@ class Gateway:
                 len(getattr(response, "reasoning_content", "") or ""),
                 _suppress_left,
             )
+            _discard(response)
             # ``_call`` reads ``thinking`` at call time, so this is what makes
             # the next attempt different.
             thinking = False
@@ -5289,12 +5189,7 @@ class Gateway:
             ):
                 _tc = _TC_AUTO
             try:
-                response = await retry_with_backoff(
-                    _call,
-                    max_retries=self.config.max_retries,
-                    base_delay=self.config.base_delay,
-                    rate_limit_observer=_observer,
-                )
+                response = await _send()
                 accumulated_cost += float(
                     getattr(response.usage, "cost_usd", 0.0) or 0.0
                 )
@@ -5333,13 +5228,9 @@ class Gateway:
             except Exception as exc:  # noqa: BLE001 — dump must never break dispatch
                 logger.debug("[gateway] empty-response dump skipped: %s", exc)
             empty_retry_attempts -= 1
+            _discard(response)
             try:
-                response = await retry_with_backoff(
-                    _call,
-                    max_retries=self.config.max_retries,
-                    base_delay=self.config.base_delay,
-                    rate_limit_observer=_observer,
-                )
+                response = await _send()
                 accumulated_cost += float(getattr(response.usage, "cost_usd", 0.0) or 0.0)
             except Exception as exc:  # noqa: BLE001 — captured below so the
                 # operator sees the real failure (rate-limit / 5xx) rather
@@ -5352,6 +5243,7 @@ class Gateway:
                 break
 
         if _is_empty(response):
+            _discard(response)
             # The last attempt is still empty and about to be abandoned for the
             # fallback model — capture it too (the retry loop only dumps the
             # attempts it discards *before* re-calling, not this final one).
@@ -5382,7 +5274,7 @@ class Gateway:
             # Guard on ``model_override is None`` so a fallback attempt (which
             # sets model_override) never recurses into a second fallback.
             _fb_model, _fb_thinking = self._role_fallback(role)
-            if (model_override is None and not force_local
+            if (model_override is None
                     and _fb_model and _fb_model != model_key):
                 logger.warning(
                     "[gateway] Primary %s returned empty content for role=%s "
@@ -5394,7 +5286,6 @@ class Gateway:
                     role=role,
                     budget_remaining_usd=max(
                         0.0, budget_remaining_usd - accumulated_cost),
-                    force_local=force_local,
                     model_override=_fb_model,
                     tools=tools,
                     cache_family=cache_family,
@@ -5437,12 +5328,9 @@ class Gateway:
         new_budget = max(0.0, budget_remaining_usd - cost)
         elapsed_ms = round((_time.monotonic() - _dispatch_start) * 1000)
 
-        # Canonical session tracker (impossible to bypass — every dispatch
-        # lands here). Stamp the billed total onto response.usage first so
-        # the per-model/per-stage rollups reflect the true charge across
-        # any empty-retry tail rather than just the last call's cost.
+        _bill(response, left=new_budget, elapsed_ms=elapsed_ms)
+        # The caller's own tally is charged the whole, empty retries included.
         response.usage.cost_usd = cost
-        self.aggregate_tokens(self.session_tracker, response.usage, role=role)
 
         # ``prompt`` is the whole prompt (what a provider dashboard shows);
         # ``billed_in`` is the full-rate slice left after cache hits. Printing
@@ -5460,30 +5348,6 @@ class Gateway:
             " @peak" if provider.spec.rates_at(_sent_at_for_log).is_peak else "",
             new_budget,
         )
-
-        try:
-            from harness.observability import emit_event
-            emit_event(
-                "llm_call",
-                model=response.model,
-                role=role.value,
-                # tokens_in is the CANONICAL full-rate slice (cache misses
-                # only) — metrics.cache_hit_rate divides by
-                # cached + tokens_in and needs them disjoint. prompt_tokens
-                # carries the total for anything that wants prompt size.
-                tokens_in=response.usage.input_tokens,
-                prompt_tokens=response.usage.prompt_tokens,
-                tokens_out=response.usage.output_tokens,
-                cached_tokens=response.usage.cached_tokens,
-                cache_creation_tokens=response.usage.cache_creation_tokens,
-                cost_usd=cost,
-                unread_attempt_debt_usd=_unread_debt,
-                budget_remaining_usd=new_budget,
-                elapsed_ms=elapsed_ms,
-                finish_reason=response.finish_reason,
-            )
-        except Exception:  # noqa: BLE001 — observability must never break dispatch
-            pass
 
         # Universal per-call debug dump: persist input messages + response
         # text to ~/.harness/debug/<sid>_<seqno>_<role>_<model>.txt when
@@ -5554,6 +5418,20 @@ class Gateway:
                 pass
 
         return response, new_budget
+
+    def settle(self, *, entry_budget: float, left: float, spent_before: float) -> float:
+        """The budget a graph node really leaves.
+
+        ``left`` is what the node reports. A node that caught a failed call
+        reports the budget from before it, and so kept what its earlier calls
+        in the same turn had cost. The session tracker saw every charge.
+        Money a person added in the node is left alone.
+        """
+        spent = float(self.session_tracker.get("total_cost_usd", 0.0) or 0.0) - spent_before
+        self._unread_attempt_debt_usd = 0.0  # in ``spent``, like every other charge
+        if spent <= 0.0 or left > entry_budget:
+            return left
+        return min(left, max(0.0, entry_budget - spent))
 
     def aggregate_tokens(
         self,
@@ -6240,6 +6118,20 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             default=DEFAULT_SPEC_DROPPED_RESTORE_PASSES,
             floor=0, ceiling=3,
         ),
+        no_progress_budget_usd=_clamp_positive_float(
+            node_throttle.get(
+                "no_progress_budget_usd", NO_PROGRESS_BUDGET_THRESHOLD_USD),
+            name="node_throttle.no_progress_budget_usd",
+            default=NO_PROGRESS_BUDGET_THRESHOLD_USD,
+            floor=0.05, ceiling=100.0,
+        ),
+        code_review_max_findings=_clamp_positive_int(
+            node_throttle.get(
+                "code_review_max_findings", DEFAULT_CODE_REVIEW_MAX_FINDINGS),
+            name="node_throttle.code_review_max_findings",
+            default=DEFAULT_CODE_REVIEW_MAX_FINDINGS,
+            floor=1, ceiling=100,
+        ),
         layer_outline_chars=_clamp_positive_int(
             node_throttle.get("layer_outline_chars", DEFAULT_LAYER_OUTLINE_CHARS),
             name="node_throttle.layer_outline_chars",
@@ -6360,12 +6252,6 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             token_budget.get("fanout_default_budget_usd", DEFAULT_FANOUT_BUDGET_USD),
             name="token_budget.fanout_default_budget_usd",
             default=DEFAULT_FANOUT_BUDGET_USD, floor=0.01, ceiling=100000.0,
-        ),
-        force_local_below_usd=_clamp_positive_float(
-            (token_budget.get("gates", {}) or {}).get(
-                "force_local_below_usd", DEFAULT_FORCE_LOCAL_BELOW_USD),
-            name="token_budget.gates.force_local_below_usd",
-            default=DEFAULT_FORCE_LOCAL_BELOW_USD, floor=0.0, ceiling=100000.0,
         ),
         refuse_if_est_cost_fraction_over=_clamp_positive_float(
             (token_budget.get("gates", {}) or {}).get(

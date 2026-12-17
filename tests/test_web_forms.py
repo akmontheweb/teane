@@ -189,14 +189,14 @@ def test_parse_section_post_round_trip():
         "token_budget.synthesis_envelope_usd": "2.0",
         "token_budget.installation_doc_floor_usd": "1.0",
         "token_budget.fanout_default_budget_usd": "1.0",
-        "token_budget.gates": '{"force_local_below_usd": 0.05}',
+        "token_budget.gates": '{"low_budget_skip_usd": 0.05}',
     })
     assert errors == []
     assert parsed["hard_cap_usd"] == pytest.approx(5.0)
     assert parsed["context_window_threshold_pct"] == pytest.approx(0.9)
     assert parsed["stages"] == {"planning": 0.2, "patching": 0.3}
     assert parsed["default_hard_cap_usd"] == pytest.approx(2.0)
-    assert parsed["gates"] == {"force_local_below_usd": 0.05}
+    assert parsed["gates"] == {"low_budget_skip_usd": 0.05}
 
 
 def test_parse_section_post_collects_errors_but_returns_dict():

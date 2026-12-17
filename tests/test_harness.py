@@ -5365,8 +5365,10 @@ class TestClaudeCodeStyleEditPipeline:
             [("a.py", big), ("b.py", big), ("c.py", big), ("d.py", "tiny")],
         )
         assert "### `a.py`" in rendered
-        for dropped in ("`c.py`", "`d.py`"):
+        for dropped in ("`b.py`", "`c.py`"):
             assert dropped in rendered.split("(omitted to keep")[1]
+        # It still fits, so the large ones before it do not take it away.
+        assert "### `d.py`" in rendered
         assert "READ_FILE" in rendered
 
     def test_preflight_one_huge_file_does_not_hide_the_rest(self):

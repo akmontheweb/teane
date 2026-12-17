@@ -21,7 +21,7 @@ Mechanism:
   where ``progress_made=False``, it computes the budget delta since
   the last progress marker; if that delta exceeds
   ``NO_PROGRESS_BUDGET_THRESHOLD_USD`` (default $1.50, overridable
-  via ``state['no_progress_budget_usd']``), the tracker is marked
+  as ``node_throttle.no_progress_budget_usd``), the tracker is marked
   ``tripped``.
 - The existing routers (``route_after_patching``,
   ``route_after_compiler``) check :func:`tripped` early and route to
@@ -49,7 +49,7 @@ NO_PROGRESS_BUDGET_THRESHOLD_USD = 1.50
 LLM ~10 retries at typical per-call cost (~$0.015) before escalating —
 generous enough to absorb a few stumbles, tight enough that an
 unattended overnight run can't drain the whole budget on a stuck
-loop. Override per-run via ``state['no_progress_budget_usd']``."""
+loop. Configured as ``node_throttle.no_progress_budget_usd``."""
 
 
 def update_and_check(

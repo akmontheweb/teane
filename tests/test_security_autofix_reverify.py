@@ -1,9 +1,8 @@
 """Security autofixes edit source on a green workspace and must be re-verified.
 
 ``security_scan_node``'s deterministic autofix pass (bandit B201/B602,
-gitleaks line removal, trivy dependency bumps) mutates real source AFTER the
-build went green. Any of those edits can break it — removing a secret-bearing
-line, bumping a pinned dependency, rewriting a subprocess call.
+trivy dependency bumps) mutates real source AFTER the build went green. Any of
+those edits can break it — bumping a pinned dependency, rewriting a subprocess call.
 
 Nothing re-compiled them. The only re-verify path in
 ``route_after_security_scan`` is the ``pre_exit_verify`` branch, which needs
@@ -15,7 +14,8 @@ that existed under no configuration at all.
 
 The autofix path now sets ``autofix_needs_reverify``; the router honours it
 unconditionally and ``compiler_node`` clears it, so one batch of autofixes
-buys exactly one re-verify and the path cannot loop.
+buys exactly one re-verify. A repair that keeps undoing the fix is stopped by the
+hard ceiling.
 """
 
 from __future__ import annotations
@@ -69,6 +69,17 @@ def test_budget_exhaustion_still_wins_over_reverify():
         node_state={"security_scan": {"autofix_needs_reverify": True}},
     )
     assert route_after_security_scan(state) == "human_intervention_node"
+
+
+def test_an_autofix_that_keeps_being_undone_ends_at_the_ceiling():
+    reverify = {"security_scan": {"autofix_needs_reverify": True}}
+    ends = [
+        route_after_security_scan(_state(
+            loop_counter={"security_scans": n}, node_state=reverify,
+            security_scan_config={"max_security_fix_attempts": 2}))
+        for n in range(1, 8)
+    ]
+    assert ends == ["compiler_node"] * 5 + ["human_intervention_node"] * 2
 
 
 def test_malformed_security_node_state_is_ignored():

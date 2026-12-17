@@ -139,7 +139,7 @@ class TestClassification:
         ("docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock."
          " Is the docker daemon running?", KIND_DOCKER),
         ("curl: (6) Could not resolve host: pypi.org", KIND_NETWORK),
-        ("Temporary failure in name resolution", KIND_NETWORK),
+        ("pip: https://pypi.org/simple: Temporary failure in name resolution", KIND_NETWORK),
     ])
     def test_strong_signatures(self, text, kind):
         hit = infra.classify_output(text)
@@ -402,8 +402,7 @@ class TestGateway:
         with pytest.raises(HarnessConfigError):
             _dispatch(gw)
 
-    def test_a_provider_front_door_503_is_infrastructure(self, monkeypatch):
-        monkeypatch.setattr(infra, "probe_network", _probe_fn(False))
+    def test_a_provider_front_door_503_is_infrastructure(self):
         req = httpx.Request("POST", "https://api.x/v1/chat")
         err = httpx.HTTPStatusError("x", request=req, response=httpx.Response(503, request=req))
         gw, _ = _gateway([err])
@@ -587,13 +586,11 @@ class TestHostSleep:
         assert w.poll(threshold=60) == 0.0
 
     def test_a_call_open_across_a_sleep_is_cancelled_and_reported(self, monkeypatch):
-        calls = {"n": 0}
-
         def fake_poll(threshold=None):
-            calls["n"] += 1
-            # First call re-baselines (inside run_until_wake); the next reports a sleep.
-            return 0.0 if calls["n"] == 1 else 1800.0
+            infra._clock.wakes.append((infra.time.time(), 1800.0))
+            return 1800.0
 
+        monkeypatch.setattr(infra._clock, "wakes", [])
         monkeypatch.setattr(infra._clock, "poll", fake_poll)
 
         async def hang():

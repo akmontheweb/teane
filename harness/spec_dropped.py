@@ -71,14 +71,14 @@ def parse(content: str, count: int) -> Optional[dict[int, str]]:
     or ``None`` when the reply holds no verdict at all. An item the reply does
     not answer counts as not restored, with nothing to say about it: asking
     again for text that is there costs less than losing text that is not."""
-    from harness.spec_check import _salvage_rows
+    from harness.spec_check import salvage_rows
     from harness.trust import strip_code_fences
 
     text = strip_code_fences(content or "")
     try:
         rows = json.loads(text)["items"]
     except (ValueError, KeyError, TypeError):
-        rows = _salvage_rows(text, "items")
+        rows = salvage_rows(text, "items")
     verdicts: dict[int, str] = {}
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict) or "missing" not in row:

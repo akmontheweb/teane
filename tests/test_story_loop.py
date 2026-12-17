@@ -733,3 +733,15 @@ def test_route_after_story_loop_enters_verification_on_completion():
     # → batch_commit_node, NOT directly from story_loop_node.
     state = {"node_state": {"batch_complete": True}}
     assert story_loop.route_after_story_loop(state) == "speculative_node"
+
+
+def test_a_story_a_stopped_run_left_in_progress_is_planned_again(workspace: str):
+    """`teane patch` after a stopped build said that everything was complete."""
+    _seed_stories(workspace, [{"title": "Base"}, {"title": "Next", "depends_on": ["STORY-001"]}])
+    conn = story_state.open_story_db()
+    try:
+        story_state.mark_in_progress(conn, _app(workspace), "STORY-001")
+    finally:
+        conn.close()
+    out = story_loop.batch_planner_node(_state(workspace))
+    assert out["node_state"]["story_keys"] == ["STORY-001"]

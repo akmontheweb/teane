@@ -270,7 +270,7 @@ class TestTheGate:
         import inspect
 
         from harness import graph
-        src = inspect.getsource(graph.compiler_node)
+        src = inspect.getsource(graph._compile)
         gate = src.index("_client_build_gate(")
         assert "if exit_code == 0:" in src[gate - 200:gate]
         assert gate < src.index("_retire_stale_contradiction(")

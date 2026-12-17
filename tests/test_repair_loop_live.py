@@ -588,13 +588,15 @@ def _edit(old, new):
             f"replace:    return {new}\n<<<END_REPLACE_BLOCK>>>\n")
 
 
-def _learning_state(tmp_path, run):
+async def _learning_state(tmp_path, run):
+    """After the build that showed the failure, as repair is always reached."""
     state = _state(tmp_path)
     state["compiler_errors"] = [{
         **_Result._Diag().to_dict(), "error_code": "TypeError",
         "message": BOOL_ERROR}]
-    return {**state, "session_id": run, "exit_code": 1,
-            "learned_fixes_config": {"enabled": True}}
+    state = {**state, "session_id": run, "exit_code": 1,
+             "learned_fixes_config": {"enabled": True}}
+    return {**state, **await graph.compiler_node(state)}
 
 
 @pytest.mark.asyncio
@@ -615,12 +617,12 @@ async def test_a_fix_one_build_proved_is_shown_to_the_next(
         return out
 
     harness.dispatch = in_turn
-    final, rounds = await _run(harness, _learning_state(tmp_path, "run-1"))
+    final, rounds = await _run(harness, await _learning_state(tmp_path, "run-1"))
     assert final["exit_code"] == 0 and len(rounds) == 2
     assert not any("## Fixed before" in p for r in rounds for p in r)
     assert not final["loop_counter"].get(learned_fixes.KEY)
 
-    final, rounds = await _run(harness, _learning_state(tmp_path, "run-2"))
+    final, rounds = await _run(harness, await _learning_state(tmp_path, "run-2"))
     assert final["exit_code"] == 0 and len(rounds) == 1
     [prompt] = rounds[0]
     # The change that worked, not the one before it that did not.
@@ -639,8 +641,170 @@ async def test_without_the_setting_nothing_is_learned(
     from harness import learned_fixes
 
     harness.answer = _edit(1, 2)
-    state = _learning_state(tmp_path, "run-1")
+    state = await _learning_state(tmp_path, "run-1")
     del state["learned_fixes_config"]
+    state["loop_counter"].pop(learned_fixes.KEY)
     final, _ = await _run(harness, state)
     assert final["exit_code"] == 0
     assert learned_fixes.KEY not in final["loop_counter"]
+
+
+def _builds(monkeypatch, *results):
+    """Each build answers with the next ``(exit code, diagnostics)``, and the
+    last one again: a green run of some tests is followed by one of them all."""
+    left = list(results)
+
+    class _Executor:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self, command):
+            result = _Result()
+            result.exit_code, diags = left.pop(0) if len(left) > 1 else left[0]
+            result.diagnostics = [
+                type("D", (), {"to_dict": lambda s, d=d: dict(d)})() for d in diags]
+            return result
+
+    monkeypatch.setattr("harness.sandbox.SandboxExecutor", _Executor)
+
+
+def _diag(code, message, **extra):
+    return {**_Result._Diag().to_dict(), "error_code": code, "message": message,
+            **extra}
+
+
+@pytest.mark.asyncio
+async def test_the_edit_that_broke_an_import_is_not_the_fix(
+    tmp_path, harness, monkeypatch,
+):
+    """The compiler and the repair round after it both look at one build: the
+    second look took the hidden error for a fixed one."""
+    from harness import learned_fixes
+
+    hidden = _diag("TypeError", BOOL_ERROR)
+    broken = _diag("ImportError", "cannot import name 'value' from 'app.service'")
+    _builds(monkeypatch, (1, [hidden]), (1, [broken]), (1, [broken]), (0, []))
+    state = {**_state(tmp_path), "session_id": "r", "compiler_errors": [],
+             "learned_fixes_config": {"enabled": True}}
+    state = {**state, **await graph.compiler_node(state)}
+    for old, new in ((1, 5), (5, 2)):
+        harness.answer = _edit(old, new)
+        state = {**state, **await graph.repair_node(state)}
+        state = {**state, **await graph.compiler_node(state)}
+    assert state["exit_code"] == 0
+
+    ledger, _ = learned_fixes.observe(None, [hidden], 0.0)
+    _, [hint] = learned_fixes.Store(
+        learned_fixes.Config(enabled=True)).hints(ledger, workspace="w")
+    assert "+    return 2" in hint.diff
+
+
+@pytest.mark.asyncio
+async def test_a_review_that_breaks_the_build_early_is_taken_back_at_once(
+    tmp_path, harness, monkeypatch,
+):
+    """Kept past a build that stopped early, the old copy later replaced the
+    file repair had mended."""
+    _builds(monkeypatch, (0, []))
+    state = {**_state(tmp_path), "run_link_check": True, "compiler_errors": []}
+    before = (tmp_path / TARGET).read_text()
+    (tmp_path / TARGET).write_text("from .gone import x\n")
+    state["node_state"] = {"code_review_revert_snapshot": {TARGET: before}}
+    out = await graph.compiler_node(state)
+    assert out["exit_code"] == 0
+    assert (tmp_path / TARGET).read_text() == before
+    assert "code_review_revert_snapshot" not in out["node_state"]
+
+
+@pytest.mark.asyncio
+async def test_an_early_stop_that_is_not_the_reviews_fault_keeps_no_copy(
+    tmp_path, harness, monkeypatch,
+):
+    state = {**_state(tmp_path), "run_link_check": True, "compiler_errors": []}
+    (tmp_path / "app/other.py").write_text("from .gone import x\n")
+    text = (tmp_path / TARGET).read_text()
+    state["node_state"] = {"code_review_revert_snapshot": {TARGET: text}}
+    out = await graph.compiler_node(state)
+    assert [e["error_code"] for e in out["compiler_errors"]] == ["LINK_BROKEN"]
+    assert "code_review_revert_snapshot" not in out["node_state"]
+
+
+@pytest.mark.parametrize("flag", graph.RESUME_CLEARS)
+@pytest.mark.asyncio
+async def test_after_someone_says_carry_on_a_failure_goes_to_repair(
+    tmp_path, harness, monkeypatch, flag,
+):
+    from harness import cli
+
+    node_state = {flag: "x"}
+    cli._forget_conditions(node_state)
+    state = {**_state(tmp_path), "node_state": node_state}
+    state = {**state, **await graph.compiler_node(state)}
+    assert graph.route_after_compiler(state) == "repair_node"
+
+
+@pytest.mark.asyncio
+async def test_what_the_last_build_said_about_its_command_is_not_kept(
+    tmp_path, harness,
+):
+    state = {**_state(tmp_path), "node_state": {
+        "build_command_cd_missing": True, "build_env_timeout": True}}
+    state = {**state, **await graph.compiler_node(state)}
+    assert graph.route_after_compiler(state) == "repair_node"
+    # What repair itself found still reaches a person.
+    state["node_state"]["env_misconfig"] = True
+    state = {**state, **await graph.compiler_node(state)}
+    assert graph.route_after_compiler(state) == "human_intervention_node"
+
+
+@pytest.mark.asyncio
+async def test_after_a_miss_repair_still_sees_the_failing_files(
+    tmp_path, harness, monkeypatch,
+):
+    """The list of diagnosed files was only made when no edit had missed, and
+    the section that reads it failed quietly in every round after a miss."""
+    asked: list[list[str]] = []
+    monkeypatch.setattr(
+        graph, "_format_workspace_context_for_files",
+        lambda files, *_a, **_k: asked.append(list(files)) or "")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_service.py").write_text("def test_x():\n    assert False\n")
+    await graph.repair_node({
+        **_state(tmp_path),
+        "node_state": {"patch_failures": [{
+            "file": TARGET, "operation": "replace_block",
+            "error": "Search block not found.\n"
+                     f"{graph._PATCH_ERROR_WIDER_CONTEXT_MARKER}\n 1| def value():"}]},
+    })
+    assert asked and "tests/test_service.py" in asked[0]
+
+
+def test_a_repair_prompt_is_not_the_request():
+    """In a resumed session without its request, the first repair prompt stood
+    in for it in every later prompt, errors long fixed and all."""
+    def _msg(role, content):
+        return {"role": role, "content": content}
+
+    old = _msg("user", graph._REPAIR_REQUEST + "errors long fixed")
+    rest = [old, _msg("assistant", "a"), _msg("user", "more"), _msg("assistant", "b")]
+    cleansed = graph.apply_repair_iteration_cleanse(
+        {"messages": [_msg("system", "s"), *rest]})["messages"]
+    assert old not in cleansed and cleansed[-1]["content"] == "b"
+    # Nor is anything else the harness says, once the request is lost.
+    for said in ("[REPAIR — NATIVE TOOL-USE MODE]\ndo not touch a.py", [{"type": "tool_result"}]):
+        lost = [_msg("system", "s"), _msg("user", said), _msg("assistant", "a"),
+                _msg("user", "Emit the files"), _msg("assistant", "b")]
+        assert graph._original_request(lost) is None
+        assert graph._original_request([lost[0], *lost[2:]]) is None
+    request = _msg("user", "Build the app")
+    for cleanse in (graph.apply_repair_iteration_cleanse, graph.apply_memory_cleanse):
+        kept = cleanse({"messages": [_msg("system", "s"), request, *rest]})["messages"]
+        assert kept[1] == request and old not in kept
+
+
+@pytest.mark.asyncio
+async def test_the_repair_prompt_carries_its_mark(tmp_path, harness):
+    out = await graph.repair_node(_state(tmp_path))
+    marked = [m for m in out["messages"]
+              if str(m["content"]).startswith(graph._REPAIR_REQUEST)]
+    assert len(marked) == 1 and len(harness.prompts) >= 1

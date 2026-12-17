@@ -116,9 +116,26 @@ def applicability(workspace: str) -> tuple[Optional[appbuild.AppShape], str]:
             or not os.path.isfile(os.path.join(workspace, _ROOT_COMPONENT))
             or app_shell.untouched(workspace, _ROOT_COMPONENT)):
         return None, "no frontend yet"
-    if shape.services:
-        return None, f"the app needs {', '.join(shape.services)}, which the probe does not run"
+    missing = [s for s in shape.services
+               if not (s == "postgres" and _runs_on_sqlite(workspace))]
+    if missing:
+        return None, f"the app needs {', '.join(missing)}, which the probe does not run"
     return shape, ""
+
+
+def _runs_on_sqlite(workspace: str) -> bool:
+    """Whether the probe can give the app a SQLite database in place of
+    Postgres, as its acceptance tests do (:func:`runner_config`). An asyncpg
+    engine cannot open one."""
+    found = ag.discover_db_override(workspace)
+    if found is None or found.kind != ag.DB_VALUE_URL:
+        return False
+    try:
+        with open(os.path.join(workspace, "server", "requirements.txt"),
+                  encoding="utf-8", errors="replace") as fh:
+            return not re.search(r"^asyncpg\b", fh.read(), re.I | re.M)
+    except OSError:
+        return False
 
 
 def _client_sources(workspace: str) -> list[tuple[str, str]]:

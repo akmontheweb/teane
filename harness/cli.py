@@ -266,6 +266,7 @@ def _make_git_guardian(workspace_path: str) -> Any:
 # workspaces in the same process) doesn't overwrite an earlier handle and
 # silently release its file lock via GC. Audit §1.9 / §5.20.
 _WORKSPACE_LOCK_HANDLES: dict[str, Any] = {}
+_WORKSPACE_LOCK_FILE = ".harness_session.lock"
 
 
 def _clear_workspace_lock_pids_atexit() -> None:
@@ -311,7 +312,7 @@ def _read_workspace_lock_holder(workspace_path: str) -> Optional[int]:
     Returns ``None`` for a missing / empty / malformed file or a dead PID; the
     PID when the holder is alive (including alive-but-another-user).
     """
-    lock_path = os.path.join(workspace_path, ".harness_session.lock")
+    lock_path = os.path.join(workspace_path, _WORKSPACE_LOCK_FILE)
     try:
         with open(lock_path, "r", encoding="utf-8") as f:
             content = f.read(256)
@@ -410,7 +411,7 @@ def _acquire_workspace_lock(workspace_path: str, *, force: bool = False) -> Any:
         )
         return None
 
-    lock_path = os.path.join(workspace_path, ".harness_session.lock")
+    lock_path = os.path.join(workspace_path, _WORKSPACE_LOCK_FILE)
     # Open without truncation. The earlier ``mode="w"`` truncated the file
     # before flock acquired the lock — concurrent acquirers could blow away
     # the holder's diagnostic ``pid=NNN`` line. Open as O_RDWR|O_CREAT,
@@ -897,6 +898,13 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset({
 # budget cap meant agents ran without one. Keep these in sync with the
 # consumers grep'd by section (sandbox.py, deploy.py, lintgate.py, etc.).
 _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
+    "token_budget.gates": frozenset({
+        "refuse_if_est_cost_fraction_over", "low_budget_skip_usd", "min_call_budget_usd",
+    }),
+    "token_budget.retry_charge": frozenset({
+        "enabled", "charge_read_timeouts", "charge_server_errors",
+        "fallback_output_tokens",
+    }),
     "sandbox": frozenset({
         "backend", "docker_image", "docker_memory_limit", "docker_cpu_limit",
         "docker_pids_limit", "readonly_cache_mounts", "timeout_seconds",
@@ -990,6 +998,8 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "total_hard_cap_multiplier",
         "max_doc_review_cycles",
         "max_code_review_cycles",
+        "code_review_max_findings",
+        "no_progress_budget_usd",
         "max_discovery_iterations",
         # Requirement gap-fill (P2) — draft→append→reconcile cycle cap.
         "max_requirement_gap_fill_cycles",
@@ -1073,6 +1083,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
     "test_generation": frozenset({
         "enabled", "max_iterations", "max_contradiction_reprompts",
         "property_based_tests", "pre_repair_triage", "triage_gate_max_regens",
+        "max_untested_reprompts",
         # ADR-0010 step 3: the unit tier as characterization tests —
         # generated after acceptance, must pass at birth.
         "characterization_unit_tier", "birth_max_regen_files",
@@ -1195,6 +1206,15 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # 2026-07-06 — security-scan ceiling multiplier promoted from
         # harness/security.py::_HARD_SECURITY_CEILING_MULTIPLIER.
         "hard_ceiling_multiplier",
+        # Read by security_scan_node, which had no config to read them from
+        # until 2026-12-17 (the section never reached the graph's state).
+        "enabled", "exclude_paths", "sast_timeout_seconds",
+        "trivy_timeout_seconds", "max_security_fix_attempts",
+        "suppress_stuck_findings",
+        "gitleaks_path", "bandit_path", "semgrep_path", "trivy_path",
+        # CommandValidator (create_command_validator_from_config).
+        "allowed_commands", "blocked_patterns", "allow_all_commands",
+        "allow_network_in_build",
     }),
     "speculative": frozenset({
         # Original keys (legacy schema — preserved for backwards compat).
@@ -1590,6 +1610,8 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "node_throttle.total_hard_cap_multiplier": (int,),
     "node_throttle.max_doc_review_cycles": (int,),
     "node_throttle.max_code_review_cycles": (int,),
+    "node_throttle.code_review_max_findings": (int,),
+    "node_throttle.no_progress_budget_usd": (int, float),
     "node_throttle.max_discovery_iterations": (int,),
     # Phase G + Phase J — new end-of-session knobs.
     "node_throttle.max_end_of_session_regression_cycles": (int,),
@@ -1600,6 +1622,20 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "node_throttle.stuck_target_limit": (int,),
     "node_throttle.max_outside_allowlist_rounds": (int,),
     "security.hard_ceiling_multiplier": (int,),
+    "security.enabled": (bool,),
+    "security.exclude_paths": (list,),
+    "security.sast_timeout_seconds": (int,),
+    "security.trivy_timeout_seconds": (int,),
+    "security.max_security_fix_attempts": (int,),
+    "security.suppress_stuck_findings": (bool,),
+    "security.gitleaks_path": (str,),
+    "security.bandit_path": (str,),
+    "security.semgrep_path": (str,),
+    "security.trivy_path": (str,),
+    "security.allowed_commands": (list,),
+    "security.blocked_patterns": (list,),
+    "security.allow_all_commands": (bool,),
+    "security.allow_network_in_build": (bool,),
     "fanout.max_concurrency": (int,),
     "fanout.timeout_seconds": (int, float),
     "persistence.db_path": (str,),
@@ -2095,6 +2131,12 @@ def validate_config_strict(config: dict[str, Any], source: str) -> None:
             suggestion = difflib.get_close_matches(nested_key, known_nested, n=1, cutoff=0.6)
             hint = f" (did you mean '{suggestion[0]}'?)" if suggestion else ""
             errors.append(f"Unknown nested key '{key}.{nested_key}'{hint}")
+        for nested_key, inner in value.items():
+            known_inner = _KNOWN_NESTED_KEYS.get(f"{key}.{nested_key}")
+            if known_inner is not None and isinstance(inner, dict):
+                errors.extend(
+                    f"Unknown nested key '{key}.{nested_key}.{k}'"
+                    for k in inner if k not in known_inner)
 
     # --- 3. Type validation ---
     for dotted_path, expected_types in _TYPE_SCHEMA.items():
@@ -3291,6 +3333,18 @@ def _set_hitl_flags(
     })
 
 
+def _pin_hitl_flags(args: Any, config: dict[str, Any]) -> None:
+    """Pin this run's gates from its flags and config.json's ``hitl`` section.
+
+    Every command that runs the graph calls this. `teane resume` did not, so
+    the gates config.json turns off stopped a resumed build to ask.
+    """
+    resolved = _resolve_hitl_flags(args, config)
+    _set_hitl_flags(**resolved)
+    logger.info("[cli] HITL gates resolved: %s",
+                " ".join(f"{gate}={on}" for gate, on in resolved.items()))
+
+
 def _hitl_gate_enabled(gate_name: str) -> bool:
     """True when the operator wants this gate to prompt. When the pin
     map is empty (tests / direct calls), defaults to True so legacy
@@ -4042,6 +4096,19 @@ def _reset_iteration_counters(
     return base
 
 
+def _forget_conditions(node_state: dict[str, Any]) -> None:
+    """Drop what stopped the run, once someone said to carry on.
+
+    ``route_after_compiler`` sends a failing build straight back to a person
+    while one of these is set. Left in place, a headless run went round that
+    loop about ten times a second (session 21a638b4), and after an operator
+    fixed the environment every ordinary test failure still came to them.
+    """
+    from harness.graph import RESUME_CLEARS
+    for key in RESUME_CLEARS:
+        node_state.pop(key, None)
+
+
 def _refresh_session_config_into_state(state: dict[str, Any]) -> None:
     """Re-read the on-disk config for ``state["workspace_path"]`` and
     propagate the keys that drive build behaviour into the live state.
@@ -4341,7 +4408,7 @@ def _build_outside_harness_actions(
         )
         actions.append(
             "For false positives, add the rule id to "
-            "`config/config.json` → `security_scan.suppressed_rules` "
+            "`config/config.json` → `security.allowlist_rules` "
             "or `# nosec B<NNN>` / `# noqa: S<NNN>` inline in the "
             "offending file, then `[r]` Resume."
         )
@@ -5207,46 +5274,12 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
             node_state["hitl_active"] = False
             node_state["hitl_awaiting_input"] = False
             node_state["hitl_resolved"] = True
+            _forget_conditions(node_state)
             state["node_state"] = node_state
             # Per-file trackers survive; what could stop the run again at once
             # does not. See ``_reset_iteration_counters``.
             state["loop_counter"] = _reset_iteration_counters(
                 state.get("loop_counter"))
-            if auto_resumed_this_round:
-                # Clear env_misconfig state flags too. These are the
-                # "compile / test-generation hit a condition the operator
-                # is supposed to fix outside the harness" markers
-                # (missing binary in the sandbox image, exhausted
-                # test_generation_max_iterations, missing LLM API key,
-                # etc.). ``route_after_compiler`` inspects them on
-                # entry, so if we don't wipe them here the very next
-                # router pass re-detects the same misconfig and
-                # re-triggers HITL — which auto-resumes — which routes
-                # back to compiler_node — which re-detects — infinite
-                # loop at ~10 events/sec until the process is killed
-                # externally. Session 21a638b4 demonstrated this on
-                # ``test_generation_max_iterations`` (a per-batch soft
-                # cap the batch already burned through; the correct
-                # behaviour is to move on with what's been written, not
-                # spin forever).
-                _ns = state.get("node_state") or {}
-                if isinstance(_ns, dict):
-                    for _k in (
-                        "env_misconfig",
-                        "env_misconfig_symbol",
-                        "llm_behavior",
-                        "llm_behavior_symbol",
-                        "build_command_blocked",
-                        "build_command_blocked_rule",
-                        # Cleared on resume like the other operator-action
-                        # flags: the operator has just raised the timeout /
-                        # enabled the cache, so the next round must be
-                        # allowed to actually run the build and find out.
-                        "build_env_timeout",
-                        "llm_silent",
-                    ):
-                        _ns.pop(_k, None)
-                    state["node_state"] = _ns
             # Re-read on-disk config so operator edits between HITL triggers
             # (sandbox.docker_image, build_command, etc.) reach the in-memory
             # state. Without this the [r] Resume keeps using whatever
@@ -5281,6 +5314,7 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
                 node_state["hitl_active"] = False
                 node_state["hitl_awaiting_input"] = False
                 node_state["hitl_resolved"] = True
+                _forget_conditions(node_state)
                 state["node_state"] = node_state
                 logger.info(
                     "[HITL] Hint injected. A fresh repair episode begins."
@@ -5303,6 +5337,7 @@ def hitl_menu_loop(state: dict[str, Any]) -> dict[str, Any]:
             node_state["hitl_active"] = False
             node_state["hitl_awaiting_input"] = False
             node_state["hitl_resolved"] = True
+            _forget_conditions(node_state)
             state["node_state"] = node_state
             from harness.graph import hitl_next_node as _hitl_next_node
             _next_node = _hitl_next_node(str(trigger or ""))
@@ -7355,6 +7390,12 @@ def _archive_consumed_change_requests(
         )
 
 
+#: What ``--new-build true`` leaves in place besides the product spec: the
+#: repository, and the lock this very run holds. Deleting the lock file let a
+#: second run create a new one and take it while this one was building.
+_RESET_ALWAYS_KEEPS = frozenset({".git", _WORKSPACE_LOCK_FILE})
+
+
 def _list_workspace_entries_to_delete(
     workspace_path: str, spec_dirname: str,
 ) -> list[str]:
@@ -7365,7 +7406,7 @@ def _list_workspace_entries_to_delete(
     """
     if not os.path.isdir(workspace_path):
         return []
-    preserved = frozenset({".git", spec_dirname})
+    preserved = _RESET_ALWAYS_KEEPS | {spec_dirname}
     try:
         entries = sorted(os.listdir(workspace_path))
     except OSError:
@@ -7717,7 +7758,7 @@ def _perform_new_build_reset(
     # source of truth for the next run and must survive. `docs/` is
     # added when the operator opted to reuse prior specs — see
     # `_resolve_reuse_docs` and the preserve_docs param.
-    preserved_set = {".git", spec_dirname}
+    preserved_set = {*_RESET_ALWAYS_KEEPS, spec_dirname}
     if preserve_docs:
         preserved_set.add("docs")
         logger.info(
@@ -8410,21 +8451,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     # callsites can short-circuit to auto-approve without re-reading
     # args. Three-tier precedence: CLI flag > config.json `hitl` > True.
     # See _resolve_hitl_flags + _hitl_gate_enabled in this module.
-    _resolved_hitl = _resolve_hitl_flags(args, config)
-    _set_hitl_flags(
-        requirement=_resolved_hitl["requirement"],
-        architecture=_resolved_hitl["architecture"],
-        repair=_resolved_hitl["repair"],
-        deployment=_resolved_hitl["deployment"],
-        layout_divergence=_resolved_hitl["layout_divergence"],
-    )
-    logger.info(
-        "[cli] HITL gates resolved: requirement=%s architecture=%s "
-        "repair=%s deployment=%s layout_divergence=%s",
-        _resolved_hitl["requirement"], _resolved_hitl["architecture"],
-        _resolved_hitl["repair"], _resolved_hitl["deployment"],
-        _resolved_hitl["layout_divergence"],
-    )
+    _pin_hitl_flags(args, config)
 
     # P1.7: workspace-level advisory lock. Without this, two concurrent
     # `teane run -w <same workspace>` invocations both read and write
@@ -9467,74 +9494,74 @@ async def cmd_run(args: argparse.Namespace) -> int:
     logger.info("  Token Cost:     $%.6f", total_cost)
     logger.info("  Session ID:     %s", session_id)
     logger.info("=" * 60)
-    _report_screen_criteria(
-        final_state, workspace_path, getattr(args, "flow", "build"),
+    _finish_run(
+        final_state, workspace_path=workspace_path, session_id=session_id,
+        flow=getattr(args, "flow", "build"), config=config,
+        prompt=getattr(args, "prompt", "") or "", exit_code=exit_code,
     )
-    _report_layers(
-        final_state, workspace_path, getattr(args, "flow", "build"),
+    await checkpointer.conn.close()
+    await _drain_mcp_pools()
+
+    return _resolve_cli_exit_code(
+        graph_exit_code=exit_code,
+        final_state=final_state,
     )
-    _report_unwritten_app(
-        final_state, workspace_path, getattr(args, "flow", "build"),
-    )
-    _report_hand_checks(
-        final_state, workspace_path, getattr(args, "flow", "build"),
-    )
-    _report_spec_check(workspace_path, config, getattr(args, "flow", "build"))
+
+
+def _finish_run(
+    final_state: dict[str, Any], *, workspace_path: str, session_id: str,
+    flow: str, config: dict[str, Any], prompt: str, exit_code: int,
+) -> None:
+    """What a run leaves behind, however it was started: the reports, the
+    change requests it consumed put away, its line in the repo memory, and the
+    completion marker `teane test` and `teane deploy` ask for.
+
+    `teane resume` did only the first and third of these, so a build that was
+    paused once and then finished was never recorded as finished."""
+    modified_files = list(final_state.get("modified_files") or [])
+    node_state = final_state.get("node_state") or {}
+    suspended = bool(node_state.get("hitl_suspend"))
+    for report in (
+        _report_api_criteria, _report_screen_criteria, _report_layers,
+        _report_unwritten_app, _report_hand_checks,
+    ):
+        report(final_state, workspace_path, flow)
+    _report_spec_check(workspace_path, config, flow)
     _report_repeats(config, session_id)
 
-    # Archive consumed change-request files (.txt / .md / .pdf) into
-    # <change_requests_dir>/applied/<session-id>/ along with a manifest.json.
-    # Suspend (HITL Save & Quit) is exempted — the session will resume and
-    # the files must still be readable from the original folder. Abandon
-    # archives them with a "cancelled" status so the operator can tell
-    # consumed-but-rolled-back runs apart from successful applies.
-    if change_request_mode and not hitl_suspend:
+    # A suspended session still needs its change requests where they are.
+    if final_state.get("change_request_mode") and not suspended:
         if exit_code == 0:
             cr_status = "success"
-        elif hitl_abandon:
+        elif node_state.get("hitl_abandon"):
             cr_status = "cancelled"
         else:
             cr_status = "failed-build"
         _archive_consumed_change_requests(
-            final_state.get("change_request_files", []),
-            archive_target_dir,
-            session_id=session_id,
-            status=cr_status,
+            final_state.get("change_request_files") or [],
+            str(final_state.get("archive_target_dir") or ""),
+            session_id=session_id, status=cr_status,
             modified_files=modified_files,
         )
 
-    await checkpointer.conn.close()
-    await _drain_mcp_pools()
-
-    # Persist a one-line entry to the per-repo memory file, which
-    # `teane chat` reads. Wrapped: failures must not change the exit code.
     _append_repo_memory_safely(
-        workspace_path=workspace_path,
-        session_id=session_id,
-        prompt_summary=getattr(args, "prompt", "") or "",
-        modified_files=modified_files,
-        exit_code=exit_code,
-        config=config,
+        workspace_path=workspace_path, session_id=session_id,
+        prompt_summary=prompt, modified_files=modified_files,
+        exit_code=exit_code, config=config,
     )
-
-    # Record completion marker so `teane test`'s prereq gate can see this
-    # clean run. Tracked flows: build, patch, deploy. No-op on failure.
-    # Wrapped against exceptions inside flow_state itself.
+    # A run stopped after a green build, as at the security gate, still has
+    # that build's exit code 0.
+    if suspended or node_state.get("hitl_abandon"):
+        return
     from harness import flow_state
+
     flow_state.record_flow_completion(
-        workspace_path=workspace_path,
-        flow=getattr(args, "flow", "build"),
-        session_id=session_id,
+        workspace_path=workspace_path, flow=flow, session_id=session_id,
         exit_code=exit_code,
         summary={
             "modified_files": len(modified_files),
             "loop_counters": final_state.get("loop_counter", {}),
         },
-    )
-
-    return _resolve_cli_exit_code(
-        graph_exit_code=exit_code,
-        final_state=final_state,
     )
 
 
@@ -9699,6 +9726,40 @@ def cmd_learned(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_api_criteria(
+    final_state: dict[str, Any], workspace_path: str, flow: str,
+) -> None:
+    """List the criteria the build set aside unmet and mark the run partial.
+
+    A batch seals with them on purpose (ADR-0006), so the graph ends with exit
+    code 0 and nothing else says that the application lacks something.
+    """
+    node_state = final_state.get("node_state") or {}
+    if flow not in ("build", "patch") or node_state.get("hitl_abandon"):
+        return
+    from harness import story_state
+
+    try:
+        conn = story_state.open_story_db(workspace_path=workspace_path)
+        try:
+            rows = story_state.unmet_api_criteria(
+                conn, story_state.app_name_for_workspace(workspace_path))
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 — a report must not fail the run
+        logger.warning("[cli] could not list the unmet criteria: %s", exc)
+        return
+    if not rows:
+        return
+    print(f"\n{len(rows)} acceptance criteria are not met or not verified:")
+    for row in rows:
+        print(f"  {row['ac_key']}: {row['text']}\n      {row['reason']}")
+    logger.warning(
+        "[cli] %d acceptance criteria unmet or unverified — the run is partial.",
+        len(rows))
+    final_state["node_state"] = {**node_state, "criteria_unmet": len(rows)}
+
+
 def _report_screen_criteria(
     final_state: dict[str, Any], workspace_path: str, flow: str,
 ) -> None:
@@ -9749,7 +9810,7 @@ EXIT_CLEAN = 0
 """All requested work completed, all guards clean."""
 EXIT_PARTIAL_SUCCESS = 1
 """Some batches sealed, but one or more guards fired (traceability
-gap, unverified screen criteria, HITL suspend/abandon, security warnings).
+gap, unmet or unverified criteria, HITL suspend/abandon, security warnings).
 Deploy-blocking."""
 EXIT_CONFIG_ERROR = 2
 """Config or spec drift blocked the run before it could start.
@@ -9847,7 +9908,7 @@ def _resolve_cli_exit_code(
         * ``budget_terminated`` on node_state → EXIT_BUDGET_EXHAUSTED
         * ``env_misconfig`` / ``build_command_cd_missing`` /
           ``llm_silent`` / connectivity flags → EXIT_INFRASTRUCTURE_FAILURE
-        * ``traceability_blocked``, ``screen_unverified``, ``screens_broken``,
+        * ``traceability_blocked``, ``criteria_unmet``, ``screen_unverified``, ``screens_broken``,
           ``app_unwritten`` or ``spec_contradictions_open`` on node_state
           → EXIT_PARTIAL_SUCCESS
         * ``hitl_abandon`` or ``hitl_suspend`` on node_state →
@@ -9884,7 +9945,8 @@ def _resolve_cli_exit_code(
     )
     if any(node_state.get(f) for f in infra_flags):
         return EXIT_INFRASTRUCTURE_FAILURE
-    if (node_state.get("traceability_blocked") or node_state.get("screen_unverified")
+    if (node_state.get("traceability_blocked") or node_state.get("criteria_unmet")
+            or node_state.get("screen_unverified")
             or node_state.get("screens_broken") or node_state.get("layers_incomplete")
             or node_state.get("app_unwritten")
             or node_state.get("spec_contradictions_open")):
@@ -10285,6 +10347,7 @@ async def cmd_resume(args: argparse.Namespace) -> int:
     if _approval_cannot_be_asked(config):
         return 2
     _preflight_config_env_report(config)
+    _pin_hitl_flags(args, config)
     _init_infra(config, args)
     from harness import infra as _infra_mod
     _infra_ok, _infra_msg = await _infra_mod.preflight_resume(
@@ -10377,7 +10440,7 @@ async def cmd_resume(args: argparse.Namespace) -> int:
     # summary would silently drop the prior run's spend, re-introducing
     # the dual-display divergence we're fixing here.
     try:
-        log_cfg_resume = config.get("observability", {}) or {}
+        log_cfg_resume = config.get("logging", {}) or {}
         resume_log_dir = os.path.expanduser(
             log_cfg_resume.get("log_dir", "~/.harness/logs")
         )
@@ -10566,7 +10629,10 @@ async def cmd_resume(args: argparse.Namespace) -> int:
             decomposition_config=config.get("decomposition", {}),
             speculative_config=config.get("speculative", {}),
             compiler_config=config.get("compiler", {}),
+            change_requests_config=config.get("change_requests", {}),
+            repo_index_config=config.get("repo_index", {}),
             llm_dispatch_config=config.get("llm_dispatch", {}),
+            full_config=config,
         )
     except _infra_mod_exc() as _infra_exc:
         return await _suspend_for_infrastructure(
@@ -10614,31 +10680,13 @@ async def cmd_resume(args: argparse.Namespace) -> int:
         git_guardian.pop_stash()
 
     logger.info("[resume] Session '%s' completed with exit code %d.", args.session_id, exit_code)
-    _report_screen_criteria(
-        final_state, workspace_path, str(final_state.get("flow") or ""),
+    _finish_run(
+        final_state, workspace_path=workspace_path, session_id=args.session_id,
+        flow=str(final_state.get("flow") or ""), config=config,
+        prompt=getattr(args, "prompt", "") or "", exit_code=exit_code,
     )
-    _report_layers(
-        final_state, workspace_path, str(final_state.get("flow") or ""),
-    )
-    _report_unwritten_app(
-        final_state, workspace_path, str(final_state.get("flow") or ""),
-    )
-    _report_hand_checks(
-        final_state, workspace_path, str(final_state.get("flow") or ""),
-    )
-    _report_spec_check(workspace_path, config, str(final_state.get("flow") or ""))
-    _report_repeats(config, args.session_id)
-
     await checkpointer.conn.close()
     await _drain_mcp_pools()
-    _append_repo_memory_safely(
-        workspace_path=workspace_path,
-        session_id=args.session_id,
-        prompt_summary=getattr(args, "prompt", "") or "",
-        modified_files=modified_files,
-        exit_code=exit_code,
-        config=config,
-    )
     return _resolve_cli_exit_code(
         graph_exit_code=exit_code,
         final_state=final_state,
@@ -11766,7 +11814,7 @@ def _doctor_check_external_tools(
             detail = f"{detail} — install: {hint}"
         rows.append((f"external: {name}", (status, detail)))
 
-    security_cfg = config.get("security_scan") or config.get("security") or {}
+    security_cfg = config.get("security") or {}
     enabled_scanners = tuple(security_cfg.get("scanners", security._DEFAULT_SCANNERS))
 
     # --- Security scanners ---------------------------------------------------
@@ -14070,6 +14118,32 @@ def build_parser() -> argparse.ArgumentParser:
     # subcommand has been removed — operators pick build/patch/deploy
     # based on intent.
     # ------------------------------------------------------------------
+    def _add_force_lock(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--force-lock",
+            action="store_true",
+            default=False,
+            dest="force_lock",
+            help=(
+                "Bypass the workspace session lock. Use ONLY for stale-lock "
+                "recovery after a crash; concurrent runs corrupt patches."
+            ),
+        )
+
+    def _add_hitl_deployment(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--hitl-deployment",
+            type=_bool_choice,
+            default=None,
+            metavar="true|false",
+            dest="hitl_deployment",
+            help=(
+                "Prompt before starting the verified image locally. Falls back "
+                "to config.json hitl.deployment, then to true. A remote "
+                "environment always needs --confirm-promote or a typed yes."
+            ),
+        )
+
     def _add_runlike_common(p: argparse.ArgumentParser, *, want_prompt: bool = True) -> None:
         p.add_argument(
             "--workspace", "-w",
@@ -14123,16 +14197,7 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             help="LangGraph thread ID for checkpoint lookups. Defaults to session-id.",
         )
-        p.add_argument(
-            "--force-lock",
-            action="store_true",
-            default=False,
-            dest="force_lock",
-            help=(
-                "Bypass the workspace session lock. Use ONLY for stale-lock "
-                "recovery after a crash; concurrent runs corrupt patches."
-            ),
-        )
+        _add_force_lock(p)
         p.add_argument(
             "--wait-for-infra",
             action="store_true",
@@ -14346,18 +14411,7 @@ def build_parser() -> argparse.ArgumentParser:
             "auto-approve variables do not stand in for it."
         ),
     )
-    deploy_parser.add_argument(
-        "--hitl-deployment",
-        type=_bool_choice,
-        default=None,
-        metavar="true|false",
-        dest="hitl_deployment",
-        help=(
-            "Prompt before starting the verified image locally. Falls back "
-            "to config.json hitl.deployment, then to true. A remote "
-            "environment always needs --confirm-promote or a typed yes."
-        ),
-    )
+    _add_hitl_deployment(deploy_parser)
     deploy_parser.add_argument(
         "--clean",
         type=_bool_choice,
@@ -14474,6 +14528,11 @@ def build_parser() -> argparse.ArgumentParser:
             "Defaults to false (matches `teane run` default)."
         ),
     )
+
+    # The same gates and lock override the command that started it has.
+    _add_force_lock(resume_parser)
+    _add_hitl_buildpatch(resume_parser)
+    _add_hitl_deployment(resume_parser)
 
     # --- `teane status` ---
     status_parser = subparsers.add_parser("status", help="Read-only inspection of a checkpointed session")
@@ -15194,7 +15253,7 @@ def _dispatch_command() -> int:
         # An infrastructure failure outside the graph run (pre-flight, post-run
         # work). Same contract as the in-run suspend: say what and how to resume.
         from harness import infra
-        print("\n" + infra.format_suspension(exc, "<session-id>"), file=sys.stderr)
+        print("\n" + infra.format_suspension(exc, ""), file=sys.stderr)
         return infra.get_config().suspend_exit_code
 
 

@@ -252,9 +252,11 @@ async def run_birth_check(
                 len(chosen),
             )
             break
+        # One replacement for all the tests the criterion had.
         new_runnable = [
-            replacements.get(s.verifies, s) for s in report.runnable
-        ]
+            s for s in report.runnable if s.verifies not in replacements
+        ] + [replacements[k] for k in dict.fromkeys(
+            s.verifies for s in report.runnable) if k in replacements]
         try:
             new_result = rerun(new_runnable)
         except Exception as exc:  # noqa: BLE001

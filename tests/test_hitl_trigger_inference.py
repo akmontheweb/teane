@@ -245,3 +245,11 @@ def test_counters_of_the_patching_node_do_not_stop_repair():
     state = _state(exit_code=1, compiler_errors=[TYPE], loop_counter={
         "consecutive_zero_patch_rounds": 4, "total_repairs": 40})
     assert graph.route_after_compiler(state) == "repair_node"
+
+
+def test_a_silent_model_and_a_refused_call_keep_their_names():
+    """Both were reported as a failed build, or as a spent budget."""
+    assert _infer_hitl_trigger(_state(
+        exit_code=1, node_state={"llm_silent": True})) == "llm_silent"
+    assert _infer_hitl_trigger(_state(exit_code=1, node_state={
+        "budget_exhausted": True, "hitl_trigger": "budget_preflight"})) == "budget_preflight"

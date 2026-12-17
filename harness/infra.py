@@ -43,18 +43,22 @@ import sys
 import time
 from typing import Any, Awaitable, Callable, Optional
 
+from harness import stall_watchdog
+
 logger = logging.getLogger(__name__)
 
 KIND_NETWORK = "network"
 KIND_DISK = "disk"
 KIND_DOCKER = "docker"
 KIND_ACCOUNT = "provider_account"
+KIND_PROVIDER = "provider_overloaded"
 
 _KIND_LABEL = {
     KIND_NETWORK: "network / DNS unavailable",
     KIND_DISK: "disk full or not writable",
     KIND_DOCKER: "Docker daemon unavailable",
     KIND_ACCOUNT: "LLM provider rejected the account (credentials or balance)",
+    KIND_PROVIDER: "LLM provider overloaded, rate-limited or down",
 }
 
 _KIND_FIX = {
@@ -62,6 +66,7 @@ _KIND_FIX = {
     KIND_DISK: "Free disk space (or restore write access) on the paths listed above.",
     KIND_DOCKER: "Start Docker Desktop / the Docker daemon and wait until `docker info` succeeds.",
     KIND_ACCOUNT: "Fix the provider API key or top up the account balance. No amount of waiting will clear this.",
+    KIND_PROVIDER: "Wait for the provider to recover (its status page), or route the role to another provider in model_routing.",
 }
 
 DEFAULT_EXIT_CODE = 75  # EX_TEMPFAIL: "try again later" — distinct from a build failure.
@@ -182,6 +187,13 @@ class InfrastructureUnavailable(BaseException):
 
     def __reduce__(self):  # keep picklable across process boundaries
         return (_rebuild, (self.kind, self.detail, self.node, self.probes, self.since))
+
+
+def raise_if_not_a_failure(caught: BaseException) -> None:
+    """Raise again what ``gather(return_exceptions=True)`` handed back and is no
+    failed call: the run has to suspend, or is being cancelled."""
+    if not isinstance(caught, Exception):
+        raise caught
 
 
 def _rebuild(kind, detail, node, probes, since):
@@ -305,6 +317,9 @@ def check_disk(paths: list[str], floor_mb: Optional[int] = None) -> tuple[bool, 
         except OSError as exc:
             out.append(ProbeResult(p, False, f"cannot stat: {exc}"))
             continue
+        if os.path.exists(p) and not os.access(p, os.W_OK):
+            out.append(ProbeResult(p, False, "not writable"))
+            continue
         out.append(ProbeResult(p, free >= floor, f"{free:,.0f} MB free (floor {floor} MB)"))
     return all(r.ok for r in out), out
 
@@ -336,9 +351,10 @@ async def probe_kind(
         return check_disk(disk_paths(workspace_path))
     if kind == KIND_DOCKER:
         return await asyncio.to_thread(docker_ok)
-    # KIND_ACCOUNT: a credential/balance problem cannot be probed for without
-    # spending a request; the operator confirms by resuming.
-    return True, [ProbeResult("account", True, "cannot be probed — verify the key/balance, then resume")]
+    # KIND_ACCOUNT, KIND_PROVIDER: neither a refused account nor an overloaded
+    # provider can be probed for without spending a request. The resumed run's
+    # first call finds out, and a provider still overloaded is waited for again.
+    return True, [ProbeResult(kind, True, "cannot be probed without a request — resume to find out")]
 
 
 # ---------------------------------------------------------------------------
@@ -355,22 +371,32 @@ class Classification:
 # Unambiguous: these strings are produced only by the machine failing.
 _STRONG: list[tuple[str, re.Pattern[str]]] = [
     (KIND_NETWORK, re.compile(
-        r"dns error|failed to lookup address information|temporary failure in name resolution"
-        r"|could not resolve host|name or service not known|nodename nor servname provided"
-        r"|network is unreachable|no route to host|getaddrinfo failed"
-        r"|failed to establish a new connection: \[errno -?[23]\]"
-        r"|getaddrinfo eai_again|npm (?:err!|error) code (?:eai_again|enotfound)", re.I)),
+        r"dns error|failed to lookup address information|getaddrinfo eai_again"
+        r"|npm (?:err!|error) code (?:eai_again|enotfound)", re.I)),
     (KIND_DISK, re.compile(
         r"no space left on device|disk quota exceeded|\bENOSPC\b|database or disk is full"
-        r"|read-only file system|disk i/o error", re.I)),
+        r"|disk i/o error", re.I)),
     (KIND_DOCKER, re.compile(
         r"cannot connect to the docker daemon|is the docker daemon running"
         r"|error during connect: .*docker|docker daemon is not running", re.I)),
 ]
 
+# A name that does not resolve: the machine's fault when it is a host the tools
+# download from, the program's when it is one the program chose ("db" in its
+# database URL, "Name or service not known").
+_NAME_FAILURE = re.compile(
+    r"temporary failure in name resolution|could not resolve host"
+    r"|name or service not known|nodename nor servname provided|getaddrinfo failed"
+    r"|failed to establish a new connection: \[errno -?[23]\]", re.I)
+
+# pip names the package it was after and not the host it could not find.
+_PIP_FETCH = re.compile(r"pip\._vendor|'\)?\"?: /simple/", re.I)
+
 # Plausibly infrastructure, plausibly the code under test: only counts when the
-# active probe agrees (the network really is down).
+# active probe agrees (the network really is down, the disk really refuses).
+_WEAK_DISK = re.compile(r"read-only file system", re.I)
 _WEAK_NETWORK = re.compile(
+    _NAME_FAILURE.pattern + r"|network is unreachable|no route to host|"
     r"failed to fetch|connection refused|connection timed out|connection reset by peer"
     r"|error sending request|max retries exceeded|readtimeouterror|ssl(?:error|: )"
     r"|tls handshake|temporary error in name|connecttimeout|connecterror"
@@ -389,9 +415,20 @@ def classify_output(text: str) -> Optional[Classification]:
         m = pat.search(text)
         if m:
             return Classification(kind, True, _line_around(text, m.start()))
-    m = _WEAK_NETWORK.search(text)
-    if m:
-        return Classification(KIND_NETWORK, False, _line_around(text, m.start()))
+    for m in _NAME_FAILURE.finditer(text):
+        # The line and the one before it ("Failed to fetch: <host>", then why).
+        # Further up, a download that worked says nothing about the app's host.
+        line = text.rfind("\n", 0, m.start())
+        end = text.find("\n", m.end())
+        near = text[text.rfind("\n", 0, max(line, 0)) + 1: end if end != -1 else None].lower()
+        if _PIP_FETCH.search(near) or any(
+            _split_target(h)[0].lower() in near for h in _config.probe_hosts
+        ):
+            return Classification(KIND_NETWORK, True, _line_around(text, m.start()))
+    for kind, pat in ((KIND_NETWORK, _WEAK_NETWORK), (KIND_DISK, _WEAK_DISK)):
+        m = pat.search(text)
+        if m:
+            return Classification(kind, False, _line_around(text, m.start()))
     return None
 
 
@@ -502,7 +539,9 @@ async def wait_until_healthy(
         remaining = window - (time.monotonic() - t0)
         if remaining <= 0:
             return False, results
-        await sleep(min(interval, remaining))
+        pause = min(interval, remaining)
+        stall_watchdog.allow(pause)
+        await sleep(pause)
         healthy, results = await _probe()
         if healthy:
             logger.warning(
@@ -603,13 +642,17 @@ async def run_until_wake(awaitable: Awaitable[Any], *, poll_seconds: float = 2.0
     raise :class:`HostWoke` so the caller can retry on a fresh connection."""
     if not _config.enabled:
         return await awaitable
-    _clock.poll(threshold=float("inf"))  # re-baseline: only sleep DURING the call counts
+    # The clock is shared: whichever call polls first after a wake records it,
+    # and every other call that was open then has to read it from the record.
+    _clock.poll()
+    started = time.time()
     task = asyncio.ensure_future(awaitable)
 
     async def _watch() -> None:
         while True:
             await asyncio.sleep(poll_seconds)
-            if _clock.poll() > 0:
+            _clock.poll()
+            if _clock.woke_since(started):
                 return
 
     watcher = asyncio.ensure_future(_watch())
@@ -714,7 +757,8 @@ def list_markers() -> list[dict[str, Any]]:
 def format_suspension(exc: InfrastructureUnavailable, session_id: str, workspace_path: str = "") -> str:
     lines = [
         "=" * 60,
-        "INFRASTRUCTURE FAILURE — session suspended, not failed",
+        "INFRASTRUCTURE FAILURE — "
+        + ("session suspended, not failed" if session_id else "nothing is wrong with the code"),
         f"  Cause:      {_KIND_LABEL.get(exc.kind, exc.kind)}",
         f"  Detail:     {exc.detail[:300]}",
         f"  Since:      {exc.since}",
@@ -723,12 +767,19 @@ def format_suspension(exc: InfrastructureUnavailable, session_id: str, workspace
         lines.append(f"  Interrupted: {exc.node}")
     for p in exc.probes[:6]:
         lines.append(f"  probe {'ok  ' if p.get('ok') else 'FAIL'} {p.get('target')}: {p.get('detail')}")
+    fix = f"  Fix:        {_KIND_FIX.get(exc.kind, 'Resolve the failure above.')}"
     lines += [
         "  The workspace and checkpoint are intact; no repair round was spent and",
         "  no code was changed in response to this failure.",
-        f"  Fix:        {_KIND_FIX.get(exc.kind, 'Resolve the failure above.')}",
+        fix,
         f"  Resume:     {resume_command(session_id, workspace_path)}",
         "              (add --wait-for-infra to wait until it clears)",
+    ] if session_id else [
+        "  It stopped outside a build's steps. Nothing was changed because of it.",
+        fix,
+        "  Then:       run the same command again",
+    ]
+    lines += [
         f"  Exit code:  {_config.suspend_exit_code}",
         "=" * 60,
     ]

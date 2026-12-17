@@ -173,7 +173,7 @@ class TestAggregateSession:
         _write_jsonl(str(log), [
             _llm_call("2026-06-10T11:00:00+00:00", 0.10),
             _failure("2026-06-10T11:01:00+00:00", "llm_empty_response"),
-            _failure("2026-06-10T11:02:00+00:00", "llm_circuit_open"),
+            _failure("2026-06-10T11:02:00+00:00", "sandbox_start_failed"),
             _failure("2026-06-10T11:03:00+00:00", "token_budget_exhausted"),
             _failure("2026-06-10T11:04:00+00:00", "llm_empty_response"),
         ])
@@ -181,7 +181,7 @@ class TestAggregateSession:
         m = aggregate_session("sess-F", str(tmp_path), now=_FIXED_NOW)
         assert m.error_counts == {
             "llm_empty_response": 2,
-            "llm_circuit_open": 1,
+            "sandbox_start_failed": 1,
             "token_budget_exhausted": 1,
         }
 

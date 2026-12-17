@@ -234,11 +234,8 @@ The session may pause at HITL with `llm_silent=True`.
 
 ```bash
 # Recent LLM errors and retry counts:
-grep -E '"event": "(llm_empty_response|llm_circuit_open|llm_call)"' \
+grep -E '"event": "(llm_empty_response|llm_call)"' \
   ~/.harness/logs/<session-id>.jsonl | tail -20
-
-# Check whether the circuit breaker fired:
-grep llm_circuit_open ~/.harness/logs/<session-id>.jsonl
 ```
 
 **Fix**
@@ -263,17 +260,15 @@ grep llm_circuit_open ~/.harness/logs/<session-id>.jsonl
   In CI or any environment where outbound HTTPS is blocked, set
   `HARNESS_DOCTOR_SKIP_LIVE=true` to fall back to a key-presence-only
   check.
-- **Rate-limited** — the gateway's circuit breaker (3 failures / 5 min
-  window) auto-diverts to local Ollama. Confirm Ollama is running:
-  ```bash
-  ollama list                       # Does the listed local model exist?
-  curl -fsS http://localhost:11434  # Is the daemon reachable?
-  ```
+- **Rate-limited or overloaded** — the gateway keeps asking for
+  `infra.in_place_wait_seconds`, then suspends the session with exit code 75.
+  Nothing is lost: `teane resume --session-id <id>` once the provider recovers,
+  or route the role to another provider in `model_routing`.
 
 **Why it happens.** Three classes: transient provider hiccups (retried
 automatically), expired credentials (operator fix), and rate limits
-(circuit breaker handles automatically; persistent 429s mean the
-provider's quota is too low for the workload).
+(waited out; persistent 429s mean the provider's quota is too low for
+the workload).
 
 ---
 

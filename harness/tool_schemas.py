@@ -981,8 +981,10 @@ def tool_call_to_dsl(call: dict[str, Any]) -> Optional[str]:
             end = int(args.get("end_line") or 0)
         except (TypeError, ValueError):
             start = end = 0
-        if start > 0:
-            lines.append(f"range: {start}-{max(end, start)}")
+        if start > 0 or end > 0:
+            # Without an end it is the rest of the file, not one line.
+            start = max(start, 1)
+            lines.append(f"range: {start}-{max(end, start) if end > 0 else 10 ** 9}")
         lines.append("<<<END_READ_FILE>>>")
         return "\n".join(lines)
     block = tool_call_to_patch_block(call)

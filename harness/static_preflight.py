@@ -49,8 +49,9 @@ _SKIP_DIRS = {
     ".mypy_cache", ".ruff_cache", "htmlcov", ".tox",
 }
 
-# Same opt-outs as the patcher's write gate: a file doing anything dynamic
-# with names cannot be judged statically.
+# Names that look undefined to a static checker but are injected at runtime. A
+# file using any of these is not judged at all: a false positive here rolls back
+# a good edit, which is worse than missing a bad one.
 _DYNAMIC_NAME_MARKERS = (
     "globals()", "locals()", "exec(", "eval(",
     "import *", "# noqa: F821", "# type: ignore",
@@ -71,48 +72,85 @@ def _python_files(workspace: str) -> list[str]:
     return sorted(out)
 
 
-def _undefined_name_diagnostics(
-    workspace: str, rel_paths: list[str],
-) -> list[dict[str, Any]]:
-    """Run ruff F821 over ``rel_paths`` and map hits to diagnostics.
+def _quoted(source: str) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+    """Start and end ``(line, column)`` of every string constant."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []
+    lines = source.splitlines()
+
+    def _at(line: int, byte: int) -> tuple[int, int]:
+        text = lines[line - 1] if line <= len(lines) else ""
+        return line, len(text.encode("utf-8")[:byte].decode("utf-8", "ignore")) + 1
+
+    return [
+        (_at(n.lineno, n.col_offset), _at(n.end_lineno or n.lineno, n.end_col_offset or 0))
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    ]
+
+
+def undefined_names(
+    workspace: str, rel_paths: list[str], *, timeout: float = 60,
+) -> list[tuple[str, int, int, str]]:
+    """``(path, line, column, name)`` for each name that is used but not defined.
+
+    A name inside a string is not one: ``Mapped[list["Pet"]]`` is how SQLAlchemy
+    names a class of another module, which must not be imported (the import
+    would be circular), and nothing evaluates it as the module loads.
 
     One ruff invocation for the whole set rather than one per file: ruff is
-    fast, but process spawn is not, and this runs on every compile.
+    fast, but process spawn is not, and this runs on every compile. Empty when
+    ruff cannot be run.
     """
-    checkable: list[str] = []
+    sources: dict[str, str] = {}
     for rel in rel_paths:
         try:
             with open(os.path.join(workspace, rel), encoding="utf-8") as fh:
                 src = fh.read()
         except (OSError, UnicodeDecodeError):
             continue
-        if any(m in src for m in _DYNAMIC_NAME_MARKERS):
-            continue
-        checkable.append(rel)
-    if not checkable:
+        if not any(m in src for m in _DYNAMIC_NAME_MARKERS):
+            sources[rel] = src
+    if not sources:
         return []
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "ruff", "check",
              "--isolated", "--select", "F821",
-             "--output-format", "concise", *checkable],
-            capture_output=True, text=True, timeout=60, cwd=workspace,
+             "--output-format", "concise", *sources],
+            capture_output=True, text=True, timeout=timeout, cwd=workspace,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("[static-preflight] ruff unavailable (%s); skipping.", exc)
         return []
-    diags: list[dict[str, Any]] = []
+    hits: list[tuple[str, int, int, str]] = []
+    quoted: dict[str, list[tuple[tuple[int, int], tuple[int, int]]]] = {}
     for line in (proc.stdout or "").splitlines():
         m = _F821_RE.match(line.strip())
         if not m:
             continue
-        rel = os.path.relpath(m.group("path"), workspace) \
-            if os.path.isabs(m.group("path")) else m.group("path")
-        name = m.group("name")
+        path = m.group("path")
+        rel = os.path.relpath(path, workspace) if os.path.isabs(path) else path
+        at = int(m.group("line")), int(m.group("col"))
+        if rel not in quoted:
+            quoted[rel] = _quoted(sources.get(rel, ""))
+        if not any(start <= at < end for start, end in quoted[rel]):
+            hits.append((rel, *at, m.group("name")))
+    return hits
+
+
+def _undefined_name_diagnostics(
+    workspace: str, rel_paths: list[str],
+) -> list[dict[str, Any]]:
+    """Each undefined name of ``rel_paths`` as a diagnostic."""
+    diags: list[dict[str, Any]] = []
+    for rel, line, col, name in undefined_names(workspace, rel_paths):
         diags.append({
             "file": rel,
-            "line": int(m.group("line")),
-            "column": int(m.group("col")),
+            "line": line,
+            "column": col,
             "severity": "error",
             "error_code": "STATIC_UNDEFINED_NAME",
             "message": (

@@ -503,14 +503,14 @@ class TestLearnedFixes:
             f"Acceptance criterion {ac_key} is not satisfied by the current "
             'code (in-process acceptance test failed): {"detail":"Not Found"} '
             "assert 404 == 200")}
-        led, _ = lf.observe(None, [gap], 0.0)
+        led, _ = lf.observe(None, [gap], 0.0, built=False)
         led, _, _ = lf.green(lf.changed(led, ["a.py"], "+route"), 1.0)
         state = _state(ws, bid, learned_fixes_config={"enabled": True},
                        batch_modified_files=["a.py"])
         state["loop_counter"][lf.KEY] = led
         out = batch_commit_node(state)
         assert lf.KEY not in out["loop_counter"]
-        led, _ = lf.observe(None, [gap], 0.0)
+        led, _ = lf.observe(None, [gap], 0.0, built=False)
         return lf.Store(lf.Config(enabled=True)).hints(led, workspace="app")[1]
 
     def test_a_criterion_that_now_holds(self, tmp_path: Path):

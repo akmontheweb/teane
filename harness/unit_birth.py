@@ -39,6 +39,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
+from harness.parser_registry import pytest_block_title
+
 logger = logging.getLogger("harness.unit_birth")
 
 DEFAULT_CHARACTERIZATION = True
@@ -288,10 +290,10 @@ what this code does; they are not a second opinion on what it should do.
 # Reading a birth
 # ---------------------------------------------------------------------------
 
-_SUMMARY_ROW = re.compile(r"^(?P<kind>FAILED|ERROR)\s+(?P<nodeid>\S+)")
+_SUMMARY_ROW = re.compile(r"^(?P<kind>FAILED|ERROR)\s+"
+                          r"(?P<nodeid>[^\[\s]+(?:\[.*?\](?=\s+-\s|$))?)")
 _SECTION_START = re.compile(r"^=+ (FAILURES|ERRORS) =+$")
 _SECTION_ANY = re.compile(r"^=+ .+ =+$")
-_BLOCK_HEADER = re.compile(r"^_{3,}\s+(?P<title>.+?)\s+_{3,}$")
 _CAPTURED = re.compile(r"^-{3,} Captured .* -{3,}$")
 _FRAME = re.compile(
     r"^(?P<path>[^\s:][^:\n]*?\.py):(?P<line>\d+):[ ]?(?P<tail>.*)$"
@@ -325,12 +327,13 @@ class BirthFailure:
 def _split_nodeid(nodeid: str) -> tuple[str, str, str]:
     """``(file, function, title)``. ``title`` is how pytest heads the
     failure block: classes joined with dots, the parametrisation kept."""
-    parts = nodeid.split("::")
+    name, bracket, params = nodeid.partition("[")
+    parts = name.split("::")
     file = parts[0]
     if len(parts) < 2:
         return file, "", ""
-    title = ".".join(parts[1:])
-    function = parts[-1].split("[", 1)[0].strip()
+    title = ".".join(parts[1:]) + bracket + params
+    function = parts[-1].strip()
     return file, function, title
 
 
@@ -358,11 +361,10 @@ def _blocks(raw_output: str) -> list[tuple[str, list[str]]]:
                 blocks.append(current)
                 current = None
             continue
-        header = _BLOCK_HEADER.match(stripped)
-        if header:
+        title = pytest_block_title(stripped)
+        if title:
             if current is not None:
                 blocks.append(current)
-            title = header.group("title")
             for prefix in _TITLE_PREFIXES:
                 if title.startswith(prefix):
                     title = title[len(prefix):]

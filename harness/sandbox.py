@@ -1479,21 +1479,24 @@ async def _execute_subprocess_with_timeout(
             except (ProcessLookupError, OSError):
                 pgid = proc.pid
 
+        # In chunks, not lines: ``readline`` raises on a line over 64 KB (a
+        # minified bundle, a JSON dump), the reader died with it, and the build
+        # lost its output or hung on the full pipe.
         async def _read_stdout() -> None:
             assert proc is not None and proc.stdout is not None
             while True:
-                line = await proc.stdout.readline()
-                if not line:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
                     break
-                await streamer.write_stdout(line)
+                await streamer.write_stdout(chunk)
 
         async def _read_stderr() -> None:
             assert proc is not None and proc.stderr is not None
             while True:
-                line = await proc.stderr.readline()
-                if not line:
+                chunk = await proc.stderr.read(65536)
+                if not chunk:
                     break
-                await streamer.write_stderr(line)
+                await streamer.write_stderr(chunk)
 
         async def _wait_with_timeout() -> int:
             assert proc is not None
@@ -1632,33 +1635,35 @@ class MemoryLogStreamer:
     """
 
     def __init__(self) -> None:
-        self._stdout: list[str] = []
-        self._stderr: list[str] = []
+        self._stdout: list[bytes] = []
+        self._stderr: list[bytes] = []
         self._total_bytes = 0
 
     async def open(self) -> None:
         pass
 
     async def write_stdout(self, data: bytes) -> None:
-        decoded = data.decode("utf-8", errors="replace")
-        self._stdout.append(decoded)
+        self._stdout.append(data)
         self._total_bytes += len(data)
 
     async def write_stderr(self, data: bytes) -> None:
-        decoded = data.decode("utf-8", errors="replace")
-        self._stderr.append(decoded)
+        self._stderr.append(data)
         self._total_bytes += len(data)
 
     async def write_stdout_block(self, data: bytes) -> None:
-        self._stdout.append(data.decode("utf-8", errors="replace"))
+        self._stdout.append(data)
         self._total_bytes += len(data)
 
     async def write_stderr_block(self, data: bytes) -> None:
-        self._stderr.append(data.decode("utf-8", errors="replace"))
+        self._stderr.append(data)
         self._total_bytes += len(data)
 
     async def read_all(self) -> str:
-        return "".join(self._stdout) + "".join(self._stderr)
+        # Joined before decoding: a chunk may end inside a character.
+        return "".join(
+            b"".join(chunks).decode("utf-8", errors="replace")
+            for chunks in (self._stdout, self._stderr)
+        )
 
     async def close(self, keep_on_success: bool = False) -> None:
         self._stdout.clear()

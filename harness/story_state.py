@@ -1362,7 +1362,8 @@ def create_acceptance_criteria(
     (story_id, ac_key) so re-decomposition rewrites the text without
     a UNIQUE violation; the row id is preserved across upserts so
     existing ``test_verifies_ac`` edges survive. Changed text makes it a
-    different criterion, so its ``checks`` are decided afresh.
+    different criterion, so its ``checks`` are decided afresh and the tests
+    that verified the old one no longer do.
     """
     created: list[str] = []
     for item in items:
@@ -1382,6 +1383,11 @@ def create_acceptance_criteria(
             raise ValueError(
                 f"acceptance_criterion {ac_key!r} requires 'ordinal'"
             )
+        before = conn.execute(
+            "SELECT id, text FROM acceptance_criteria WHERE story_id = ? AND ac_key = ?",
+            (int(story_id), ac_key)).fetchone()
+        if before is not None:
+            _unverify_if_reworded(conn, int(before[0]), before[1], text)
         conn.execute(
             "INSERT INTO acceptance_criteria"
             "(workspace, story_id, ac_key, text, ordinal) "
@@ -1396,11 +1402,27 @@ def create_acceptance_criteria(
     return created
 
 
+def _unverify_if_reworded(
+    conn: sqlite3.Connection, ac_id: int, before: Optional[str], after: str,
+) -> None:
+    """Drop the build's proof of a criterion that now says something else. An
+    edge a person or ``teane audit`` relies on is not the build's to drop."""
+    old, new = " ".join((before or "").split()), " ".join(after.split())
+    if old and new and old != new:
+        conn.execute(
+            "DELETE FROM test_verifies_ac WHERE ac_id = ? "
+            "AND provenance IN ('build', 'screen')", (ac_id,))
+
+
 def set_criterion_detail(
     conn: sqlite3.Connection, workspace: str, ac_id: int, detail: str,
 ) -> None:
     """Store the steps the specification gives a criterion. Steps that change
-    make it a different criterion, so its ``checks`` are decided afresh."""
+    make it a different criterion, so its ``checks`` are decided afresh and it
+    has to be verified again."""
+    row = conn.execute(
+        "SELECT detail FROM acceptance_criteria WHERE id = ?", (int(ac_id),)).fetchone()
+    _unverify_if_reworded(conn, int(ac_id), row[0] if row else "", detail)
     conn.execute(
         "UPDATE acceptance_criteria SET "
         "checks = CASE WHEN detail != '' THEN '' ELSE checks END, detail = ? "
@@ -1652,6 +1674,32 @@ def requirements_without_satisfying_story(
                 changed = True
 
     return [req for req in reqs if req["req_key"] not in covered]
+
+
+def unmet_api_criteria(
+    conn: sqlite3.Connection, workspace: str,
+) -> list[dict[str, str]]:
+    """Criteria a build set aside that no test has verified since: parked over
+    the repair cap, still waiting for something, or without a test at all.
+
+    Screen criteria have their own list (:func:`screen_criteria_unverified`).
+    One that no runtime test can decide was set aside on purpose and is not here.
+    """
+    rows = conn.execute(
+        "SELECT ac.ac_key, s.story_key, ac.text, d.status, d.detail "
+        "FROM acceptance_deferrals d "
+        "JOIN acceptance_criteria ac ON ac.id = d.ac_id "
+        "JOIN stories s ON s.id = ac.story_id "
+        "WHERE d.workspace = ? AND ac.manual = '' "
+        "AND ac.checks NOT LIKE '%screen%' "
+        "AND d.status NOT IN ('deferred:not-runtime', 'deferred:awaiting-screen') "
+        f"AND NOT ({_AC_VERIFIED_SQL}) "
+        "ORDER BY s.id, ac.ordinal",
+        (workspace,),
+    ).fetchall()
+    return [{"ac_key": r[0], "story_key": r[1], "text": r[2] or "",
+             "reason": f"{r[3]}: {(r[4] or '')[:160]}".rstrip(": ")}
+            for r in rows]
 
 
 def acs_without_verifying_test(
@@ -2017,6 +2065,10 @@ def get_story(
     return _row_to_story(row, acceptance_criteria=ac_map.get(row[0], []))
 
 
+#: Statuses of a story that still has to be built when a batch is planned.
+UNBUILT = ("planned", "reopened", "in_progress")
+
+
 def get_planned_stories(
     conn: sqlite3.Connection, workspace: str,
 ) -> list[dict[str, Any]]:
@@ -2028,9 +2080,12 @@ def get_planned_stories(
     a distinct status from ``planned`` so the operator can see (in
     STORIES.md and via ``teane status``) which stories were flipped
     back by a spec-drift verdict vs. which never shipped at all.
+
+    And ``in_progress`` ones: sealing a batch settles every story of it, so a
+    story still in progress when the next batch is planned was left by a run
+    that stopped.
     """
-    rows = list_stories(conn, workspace, status="planned")
-    rows.extend(list_stories(conn, workspace, status="reopened"))
+    rows = [s for s in list_stories(conn, workspace) if s["status"] in UNBUILT]
     done_keys = {
         s["story_key"] for s in list_stories(conn, workspace, status="done")
     }

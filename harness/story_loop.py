@@ -65,6 +65,23 @@ story_loop cycle, story_loop_node marks the story ``done`` and lets
 # batch_planner_node
 # ---------------------------------------------------------------------------
 
+def files_of_batch(state: dict[str, Any]) -> Optional[set[str]]:
+    """Files the stories of the current batch planned; None outside a batch."""
+    batch_id = int(state.get("current_batch_id") or 0)
+    if not batch_id:
+        return None
+    workspace = story_state.app_name_for_workspace(state.get("workspace_path", ""))
+    conn = story_state.open_story_db()
+    try:
+        keys = set(story_state.story_keys_for_batch(conn, workspace, batch_id))
+        return {
+            path for story in story_state.list_stories(conn, workspace)
+            if story["story_key"] in keys for path in story["scope_files"] or []
+        }
+    finally:
+        conn.close()
+
+
 def batch_planner_node(state: dict[str, Any]) -> dict[str, Any]:
     """Select the next batch of ready stories and record it in the DB.
 
@@ -147,12 +164,12 @@ def batch_planner_node(state: dict[str, Any]) -> dict[str, Any]:
 
         # ``reopened`` rows count too — story_reopen_node flips drifted
         # DONE stories to that status and the planner needs to pick
-        # them back up.
+        # them back up, and ``in_progress`` ones a stopped run left behind.
         planned_left = [
-            s for s in all_stories if s["status"] in ("planned", "reopened")
+            s for s in all_stories if s["status"] in story_state.UNBUILT
         ]
         if not planned_left:
-            logger.info("[batch_planner] All stories accounted for; no planned or reopened left.")
+            logger.info("[batch_planner] All stories accounted for; none left to build.")
             done_count = sum(1 for s in all_stories if s["status"] == "done")
             return {
                 "current_batch_id": 0,
@@ -1209,10 +1226,10 @@ def batch_commit_node(state: dict[str, Any]) -> dict[str, Any]:
     loop_counter.pop("test_edit_refusals_per_file", None)
     repair_control.reset(loop_counter)
     # Every gate has passed, so what a later one found and repair fixed holds.
-    from harness.graph import save_learned_fixes
+    from harness.graph import learn_from_gate
     if not blocked_count:
-        save_learned_fixes(state, learned_fixes.sealed(
-            loop_counter.get(learned_fixes.KEY), deferred))
+        learn_from_gate(
+            state, loop_counter, learned_fixes.BATCH, deferred=deferred)
     learned_fixes.forget(loop_counter)
 
     # Phase K — pop the sealed batch's gate-progress entry so a future

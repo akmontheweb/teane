@@ -1,5 +1,7 @@
 """Tests for harness/redactor.py — Secret scanning and redaction."""
 
+import pytest
+
 from harness.redactor import (
     SecretScanner,
     _is_high_entropy,
@@ -216,3 +218,43 @@ class TestSecretScanner:
         assert result.replacements == 2
         assert "OpenAI API key" in result.redacted_types
         assert "GitHub fine-grained PAT" in result.redacted_types
+
+
+_KEY = "q8Zt3LmN0pQr5sTuVw7XyZ12"
+
+
+@pytest.mark.parametrize("code", [
+    "token = create_access_token(user.id, expires)",
+    "token = auth_service.create_access_token",
+    "auth = settings.security.auth_provider",
+    "password=hash_password_with_salt(raw)",
+    'TOKEN_URL = "/api/v1/auth/token/refresh"',
+    '"auth": "server/app/routes/auth.py"',
+    "token: AuthenticationTokenResponse",
+    "password = AuthenticationServiceHelper",
+])
+def test_code_is_not_a_secret(code):
+    """The model edits what it is shown: a garbled line makes a wrong edit."""
+    assert SecretScanner().redact_text(code)[0] == code
+
+
+@pytest.mark.parametrize("text", [
+    f'"api_key": "{_KEY}"', f"AWS_SECRET_ACCESS_KEY={_KEY}/abc+d", f"?token={_KEY}&a=1",
+    f"password: str = '{_KEY}'", f"  secret: {_KEY}", f'{{"apiKey": "{_KEY}"}}',
+])
+def test_a_named_credential_goes_and_its_name_stays(text):
+    shown = SecretScanner().redact_text(text)[0]
+    assert _KEY not in shown and shown.startswith(text.split(_KEY)[0])
+
+
+def test_a_private_key_of_any_kind_goes():
+    body = "A" * 60
+    text = f"-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----"
+    assert body not in SecretScanner().redact_text(text)[0]
+
+
+def test_words_given_to_an_environment_variable_are_a_secret():
+    shown = SecretScanner().redact_text("DB_PASSWORD=correct_horse_battery_staple\nX=1")[0]
+    assert shown.startswith("DB_PASSWORD=") and "horse" not in shown and shown.endswith("X=1")
+    for code in ("API_KEY=settings.services.maps.key", "AUTH_TOKEN=/run/secrets/auth_token"):
+        assert SecretScanner().redact_text(code)[0] == code

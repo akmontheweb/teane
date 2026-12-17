@@ -157,6 +157,7 @@ _SCOPE_GENERIC_TOKENS = frozenset({
     "app", "api", "ui", "www", "public", "static", "assets",
     # Layer roles
     "service", "services", "route", "routes", "router", "routers",
+    "repository", "repositories", "repo", "use", "used", "using",
     "controller", "controllers", "model", "models", "schema",
     "schemas", "util", "utils", "helper", "helpers", "core",
     "common", "shared", "component", "components", "page", "pages",

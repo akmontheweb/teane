@@ -180,6 +180,9 @@ class AgentState(TypedDict, total=False):
     # surfaces (cli.hitl_menu_loop) to show ``$remaining / $cap``
     # without hard-coding $2.00. Read-only after create_initial_state.
     budget_initial_usd: float
+    # What the session had spent when this state was written, so that a resume
+    # can charge for a step that never returned.
+    charged_usd: float
     session_id: str
     exit_code: int
     node_state: dict[str, Any]
@@ -356,6 +359,15 @@ class AgentState(TypedDict, total=False):
     story_defects_open: int
     stories_db_path: str
     story_scope_files: list[str]
+    # Read by the nodes named, and dropped in silence by LangGraph until they
+    # were declared (2026-12-17): config.json's ``security`` section
+    # (security_scan_node and its routers), ``compiler`` (compiler_node) and
+    # ``impact`` (patching_node), and the files on which repair's CREATE_FILE
+    # was refused.
+    security_scan_config: dict[str, Any]
+    compiler_config: dict[str, Any]
+    impact_config: dict[str, Any]
+    sticky_create_rejections: list[str]
     # Structured architecture summary parsed from
     # ``docs/SPEC_ARCHITECTURE.md`` §11 (the fenced ``jsonc`` block the
     # ``arch_doc_generator`` skill emits). Populated lazily — first by
@@ -627,15 +639,34 @@ def create_initial_state(
 # 2a. Batch-scope helpers (per-batch verification pipeline, Phase D)
 # ---------------------------------------------------------------------------
 
-def _extend_batch_scope(
-    state: "AgentState", new_modified_files: list[str]
+def _changed_files(
+    results: Iterable[Any], before: Iterable[str] = (), after: Iterable[str] = (),
 ) -> list[str]:
-    """Append files newly touched by this node to ``batch_modified_files``.
+    """The files these patch results really changed, in order.
 
-    Used inside patching_node and repair_node returns. Computes the set
-    of files added by THIS invocation (``new_modified_files`` minus the
-    pre-call ``state["modified_files"]``) and appends them to the
-    existing batch scope, preserving insertion order and de-duplicating.
+    ``before`` and ``after`` are the session list around them, which also names
+    a file an edit moved something to.
+    """
+    known = set(before)
+    return list(dict.fromkeys(
+        [r.file for r in results
+         if r.success and not getattr(r, "no_op", False) and r.file]
+        + [f for f in after if f not in known]))
+
+
+def _union(*lists: Iterable[str]) -> list[str]:
+    return list(dict.fromkeys(f for files in lists for f in files))
+
+
+def _extend_batch_scope(
+    state: "AgentState", changed_files: list[str]
+) -> list[str]:
+    """Append the files this node changed to ``batch_modified_files``.
+
+    ``changed_files`` are those it changed now (:func:`_changed_files`), also
+    when the session had touched them before: a batch that edits a file of an
+    earlier batch has that file in its scope, or the reviewer, the test writer
+    and the batch commit never see the edit. Insertion order is kept.
 
     When ``current_batch_id`` is 0 (monolithic / non-batch mode) the
     function still returns a coherent value — the unchanged existing
@@ -644,17 +675,7 @@ def _extend_batch_scope(
     existing_batch = list(state.get("batch_modified_files") or [])
     if not int(state.get("current_batch_id") or 0):
         return existing_batch
-    pre_call = set(state.get("modified_files") or [])
-    new_in_this_call = [f for f in new_modified_files if f not in pre_call]
-    if not new_in_this_call:
-        return existing_batch
-    seen: set[str] = set(existing_batch)
-    out = list(existing_batch)
-    for f in new_in_this_call:
-        if f not in seen:
-            seen.add(f)
-            out.append(f)
-    return out
+    return _union(existing_batch, changed_files)
 
 
 def _update_sticky_create_rejections(
@@ -3154,6 +3175,28 @@ def _detach_tool_blocks(msg: "MessageDict") -> "MessageDict":
     return detached
 
 
+#: Opens every repair prompt, so one is never taken for the request itself.
+_REPAIR_REQUEST = "## Repair request\n\n"
+
+
+def _original_request(messages: list[MessageDict]) -> Optional[MessageDict]:
+    """What the run was asked to do: the message the conversation opens with.
+
+    A resumed session may have lost it, and what the harness said next then
+    stood in its place in every later prompt: a repair prompt, 59,000
+    characters of errors long fixed, or a reminder naming a file not to touch.
+    The harness's own messages open with a bracketed label.
+    """
+    first = next((m for m in messages[1:] if m.get("role") != "system"), None)
+    if first is None or first.get("role") != "user":
+        return None
+    content = first.get("content")
+    if not isinstance(content, str) or content.startswith(
+            (_REPAIR_REQUEST, "[", "Tool execution results")):
+        return None
+    return first
+
+
 def apply_repair_iteration_cleanse(state: AgentState) -> dict[str, Any]:
     """Trim mid-loop debugging chatter before a repair iteration ≥ 2.
 
@@ -3182,11 +3225,7 @@ def apply_repair_iteration_cleanse(state: AgentState) -> dict[str, Any]:
         return {}
 
     system_prompt = messages[0] if messages else None
-    planning_message: Optional[MessageDict] = None
-    for m in messages[1:]:
-        if m.get("role") == "user":
-            planning_message = m
-            break
+    planning_message = _original_request(messages)
 
     last_assistant: Optional[MessageDict] = None
     for m in reversed(messages):
@@ -3266,11 +3305,7 @@ def apply_memory_cleanse(state: AgentState, resolution_kind: str = "compiler_suc
 
     # Locate the original planning exchange: first user message after system prompt
     system_prompt = messages[0] if messages else None
-    planning_message: Optional[MessageDict] = None
-    for m in messages[1:]:
-        if m.get("role") == "user":
-            planning_message = m
-            break
+    planning_message = _original_request(messages)
 
     # The final assistant message (the patch that succeeded)
     final_patch: Optional[MessageDict] = None
@@ -3587,12 +3622,15 @@ def _resolve_patching_read_file_cap(state: "AgentState") -> int:
 # (the prompt's own ≤3-files-per-response quality rule mandates that
 # shape) and the single-round node accepted the first slice as the
 # whole story. With ≤3 files per response, 10 rounds comfortably
-# covers a 30-file story; the two-round futility brake in
+# covers a 30-file story; the three-round futility brake in
 # ``patching_node`` stops a model that keeps emitting unlandable
 # patches long before the cap. Operators can override via
 # ``llm_dispatch.patching_emission_rounds`` in config.json (clamped to
 # [1, 30] at read time — see :func:`_resolve_patching_emission_rounds`).
 _PATCHING_EMISSION_ROUNDS_CAP = 10
+# Past the cap a turn goes on only while it still lands planned files, and
+# never beyond this; also the most the setting may ask for.
+_MAX_EMISSION_ROUNDS = 30
 
 
 def _resolve_patching_emission_rounds(state: "AgentState") -> int:
@@ -3609,7 +3647,7 @@ def _resolve_patching_emission_rounds(state: "AgentState") -> int:
         val = int(raw)
     except (TypeError, ValueError):
         return _PATCHING_EMISSION_ROUNDS_CAP
-    return max(1, min(30, val))
+    return max(1, min(_MAX_EMISSION_ROUNDS, val))
 
 
 # Cap on EXTRA in-turn repair dispatches after a round landed nothing.
@@ -4771,6 +4809,7 @@ async def _patching_tool_loop(
     use_tools: bool,
     tools: list[dict[str, Any]],
     state: "AgentState",
+    files_seen: Optional[dict[str, str]] = None,
 ) -> tuple[Any, float, list["MessageDict"], dict[str, str]]:
     """Drive a patching/repair dispatch that may use native tool-use.
 
@@ -4785,8 +4824,9 @@ async def _patching_tool_loop(
     patch operations it needs (other tool_calls) or it fell back to a
     pure-text response.
 
-    Returns ``(final_response, budget_remaining, updated_messages,
-    files_seen)``. ``files_seen`` is the ``{rel_path: sha256}`` map of
+    ``files_seen`` is what the model has been shown so far; without it the
+    map stored in the state is the start. Returns ``(final_response,
+    budget_remaining, updated_messages, files_seen)``. ``files_seen`` is the ``{rel_path: sha256}`` map of
     every file the loop showed the model — the caller threads it into
     :func:`apply_patch_blocks` so B5 drift detection / read-before-edit
     sees the bytes the model just consumed.
@@ -4809,7 +4849,7 @@ async def _patching_tool_loop(
     # replacements — see ``_FILES_SEEN_LOOP_KEY``), falling back to
     # ``node_state.files_seen_by_llm`` for resume checkpoints written
     # before the loop_counter migration.
-    files_seen: dict[str, str] = _read_files_seen(state)
+    files_seen = dict(files_seen) if files_seen is not None else _read_files_seen(state)
 
     if not use_tools or not getattr(response, "tool_calls", None):
         return response, budget, messages, files_seen
@@ -4870,13 +4910,7 @@ async def _patching_tool_loop(
             rel = str(args.get("file_path") or "").strip()
             is_error = result_text.startswith("Error:")
             if rel and not is_error:
-                try:
-                    import hashlib as _hl
-                    files_seen[rel] = _hl.sha256(
-                        result_text.encode("utf-8")
-                    ).hexdigest()
-                except Exception:  # noqa: BLE001 — best-effort
-                    pass
+                _note_file_shown(files_seen, workspace, rel)
             try:
                 from harness.observability import emit_event, log_failure
                 if is_error:
@@ -5881,26 +5915,12 @@ async def patching_node(state: AgentState) -> dict[str, Any]:
         _unfilled = _app_shell.placeholders(workspace)
         _scope_for_preflight += [
             _p for _p in _unfilled if _p not in _scope_for_preflight]
+        _files_seen_map = _read_files_seen(cast(dict, state))
         preflight_section = ""
         if _scope_for_preflight:
-            # Bug B fix (2026-07-10): make sure the dict exists on
-            # state so the preflight hashes actually persist through
-            # _patching_tool_loop's fresh-copy seed. Prior code
-            # bailed to None here on cold-start, so the first
-            # patching call after a new story never populated
-            # files_seen_by_llm from preflight.
-            _ns = state.get("node_state")
-            if not isinstance(_ns, dict):
-                _ns = {}
-                state["node_state"] = _ns
-            _files_seen_map = _ns.get("files_seen_by_llm")
-            if not isinstance(_files_seen_map, dict):
-                _files_seen_map = {}
-                _ns["files_seen_by_llm"] = _files_seen_map
-            _record_into: Optional[dict[str, str]] = _files_seen_map
             _pairs = _collect_workspace_file_content(
                 workspace, _scope_for_preflight,
-                record_hashes_into=_record_into,
+                record_hashes_into=_files_seen_map,
             )
             # Task 11 (2026-07-12): also mirror into loop_counter so the
             # preflight's hashes survive the next node_state
@@ -6028,6 +6048,8 @@ Generate your patches NOW. Only the blocks above. No other text."""
             use_tools=use_tools,
             tools=_patch_tools_for_state(state),
             state=state,
+            # With what this prompt shows, not only what the state recalls.
+            files_seen=_files_seen_map,
         )
 
         # Continuation on finish_reason=="length": the patching role's
@@ -6054,6 +6076,7 @@ Generate your patches NOW. Only the blocks above. No other text."""
                 use_tools=use_tools,
                 tools=_patch_tools_for_state(state),
                 state=state,
+                files_seen=tool_files_seen,
             )
             messages = msgs_out
             tool_files_seen = files_out
@@ -6141,7 +6164,7 @@ Generate your patches NOW. Only the blocks above. No other text."""
             # tool_use id is answered with its per-patch outcome, and
             # the model is re-dispatched until it stops emitting patch
             # calls — bounded by llm_dispatch.patching_emission_rounds
-            # and a two-round futility brake (no real successes) so a
+            # and a three-round futility brake (no real successes) so a
             # stuck model cannot burn budget re-emitting rejects.
             from harness.patcher import sha256_file_bytes as _sha256_file
             from harness.tool_schemas import (
@@ -6220,13 +6243,7 @@ Generate your patches NOW. Only the blocks above. No other text."""
                         _rel = str(_args.get("file_path") or "").strip()
                         if _rel and not _rt.startswith("Error:"):
                             _nav_progress = True  # new file read = context progress
-                            try:
-                                import hashlib as _hl
-                                tool_files_seen[_rel] = _hl.sha256(
-                                    _rt.encode("utf-8")
-                                ).hexdigest()
-                            except Exception:  # noqa: BLE001 — best-effort
-                                pass
+                            _note_file_shown(tool_files_seen, workspace, _rel)
                     else:  # first-time exploration — resolve, but NOT progress
                         _nav_results_em[_cid] = await _resolve_retrieval_call(
                             _c, workspace, config=_retrieval_cfg_em,
@@ -6281,16 +6298,24 @@ Generate your patches NOW. Only the blocks above. No other text."""
                 # 01a00022). This restores the brake the pre-1d4b1e7 "Ignored —
                 # not a patch operation" behaviour provided, without
                 # re-breaking a genuine read-before-edit.
+                if _round_real:
+                    _nav_seen.clear()  # what a query showed may have changed
                 _made_progress = bool(_round_real or _nav_progress)
                 _futile_rounds = 0 if _made_progress else _futile_rounds + 1
                 if _emission_round >= _emission_cap:
-                    logger.info(
-                        "[patching_node] Emission cap of %d round(s) hit; "
-                        "proceeding with the %d patch result(s) landed so "
-                        "far.",
-                        _emission_cap, len(patch_results),
-                    )
-                    break
+                    _unwritten = _planned_files_unwritten(state, workspace)
+                    # A story still writing its planned files is not going in
+                    # circles; cut off, its last files were never mentioned.
+                    if not (_unwritten and _round_real
+                            and _emission_round < _MAX_EMISSION_ROUNDS):
+                        logger.warning(
+                            "[patching_node] Emission cap of %d round(s) hit; "
+                            "proceeding with the %d patch result(s) landed so "
+                            "far. Planned files not written: %s.",
+                            _emission_cap, len(patch_results),
+                            ", ".join(_unwritten) or "none",
+                        )
+                        break
                 # Bound to 3 non-progress rounds (was 2) so the no-code steer
                 # below gets two rounds to land before we give up.
                 if _futile_rounds >= 3:
@@ -6835,8 +6860,9 @@ Generate your patches NOW. Only the blocks above. No other text."""
         # next edit uses stale mental model" trap that hit finsearch
         # session 5f65a887 on pyproject.toml. Universal — no file-
         # type list to maintain.
-        if modified_files:
-            _mark_files_modified(loop_counter, modified_files)
+        changed_files = _changed_files(
+            patch_results, existing_modified, modified_files)
+        _mark_files_modified(loop_counter, changed_files)
 
         # Audit §6.4: surface a cross-file impact warning so the LLM
         # sees downstream files that reference modified symbols and
@@ -6844,7 +6870,7 @@ Generate your patches NOW. Only the blocks above. No other text."""
         # ImpactAnalyzer; previously nothing called it. Best-effort:
         # any analyzer crash is swallowed so a malformed dependency
         # graph never blocks a successful patch.
-        if modified_files:
+        if changed_files:
             try:
                 from harness.impact import ImpactAnalyzer
                 _impact_raw = state.get("impact_config") if isinstance(state, dict) else None
@@ -6854,7 +6880,7 @@ Generate your patches NOW. Only the blocks above. No other text."""
                     max_scan_files=int(impact_cfg.get("max_scan_files", 500)),
                     enabled=bool(impact_cfg.get("enabled", True)),
                 )
-                _impact.analyze_and_warn(list(modified_files), messages)  # type: ignore[arg-type]
+                _impact.analyze_and_warn(changed_files, messages)  # type: ignore[arg-type]
             except Exception as _impact_exc:  # noqa: BLE001
                 logger.debug("[impact] analysis failed (%s); skipping warning.", _impact_exc)
 
@@ -6875,7 +6901,7 @@ Generate your patches NOW. Only the blocks above. No other text."""
                     })
                 else:
                     _idx_cfg = RepoIndexConfig()
-                update_index_for_files(workspace, list(modified_files), _idx_cfg)
+                update_index_for_files(workspace, changed_files, _idx_cfg)
             except Exception as _idx_exc:  # noqa: BLE001
                 logger.debug("[repo_index] incremental update failed: %s", _idx_exc)
 
@@ -6891,9 +6917,7 @@ Generate your patches NOW. Only the blocks above. No other text."""
             loop_counter,
             budget_remaining_usd=new_budget,
             progress_made=(real_success_count > 0),
-            threshold_usd=float(
-                state.get("no_progress_budget_usd") or 1.50
-            ),
+            threshold_usd=_no_progress_budget(),
         )
 
         # Zero-patch tripwires. Both counters bump in lock-step now so
@@ -7000,7 +7024,7 @@ Generate your patches NOW. Only the blocks above. No other text."""
         return {
             "messages": messages,
             "modified_files": modified_files,
-            "batch_modified_files": _extend_batch_scope(state, modified_files),
+            "batch_modified_files": _extend_batch_scope(state, changed_files),
             "token_tracker": token_tracker,
             "budget_remaining_usd": new_budget,
             "loop_counter": loop_counter,
@@ -7012,7 +7036,7 @@ Generate your patches NOW. Only the blocks above. No other text."""
             # Sticky per-session record of CREATE_FILE rejections. See
             # `_update_sticky_create_rejections`.
             "sticky_create_rejections": _update_sticky_create_rejections(
-                state, patch_failures, modified_files,
+                state, patch_failures, changed_files,
             ),
             "node_state": {
                 "current_node": "patching",
@@ -10349,6 +10373,20 @@ into round 2. This helper set is the fix.
 """
 
 
+def _note_file_shown(files_seen: dict[str, str], workspace: str, path: str) -> None:
+    """Record that the model was shown ``path``, whole or in part.
+
+    The hash is the whole file's, as the patcher compares it: hashing the part
+    that was shown made every edit after a ranged read look like drift.
+    """
+    if os.path.isabs(path):
+        path = os.path.relpath(path, os.path.abspath(workspace))
+    rel = os.path.normpath(path).replace(os.sep, "/")
+    current = _sha256_file(workspace, rel)
+    if current:
+        files_seen[rel] = current
+
+
 def _read_files_seen(state: dict[str, Any]) -> dict[str, str]:
     """Load ``files_seen_by_llm`` from ``loop_counter`` first, with a
     fallback to ``node_state`` for backwards compatibility with tests
@@ -10415,6 +10453,23 @@ def _partial_progress_demote(
         return False
     denom = real_success_count + stuck_reread_reject_count
     return (real_success_count / denom) < min_ratio
+
+
+def _planned_files_unwritten(state: "AgentState", workspace: str) -> list[str]:
+    """Files the active story planned that nobody has written: not on disk,
+    under another extension either (``Form.jsx`` planned, ``Form.tsx``
+    written), or still as the app shell left them. Tests are not patching's."""
+    from harness import app_shell
+    from harness.lintgate import _same_file_other_extension
+
+    return [
+        p for p in state.get("story_scope_files") or []
+        if isinstance(p, str) and p.strip() and not _is_test_path(p)
+        and not app_shell.nothing_to_write(workspace, p)
+        and (app_shell.untouched(workspace, p)
+             or not os.path.exists(os.path.join(workspace, p))
+             and not _same_file_other_extension(workspace, p))
+    ]
 
 
 def _story_scope_files_uncovered(
@@ -11520,7 +11575,7 @@ def _format_current_file_content(failures: list[Any]) -> str:
     omitted: list[str] = []
     for file_ref, wider in seen.items():
         block = f"\n### `{file_ref}`\n```\n{wider}\n```"
-        if omitted or accumulated + len(block) > _cap:
+        if accumulated + len(block) > _cap:
             omitted.append(file_ref)
             continue
         lines.append(block)
@@ -11595,7 +11650,7 @@ def _format_preflight_file_content(
         block = f"\n### `{rel_path}`\n```\n{content}\n```"
         # Keep going after the first over-cap file: a single large file must
         # not suppress every smaller one behind it.
-        if omitted or accumulated + len(block) > _cap:
+        if accumulated + len(block) > _cap:
             omitted.append(rel_path)
             continue
         lines.append(block)
@@ -11660,7 +11715,8 @@ def _resolve_read_blocks(
                 continue
             all_lines = text.splitlines()
             lo = max(1, rng[0])
-            hi = min(len(all_lines), rng[1])
+            hi = min(len(all_lines), rng[1], lo + _PERSISTENT_BLOCKER_FILE_LINE_CAP - 1)
+            rng = (lo, max(lo, hi))
             if lo > hi:
                 rendered = "(empty range)"
             else:
@@ -11682,6 +11738,10 @@ def _resolve_read_blocks(
                     record_hashes_into[rel_path] = h.hexdigest()
                 except OSError:
                     pass
+        if rendered is None and os.path.isfile(abs_path) and not os.path.getsize(abs_path):
+            rendered = "(the file exists and is empty)"
+            if record_hashes_into is not None:
+                record_hashes_into[rel_path] = _sha256_file(workspace_path, rel_path)
         if rendered is None:
             sections.append(
                 f"\n### `{rel_path}`\n```\n(file not found or unreadable)\n```"
@@ -15051,6 +15111,9 @@ def _merge_static_findings(
                       for d in fresh[:6]),
         )
         _record_static_defects(state, fresh)
+        if loop_counter.get(learned_fixes.KEY):
+            loop_counter[learned_fixes.KEY] = learned_fixes.given_up(
+                loop_counter[learned_fixes.KEY], fresh)
         loop_counter[_sp.LC_EXPIRED] = recorded + [
             _sp.finding_key(d) for d in fresh]
         try:
@@ -15097,10 +15160,76 @@ def _record_static_defects(
             pass
 
 
+#: Marks a verdict reached before the project's tests were run.
+_CUT_SHORT = "_cut_short"
+#: What a build says about the command or the machine. The next build speaks
+#: for itself: kept, they sent every later failure to a person, not to repair.
+_BUILD_CONDITIONS = (
+    "build_command_blocked", "build_command_blocked_rule",
+    "build_command_cd_missing", "build_command_cd_missing_dir",
+    "build_env_timeout", "no_tests_collected", "no_tests_has_source",
+)
+#: The same, for what repair or a model call may have set as well: they go
+#: when a person (or the headless stand-in) says to carry on.
+RESUME_CLEARS = _BUILD_CONDITIONS + (
+    "env_misconfig", "env_misconfig_symbol",
+    "llm_behavior", "llm_behavior_symbol", "llm_silent", "budget_exhausted",
+)
+
+
 async def compiler_node(state: AgentState) -> dict[str, Any]:
     """
-    Node 3: The Verifier.
+    Node 3: The Verifier. Builds (:func:`_compile`), then settles what every
+    verdict, early or complete, means for the rest of the run.
+    """
+    node_state = dict(state.get("node_state") or {})
+    for key in _BUILD_CONDITIONS:
+        node_state.pop(key, None)
+    out = await _compile(cast(AgentState, {**state, "node_state": node_state}))
+    cut_short = bool(out.pop(_CUT_SHORT, False))
 
+    # The build was green before code review changed these files. A complete
+    # build takes them back itself; one that stopped early is started over.
+    before_review = node_state.pop("code_review_revert_snapshot", None)
+    if cut_short and before_review and not any(
+        (out.get("node_state") or {}).get(k) for k in _BUILD_CONDITIONS
+    ):
+        restored = _revert_code_review_repatch(
+            before_review, str(state.get("workspace_path") or os.getcwd()))
+        if restored:
+            _report_review_revert(restored, int(out.get("exit_code") or 0))
+            out = await _compile(cast(
+                AgentState, {**state, "node_state": node_state}))
+            cut_short = bool(out.pop(_CUT_SHORT, False))
+    (out.get("node_state") or {}).pop("code_review_revert_snapshot", None)
+
+    loop_counter = out["loop_counter"]
+    if out["exit_code"] == 0:
+        _learn_from_green(state, loop_counter)
+    else:
+        _learn_from_failure(
+            state, loop_counter, out.get("compiler_errors") or [],
+            built=True, cut_short=cut_short)
+    return out
+
+
+def _report_review_revert(restored: list[str], exit_code: int) -> None:
+    logger.warning(
+        "[compiler_node:review-revert] The build was green before "
+        "code_review's re-patch and red after it, so the re-patch "
+        "regressed it. Restored %d file(s) to their pre-review bytes "
+        "and re-running: %s", len(restored), ", ".join(sorted(restored)),
+    )
+    try:
+        from harness.observability import emit_event
+        emit_event("code_review_repatch_reverted",
+                   files=sorted(restored), exit_code=exit_code)
+    except Exception:  # noqa: BLE001 — telemetry must not block
+        pass
+
+
+async def _compile(state: AgentState) -> dict[str, Any]:
+    """
     A purely deterministic local node. Executes the project's build command
     inside an isolated sandbox (Linux namespace jail) via asyncio subprocess.
 
@@ -15169,6 +15298,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
             str(d.get("message", "")) for d in lock_diags[:3])
         node_state["pytest_failing_nodeids"] = []
         return {
+            _CUT_SHORT: True,
             "exit_code": 1,
             "compiler_errors": lock_diags,
             "node_state": node_state,
@@ -15498,6 +15628,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
             # Rotate survival-tracking fingerprints on the short-circuit
             # path too — see _rotate_diag_fingerprints_delta for why.
             return {
+                _CUT_SHORT: True,
                 "exit_code": 1,
                 "compiler_errors": link_diags,
                 "node_state": short_circuit_state,
@@ -15553,6 +15684,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
         except Exception:  # noqa: BLE001 — telemetry must not block
             pass
         return {
+            _CUT_SHORT: True,
             "exit_code": 1,
             "compiler_errors": _plan.blocking,
             "node_state": {
@@ -15662,6 +15794,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
             # runaway repair loop in session 7e4cba32.
             short_circuit_state["pytest_failing_nodeids"] = []
             return {
+                _CUT_SHORT: True,
                 "exit_code": 1,
                 "compiler_errors": smoke_errors,
                 "node_state": short_circuit_state,
@@ -15838,22 +15971,7 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
     if exit_code != 0 and _review_snapshot:
         restored = _revert_code_review_repatch(_review_snapshot, workspace)
         if restored:
-            logger.warning(
-                "[compiler_node:review-revert] The build was green before "
-                "code_review's re-patch and red after it, so the re-patch "
-                "regressed it. Restored %d file(s) to their pre-review bytes "
-                "and re-running: %s",
-                len(restored), ", ".join(sorted(restored)),
-            )
-            try:
-                from harness.observability import emit_event as _emit_rev
-                _emit_rev(
-                    "code_review_repatch_reverted",
-                    files=sorted(restored),
-                    exit_code=exit_code,
-                )
-            except Exception:  # noqa: BLE001
-                pass
+            _report_review_revert(restored, exit_code)
             result = await executor.run(build_cmd)
             exit_code = result.exit_code
             full_suite_ran = True
@@ -16239,12 +16357,6 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
         _bp.complete_failing_nodeids(full_log) if "pytest" in build_cmd else []
     )
     node_state["pytest_failing_nodeids"] = failing_nodeids
-    # The reviewer-regression snapshot is valid for exactly ONE re-verify —
-    # the build immediately following the re-patch that produced it. Clearing
-    # it unconditionally (green or red, reverted or not) stops it being
-    # replayed against an unrelated failure many rounds later, which would
-    # silently undo real repair work.
-    node_state.pop("code_review_revert_snapshot", None)
     # Same one-shot contract for the security autofix re-verify: this compile
     # IS that verification, so clear the flag now. Leaving it set would send
     # the router back here on every subsequent pass — an infinite
@@ -16541,9 +16653,6 @@ async def compiler_node(state: AgentState) -> dict[str, Any]:
         # counter carried over from before this green pass. See
         # :func:`_reset_stall_tripwires_on_progress` for the rationale.
         _reset_stall_tripwires_on_progress(loop_counter)
-        _learn_from_green(state, loop_counter)
-    else:
-        _learn_from_failure(state, loop_counter, compiler_errors)
 
     # Emit the loop_counter as an observability event so post-mortem grep
     # of ~/.harness/logs/<session>.jsonl surfaces the stall-tracking
@@ -16638,17 +16747,31 @@ def _spent_so_far() -> float:
 
 
 def _learn_from_failure(
-    state: Any, loop_counter: dict[str, Any], errors: Iterable[Any],
+    state: Any, loop_counter: dict[str, Any], errors: Iterable[Any], *,
+    built: bool, cut_short: bool = False,
 ) -> None:
-    """Follow what is failing (ADR-0024). Does nothing a second time for the
-    same build: the compiler and the repair round after it both ask."""
+    """Follow what is failing (ADR-0024). The compiler reports its own
+    verdict; the repair round after it adds what only a later check found."""
     cfg = _learned_config(state)
     if not cfg.enabled:
         return
     ledger, seen = learned_fixes.observe(
-        loop_counter.get(learned_fixes.KEY), errors, _spent_so_far())
+        loop_counter.get(learned_fixes.KEY), errors, _spent_so_far(),
+        built=built, cut_short=cut_short)
     loop_counter[learned_fixes.KEY] = ledger
     learned_fixes.Store(cfg).note(seen, **_learning_run(state))
+
+
+def learn_from_gate(
+    state: Any, loop_counter: dict[str, Any], gate: str, **passed: Any,
+) -> None:
+    """Keep the changes that made a check after the build pass."""
+    if not loop_counter.get(learned_fixes.KEY):
+        return
+    ledger, fixes = learned_fixes.settled(
+        loop_counter[learned_fixes.KEY], gate, **passed)
+    loop_counter[learned_fixes.KEY] = ledger
+    _save_learned_fixes(state, fixes)
 
 
 def _learn_from_green(state: Any, loop_counter: dict[str, Any]) -> None:
@@ -16660,10 +16783,10 @@ def _learn_from_green(state: Any, loop_counter: dict[str, Any]) -> None:
         loop_counter[learned_fixes.KEY], _spent_so_far())
     loop_counter[learned_fixes.KEY] = ledger
     learned_fixes.Store(cfg).note(seen, **_learning_run(state))
-    save_learned_fixes(state, fixes)
+    _save_learned_fixes(state, fixes)
 
 
-def save_learned_fixes(state: Any, fixes: "list[learned_fixes.Fix]") -> None:
+def _save_learned_fixes(state: Any, fixes: "list[learned_fixes.Fix]") -> None:
     """Store proved fixes and say so in the run's log."""
     if not fixes:
         return
@@ -16839,7 +16962,8 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
         decision = repair_control.Decision(rewrite=decision.rewrite)
     else:
         _learn_from_failure(
-            state, loop_counter, state.get("compiler_errors") or [])
+            state, loop_counter, state.get("compiler_errors") or [],
+            built=False)
         earlier_fixes = _earlier_fixes(state, loop_counter)
     # Until the round lands something, it changed nothing.
     before_learning = loop_counter.get(learned_fixes.KEY)
@@ -17002,10 +17126,10 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
     # consumes them through the same standardized diagnostic shape as every
     # other dispatcher. Convert and merge here so the autofix pass sees the
     # full pool in one loop.
-    lintgate_state = state.get("node_state", {}).get("lintgate", {}) or {}
-    web_asset_diags = web_asset_diagnostics_to_standard(
-        lintgate_state.get("web_asset_errors", [])
-    )
+    from harness import lintgate as _lintgate
+
+    _, web_asset_errors = await _lintgate.errors_now(cast(dict, state))
+    web_asset_diags = web_asset_diagnostics_to_standard(web_asset_errors)
     combined_input: list[dict[str, Any]] = [dict(e) for e in errors] + list(web_asset_diags)
     unhandled, applied_fixes = await apply_autofixes(combined_input, workspace_path)
     # Strip any web-asset diagnostics that the LLM should NOT see in the
@@ -17044,7 +17168,7 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
         return {
             "messages": autofix_messages,
             "modified_files": autofix_modified_files,
-            "batch_modified_files": _extend_batch_scope(state, autofix_modified_files),
+            "batch_modified_files": _extend_batch_scope(state, [afr.file for afr in applied_fixes]),
             "loop_counter": loop_counter,
             "node_state": {
                 "current_node": "repair",
@@ -17128,22 +17252,21 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
     # inject it explicitly. Without this the LLM hallucinates SEARCH
     # strings from its mental model of files it has never been shown —
     # root cause behind the 100-run failure streak on session 2d0164f0.
+    diag_files: list[str] = []
+    _diag_dropped_dep: list[str] = []
+    for e in errors or []:
+        f = (e.get("file") or "").strip() if isinstance(e, dict) else ""
+        if not f or f == "<sandbox>" or f == "<test_runner>":
+            continue
+        # Drop tracebacks pointing at third-party source (site-packages,
+        # node_modules, vendored deps). Injecting httpx/_models.py or
+        # similar as "diagnostic file" wastes prompt budget on library
+        # code the LLM can't patch anyway.
+        if not _is_workspace_source_path(f, workspace_path):
+            _diag_dropped_dep.append(f)
+        elif f not in diag_files:
+            diag_files.append(f)
     if not error_summary:
-        diag_files: list[str] = []
-        _diag_dropped_dep: list[str] = []
-        for e in errors or []:
-            f = (e.get("file") or "").strip() if isinstance(e, dict) else ""
-            if not f or f == "<sandbox>" or f == "<test_runner>":
-                continue
-            # Drop tracebacks pointing at third-party source (site-packages,
-            # node_modules, vendored deps). Injecting httpx/_models.py or
-            # similar as "diagnostic file" wastes prompt budget on library
-            # code the LLM can't patch anyway.
-            if not _is_workspace_source_path(f, workspace_path):
-                _diag_dropped_dep.append(f)
-                continue
-            if f not in diag_files:
-                diag_files.append(f)
         if _diag_dropped_dep:
             logger.debug(
                 "[repair_node] Preflight: dropped %d dependency/out-of-workspace "
@@ -17621,9 +17744,8 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
         _test_failure_count / len(errors) >= _SECURITY_PREFIX_DOMINANCE_THRESHOLD
     )
 
-    # Include lintgate errors from the previous compiler run
-    lintgate_state = state.get("node_state", {}).get("lintgate", {})
-    lint_errors_list: list[str] = lintgate_state.get("lint_errors", [])
+    # What the lint gate found and still holds, the autofixes above included.
+    lint_errors_list, _ = await _lintgate.errors_now(cast(dict, state))
     if lint_errors_list:
         lint_summary = "\n## Lint Gate Errors\n" + "\n".join(f"  - {e}" for e in lint_errors_list)
         error_summary += lint_summary
@@ -18031,7 +18153,7 @@ async def repair_node(state: AgentState) -> dict[str, Any]:
         )
 
         # Append the repair prompt first
-        messages.append(MessageDict(role="user", content=repair_prompt))
+        messages.append(MessageDict(role="user", content=_REPAIR_REQUEST + repair_prompt))
         # Then append the strict format reminder (same as patching_node).
         # In change-request mode prepend the CR-N attribution rules so
         # repair patches also carry the marker comments.
@@ -19037,8 +19159,10 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         # Mark successfully-modified files as stuck (universal stale-
         # view defense) so the LLM's next edit against any of them
         # requires a fresh READ_FILE.
-        if modified_files:
-            _mark_files_modified(loop_counter, modified_files)
+        changed_files = _changed_files(
+            patch_results, existing_modified, modified_files)
+        if changed_files:
+            _mark_files_modified(loop_counter, changed_files)
             # Revert detection. An A->B->A cycle reads as progress to every
             # other counter because each patch applies cleanly; this is the
             # only signal that notices the round undid an earlier one.
@@ -19388,7 +19512,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
 
         # Audit §6.4: surface cross-file impact warnings after repair
         # patches too. Best-effort.
-        if modified_files:
+        if changed_files:
             try:
                 from harness.impact import ImpactAnalyzer as _ImpactAnalyzer
                 _impact_raw = state.get("impact_config") if isinstance(state, dict) else None
@@ -19398,7 +19522,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                     max_scan_files=int(impact_cfg.get("max_scan_files", 500)),
                     enabled=bool(impact_cfg.get("enabled", True)),
                 )
-                _impact.analyze_and_warn(list(modified_files), messages)  # type: ignore[arg-type]
+                _impact.analyze_and_warn(changed_files, messages)  # type: ignore[arg-type]
             except Exception as _impact_exc:  # noqa: BLE001
                 logger.debug("[impact] analysis failed (%s); skipping warning.", _impact_exc)
 
@@ -19416,7 +19540,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
                     })
                 else:
                     _idx_cfg = _RIConfig()
-                _update_idx(workspace, list(modified_files), _idx_cfg)
+                _update_idx(workspace, changed_files, _idx_cfg)
             except Exception as _idx_exc:  # noqa: BLE001
                 logger.debug("[repo_index] incremental update failed: %s", _idx_exc)
 
@@ -19453,9 +19577,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             loop_counter,
             budget_remaining_usd=new_budget,
             progress_made=(real_success_count > 0),
-            threshold_usd=float(
-                state.get("no_progress_budget_usd") or 1.50
-            ),
+            threshold_usd=_no_progress_budget(),
         )
 
         _spend_now = _session_spend()
@@ -19482,7 +19604,8 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
         return {
             "messages": messages,
             "modified_files": modified_files,
-            "batch_modified_files": _extend_batch_scope(state, modified_files),
+            "batch_modified_files": _extend_batch_scope(
+                state, _union((afr.file for afr in applied_fixes), changed_files)),
             "token_tracker": token_tracker,
             "budget_remaining_usd": new_budget,
             "loop_counter": loop_counter,
@@ -19495,7 +19618,7 @@ Generate your fix patches NOW. Only the blocks above. No other text.""")
             "promoted_codes_next_round": list(promoted_for_next),
             # Sticky per-session CREATE_FILE rejection accumulator (D1).
             "sticky_create_rejections": _update_sticky_create_rejections(
-                state, patch_failures, modified_files,
+                state, patch_failures, changed_files,
             ),
             "node_state": {
                 **(state.get("node_state") or {}),
@@ -19599,6 +19722,13 @@ def _infer_hitl_trigger(state: AgentState) -> str:
     if node_state.get("llm_behavior"):
         sym = node_state.get("llm_behavior_symbol", "")
         return f"llm_behavior:{sym}" if sym else "llm_behavior"
+    if node_state.get("llm_silent"):
+        return "llm_silent"
+    # Money is left, but less than one call costs: not "exhausted". The label
+    # itself outlives the stop it named, for :func:`route_after_hitl`.
+    if (node_state.get("budget_exhausted")
+            and node_state.get("hitl_trigger") == "budget_preflight"):
+        return "budget_preflight"
     if node_state.get("env_misconfig"):
         sym = node_state.get("env_misconfig_symbol", "")
         return f"env_misconfig:{sym}" if sym else "env_misconfig"
@@ -23630,6 +23760,12 @@ def _critique_for_rewrite(critique: dict[str, Any], gate: str) -> dict[str, Any]
     return out
 
 
+def _no_progress_budget() -> float:
+    from harness.no_progress import NO_PROGRESS_BUDGET_THRESHOLD_USD
+
+    return _review_setting("no_progress_budget_usd", NO_PROGRESS_BUDGET_THRESHOLD_USD)
+
+
 def _review_setting(name: str, default: Any) -> Any:
     try:
         cfg = get_gateway_config() or getattr(get_gateway(), "config", None)
@@ -25216,7 +25352,9 @@ Return STRICT JSON with this exact shape and NOTHING else (no prose, no markdown
   ]
 }
 
-`findings` may be empty if the code is clean. Be specific: vague suggestions like "improve error handling" are useless. \
+`findings` may be empty if the code is clean. Report each problem once, the most serious first, and at most {limit} of them: \
+when one problem is in several places, name them all in the one finding. \
+Be specific: vague suggestions like "improve error handling" are useless. \
 Each finding must name a file and (where applicable) a line number."""
 
 
@@ -25295,6 +25433,28 @@ def _import_conventions_section(workspace_path: str) -> str:
     )
 
 
+def _distinct_findings(findings: list[Any]) -> list[Any]:
+    """Each finding once. The same file and words on another line is the same
+    finding: a reviewer that loops counts the line up and repeats the rest."""
+    seen: set[str] = set()
+    out: list[Any] = []
+    for finding in findings:
+        key = json.dumps(
+            {k: v for k, v in finding.items() if k != "line"}
+            if isinstance(finding, dict) else finding, sort_keys=True)
+        if key not in seen:
+            seen.add(key)
+            out.append(finding)
+    return out
+
+
+def _worst_first(findings: list[Any]) -> list[Any]:
+    """By severity, so that the cap on their number drops the least."""
+    rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    return sorted(findings, key=lambda f: rank.get(
+        str(f.get("severity") or "").lower() if isinstance(f, dict) else "", 2))
+
+
 async def code_review_node(state: AgentState) -> dict[str, Any]:
     """
     Independent LLM critiques freshly compiled code, then the patcher model
@@ -25367,13 +25527,18 @@ async def code_review_node(state: AgentState) -> dict[str, Any]:
     arch_preamble, _resolved_arch = _build_arch_summary_preamble(
         state, consumer="reviewer",
     )
+    from harness.gateway import DEFAULT_CODE_REVIEW_MAX_FINDINGS
+
+    max_findings = _review_setting(
+        "code_review_max_findings", DEFAULT_CODE_REVIEW_MAX_FINDINGS)
     critique_user_prompt = (
         arch_preamble
         + "## Modified Files\n" + "\n".join(snapshot_chunks) +
         "\n\nProduce the JSON critique now."
     )
     critique_messages: list[MessageDict] = [
-        MessageDict(role="system", content=_CODE_REVIEW_SYSTEM_PROMPT),
+        MessageDict(role="system", content=_CODE_REVIEW_SYSTEM_PROMPT.replace(
+            "{limit}", str(max_findings))),
         MessageDict(role="user", content=critique_user_prompt),
     ]
 
@@ -25437,8 +25602,12 @@ async def code_review_node(state: AgentState) -> dict[str, Any]:
     except Exception:
         critique_text = critique_response.content.strip()
 
+    from harness.spec_check import salvage_rows
+
+    cut_off = getattr(critique_response, "finish_reason", "") == "length"
+    complete = salvage_rows(critique_text, "findings") if cut_off else []
     try:
-        critique = json.loads(critique_text)
+        critique = {"findings": complete} if complete else json.loads(critique_text)
         findings = critique.get("findings", []) if isinstance(critique, dict) else []
         if not isinstance(findings, list):
             findings = []
@@ -25496,6 +25665,10 @@ async def code_review_node(state: AgentState) -> dict[str, Any]:
             )
             findings = []
             critique = {"findings": []}
+
+    findings = _worst_first(_distinct_findings(findings))[:max_findings]
+    if isinstance(critique, dict):
+        critique["findings"] = findings
 
     # Persist the critique regardless of whether findings exist.
     docs_dir = os.path.join(workspace, "docs")
@@ -25710,9 +25883,7 @@ Generate the patches that address every finding below. Output only the blocks �
             loop_counter,
             budget_remaining_usd=new_budget,
             progress_made=True,
-            threshold_usd=float(
-                state.get("no_progress_budget_usd") or 1.50
-            ),
+            threshold_usd=_no_progress_budget(),
         )
 
     # Audit #18 — record any files this node mutated since the last green
@@ -25721,14 +25892,14 @@ Generate the patches that address every finding below. Output only the blocks �
     # repatched=True, which will clear the set; tracking the file names
     # here is defence-in-depth for any future node that mutates without
     # setting its own re-verify flag.
-    prior_pending = list(state.get("pending_mutations") or [])
-    delta = [f for f in (new_modified_files or []) if f not in modified_files]
-    if delta:
-        prior_pending = prior_pending + delta
+    changed_files = _changed_files(
+        patch_results, modified_files, new_modified_files or [])
+    prior_pending = _union(state.get("pending_mutations") or [], changed_files)
 
     return {
-        "modified_files": new_modified_files,
-        "batch_modified_files": _extend_batch_scope(state, new_modified_files),
+        # ``modified_files`` above is the batch's list; the session's is longer.
+        "modified_files": _union(state.get("modified_files") or [], changed_files),
+        "batch_modified_files": _extend_batch_scope(state, changed_files),
         "token_tracker": token_tracker,
         "budget_remaining_usd": new_budget,
         "loop_counter": loop_counter,
@@ -26378,7 +26549,8 @@ def route_after_security_scan(state: AgentState) -> Literal[
     """
     budget_remaining: float = state.get("budget_remaining_usd", 0.0)
     loop_counter: dict[str, Any] = state.get("loop_counter", {})
-    sec_attempts: int = loop_counter.get("security", 0)
+    sec_attempts: int = loop_counter.get("security", 0)  # repair rounds had
+    sec_scans: int = loop_counter.get("security_scans", 0)  # scans that found something
     _sec_cfg_raw = state.get("security_scan_config", {}) or {}
     sec_cfg: dict[str, Any] = _sec_cfg_raw if isinstance(_sec_cfg_raw, dict) else {}
     max_sec_attempts: int = int(sec_cfg.get("max_security_fix_attempts", 2))
@@ -26422,17 +26594,25 @@ def route_after_security_scan(state: AgentState) -> Literal[
     # If no compiler_errors populated, security scan passed
     if not compiler_errors:
         # The deterministic autofix pass EDITED SOURCE on a workspace that was
-        # green when it entered this node — removing a secret-bearing line,
-        # bumping a pinned dependency, rewriting a subprocess call. Any of
+        # green when it entered this node — bumping a pinned dependency,
+        # rewriting a subprocess call. Any of
         # those can break the build, and no other path re-compiles them: the
         # pre_exit_verify branch below needs an opt-in that is off by default,
         # and it reads ``pending_mutations``, which nothing but code_review
         # used to populate. Re-verify unconditionally, mirroring how
         # ``repatched`` sends code_review's re-patch back to the compiler.
         # compiler_node clears the flag, so one batch of autofixes buys
-        # exactly one re-verify and this cannot loop.
+        # exactly one re-verify; the ceiling is for a repair that keeps
+        # bringing back what the autofix removes, which a green build in
+        # between hides from every repair limit.
         _sec_ns = (state.get("node_state", {}) or {}).get("security_scan", {})
         if isinstance(_sec_ns, dict) and _sec_ns.get("autofix_needs_reverify"):
+            if sec_scans >= hard_ceiling:
+                logger.error(
+                    "[router] %d security scans each needed the same kind of "
+                    "autofix (ceiling %d) — the build keeps undoing it. "
+                    "Escalating to HITL.", sec_scans, hard_ceiling)
+                return "human_intervention_node"
             logger.info(
                 "[router] security autofix edited %d file(s) on a green "
                 "workspace (%s) — re-running the compiler to confirm the "
@@ -26500,14 +26680,12 @@ def route_after_security_scan(state: AgentState) -> Literal[
     # because the LangGraph session was unrecoverable without a fresh
     # resume cycle. The HITL menu surfaces "ceiling reached" so the
     # operator sees they're at the wall and not in a normal loop.
-    if sec_attempts >= hard_ceiling:
+    if sec_scans >= hard_ceiling:
         logger.error(
-            "[router] Security HITL ping-pong hard ceiling reached "
-            "(attempts=%d, ceiling=%d). %d finding(s) survived %d HITL "
-            "resume(s) without being fixed. Escalating to HITL — operator "
+            "[router] Security hard ceiling reached (scans with findings=%d, "
+            "ceiling=%d). %d finding(s) remain. Escalating to HITL — operator "
             "must inspect findings manually, ack/suppress, or suspend.",
-            sec_attempts, hard_ceiling, len(compiler_errors),
-            sec_attempts - max_sec_attempts,
+            sec_scans, hard_ceiling, len(compiler_errors),
         )
         return "human_intervention_node"
 
@@ -26522,7 +26700,7 @@ def route_after_security_scan(state: AgentState) -> Literal[
 
     logger.info(
         "[router] %d security finding(s) detected. Routing to repair_node for fix (attempt %d/%d).",
-        len(compiler_errors), sec_attempts, max_sec_attempts,
+        len(compiler_errors), sec_attempts + 1, max_sec_attempts,
     )
     return "repair_node"
 
@@ -26918,28 +27096,31 @@ def build_graph() -> Any:
     # Create the graph bound to our AgentState type
     graph = StateGraph(AgentState)
 
+    def add_node(name: str, node: Any) -> None:
+        graph.add_node(name, _charging_what_it_spent(node))
+
     # Register core graph nodes
-    graph.add_node("patching_node", patching_node)
-    graph.add_node("compiler_node", compiler_node)
-    graph.add_node("repair_node", repair_node)
-    graph.add_node("human_intervention_node", human_intervention_node)
+    add_node("patching_node", patching_node)
+    add_node("compiler_node", compiler_node)
+    add_node("repair_node", repair_node)
+    add_node("human_intervention_node", human_intervention_node)
 
     # Register security scan node for SAST + secret auditing (post-compile gatekeeper)
     from harness.security import security_scan_node as _security_scan_node
-    graph.add_node("security_scan_node", _security_scan_node)  # type: ignore[type-var]
+    add_node("security_scan_node", _security_scan_node)  # type: ignore[type-var]
 
     # Register lintgate node for deterministic format verification
     from harness.lintgate import lintgate_node as _lintgate_node
-    graph.add_node("lintgate_node", _lintgate_node)  # type: ignore[type-var]
+    add_node("lintgate_node", _lintgate_node)  # type: ignore[type-var]
 
     # Register the read-only diagnostics gate (type-checkers) that sits
     # between lintgate and compiler — see harness/diagnostics_gate.py.
     from harness.diagnostics_gate import diagnostics_node as _diagnostics_node
-    graph.add_node("diagnostics_node", _diagnostics_node)  # type: ignore[type-var]
+    add_node("diagnostics_node", _diagnostics_node)  # type: ignore[type-var]
 
     # Register speculative node for multi-variant branching
     from harness.speculative import speculate_node as _speculate_node
-    graph.add_node("speculative_node", _speculate_node)  # type: ignore[type-var]
+    add_node("speculative_node", _speculate_node)  # type: ignore[type-var]
 
     # Register test-generation node — runs after speculative branching, before
     # lintgate, so the deterministic lint pass formats generated tests too.
@@ -26947,7 +27128,7 @@ def build_graph() -> Any:
         test_generation_node as _test_generation_node,
         route_after_test_generation as _route_after_test_generation,
     )
-    graph.add_node(
+    add_node(
         "test_generation_node",
         _characterized_test_generation(_test_generation_node),  # type: ignore[arg-type]
     )
@@ -26955,29 +27136,29 @@ def build_graph() -> Any:
     # Register change-request ingest entry point and the one-shot
     # reverse-engineer architecture synthesis node that runs once on
     # first contact with a repo that lacks SPEC_ARCHITECTURE.md.
-    graph.add_node("ingest_change_requests_node", ingest_change_requests_node)
-    graph.add_node(
+    add_node("ingest_change_requests_node", ingest_change_requests_node)
+    add_node(
         "reverse_engineer_architecture_node",
         reverse_engineer_architecture_node,
     )
 
     # Register exhaustive discovery nodes
-    graph.add_node("reverse_spec_node", reverse_spec_node)
-    graph.add_node("story_reopen_node", story_reopen_node)
-    graph.add_node("requirements_discovery_node", requirements_discovery_node)
-    graph.add_node("architecture_discovery_node", architecture_discovery_node)
-    graph.add_node("write_spec_node", write_spec_node)
+    add_node("reverse_spec_node", reverse_spec_node)
+    add_node("story_reopen_node", story_reopen_node)
+    add_node("requirements_discovery_node", requirements_discovery_node)
+    add_node("architecture_discovery_node", architecture_discovery_node)
+    add_node("write_spec_node", write_spec_node)
     from harness.cli import discovery_interview_node as _discovery_interview_node
-    graph.add_node("discovery_interview_loop", _discovery_interview_node)  # type: ignore[type-var]
+    add_node("discovery_interview_loop", _discovery_interview_node)  # type: ignore[type-var]
 
     # Register human gatekeeper node for final review
     from harness.cli import human_gatekeeper_node as _human_gatekeeper_node
-    graph.add_node("human_gatekeeper_node", _human_gatekeeper_node)  # type: ignore[type-var]
+    add_node("human_gatekeeper_node", _human_gatekeeper_node)  # type: ignore[type-var]
 
     # Register reviewer LLM nodes (DOC_REVIEWER + CODE_REVIEWER). Each is a
     # no-op when its corresponding *_reviewer_primary slot is unset in config.
-    graph.add_node("spec_review_node", spec_review_node)
-    graph.add_node("code_review_node", code_review_node)
+    add_node("spec_review_node", spec_review_node)
+    add_node("code_review_node", code_review_node)
 
     # Story nodes (decomposition + per-story TDD).
     from harness.decomposition import decomposition_node as _decomposition_node
@@ -27014,50 +27195,50 @@ def build_graph() -> Any:
         route_after_story_complete as _route_after_story_complete,
         route_after_batch_commit as _route_after_batch_commit,
     )
-    graph.add_node("decomposition_node", _decomposition_node)  # type: ignore[type-var]
+    add_node("decomposition_node", _decomposition_node)  # type: ignore[type-var]
     # spec_reconciler_node runs between decomposition_node and the STORIES
     # gatekeeper. It parses SPEC_REQUIREMENTS.md deterministically and
     # rewrites the workspace's stories/features rows using spec-authored
     # IDs — LLM output becomes ENRICHMENT (scope_files) only. Guards
     # against LLM renumbering / silent story-drop / phantom-feature drift.
-    graph.add_node("spec_reconciler_node", _spec_reconciler_node)  # type: ignore[type-var]
+    add_node("spec_reconciler_node", _spec_reconciler_node)  # type: ignore[type-var]
     # Requirement gap-fill (P2): drafts covering stories for uncovered
     # features, appends them to the spec, and hands back to the reconciler.
-    graph.add_node("requirement_gap_fill_node", _requirement_gap_fill_node)  # type: ignore[type-var]
+    add_node("requirement_gap_fill_node", _requirement_gap_fill_node)  # type: ignore[type-var]
     # Semantic coverage review (P3): adversarial check that each feature's
     # stories actually satisfy its intent. Off unless traceability.semantic_review.
-    graph.add_node("semantic_coverage_review_node", _semantic_coverage_review_node)  # type: ignore[type-var]
+    add_node("semantic_coverage_review_node", _semantic_coverage_review_node)  # type: ignore[type-var]
     # ADR-0007 decomposition-quality review: runs after reconcile/semantic-review,
     # before the STORIES gate. Pass-through no-op unless decomposition.quality_review.
-    graph.add_node("decomposition_quality_review_node", _decomposition_quality_review_node)  # type: ignore[type-var]
+    add_node("decomposition_quality_review_node", _decomposition_quality_review_node)  # type: ignore[type-var]
     # ADR-0006 acceptance_node: runs per-batch integration ACs between a green
     # compile and code review. Pass-through no-op unless acceptance.enabled.
-    graph.add_node(
+    add_node(
         "acceptance_node",
         _acceptance_before_unit_tier(_acceptance_node),  # type: ignore[arg-type]
     )
-    graph.add_node("batch_planner_node", _batch_planner_node)  # type: ignore[type-var]
-    graph.add_node("story_loop_node", _story_loop_node)  # type: ignore[type-var]
+    add_node("batch_planner_node", _batch_planner_node)  # type: ignore[type-var]
+    add_node("story_loop_node", _story_loop_node)  # type: ignore[type-var]
     # Phase F removed ``story_test_first_node``. Its xfail-stub
     # generation duplicated what the patching LLM already produces from
     # the story preamble (``_build_story_preamble``), and the per-batch
     # verification chain (compile → review → test) runs the real test
     # suite once per batch — strict-xfail markers were never wired into
     # the routing anyway.
-    graph.add_node("story_complete_node", _story_complete_node)  # type: ignore[type-var]
+    add_node("story_complete_node", _story_complete_node)  # type: ignore[type-var]
     # Phase E: batch_commit_node fires when a batch is fully resolved —
     # marks every constituent story done, optionally commits the batch
     # under a ``BATCH-N: …`` message, and resets per-batch state and
     # loop counters. ``route_after_story_loop`` routes batch-exhausted
     # transitions through here on the way to ``batch_planner_node``.
-    graph.add_node("batch_commit_node", _batch_commit_node)  # type: ignore[type-var]
-    graph.add_node("traceability_node", _traceability_node)  # type: ignore[type-var]
+    add_node("batch_commit_node", _batch_commit_node)  # type: ignore[type-var]
+    add_node("traceability_node", _traceability_node)  # type: ignore[type-var]
 
     # `teane test` entry node — verifies prereqs (clean deploy + build|patch
     # markers via harness/flow_state.py) then exits straight to END. Phases
     # 2-6 will expand the body to generate scenarios + run them + emit CRs.
     from harness.test_target import test_node
-    graph.add_node("test_node", test_node)
+    add_node("test_node", test_node)
 
     # =====================================================================
     # Discovery pipeline (exhaustive zero-unknowns protocol):
@@ -27197,7 +27378,7 @@ def build_graph() -> Any:
         },
     )
 
-    graph.add_node("requirements_check_node", requirements_check_node)  # type: ignore[type-var]
+    add_node("requirements_check_node", requirements_check_node)  # type: ignore[type-var]
     graph.add_conditional_edges(
         "requirements_check_node",
         route_after_requirements_check,
@@ -27669,7 +27850,7 @@ def build_graph() -> Any:
     # + the Build & Run section of SPEC_ARCHITECTURE.md (+ the deployment
     # blueprint when present). Gated on state["install_doc"] so the no-op
     # path is a single state-pass-through for change-request runs.
-    graph.add_node("installation_doc_node", installation_doc_node)
+    add_node("installation_doc_node", installation_doc_node)
     # v5 traceability gate — when audit_workspace reports gaps AND
     # ``traceability.enforce`` is true (default), installation_doc_node
     # sets node_state.traceability_blocked and this conditional edge
@@ -27709,7 +27890,7 @@ def build_graph() -> Any:
     # The node delegates to compiler_node for the actual build run, but
     # owns its own repair-iteration counter and routes to deployment
     # destinations on clean instead of code_review.
-    graph.add_node(
+    add_node(
         "end_of_session_regression_node", end_of_session_regression_node,
     )  # type: ignore[type-var]
     graph.add_conditional_edges(
@@ -27725,7 +27906,7 @@ def build_graph() -> Any:
 
     # Register deployment node
     from harness.deploy import deployment_node as _deployment_node
-    graph.add_node("deployment_node", _deployment_node)  # type: ignore[type-var]
+    add_node("deployment_node", _deployment_node)  # type: ignore[type-var]
 
     # Deployment conditional edges. On success the router below short-
     # circuits to installation_doc_node (which then routes to END);
@@ -27858,6 +28039,8 @@ async def _reset_stale_gate_counters_on_resume(
         # runaway drain WITHIN a single run; it shouldn't carry
         # across an operator's re-invocation.
         "hitl_auto_resumes_taken",
+        # The rounds the security findings have had, likewise.
+        "security", "security_scans",
     )
     before = {k: int(loop_counter.get(k, 0) or 0) for k in gate_keys}
     # The per-test REGENERATION counter goes the same way, for the same
@@ -27874,6 +28057,7 @@ async def _reset_stale_gate_counters_on_resume(
         return
     for k in gate_keys:
         loop_counter[k] = 0
+    loop_counter.pop("security_tries", None)
     repair_control.reset(loop_counter)
     learned_fixes.forget(loop_counter)
     # Where the last auto-resume ended is only compared within one run.
@@ -27901,6 +28085,66 @@ async def _reset_stale_gate_counters_on_resume(
         )
 
 
+def _charging_what_it_spent(node: Any) -> Any:
+    """``node``, with every charge it ran up taken off the budget it returns.
+
+    See :meth:`harness.gateway.Gateway.settle`. A node that cannot await
+    cannot call a model, and is returned as it is.
+    """
+    import functools
+    import inspect
+
+    if not inspect.iscoroutinefunction(node):
+        return node
+
+    @functools.wraps(node)
+    async def _node(state: AgentState, *args: Any, **kwargs: Any) -> Any:
+        gateway = get_gateway()
+        settle = getattr(gateway, "settle", None)
+        if settle is None:
+            return await node(state, *args, **kwargs)
+        entry = float(state.get("budget_remaining_usd", 0.0) or 0.0)
+        before = float(gateway.session_tracker.get("total_cost_usd", 0.0) or 0.0)
+        out = await node(state, *args, **kwargs)
+        if not isinstance(out, dict):
+            return out
+        reported = float(out.get("budget_remaining_usd", entry) or 0.0)
+        left = settle(entry_budget=entry, left=reported, spent_before=before)
+        settled: dict[str, Any] = {} if left == reported else {"budget_remaining_usd": left}
+        charged = float(gateway.session_tracker.get("total_cost_usd", 0.0) or 0.0)
+        if charged != before or "charged_usd" not in state:
+            settled["charged_usd"] = charged
+        return {**out, **settled} if settled else out
+
+    return _node
+
+
+async def _charge_interrupted_work(
+    compiled_graph: Any, graph_config: dict[str, Any], gateway: Any,
+) -> None:
+    """Take off the checkpointed budget what was spent after the checkpoint.
+
+    A node that was suspended for an outage, or killed, returned nothing, so
+    its calls never reached ``budget_remaining_usd``. The session's log has
+    them, and ``teane resume`` seeded the gateway's tracker from it.
+    """
+    try:
+        state = await compiled_graph.aget_state(graph_config)
+        values = getattr(state, "values", None) or {}
+        charged = values.get("charged_usd")
+        spent = float(gateway.session_tracker.get("total_cost_usd", 0.0) or 0.0)
+        if charged is None or spent - float(charged) < 1e-9:
+            return
+        owed = spent - float(charged)
+        left = max(0.0, float(values.get("budget_remaining_usd") or 0.0) - owed)
+        await compiled_graph.aupdate_state(
+            graph_config, {"budget_remaining_usd": left, "charged_usd": spent})
+        logger.info("[run_graph] Resume: $%.4f was spent by the step the last run "
+                    "did not finish; $%.4f of the budget is left.", owed, left)
+    except Exception as exc:  # noqa: BLE001 — never block resume
+        logger.warning("[run_graph] Could not charge the interrupted step: %s", exc)
+
+
 #: State channels that carry CONFIGURATION rather than work. On resume these
 #: must be refreshed from config.json; every other channel (messages,
 #: loop_counter, node_state, current_gate, …) must survive untouched.
@@ -27923,6 +28167,8 @@ _CONFIG_STATE_CHANNELS: tuple[str, ...] = (
     "compiler_config",
     "sandbox_config",
     "retrieval_tools_config",
+    "security_scan_config",
+    "impact_config",
 )
 
 
@@ -28332,6 +28578,8 @@ async def _rewind_suspended_checkpoint(compiled_graph: Any, config: dict[str, An
     # How the last run ended says nothing about this one.
     cleared.pop("hitl_terminated_reason", None)
     cleared.pop("budget_terminated", None)
+    for key in RESUME_CLEARS:
+        cleared.pop(key, None)
 
     # Preserve the diagnostic trackers that the [r] Resume branch of
     # hitl_menu_loop deliberately keeps alive across HITL resume
@@ -28560,9 +28808,10 @@ async def run_graph(
         initial_state["llm_dispatch_config"] = llm_dispatch_config
     # Retrieval-tools config drives the native tool loop's read-only search
     # tools. Read straight from full_config — no dedicated run_graph param.
-    initial_state["retrieval_tools_config"] = (full_config or {}).get(
-        "retrieval_tools", {}
-    )
+    if full_config is not None:
+        initial_state["retrieval_tools_config"] = full_config.get("retrieval_tools", {})
+        initial_state["security_scan_config"] = full_config.get("security", {})
+        initial_state["impact_config"] = full_config.get("impact", {})
     # Plumb the smoke-check flag into state so compiler_node can read it
     # without reaching out to config (which the graph module doesn't
     # touch directly today).
@@ -28685,6 +28934,7 @@ async def run_graph(
         await _refresh_config_channels_on_resume(
             compiled_graph, config, initial_state,
         )
+        await _charge_interrupted_work(compiled_graph, config, get_gateway())
         # Save & Quit ([s] in hitl_menu_loop) routes through route_after_hitl
         # to __end__, leaving the checkpoint at the terminal pseudo-node with
         # node_state.hitl_suspend=True. A naive ainvoke(None) on that

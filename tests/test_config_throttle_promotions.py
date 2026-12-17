@@ -227,7 +227,7 @@ class TestBudgetCapPromotions:
         from harness.gateway import (
             DEFAULT_HARD_CAP_USD, DEFAULT_SYNTHESIS_ENVELOPE_USD,
             DEFAULT_INSTALLATION_DOC_FLOOR_USD, DEFAULT_FANOUT_BUDGET_USD,
-            DEFAULT_FORCE_LOCAL_BELOW_USD, DEFAULT_REFUSE_EST_COST_FRACTION,
+            DEFAULT_REFUSE_EST_COST_FRACTION,
             DEFAULT_LOW_BUDGET_SKIP_USD, DEFAULT_MIN_CALL_BUDGET_USD,
         )
         cfg = GatewayConfig()
@@ -235,7 +235,6 @@ class TestBudgetCapPromotions:
         assert cfg.synthesis_envelope_usd == DEFAULT_SYNTHESIS_ENVELOPE_USD
         assert cfg.installation_doc_floor_usd == DEFAULT_INSTALLATION_DOC_FLOOR_USD
         assert cfg.fanout_default_budget_usd == DEFAULT_FANOUT_BUDGET_USD
-        assert cfg.force_local_below_usd == DEFAULT_FORCE_LOCAL_BELOW_USD
         assert cfg.refuse_if_est_cost_fraction_over == DEFAULT_REFUSE_EST_COST_FRACTION
         assert cfg.low_budget_skip_usd == DEFAULT_LOW_BUDGET_SKIP_USD
         assert cfg.min_call_budget_usd == DEFAULT_MIN_CALL_BUDGET_USD
@@ -250,7 +249,6 @@ class TestBudgetCapPromotions:
                 "installation_doc_floor_usd": 1.5,
                 "fanout_default_budget_usd": 2.5,
                 "gates": {
-                    "force_local_below_usd": 0.02,
                     "refuse_if_est_cost_fraction_over": 0.9,
                     "low_budget_skip_usd": 0.20,
                     "min_call_budget_usd": 0.03,
@@ -262,7 +260,6 @@ class TestBudgetCapPromotions:
         assert gw.config.synthesis_envelope_usd == 4.0
         assert gw.config.installation_doc_floor_usd == 1.5
         assert gw.config.fanout_default_budget_usd == 2.5
-        assert gw.config.force_local_below_usd == 0.02
         assert gw.config.refuse_if_est_cost_fraction_over == 0.9
         assert gw.config.low_budget_skip_usd == 0.20
         assert gw.config.min_call_budget_usd == 0.03

@@ -27,7 +27,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from harness import _platform, repair_control
+from harness import _platform, infra, repair_control
 from harness.gateway import NodeRole
 from harness.patcher import process_llm_patch_output, PatchResult
 from harness.sandbox import BUILDER_IMAGE
@@ -718,6 +718,7 @@ async def speculate_node(state: dict[str, Any]) -> dict[str, Any]:
 
             for spec, result in zip(variant_specs, results):
                 if isinstance(result, BaseException):
+                    infra.raise_if_not_a_failure(result)
                     logger.warning(
                         "[speculative] Variant %d LLM call failed: %s",
                         spec.index, result,

@@ -35,6 +35,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, cast, TYPE_CHECKING
 
+from harness.infra import InfrastructureUnavailable
+
 if TYPE_CHECKING:
     from harness.graph import MessageDict
 
@@ -210,7 +212,7 @@ async def _handle_user_turn(session: ChatSession, user_text: str) -> bool:
             cache_family="planning:chat",
             budget_remaining_usd=session.budget_remaining_usd,
         )
-    except Exception as exc:  # noqa: BLE001 — never crash the REPL on a bad dispatch
+    except (Exception, InfrastructureUnavailable) as exc:  # noqa: BLE001 — never crash the REPL on a bad dispatch
         session.writer(f"[chat] gateway error: {exc}")
         # Drop the user turn we appended so the conversation stays clean.
         session.messages.pop()

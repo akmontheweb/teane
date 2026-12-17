@@ -30,11 +30,13 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
+from harness.parser_registry import pytest_block_title
 from harness.acceptance_gen import (
     AcceptanceScenario,
     integration_function_name,
+    requests_unbuilt_route,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,9 @@ STATUS_TEST_BUG = "test-bug"
 # not a failure either: the point of the quarantine is that the next batch
 # stops paying to rediscover it. See acceptance_gen.quarantine_criterion.
 STATUS_DEFERRED_QUARANTINED = "deferred:quarantined"
+# No test could be written for the criterion: the generator was asked twice and
+# returned none, or only ones that could not run or proved nothing.
+STATUS_DEFERRED_NO_TEST = "deferred:no-test"
 
 # The statuses that mean "not verified, but not this batch's fault" — parked,
 # re-queued, or waiting for a screen check.
@@ -77,7 +82,7 @@ STATUS_DEFERRED_QUARANTINED = "deferred:quarantined"
 _DEFERRED = frozenset({
     STATUS_DEFERRED_DEP, STATUS_DEFERRED_COLLECTION,
     STATUS_DEFERRED_SCREEN, STATUS_DEFERRED_NOT_RUNTIME, STATUS_TEST_BUG,
-    STATUS_DEFERRED_QUARANTINED,
+    STATUS_DEFERRED_QUARANTINED, STATUS_DEFERRED_NO_TEST,
 })
 
 
@@ -121,6 +126,8 @@ class ACOutcome:
     ac_key: str
     status: str
     detail: str = ""
+    waits_for_route: bool = False
+    """Deferred because the test asks for a route a later story builds."""
 
     @property
     def is_deferred(self) -> bool:
@@ -162,7 +169,6 @@ _DEP_BLOCKED_RES = (
     re.compile(r"\bconftest\b.*\berror\b", re.IGNORECASE),
     re.compile(r"fixture '(client|app|async_client)' not found"),
     re.compile(r"\b(ConnectionError|ConnectionRefused|Failed to establish a new connection)\b"),
-    re.compile(r"\b404\b|\bNot Found\b"),
     re.compile(r"\bapp\b.*\bfailed to (import|start|boot)\b", re.IGNORECASE),
 )
 
@@ -172,12 +178,14 @@ _TEST_BUG_RES = (
     re.compile(r"NameError: name '.*' is not defined"),
     re.compile(r"cannot import name '.*' from"),
     re.compile(r"AttributeError: .* does not have the attribute"),
+    # Read off the client or its response: neither belongs to the app.
+    re.compile(r"AttributeError: '(_Client|TestClient|Response)' object has no attribute"),
     re.compile(r"SyntaxError|IndentationError"),
     # Body-shape mismatch: the test read the response as a shape it is not.
     # The acceptance client runs with raise_server_exceptions=False, so the app
     # can only fail through the response — a KeyError/TypeError here was raised
     # by the test's own subscripting, never by the handler. Only the structural
-    # forms are listed: a string-key KeyError could be a field the app omitted.
+    # forms are listed: a string key is a field the app left out (below).
     re.compile(r"^KeyError: -?\d+\b"),  # body[0] on an object
     re.compile(r"^TypeError: (string|list|tuple) indices must be integers"),
     re.compile(r"\bwhere \d+ = len\(\{"),  # len(body) of an object, as a list
@@ -192,17 +200,43 @@ _ATTRIBUTABLE_RES = (
     re.compile(r"^assert\b"),
     re.compile(r"\bassert\b.*\b(status_code|response|json)\b"),
     re.compile(r"\b(500|502|503)\b"),  # server error on a route that DID respond
+    # The response lacks a field or a row the criterion asks for.
+    re.compile(r"^KeyError: ['\"]"),
+    re.compile(r"^StopIteration\b"),
 )
 
+# The app answered 404 where the scenario wanted something else. pytest prints
+# the value it got first; ``assert 200 == 404`` is the opposite case.
+_GOT_404_RE = re.compile(r"\bassert\s+404\s*(==|in)\s|\b404 = <Response\b")
 
-def classify_acceptance_failure(message: str) -> str:
+
+# What else a test makes of that 404's body, ``{"detail": "Not Found"}``, when
+# it goes on to read the answer it expected.
+_READ_OF_A_404_RE = re.compile(
+    r"^(KeyError|StopIteration|IndexError)\b|<Response \[404|\{404\b"
+    r"|^TypeError: (string|list|tuple) indices|['\"]detail['\"]: ['\"]Not Found")
+
+
+def failed_for_lack_of_route(message: str) -> bool:
+    """Whether this is how a test fails against a route that is not there."""
+    m = (message or "").strip()
+    return bool(_GOT_404_RE.search(m) or _READ_OF_A_404_RE.search(m))
+
+
+def classify_acceptance_failure(message: str, *, route_missing: bool = False) -> str:
     """Bucket one failure message. Conservative: defaults to deferred on doubt.
 
     Order matters: dependency-blocked and test-bug are checked BEFORE
-    attributable, because a 404/import-error can co-occur with an assertion in
+    attributable, because an import error can co-occur with an assertion in
     the same traceback and must not be mistaken for a real code defect.
+
+    A 404, or what a test makes of one, waits for a later story only while the app has no such route
+    (``route_missing``, see :func:`acceptance_gen.requests_unbuilt_route`). From
+    a route that exists it is the app's answer, and a wrong one.
     """
     m = (message or "").strip()
+    if route_missing and failed_for_lack_of_route(m):
+        return STATUS_DEFERRED_DEP
     for rx in _DEP_BLOCKED_RES:
         if rx.search(m):
             return STATUS_DEFERRED_DEP
@@ -283,8 +317,18 @@ def run_acceptance(
     story_keys: Optional[list[str]] = None,
     already_passed: Optional[set[str]] = None,
     unverifiable: Optional[dict[str, tuple[str, str]]] = None,
+    routes: Optional[list[dict[str, str]]] = None,
+    planned: Iterable[dict[str, Any]] = (),
+    others: Optional[list[AcceptanceScenario]] = None,
 ) -> AcceptanceRunResult:
     """Run the batch's integration scenarios and triage the results.
+
+    ``routes`` are the ones the application has, ``planned`` those it is to
+    have; without the first a 404 is taken for a route still to be built.
+
+    ``others`` are the tests on disk of criteria set aside in earlier batches.
+    They run with the rest of the suite, and all that counts is that one passes
+    now: whatever held it up has been built or repaired since.
 
     ``written_paths`` are the integration files already rendered to disk (the node
     writes them); ``runner`` executes them in the sandbox. Each scenario maps to a
@@ -298,7 +342,8 @@ def run_acceptance(
     """
     _unverifiable = unverifiable_outcomes(unverifiable)
     runnable = select_runnable(scenarios, already_passed=already_passed)
-    if not runnable:
+    others = others or []
+    if not runnable and not others:
         # Still report what was in scope. ``ran`` stays False — nothing
         # executed — but a batch of nothing but screen criteria is not a batch
         # with nothing in it.
@@ -311,6 +356,7 @@ def run_acceptance(
     by_func: dict[str, AcceptanceScenario] = {
         integration_function_name(s): s for s in runnable
     }
+    planned = list(planned)
 
     try:
         outcomes = runner(written_paths, workspace_path)
@@ -357,12 +403,38 @@ def run_acceptance(
                 out.message[:500] or "carried as an expected failure",
             ))
         else:
-            status = classify_acceptance_failure(out.message)
-            ac_outcomes.append(ACOutcome(sc.verifies, status, out.message[:500]))
+            missing = not routes or requests_unbuilt_route(sc.body, routes, planned)
+            status = classify_acceptance_failure(out.message, route_missing=missing)
+            ac_outcomes.append(ACOutcome(
+                sc.verifies, status, out.message[:500],
+                waits_for_route=(status == STATUS_DEFERRED_DEP and missing
+                                 and failed_for_lack_of_route(out.message))))
+    passing: dict[str, bool] = {}
+    for sc in others:
+        out = outcome_by_func.get(integration_function_name(sc))
+        passing[sc.verifies] = passing.get(sc.verifies, True) and bool(out and out.passed)
+    ac_outcomes += [ACOutcome(k, STATUS_PASSED) for k, ok in passing.items() if ok]
     return AcceptanceRunResult(
         story_keys=list(story_keys or []),
-        outcomes=ac_outcomes + _unverifiable,
+        outcomes=_per_criterion(ac_outcomes) + _unverifiable,
     )
+
+
+def _per_criterion(outcomes: list[ACOutcome]) -> list[ACOutcome]:
+    """One outcome for a criterion with several tests: the worst. One that
+    passes does not verify a criterion another one shows to fail."""
+    order = (STATUS_ATTRIBUTABLE, STATUS_TEST_BUG)
+
+    def _rank(o: ACOutcome) -> int:
+        if o.status in order:
+            return order.index(o.status)
+        return 3 if o.status == STATUS_PASSED else 2
+
+    worst: dict[str, ACOutcome] = {}
+    for o in outcomes:
+        if o.ac_key not in worst or _rank(o) < _rank(worst[o.ac_key]):
+            worst[o.ac_key] = o
+    return list(worst.values())
 
 
 def _index_outcomes_by_func(outcomes: list[TestOutcome]) -> dict[str, TestOutcome]:
@@ -404,7 +476,6 @@ _COLLECTION_ERROR_RE = re.compile(r"errors? during collection|ERROR collecting",
 # ``E   `` lines. Parsing these recovers the failure message even when pytest's
 # short-summary line omits it (multi-line assertions), which triage NEEDS to tell
 # an attributable failure from a deferred one.
-_BLOCK_HEADER_RE = re.compile(r"^_{3,}\s+(?P<title>.+?)\s+_{3,}$")
 _E_LINE_RE = re.compile(r"^E\s+(?P<text>.*)$")
 
 
@@ -419,13 +490,11 @@ def _extract_failure_messages(raw_output: str) -> dict[str, str]:
             out.setdefault(cur_func, " ".join(cur_lines).strip())
 
     for line in (raw_output or "").splitlines():
-        hm = _BLOCK_HEADER_RE.match(line.strip())
-        if hm:
+        title = pytest_block_title(line)
+        if title:
             _flush()
-            title = hm.group("title")
-            # "ERROR at setup of test_x" / "TestClass.test_x" / "test_x[param]"
-            func = title.split()[-1]
-            func = func.rsplit(".", 1)[-1].split("[", 1)[0].strip()
+            # "ERROR at setup of test_x" / "TestClass.test_x" / "test_x[a b]"
+            func = title.partition("[")[0].split()[-1].rsplit(".", 1)[-1]
             cur_func, cur_lines = func, []
             continue
         em = _E_LINE_RE.match(line.rstrip())
@@ -474,9 +543,14 @@ def parse_pytest_outcomes(raw_output: str) -> list[TestOutcome]:
         if _strict_xpass:
             status = "XPASS"
         passed = status in ("PASSED", "XPASS")
-        if not passed and not message:
+        if not passed:
+            # The summary row is cut to the terminal's width ("assert 40...")
+            # and holds the first line only. Of several chained exceptions it
+            # names the last.
             func = nodeid.rsplit("::", 1)[-1].split("[", 1)[0].strip()
-            message = detail.get(func, "")
+            full, head = detail.get(func, ""), message.removesuffix("...")
+            if full and (not message or message.endswith("...") or head in full):
+                message = full[max(full.find(head), 0):]
         if status == "ERROR" and not message:
             message = "collection/setup error"
         outcomes.append(TestOutcome(
@@ -523,6 +597,6 @@ __all__ = [
     "AcceptanceCollectionError",
     "TestOutcome", "ACOutcome", "AcceptanceRunResult", "AcceptanceRunner",
     "classify_acceptance_failure", "select_runnable", "run_acceptance", "summarize",
-    "unverifiable_outcomes", "STATUS_DEFERRED_QUARANTINED",
+    "failed_for_lack_of_route", "unverifiable_outcomes", "STATUS_DEFERRED_QUARANTINED",
     "parse_pytest_outcomes", "is_collection_error",
 ]

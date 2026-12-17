@@ -7,7 +7,7 @@ This module implements:
       to clean up whitespace, missing brackets, and minor syntax issues automatically.
     - lintgate_node: LangGraph node that runs AFTER patches are applied but BEFORE
       the heavy compiler pipeline. Never calls an LLM — purely deterministic subprocess.
-    - Linter support: Optionally runs lightweight linters (ruff check, eslint)
+    - Linter support: Optionally runs a lightweight linter (ruff check)
       to catch deeper issues cheaply before the build.
 
 Integration:
@@ -18,12 +18,15 @@ Integration:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import shutil
 import subprocess
-from dataclasses import dataclass, field
-from typing import Any, Optional
+from dataclasses import asdict, dataclass, field
+from typing import Any, Optional, cast
+
+from harness.trust import safe_subprocess_env
 
 logger = logging.getLogger(__name__)
 
@@ -62,29 +65,39 @@ def _inject_missing_typing_imports(filepath: str) -> int:
     except SyntaxError:
         return 0
 
-    imported: set[str] = set()
+    # A name the file gets from anywhere is not missing: ``Generator`` from
+    # ``collections.abc`` was given a second import.
+    bound: set[str] = set()
     first_typing_import: Optional[ast.ImportFrom] = None
     all_typing_aliases: list[str] = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module in (
-            "typing", "typing_extensions",
-        ):
-            for alias in node.names:
-                imported.add(alias.asname or alias.name)
-            if node.module == "typing":
-                if first_typing_import is None:
-                    first_typing_import = node
-                all_typing_aliases.extend(
-                    alias.name + (f" as {alias.asname}" if alias.asname else "")
-                    for alias in node.names
-                )
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound |= {a.asname or a.name.partition(".")[0] for a in node.names}
+        elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            bound.add(node.name)
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            bound.add(node.id)
+        elif isinstance(node, ast.arg):
+            bound.add(node.arg)
+    # Only an import at the top of the file is added to: one inside a function
+    # or an ``if`` would lose its indentation.
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "typing" and not node.level:
+            first_typing_import = node
+            all_typing_aliases = [
+                alias.name + (f" as {alias.asname}" if alias.asname else "")
+                for alias in node.names
+            ]
+            break
 
     referenced: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id in _TYPING_AUTO_IMPORT_NAMES:
             referenced.add(node.id)
 
-    needed = referenced - imported
+    if "*" in bound:
+        return 0
+    needed = referenced - bound
     if not needed:
         return 0
 
@@ -215,7 +228,11 @@ class FormatterSpec:
     install_hint: str = ""
 
 
-# Default formatter registry. Users can override via .harness_config.json.
+# Default formatter registry. These run on the host, on files a model wrote, so
+# none may load code from the workspace: prettier would run a
+# ``prettier.config.js`` or a plugin named in ``.prettierrc`` (hence
+# ``--no-config``), and eslint does nothing without a config that is code, so it
+# is not run here at all. The frontend's own build, in the sandbox, checks it.
 _DEFAULT_FORMATTERS: dict[str, FormatterSpec] = {
     ".py": FormatterSpec(
         command="ruff",
@@ -231,63 +248,52 @@ _DEFAULT_FORMATTERS: dict[str, FormatterSpec] = {
     ),
     ".ts": FormatterSpec(
         command="prettier",
-        args=["--write"],
-        linter_command="eslint",
-        linter_args=["--fix", "--quiet"],
-        install_hint="npm install -g prettier eslint",
+        args=["--no-config", "--write"],
+        install_hint="npm install -g prettier",
     ),
-    # eslint --fix on the whole JS family, not just .ts — the fixer is
-    # a zero-LLM-cost pre-pass and component files (.tsx/.jsx) are where
-    # generated code needs it most.
     ".tsx": FormatterSpec(
         command="prettier",
-        args=["--write"],
-        linter_command="eslint",
-        linter_args=["--fix", "--quiet"],
-        install_hint="npm install -g prettier eslint",
+        args=["--no-config", "--write"],
+        install_hint="npm install -g prettier",
     ),
     ".js": FormatterSpec(
         command="prettier",
-        args=["--write"],
-        linter_command="eslint",
-        linter_args=["--fix", "--quiet"],
-        install_hint="npm install -g prettier eslint",
+        args=["--no-config", "--write"],
+        install_hint="npm install -g prettier",
     ),
     ".jsx": FormatterSpec(
         command="prettier",
-        args=["--write"],
-        linter_command="eslint",
-        linter_args=["--fix", "--quiet"],
-        install_hint="npm install -g prettier eslint",
+        args=["--no-config", "--write"],
+        install_hint="npm install -g prettier",
     ),
     ".css": FormatterSpec(
         command="prettier",
-        args=["--write"],
+        args=["--no-config", "--write"],
         install_hint="npm install -g prettier",
     ),
     ".html": FormatterSpec(
         command="prettier",
-        args=["--write"],
+        args=["--no-config", "--write"],
         install_hint="npm install -g prettier",
     ),
     ".json": FormatterSpec(
         command="prettier",
-        args=["--write"],
+        args=["--no-config", "--write"],
         install_hint="npm install -g prettier",
     ),
     ".yaml": FormatterSpec(
         command="prettier",
-        args=["--write"],
+        args=["--no-config", "--write"],
         install_hint="npm install -g prettier",
     ),
     ".yml": FormatterSpec(
         command="prettier",
-        args=["--write"],
+        args=["--no-config", "--write"],
         install_hint="npm install -g prettier",
     ),
     ".md": FormatterSpec(
         command="prettier",
-        args=["--write", "--prose-wrap", "always"],
+        args=["--no-config", "--write", "--prose-wrap", "always"],
         install_hint="npm install -g prettier",
     ),
     ".java": FormatterSpec(
@@ -524,6 +530,7 @@ async def lintgate_node(state: dict[str, Any]) -> dict[str, Any]:
                     rc, stdout, stderr, _timed_out = await run_subprocess_kill_on_timeout(
                         [spec.command, *spec.args, full_path],
                         timeout=30.0,
+                        env=safe_subprocess_env(),
                     )
                     if rc == 0:
                         files_formatted.append(filepath)
@@ -576,6 +583,7 @@ async def lintgate_node(state: dict[str, Any]) -> dict[str, Any]:
                     rc, stdout, stderr, _timed_out = await run_subprocess_kill_on_timeout(
                         [spec.linter_command, *spec.linter_args, full_path],
                         timeout=60.0,
+                        env=safe_subprocess_env(),
                     )
                     if rc == 0:
                         files_linted.append(filepath)
@@ -605,6 +613,7 @@ async def lintgate_node(state: dict[str, Any]) -> dict[str, Any]:
                 rc, stdout, stderr, _timed_out = await run_subprocess_kill_on_timeout(
                     [spec.linter_command, *spec.linter_args, full_path],
                     timeout=60.0,
+                    env=safe_subprocess_env(),
                 )
                 if rc == 0:
                     files_linted.append(filepath)
@@ -616,19 +625,16 @@ async def lintgate_node(state: dict[str, Any]) -> dict[str, Any]:
             except Exception as exc:
                 lint_errors.append(f"{filepath}: {exc}")
 
-    # Web-asset diagnostics from the early scan flow into lint_errors so
-    # autofix R6 + the existing repair loop pick them up. Catches the class
-    # of bug where the LLM emits `<link href="src/styles.css">` but never
-    # writes the CSS file.
-    for diag in web_asset_diagnostics:
-        lint_errors.append(diag.format_compiler_style())
-
-    # Layer 1 follow-on: post-patch existence check against the manifest
-    # declared in SPEC_ARCHITECTURE.md. Catches "plan said style.css,
-    # patcher didn't write it" without any new graph node. The diagnostics
-    # were collected by the early-pass; flatten them into lint_errors here
-    # so the existing repair loop picks them up.
-    for diag in inventory_diagnostics:
+    # What a linter said holds for the file it read. Kept with that file's
+    # content hash, so repair is not shown it once the file has changed.
+    tool_errors = [
+        {"file": path, "sha256": _content_hash(path, workspace_path), "text": text}
+        for text in lint_errors for path in [text.partition(": ")[0]]
+    ]
+    # Catches the class of bug where the LLM emits
+    # `<link href="src/styles.css">` but never writes the CSS file, and
+    # "plan said style.css, patcher didn't write it".
+    for diag in [*web_asset_diagnostics, *inventory_diagnostics]:
         lint_errors.append(diag.format_compiler_style())
 
     total_checked = len(modified_files)
@@ -675,31 +681,20 @@ async def lintgate_node(state: dict[str, Any]) -> dict[str, Any]:
     # hashes recorded when the LLM last read each file — so without a
     # refresh, the next REPLACE_BLOCK on a formatted file would mis-
     # match. Re-hash the formatted files and update files_seen_by_llm
-    # in node_state so the downstream patch node sees current content.
-    refreshed_hashes: dict[str, str] = {}
-    if files_formatted:
-        try:
-            import hashlib as _hashlib
-            for filepath in files_formatted:
-                full_path = _resolve_path(filepath, workspace_path)
-                if not full_path or not os.path.isfile(full_path):
-                    continue
-                try:
-                    with open(full_path, "rb") as _fh:
-                        refreshed_hashes[filepath] = _hashlib.sha256(
-                            _fh.read()
-                        ).hexdigest()
-                except OSError:
-                    continue
-        except Exception as exc:  # noqa: BLE001 — best-effort hash refresh
-            logger.debug("[lintgate] hash refresh failed: %s", exc)
-    # Merge into the existing files_seen_by_llm dict so the patcher's
-    # idempotency check sees the post-format hashes on the next pass.
-    prior_seen = (state.get("node_state", {}) or {}).get("files_seen_by_llm") or {}
-    merged_seen = {**prior_seen, **refreshed_hashes}
+    # so the next edit is compared with the current content.
+    # Only for a file the model was shown: to the others it stays unread.
+    from harness.graph import _read_files_seen, _stash_files_seen
+
+    loop_counter = dict(state.get("loop_counter") or {})
+    seen = _read_files_seen(state)
+    for filepath in files_formatted:
+        if filepath in seen:
+            seen[filepath] = _content_hash(filepath, workspace_path) or seen[filepath]
+    _stash_files_seen(loop_counter, seen)
 
     return {
         "messages": messages,
+        "loop_counter": loop_counter,
         "node_state": {
             "lintgate": {
                 "checked": total_checked,
@@ -710,21 +705,43 @@ async def lintgate_node(state: dict[str, Any]) -> dict[str, Any]:
                 "files_linted": files_linted,
                 "format_errors": format_errors,
                 "lint_errors": lint_errors,
-                "web_asset_errors": [
-                    {
-                        "referring_file": d.referring_file,
-                        "line": d.line,
-                        "column": d.column,
-                        "raw_reference": d.raw_reference,
-                        "resolved_path": d.resolved_path,
-                        "suggested_path": d.suggested_path,
-                    }
-                    for d in web_asset_diagnostics
-                ],
+                "tool_errors": tool_errors,
+                "web_asset_errors": [asdict(d) for d in web_asset_diagnostics],
             },
-            "files_seen_by_llm": merged_seen,
         }
     }
+
+
+def _content_hash(filepath: str, workspace_path: str) -> str:
+    full_path = _resolve_path(filepath, workspace_path)
+    try:
+        with open(full_path or "", "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+async def errors_now(state: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+    """The lint errors that still hold, and the unresolved references as dicts.
+
+    Repair edits files between two runs of this gate. Shown the gate's last
+    list, it went on fixing imports and missing files it had already dealt
+    with. A linter's finding holds while the file it read is unchanged; what
+    is missing on disk is looked up again.
+    """
+    from harness.graph import _scope_files_for_consumer
+
+    gate = (state.get("node_state") or {}).get("lintgate") or {}
+    if not gate:
+        return [], []
+    workspace_path: str = state.get("workspace_path") or os.getcwd()
+    found = await _run_web_asset_scan(
+        workspace_path, list(_scope_files_for_consumer(cast(Any, state))))
+    missing = await _run_inventory_post_patch_check(workspace_path, state)
+    texts = [e["text"] for e in gate.get("tool_errors") or []
+             if e["sha256"] == _content_hash(e["file"], workspace_path)]
+    texts += [d.format_compiler_style() for d in [*found, *missing]]
+    return texts, [asdict(d) for d in found]
 
 
 async def _run_inventory_post_patch_check(
@@ -786,13 +803,35 @@ async def _run_inventory_post_patch_check(
     from harness import app_shell
     from harness.architecture_inventory import InventoryDiagnostic
 
-    listed = {e.path for e in parsed.files}
-    return check_files_on_disk(parsed.files, workspace_path) + [
+    # A file of a story that is not built yet is not missing.
+    from harness.story_loop import files_of_batch
+
+    due = files_of_batch(state)
+    files = [e for e in parsed.files if due is None or e.path in due]
+    listed = {e.path for e in files}
+    return [
+        d for d in check_files_on_disk(files, workspace_path)
+        if not _same_file_other_extension(workspace_path, d.file)
+    ] + [
         InventoryDiagnostic(
             kind="MISSING_FROM_DISK", file=p,
             message=f"'{p}' is still the empty starting file: nothing has written it")
         for p in app_shell.placeholders(workspace_path) if p in listed
     ]
+
+
+_SAME_LANGUAGE = (
+    {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts"},
+    {".css", ".scss", ".sass", ".less"},
+    {".yml", ".yaml"},
+)
+
+
+def _same_file_other_extension(workspace_path: str, path: str) -> bool:
+    """``Form.tsx`` written where ``Form.jsx`` was planned; not ``Form.css``."""
+    stem, ext = os.path.splitext(os.path.join(workspace_path, path))
+    family = next((f for f in _SAME_LANGUAGE if ext in f), {ext})
+    return any(os.path.isfile(stem + other) for other in family)
 
 
 async def _run_web_asset_scan(

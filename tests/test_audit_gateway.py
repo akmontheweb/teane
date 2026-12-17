@@ -2,7 +2,6 @@
 
 Covers:
   - retry_with_backoff catches httpx.TimeoutException                (§4.1)
-  - rate_limit_observer invoked per 429                              (§4.2)
   - _parse_json_response synthesises 502 on JSONDecodeError          (§4.3)
   - ProviderEmbeddedError raised on 200 + {error}                    (§4.7)
   - _delay_from_rate_limit_headers clamps to max ceiling             (§4.13, §4.15)
@@ -65,39 +64,6 @@ async def test_retry_with_backoff_retries_on_connect_timeout():
         _flaky, max_retries=3, base_delay=0.001, max_delay=0.01,
     )
     assert result.content == "ok"
-
-
-# ---------------------------------------------------------------------------
-# rate_limit_observer (audit §4.2)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_rate_limit_observer_invoked_per_429():
-    """The observer hook fires once per 429 response — not just once per
-    exhausted dispatch — so the circuit breaker can count every 429."""
-    observer_calls = {"n": 0}
-
-    def _observer():
-        observer_calls["n"] += 1
-
-    attempts = {"n": 0}
-
-    async def _flaky():
-        attempts["n"] += 1
-        if attempts["n"] < 4:
-            # Build a fake 429 response.
-            req = httpx.Request("POST", "https://x")
-            resp = httpx.Response(429, request=req)
-            raise httpx.HTTPStatusError("429", request=req, response=resp)
-        return gw.LLMResponse(content="ok", usage=gw.TokenUsage(), model="t")
-
-    await gw.retry_with_backoff(
-        _flaky, max_retries=5, base_delay=0.001, max_delay=0.01,
-        rate_limit_observer=_observer,
-    )
-    # Three 429s seen → three observer fires.
-    assert observer_calls["n"] == 3
 
 
 # ---------------------------------------------------------------------------

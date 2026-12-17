@@ -310,7 +310,7 @@ async def _draft_once(
     """One call that drafts every question given; ``(budget left, whether the
     call worked)``."""
     from harness.gateway import NodeRole
-    from harness.spec_check import _salvage_rows
+    from harness.spec_check import salvage_rows
     from harness.trust import strip_code_fences
 
     prompt = _DRAFT_PROMPT.format(
@@ -336,7 +336,7 @@ async def _draft_once(
             rows = json.loads(content)["answers"]
         except (ValueError, KeyError, TypeError):
             # A reply cut off or with one bad row still holds the others.
-            rows = _salvage_rows(content, "answers")
+            rows = salvage_rows(content, "answers")
             if not rows:
                 raise
         for row in rows:
@@ -383,7 +383,7 @@ async def _contradicting(
     what the product specification asks for, and the budget left. A failed
     call finds none: the check never stops a build."""
     from harness.gateway import NodeRole
-    from harness.spec_check import _salvage_rows
+    from harness.spec_check import salvage_rows
     from harness.trust import strip_code_fences
 
     prompt = _CONTRADICTION_PROMPT.format(
@@ -405,7 +405,7 @@ async def _contradicting(
         try:
             rows = json.loads(content)["verdicts"]
         except (ValueError, KeyError, TypeError):
-            rows = _salvage_rows(content, "verdicts")
+            rows = salvage_rows(content, "verdicts")
         for row in rows or []:
             try:
                 n = int(row["n"])

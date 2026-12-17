@@ -357,8 +357,8 @@ async def test_a_cut_off_rules_reply_keeps_its_complete_rows_and_is_incomplete(s
 
 def test_salvage_keeps_only_complete_rows():
     text = '{"conflicts": [{"a": 1}, {"a": "x,]"}, {"a": "unterminated'
-    assert spec_check._salvage_rows(text, "conflicts") == [{"a": 1}, {"a": "x,]"}]
-    assert spec_check._salvage_rows('{"other": [{"a": 1}]', "conflicts") == []
+    assert spec_check.salvage_rows(text, "conflicts") == [{"a": 1}, {"a": "x,]"}]
+    assert spec_check.salvage_rows('{"other": [{"a": 1}]', "conflicts") == []
 
 
 @pytest.mark.asyncio

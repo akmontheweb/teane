@@ -273,3 +273,21 @@ async def test_chat_apply_no_assistant_reply_yet(tmp_path):
     )
     joined = "\n".join(out)
     assert "no assistant reply" in joined.lower()
+
+
+@pytest.mark.asyncio
+async def test_an_outage_does_not_end_the_chat(tmp_path):
+    from harness.infra import InfrastructureUnavailable
+
+    class _Down(_StubGateway):
+        async def dispatch(self, **_kw):
+            raise InfrastructureUnavailable("provider_overloaded", "HTTP 500")
+
+    out, write = _capturing_writer()
+    await run_chat(
+        workspace_path=str(tmp_path), gateway=_Down(["x"]), config={},
+        initial_budget_usd=1.0, reader=_scripted_reader(["hello", "/exit"]),
+        writer=write,
+    )
+    assert any("HTTP 500" in line for line in out)
+    assert any("bye" in line.lower() for line in out)

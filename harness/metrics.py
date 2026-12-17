@@ -39,7 +39,6 @@ _COST_EVENTS = frozenset({"llm_call", "embedding_call"})
 _TRACKED_FAILURE_EVENTS = frozenset({
     "token_budget_exhausted",
     "llm_empty_response",
-    "llm_circuit_open",
     "sandbox_start_failed",
     "hitl_gate_blocked",
 })

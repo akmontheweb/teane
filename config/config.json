@@ -43,7 +43,6 @@
         "installation_doc_floor_usd": 1.0,
         "fanout_default_budget_usd": 1.0,
         "gates": {
-            "force_local_below_usd": 0.05,
             "refuse_if_est_cost_fraction_over": 0.8,
             "low_budget_skip_usd": 0.1,
             "min_call_budget_usd": 0.01
@@ -72,6 +71,8 @@
     },
     "node_throttle": {
         "max_code_review_cycles": 1,
+        "code_review_max_findings": 20,
+        "no_progress_budget_usd": 1.5,
         "max_discovery_iterations": 1,
         "max_doc_review_cycles": 1,
         "max_requirement_gap_fill_cycles": 2,
@@ -334,7 +335,7 @@
             "patching": 32768,
             "repair": 32768,
             "doc_reviewer": 32768,
-            "code_reviewer": 32768,
+            "code_reviewer": 8192,
             "decomposition": 32768,
             "decomposition_reviewer": 32768
         },
@@ -458,7 +459,10 @@
             "javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket"
         ],
         "max_findings_to_route_to_repair": 10,
-        "hard_ceiling_multiplier": 3
+        "hard_ceiling_multiplier": 3,
+        "sast_timeout_seconds": 60,
+        "trivy_timeout_seconds": 60,
+        "max_security_fix_attempts": 2
     },
     "speculative": {
         "enabled": false,
@@ -487,6 +491,7 @@
     "test_generation": {
         "enabled": true,
         "max_iterations": 5,
+        "max_untested_reprompts": 2,
         "property_based_tests": false,
         "characterization_unit_tier": true,
         "birth_max_regen_files": 3,

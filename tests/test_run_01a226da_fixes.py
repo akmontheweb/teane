@@ -681,7 +681,7 @@ class TestTheContractReachesTheSuite:
             {"scenario_source": "llm", "integration_dir": "tests/acceptance"},
             gateway=object(), budget=1.0, auth=CONTRACT,
         ))
-        assert seen == [CONTRACT]
+        assert seen == [CONTRACT] * 2  # nothing came back, so it was asked again
 
     def test_regeneration_reads_the_contract_off_the_conftest(self):
         # The regeneration path has no discovery of its own; it must agree

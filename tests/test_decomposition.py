@@ -1370,6 +1370,10 @@ class TestScopePathTokens:
             "server/services/forecast.py"
         ) == {"forecast"}
 
+    def test_a_word_every_story_uses_is_no_shared_domain(self):
+        assert decomposition._scope_path_tokens(
+            "server/repositories/pet_repository.py") == {"pet"}
+
     def test_splits_camel_case(self):
         assert decomposition._scope_path_tokens(
             "client/src/components/SearchBar.tsx"

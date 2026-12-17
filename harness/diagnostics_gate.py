@@ -62,6 +62,7 @@ from harness.sandbox import (
     DiagnosticObject,
     run_subprocess_kill_on_timeout,
 )
+from harness.trust import safe_subprocess_env
 
 logger = logging.getLogger(__name__)
 
@@ -305,7 +306,8 @@ def detect_checkers(
             specs.append(CheckerSpec(
                 tool="mypy",
                 argv=[
-                    "mypy", "--no-error-summary", "--show-column-numbers",
+                    # No workspace config: its ``plugins`` are code, run here.
+                    "mypy", "--config-file=", "--no-error-summary", "--show-column-numbers",
                     "--show-error-codes", "--no-color-output",
                     "--follow-imports=silent", "--cache-dir", cache_dir,
                     "--python-version", python_version, "--platform", "linux",
@@ -373,6 +375,7 @@ async def run_checker(
     try:
         exit_code, stdout, stderr, timed_out = await run_subprocess_kill_on_timeout(
             spec.argv, timeout=timeout, cwd=spec.cwd or workspace_path,
+            env=safe_subprocess_env(),
         )
     except FileNotFoundError:
         logger.info("[diagnostics_gate] %s vanished from PATH mid-run.", spec.tool)

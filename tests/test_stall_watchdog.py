@@ -412,7 +412,7 @@ class TestTheGatewayWiring:
 
         guarded = inspect.signature(Gateway._dispatch_guarded).parameters
         for name in (
-            "messages", "role", "budget_remaining_usd", "force_local",
+            "messages", "role", "budget_remaining_usd",
             "model_override", "tools", "tool_choice", "cache_family",
         ):
             assert name in guarded, name

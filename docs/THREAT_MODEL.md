@@ -57,8 +57,11 @@ These limit what a compromised or misled agent can actually *do*:
 - **Secret redaction** — outbound LLM messages and on-disk checkpoints pass
   through the redactor (FR-010, FR-033), so secrets are less likely to leak
   into provider logs or the checkpoint DB.
-- **Budget guardrails** — pre-flight refusal + circuit breaker cap spend
-  (FR-035, FR-037).
+- **Budget guardrails** — pre-flight refusal caps spend (FR-035), and every
+  billed reply counts against it, also one that was thrown away (FR-036).
+- **Host tools** — formatters and type checkers run on the host on generated
+  files: no workspace config that can name code, no API keys in their
+  environment (SPEC_ARCHITECTURE §7.5).
 - **Harness-owned build and deploy files** (ADR-0015) — the Dockerfile, compose
   file and client toolchain configs are templates; the patcher refuses model
   edits to them. The application's own code and the libraries it lists still run

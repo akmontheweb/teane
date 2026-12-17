@@ -270,6 +270,31 @@ class TestEmissionContinuation:
         assert counter["n"] == 3
         assert result["node_state"]["patch_success"] == 3
 
+    def test_a_story_still_landing_its_files_is_not_cut_off(
+        self, monkeypatch, tmp_path, caplog,
+    ):
+        _install_gateway(monkeypatch)
+        planned = [f"server/f{n}.py" for n in range(1, 6)] + ["server/never.py"]
+        sent = []
+
+        async def one_file_a_round(**kwargs):
+            sent.append(len(sent) + 1)
+            path = f"server/f{sent[-1]}.py" if sent[-1] <= 5 else "server/f1.py"
+            return (
+                _Response(tool_calls=[_create_call(f"c{sent[-1]}", path)],
+                          finish_reason="tool_calls"),
+                kwargs["budget"], kwargs["messages"], {},
+            )
+
+        monkeypatch.setattr(graph_mod, "_patching_tool_loop", one_file_a_round)
+        asyncio.run(graph_mod.patching_node(_state(
+            tmp_path, llm_dispatch_config={"patching_emission_rounds": 3},
+            story_scope_files=planned)))
+        assert all((tmp_path / p).is_file() for p in planned[:5])
+        # The sixth round lands nothing, so it ends there and says what is left.
+        assert len(sent) == 6
+        assert "Planned files not written: server/never.py" in caplog.text
+
     def test_futile_rounds_stop_continuation(self, monkeypatch, tmp_path):
         """Consecutive rounds with zero real successes end the loop (here:
         edits against a file the model was never shown, rejected by
@@ -709,3 +734,24 @@ class TestEmissionRoundsResolver:
         assert _resolve_patching_emission_rounds(
             {"llm_dispatch_config": {"patching_emission_rounds": "nope"}},
         ) == 10
+
+
+def test_a_refused_create_is_remembered_for_a_file_the_session_wrote(monkeypatch, tmp_path):
+    """"Modified this round" was the whole session's list, so the reminder was
+    dropped for exactly the files a model tries to create twice."""
+    (tmp_path / "server").mkdir()
+    (tmp_path / "server" / "a.py").write_text("x = 1\n")
+
+    def turn(*calls):
+        _install_gateway(monkeypatch, enforce_read_before_edit=False)
+        _install_tool_loop(monkeypatch, [
+            _Response(tool_calls=list(calls), finish_reason="tool_calls"),
+            _Response("done"), _Response("done"), _Response("done")])
+        return asyncio.run(graph_mod.patching_node(_state(
+            tmp_path, modified_files=["server/a.py"])))
+
+    refused = turn(_create_call("c1", "server/a.py", "y = 2\n"))
+    assert refused["sticky_create_rejections"] == ["server/a.py"]
+    edited = turn(_create_call("c1", "server/a.py", "y = 2\n"),
+                  _edit_call("c2", "server/a.py", "x = 1", "x = 3"))
+    assert edited["sticky_create_rejections"] == []

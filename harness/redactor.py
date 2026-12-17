@@ -33,6 +33,43 @@ logger = logging.getLogger(__name__)
 # 1. Secret Detection Patterns
 # ---------------------------------------------------------------------------
 
+_GENERIC = "Generic credential"
+
+# ``API_KEY=…``, ``"api_key": "…"``, ``password: str = "…"``. A value without
+# quotes must end there: ``token = make_token(`` is a call.
+_CREDENTIAL_RE = re.compile(
+    r"(?P<name>(?i:api[_-]?key|access[_-]?key|private[_-]?key|secret|token|passw(?:or)?d|auth)"
+    r"(?:[_-][A-Za-z]+){0,2})(?![A-Za-z0-9_])['\"]?"
+    r"(?:\s*:\s*[A-Za-z][\w.\[\] |]{0,40}(?==|\s=))?\s*[:=]\s*"
+    r"(?:(?P<quote>['\"])(?P<quoted>[A-Za-z0-9+/._\-=]{20,})(?P=quote)"
+    r"|(?P<bare>[A-Za-z0-9+/._\-=]{20,})(?![A-Za-z0-9+/._\-=(\[]))"
+)
+_WORD_RE = re.compile(r"[A-Za-z]{2,}\d{0,2}|[A-Za-z]?\d{0,2}")
+
+
+def _is_credential_value(match: re.Match[str]) -> bool:
+    """Whether what a credential's name is given is a secret and not code.
+
+    The model reads its own code through this: ``token = auth.create_token``
+    or a route in quotes replaced by a placeholder is a file it then edits
+    wrongly. Words joined by separators are a name or a path.
+    """
+    value = match.group("quoted") or match.group("bare")
+    # ``DB_PASSWORD=correct_horse_battery``: an environment file, not code.
+    if match.group("bare") and match.group("name").isupper() and not re.search(
+            r"[./]", value):
+        return True
+    if value.isdigit():
+        return False
+    parts = [p for p in re.split(r"[+/._\-=]", value) if p]
+    if len(parts) > 1:
+        return not all(_WORD_RE.fullmatch(p) for p in parts)
+    # One run of letters is a class or a function, unless it is in quotes or
+    # given to an environment variable.
+    return bool(match.group("quoted") or re.search(r"\d", value)
+                or match.group("name").isupper())
+
+
 # High-confidence regex patterns for known secret formats. These are
 # always on — they have low false-positive rates because they match
 # specific provider prefixes / structures.
@@ -65,11 +102,12 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # JSON strings or pasted secrets. Audit §3.7.
     (re.compile(r'(\{[^{}]*"type"\s*:\s*"service_account"[^{}]*"private_key"[^{}]*})', re.DOTALL), "GCP service-account key"),
     # Generic API key patterns (long alphanumeric strings following 'key=', 'token=', etc.)
-    (re.compile(r'(?i)(?:api[_-]?key|secret|token|password|auth)\s*[:=]\s*[\'"]?([A-Za-z0-9+/._\-=]{20,})[\'"]?'), "Generic credential"),
+    # A credential by its name: see _CREDENTIAL_RE and _is_credential_value.
+    (_CREDENTIAL_RE, _GENERIC),
     # JWT tokens
     (re.compile(r'\b(eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b'), "JWT token"),
     # Private key PEM blocks — tolerate \r\n and inlined \\n escapes.
-    (re.compile(r'-----BEGIN (?:RSA|EC|DSA|OPENSSH|ENCRYPTED) PRIVATE KEY-----(?:\\n|\n|\r\n)(?:[A-Za-z0-9+/=\s\\]{40,}?)-----END'), "Private key"),
+    (re.compile(r'-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----(?:\\n|\n|\r\n)(?:[A-Za-z0-9+/=\s\\]{40,}?)-----END'), "Private key"),
     # Connection strings with credentials
     (re.compile(r'(?:postgres|mysql|mongodb|redis|sqlite)://[^:]+:[^@\s]+@'), "Database connection string"),
     # Stripe keys
@@ -192,10 +230,18 @@ class SecretScanner:
         all_patterns = list(_SECRET_PATTERNS) + list(self._custom_regex)
         for pattern, label in all_patterns:
             def _replace(match: re.Match[str], lbl: str = label) -> str:
-                secret_val = match.group(1) if match.lastindex and match.lastindex >= 1 else match.group(0)
+                if lbl == _GENERIC and not _is_credential_value(match):
+                    return match.group(0)
+                # Only the secret goes: the name it was given to is code.
+                group: int | str = 1 if match.lastindex else 0
+                if lbl == _GENERIC:
+                    group = "quoted" if match.group("quoted") else "bare"
+                start = match.start(group) - match.start()
+                end = match.end(group) - match.start()
+                whole = match.group(0)
                 result.replacements += 1
                 result.redacted_types.add(lbl)
-                return self._redact_value(secret_val, lbl)
+                return whole[:start] + self._redact_value(match.group(group), lbl) + whole[end:]
 
             redacted = pattern.sub(_replace, redacted)
 

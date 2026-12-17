@@ -98,6 +98,22 @@ _ANSI_ESCAPE_RE = re.compile(
 _ANSI_INPUT_CAP_BYTES = 2 * 1024 * 1024  # 2 MB
 
 
+# The header of one failure in pytest's report:
+#   ____________ TestClass.test_method ____________
+# Padded to the terminal's width, so a long name has one underscore each side;
+# then only the shape of a test's name tells it from anything else.
+_PYTEST_BLOCK_TITLE = re.compile(
+    r"^(?:_{3,}\s+(?P<title>\S(?:.*?\S)?)\s+_{3,}"
+    r"|_{1,2} (?P<long>(?:ERROR at \w+ of |ERROR collecting )?"
+    r"[A-Za-z_][\w./]*(?:\[.*\])?) _{1,2})$")
+
+
+def pytest_block_title(line: str) -> str:
+    """The test a pytest failure header names, or "" for any other line."""
+    m = _PYTEST_BLOCK_TITLE.match(line.strip())
+    return (m.group("title") or m.group("long")) if m else ""
+
+
 def _strip_ansi(text: str) -> str:
     """Remove ANSI color/style escape sequences from compiler output.
 
@@ -165,7 +181,7 @@ class PythonParser(BaseLanguageParser):
     # of pytest's per-failure block.
     _PYTEST_FAIL_LINE_PATTERN = re.compile(
         r'^(?P<file>[^\s:][^:]*?\.py):(?P<line>\d+):\s+'
-        r'(?P<type>\w+(?:Error|Warning|Exception))\s*$'
+        r'(?P<type>[A-Z]\w*|\w+(?:Error|Warning|Exception))\s*$'
     )
     # Long-traceback frame boundary: ``--tb=long`` (teane's build flag)
     # ends each frame's section with a BARE "path.py:NN: " line — no
@@ -184,9 +200,12 @@ class PythonParser(BaseLanguageParser):
         r'^(?:async\s+)?def\s+(?P<name>\w+)\s*\('
     )
     # Pytest "E   " line — error name and message at the deepest level.
-    _PYTEST_E_PATTERN = re.compile(
-        r'^E\s+(?P<type>\w+(?:Error|Warning|Exception)):\s*(?P<msg>.+)$'
-    )
+    # A class of the project or a library is written with its module
+    # (``E   app.errors.NotFound: no pet 3``), ``pytest.fail`` as ``Failed``.
+    _ERROR_NAME = (
+        r'(?:\w+\.)*(?P<type>\w+(?:Error|Warning|Exception)|(?<=\.)[A-Z]\w*|Failed)')
+    _PYTEST_E_PATTERN = re.compile(rf'^E\s+{_ERROR_NAME}:\s*(?P<msg>.+)$')
+    _PYTEST_REASON_PATTERN = re.compile(rf'^{_ERROR_NAME}:\s*(?P<msg>.+)$')
     # Bare pytest "E   " continuation line without an ``ErrorType:`` prefix —
     # emitted by pytest's assertion-rewrite for plain ``assert`` failures
     # (``E   assert True is False``, ``E    +  where True = <obj>.attr``).
@@ -195,14 +214,6 @@ class PythonParser(BaseLanguageParser):
     # ``AssertionError``; without them the diagnostic collapses to just the
     # exception type and the LLM has to guess what the value was.
     _PYTEST_E_BARE_PATTERN = re.compile(r'^E\s+(?P<body>\S.*)$')
-    # Pytest per-failure block header (``--tb=long``):
-    #   ____________ TestClass.test_method ____________
-    # We use this to reset the ``pending_locals`` buffer so a stray
-    # ``x = 1`` line from an earlier test can't leak into the next
-    # failure's context.
-    _PYTEST_FAILURE_HEADER_PATTERN = re.compile(
-        r'^_{3,}\s+\S.*?\S\s+_{3,}$'
-    )
     # Pytest ``--showlocals`` dump line at column 0:
     #   ``resp       = <Response [500 Internal Server Error]>``
     #   ``client     = <httpx.AsyncClient object at 0x7f...>``
@@ -240,9 +251,9 @@ class PythonParser(BaseLanguageParser):
     # ``nodeid_tail`` captures the ``::TestClass::test_method`` suffix so
     # ``_parse_pytest_summary`` can preserve the full pytest node id for
     # downstream isolation re-runs (compiler_node uses it to detect
-    # test-ordering pollution).
+    # test-ordering pollution). A parametrised id may itself hold " - ".
     _PYTEST_SUMMARY_PATTERN = re.compile(
-        r'^(?P<kind>FAILED|ERROR)\s+(?P<file>[^\s:]+\.py)(?P<nodeid_tail>::\S+)?'
+        r'^(?P<kind>FAILED|ERROR)\s+(?P<file>[^\s:]+\.py)(?P<nodeid_tail>::[^\[\s]+\[.*?\](?=\s+-\s|$)|::.+?)?'
         r'(?:\s+-\s+(?P<rest>.+))?$'
     )
     # Fixture-lookup error anchor — the first line of pytest's
@@ -326,8 +337,11 @@ class PythonParser(BaseLanguageParser):
         )
 
     @staticmethod
-    def _parse_pytest_failure_block(lines: list[str]) -> list[DiagnosticObject]:
-        """Walk pytest's per-failure short traceback layout.
+    def _parse_pytest_failure_blocks(
+        lines: list[str],
+    ) -> list[tuple[str, list[DiagnosticObject]]]:
+        """Walk pytest's per-failure short traceback layout, and return the
+        diagnostics of each block with the test its header names.
 
         Pytest emits, per failure:
             <file>:<line>: in <func>           (one or more frames)
@@ -434,14 +448,15 @@ class PythonParser(BaseLanguageParser):
         # fail line carrying near-identical messages. The collapse logic
         # at emission compares only against diags from the same block.
         block_start_idx = 0
+        starts: list[tuple[int, str]] = [(0, "")]
 
-        def _chain_dup_key(code: str, msg: str) -> tuple[str, str]:
+        def _bare_message(code: str, msg: str) -> str:
             # Chained duplicates differ only in exception-wrapper noise
             # ("sqlite3.OperationalError: X" vs
             # "sqlalchemy.exc.OperationalError: (sqlite3.OperationalError)
-            # X"), so key on the punctuation-stripped tail of the message.
-            normalized = re.sub(r"[^a-z0-9]", "", (msg or "").lower())
-            return (code, normalized[-48:])
+            # X"), so compare the punctuation-stripped message without its type.
+            text = (msg or "").removeprefix(f"{code}: ")
+            return re.sub(r"[^a-z0-9]", "", text.lower())
         # The Layer 2 plugin emits ``[teane] ...`` lines (runtime object
         # detail) and the Layer 3b debug mode emits ``[teane-debug] ...``
         # lines (pre-call fixture snapshot, unhandled asyncio task
@@ -555,7 +570,8 @@ class PythonParser(BaseLanguageParser):
             # dumped BEFORE the code snippet (e.g. ``self = <...>``) still
             # belong to this failure, so we reset here rather than on the
             # first local line.
-            if PythonParser._PYTEST_FAILURE_HEADER_PATTERN.match(bare):
+            title = pytest_block_title(bare)
+            if title:
                 pending_locals = {}
                 pending_teane = []
                 pending_e = None
@@ -567,6 +583,7 @@ class PythonParser(BaseLanguageParser):
                 stanza_frame_info = {}
                 last_def_name = None
                 block_start_idx = len(diags)
+                starts.append((block_start_idx, title))
                 conftest_path = None
                 last_emitted = None
                 continue
@@ -721,11 +738,11 @@ class PythonParser(BaseLanguageParser):
                 # the cause's venv-anchored duplicate can win downstream
                 # dedupe and hide the app-side call chain again.
                 _dup_idx: Optional[int] = None
-                _new_key = _chain_dup_key(term_type, msg)
+                _new_msg = _bare_message(term_type, msg)
                 for _i in range(block_start_idx, len(diags)):
-                    if _chain_dup_key(
-                        diags[_i].error_code, diags[_i].message,
-                    ) == _new_key:
+                    _old_msg = _bare_message(diags[_i].error_code, diags[_i].message)
+                    if diags[_i].error_code == term_type and (
+                            _old_msg.endswith(_new_msg) or _new_msg.endswith(_old_msg)):
                         _dup_idx = _i
                         break
                 if _dup_idx is not None:
@@ -923,21 +940,23 @@ class PythonParser(BaseLanguageParser):
             if local and len(pending_locals) < PythonParser._MAX_LOCAL_LINES:
                 pending_locals[local.group("name")] = local.group("value").rstrip()
                 continue
-        return diags
+        ends = [start for start, _title in starts[1:]] + [len(diags)]
+        return [(title, diags[start:end])
+                for (start, title), end in zip(starts, ends)]
 
     @staticmethod
-    def _parse_pytest_summary(lines: list[str]) -> list[DiagnosticObject]:
-        """Extract one diagnostic per "FAILED ..." / "ERROR ..." summary row."""
-        diags: list[DiagnosticObject] = []
+    def _parse_pytest_summary(lines: list[str]) -> list[tuple[str, DiagnosticObject]]:
+        """One ``(FAILED or ERROR, diagnostic)`` per row of pytest's summary."""
+        diags: list[tuple[str, DiagnosticObject]] = []
         for line in lines:
             m = PythonParser._PYTEST_SUMMARY_PATTERN.match(line.strip())
             if not m:
                 continue
             rest = (m.group("rest") or "").strip()
-            err_match = PythonParser._ERROR_PATTERN.match(rest) if rest else None
+            err_match = PythonParser._PYTEST_REASON_PATTERN.match(rest) if rest else None
             if err_match:
-                error_type = err_match.group(1)
-                message = err_match.group(2)
+                error_type = err_match.group("type")
+                message = err_match.group("msg")
             elif rest:
                 # Bare-assert form ("assert 1 == 2") with no ErrorType prefix.
                 error_type = "AssertionError" if m.group("kind") == "FAILED" else "Error"
@@ -954,7 +973,7 @@ class PythonParser(BaseLanguageParser):
             # tail — those aren't re-runnable in isolation and stay blank.
             nodeid_tail = m.group("nodeid_tail") or ""
             full_nodeid = m.group("file") + nodeid_tail if nodeid_tail else ""
-            diags.append(DiagnosticObject(
+            diags.append((m.group("kind"), DiagnosticObject(
                 file=m.group("file"),
                 line=0,
                 column=0,
@@ -963,44 +982,65 @@ class PythonParser(BaseLanguageParser):
                 message=message,
                 semantic_context="",
                 pytest_nodeid=full_nodeid,
-            ))
+            )))
         return diags
 
     @staticmethod
-    def _dedup(diags: list[DiagnosticObject]) -> list[DiagnosticObject]:
-        """Merge duplicate (file, line, error_code) entries; keep richer ones.
+    def _join_summary(
+        blocks: list[tuple[str, list[DiagnosticObject]]],
+        rows: list[tuple[str, DiagnosticObject]],
+    ) -> list[DiagnosticObject]:
+        """One diagnostic per failed test out of its failure block and its row.
 
-        Summary lines lack a line number (line=0) while per-failure blocks
-        carry the exact line. When both surface the same failure, we keep
-        the one with the line number and prefer the message that isn't just
-        the error type repeated.
-
-        ``pytest_nodeid`` is only populated by ``_parse_pytest_summary``
-        (the failure-block form uses a bare ``file:line`` frame with no
-        ``::test`` tail), so whenever we discard a summary entry in favour
-        of the richer block entry we transfer the nodeid across — losing
-        it would kill the isolation re-run downstream.
+        The block has the line and the cause, the row the node id an isolation
+        re-run needs. Both name the test, and whether it failed or could not be
+        set up: the errors are printed first above and last below. Of two with
+        one name the one whose frames are in the row's file is taken, else the
+        first. A row without a block is kept.
         """
-        by_key: dict[tuple[str, str], DiagnosticObject] = {}
+        waiting: dict[tuple[str, str], list[list[DiagnosticObject]]] = {}
+        for title, diags in blocks:
+            test = re.sub(r"^ERROR at \w+ of ", "", title)
+            kind = "ERROR" if title.startswith("ERROR ") else "FAILED"
+            waiting.setdefault((kind, test), []).append(diags)
+        out = [d for _title, diags in blocks for d in diags]
+        for kind, row in rows:
+            name, bracket, params = row.pytest_nodeid.partition("::")[2].partition("[")
+            same = waiting.get((kind, name.replace("::", ".") + bracket + params)) or []
+            here = next((i for i, block in enumerate(same) if any(
+                row.file in d.file or row.file in d.semantic_context for d in block)), 0)
+            block = same.pop(here) if same else []
+            for diag in block:
+                diag.pytest_nodeid = row.pytest_nodeid
+            if not block:
+                out.append(row)
+        return out
+
+    @staticmethod
+    def _dedup(diags: list[DiagnosticObject]) -> list[DiagnosticObject]:
+        """Merge the entries of one (file, line, error_code); keep the richer.
+
+        Two failures of one kind in one file are two failures: keyed on file
+        and code alone, four failed assertions reached repair as one. An entry
+        without a line (a summary row nothing could be joined to) is dropped
+        when the same failure is there with one; several of them are told apart
+        by their test.
+        """
+        by_key: dict[tuple[str, int, str, str], DiagnosticObject] = {}
         for d in diags:
-            key = (d.file, d.error_code)
-            existing = by_key.get(key)
-            if existing is None:
-                by_key[key] = d
+            key = (d.file, d.line, d.error_code, "" if d.line else d.pytest_nodeid)
+            existing = by_key.setdefault(key, d)
+            if existing is d:
                 continue
-            # Prefer the entry with a concrete line number.
-            if d.line and not existing.line:
-                if existing.pytest_nodeid and not d.pytest_nodeid:
-                    d.pytest_nodeid = existing.pytest_nodeid
-                by_key[key] = d
-            elif d.line == existing.line and len(d.message) > len(existing.message):
-                if existing.pytest_nodeid and not d.pytest_nodeid:
-                    d.pytest_nodeid = existing.pytest_nodeid
-                by_key[key] = d
-            elif not existing.pytest_nodeid and d.pytest_nodeid:
-                # The kept entry loses out on the nodeid otherwise; graft it.
-                existing.pytest_nodeid = d.pytest_nodeid
-        return list(by_key.values())
+            keep, drop = (
+                (d, existing) if len(d.message) > len(existing.message) else (existing, d))
+            keep.pytest_nodeid = keep.pytest_nodeid or drop.pytest_nodeid
+            by_key[key] = keep
+        located = {(d.file, d.error_code, d.pytest_nodeid) for d in by_key.values() if d.line}
+        bare = {(f, c) for f, c, _n in located}
+        return [d for d in by_key.values() if d.line or (
+            (d.file, d.error_code, d.pytest_nodeid) not in located
+            and (d.pytest_nodeid or (d.file, d.error_code) not in bare))]
 
     @staticmethod
     def parse_diagnostics(raw_output: str) -> list[DiagnosticObject]:
@@ -1011,8 +1051,9 @@ class PythonParser(BaseLanguageParser):
         if standard is not None:
             diagnostics.append(standard)
 
-        diagnostics.extend(PythonParser._parse_pytest_failure_block(lines))
-        diagnostics.extend(PythonParser._parse_pytest_summary(lines))
+        diagnostics.extend(PythonParser._join_summary(
+            PythonParser._parse_pytest_failure_blocks(lines),
+            PythonParser._parse_pytest_summary(lines)))
 
         return PythonParser._dedup(diagnostics)
 

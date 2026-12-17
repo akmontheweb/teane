@@ -419,3 +419,31 @@ presumed to be the test's fault and stays with repair. Config
 Step 1) now bounds distinct failure causes rather than tests, and the
 `all_allowlist_rejected` HITL trigger now requires a real allowlist rejection.
 
+
+## Amendment 2026-12-17 — the suite stands between passes
+
+A review of the harness found that the suite was rewritten on every pass with
+only the criteria still unverified, so 7 of 35 tests of verified criteria were
+gone at the end of run 01a27566, and that a deferred criterion was never tried
+again. Now:
+
+- A story's module is merged into. A criterion that has a test on disk is judged
+  by that test, in this pass and later ones; a new one is written only when there
+  is none, when the birth check proved the test wrong, or when the criterion was
+  reworded (`tests/acceptance/criterion_text.json`).
+- A 404 defers a criterion only while the application has no such route
+  (`acceptance_gen.requests_unbuilt_route`); from a route that exists it is the
+  application's answer and goes to repair, as does a field or a row the response
+  lacks. The test of a deferred criterion is carried as an expected failure until
+  its route exists, then released and run with whichever batch is current. The
+  endpoints of the architecture's contract are known before they are built, so
+  `/pets/upcoming` is not taken for an existing `/pets/{id}`.
+- The tests of the other unverified criteria (parked over the cap, or held back)
+  run along in every pass. One that passes verifies its criterion; one that fails
+  is nobody's to repair in that pass.
+- A criterion with several tests is verified when all of them pass, and one that
+  is reworded after it was verified has to be verified again.
+- The generator is asked once more for criteria it returned no usable scenario
+  for. What is still missing is recorded as `deferred:no-test` and counted.
+- A build that ends with such criteria, or with ones parked over the cap, is
+  partial: `node_state.criteria_unmet`, CLI exit code 1.

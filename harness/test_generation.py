@@ -527,7 +527,6 @@ def _ensure_js_test_env(
     changed: list[str] = []
     for pkg_dir, tests in sorted(roots.items()):
         is_ts = any(t.endswith((".ts", ".tsx")) for t in tests)
-        is_component = any(t.endswith((".tsx", ".jsx")) for t in tests)
         pkg_path = os.path.join(pkg_dir, "package.json")
         try:
             with open(pkg_path, "r", encoding="utf-8") as fh:
@@ -541,6 +540,10 @@ def _ensure_js_test_env(
             continue
         if not isinstance(pkg, dict):
             continue
+        # The configuration written here serves the batches to come: a React
+        # package whose first tests are plain .ts still gets a browser.
+        is_component = any(t.endswith((".tsx", ".jsx")) for t in tests) or (
+            "react" in (pkg.get("dependencies") or {}))
 
         # Never scaffold jest onto a package that already uses vitest. The
         # old guard (``has_jest_config`` below) asked only "is jest set up?",
@@ -1337,6 +1340,7 @@ def _prepend_tests_marker(abs_path: str, marker_line: str) -> bool:
 
 def _guess_sources_for_test(
     rel_test: str, source_files: list[str], cap: int = 3,
+    *, fallback: bool = True,
 ) -> list[str]:
     """Best-effort mapping of a generated test file to the source files
     it exercises, for the deterministic ``@tests`` autofix.
@@ -1344,7 +1348,8 @@ def _guess_sources_for_test(
     Prefers a basename match (``test_billing.py`` / ``billing.test.ts``
     → ``.../billing.py`` / ``.../billing.ts``); falls back to the first
     ``cap`` files of the generation call's source list — the test was
-    generated FROM those files, so they're the honest default.
+    generated FROM those files, so they're the honest default. Without
+    ``fallback`` only a name match counts.
     """
     stem = os.path.splitext(os.path.basename(rel_test))[0]
     for prefix in ("test_", "tests_"):
@@ -1361,7 +1366,58 @@ def _guess_sources_for_test(
     ]
     if matches:
         return matches[:cap]
-    return list(source_files[:cap])
+    return list(source_files[:cap]) if fallback else []
+
+
+_JS_LOGIC_RE = re.compile(r"=>|\bfunction\b|\bclass\s+\w")
+
+
+def _has_logic(workspace_path: str, rel: str) -> bool:
+    """Whether there is anything in the file a unit test could exercise.
+
+    Not in a package marker, a type declaration, a list of constants or the
+    browser's entry point.
+    """
+    text = _read_text(os.path.join(workspace_path, rel)) or ""
+    name = os.path.basename(rel)
+    if rel.endswith(".py"):
+        import ast
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            return False
+        return any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   for n in ast.walk(tree))
+    if rel.endswith((".ts", ".tsx", ".js", ".jsx")):
+        if name.endswith(".d.ts") or re.match(r"(main|index|vite-env)\.[jt]sx?$", name) \
+                or ".config." in name:
+            return False
+        # A type can hold an arrow too: ``type F = (x: string) => void``.
+        code = re.sub(r"^\s*(export\s+)?(type|interface)\b[^{;=]*(=[^;]*;|\{[^}]*\})",
+                      "", text, flags=re.M)
+        return bool(_JS_LOGIC_RE.search(code))
+    return True
+
+
+def untested_sources(workspace_path: str, source_files: list[str]) -> list[str]:
+    """Those of ``source_files`` that hold logic and that no test file on disk
+    names in its ``@tests`` marker or by its own name."""
+    wanted = [s for s in source_files if _has_logic(workspace_path, s)]
+    if not wanted:
+        return []
+    covered: set[str] = set()
+    for root, dirs, files in os.walk(workspace_path):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in (
+            "node_modules", "__pycache__", "venv", "dist", "build")]
+        for name in files:
+            rel = os.path.relpath(os.path.join(root, name), workspace_path).replace(os.sep, "/")
+            if not _is_test_file(rel):
+                continue
+            marked = _parse_tests_marker(_read_text(os.path.join(root, name)) or "")
+            covered.update(os.path.normpath(m).replace(os.sep, "/") for m in marked)
+            if not marked:
+                covered.update(_guess_sources_for_test(rel, wanted, fallback=False))
+    return [s for s in wanted if os.path.normpath(s).replace(os.sep, "/") not in covered]
 
 
 def _stack_from_test_path(rel_path: str) -> str:
@@ -2255,8 +2311,10 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
     # falls back to cumulative ``modified_files`` outside batch-mode and
     # for the very first invocation. Lives in harness.graph to keep the
     # batch-scope helpers in one place.
-    from harness.graph import _scope_files_for_consumer
+    from harness.graph import _scope_files_for_consumer, _union
     modified_files: list[str] = list(_scope_files_for_consumer(state))
+    # What is returned to the state is the session's list, which is longer.
+    session_modified: list[str] = list(state.get("modified_files") or [])
     no_tests_collected: bool = bool(
         state.get("node_state", {}).get("no_tests_collected")
     )
@@ -2541,10 +2599,24 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
     # the unit tier describes the code rather than second-guessing it.
     from harness import unit_birth as _unit_birth
     _characterization = _unit_birth.active(state)
+    # A package without a test runner reads as one that is not tested: the
+    # environment has to be there before the author looks (run 01a27566 ended
+    # with one test for 27 client files).
+    _js_sources = [s for s in source_files if s.endswith((".ts", ".tsx", ".js", ".jsx"))]
+    _js_env = _ensure_js_test_env(workspace_path, [
+        "{0}.test{1}".format(*os.path.splitext(s)) for s in _js_sources])
+    session_modified = _union(session_modified, _js_env)
     user_prompt = _build_test_gen_prompt(
         workspace_path, source_files, primary,
         characterization=_characterization,
     )
+    if _js_sources:
+        user_prompt += (
+            "\n\nThe client's test runner, its browser environment and "
+            "@testing-library are set up and installed by the harness. Write the "
+            "TypeScript/JavaScript tests next to their sources; leave "
+            "package.json and the runner's configuration alone.\n"
+        )
     if _contract_covered:
         user_prompt += (
             "\n\n[ALREADY COVERED — DO NOT DUPLICATE]\n"
@@ -2690,6 +2762,7 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
             logger.warning("[test_generation_node] Gateway refused: %s", exc)
             return {
                 "loop_counter": loop_counter,
+                "modified_files": session_modified,
                 "node_state": {
                     "current_node": "test_generation",
                     "test_generation": {
@@ -2766,6 +2839,7 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
             )
             return {
                 "messages": messages,
+                "modified_files": session_modified,
                 "loop_counter": loop_counter,
                 "token_tracker": token_tracker,
                 "budget_remaining_usd": new_budget,
@@ -2822,6 +2896,50 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
                 "full file content inline. " + _retry
             )
         messages.append({"role": "system", "content": _retry})
+
+    # A long list of sources does not fit one answer. Ask for the files that
+    # still have no test rather than leave them out without a word.
+    untested = untested_sources(workspace_path, source_files)
+    for _ in range(max(0, min(10, int(cfg.get("max_untested_reprompts", 2))))):
+        if not untested:
+            break
+        logger.info(
+            "[test_generation_node] %d source file(s) still have no test — "
+            "asking for them: %s", len(untested), ", ".join(untested[:20]))
+        messages.append({"role": "user", "content": (
+            "These source files, shown above, still have no test:\n"
+            + "\n".join(f"- {s}" for s in untested)
+            + "\nWrite them now, one test file per source file, each with its "
+            "`@tests:` marker. Do not repeat the tests you already wrote.")})
+        try:
+            response, new_budget = await _dispatch_test_author(
+                gateway=gateway, messages=messages, budget=budget,
+                cache_family='patching:test_authoring', state=state,
+                workspace_path=workspace_path)
+        except RuntimeError as exc:
+            logger.warning("[test_generation_node] Gateway refused: %s", exc)
+            messages.pop()
+            break
+        token_tracker = gateway.aggregate_tokens(token_tracker, response.usage)
+        budget = new_budget
+        _more, new_modified = await process_llm_patch_output(
+            response.content, workspace_path, new_modified,
+            allowed_paths=allowed_paths)
+        messages.append({"role": "assistant", "content": response.content})
+        patch_results = [*patch_results, *_more]
+        _left = untested_sources(workspace_path, source_files)
+        if len(_left) >= len(untested):
+            break
+        untested = _left
+    if untested:
+        logger.warning(
+            "[test_generation_node] no unit test for %d source file(s): %s",
+            len(untested), ", ".join(untested))
+        try:
+            from harness.observability import emit_event
+            emit_event("sources_without_a_unit_test", files=untested)
+        except Exception:  # noqa: BLE001 — telemetry must not block
+            pass
 
     # Record any consumed zero-emit budget alongside the successful attempt
     # so the persistent counter reflects reality across HITL round-trips.
@@ -2957,7 +3075,7 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
             )
             return {
                 "messages": messages,
-                "modified_files": new_modified,
+                "modified_files": _union(session_modified, new_modified),
                 "generated_tests": list(state.get("generated_tests", [])) + generated_tests,
                 "exit_code": 1,
                 "compiler_errors": diags,
@@ -3064,7 +3182,7 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
         )
         return {
             "messages": messages,
-            "modified_files": new_modified,
+            "modified_files": _union(session_modified, new_modified),
             "generated_tests": list(state.get("generated_tests", [])),  # unchanged
             "token_tracker": token_tracker,
             "budget_remaining_usd": new_budget,
@@ -3120,7 +3238,7 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
         )
         return {
             "messages": messages,
-            "modified_files": new_modified,
+            "modified_files": _union(session_modified, new_modified),
             "generated_tests": all_generated,
             "token_tracker": token_tracker,
             "budget_remaining_usd": new_budget,
@@ -3292,7 +3410,7 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
         tg_status["tests_marker_files"] = len(marker_sources_by_file)
         return {
             "messages": messages,
-            "modified_files": new_modified,
+            "modified_files": _union(session_modified, new_modified),
             "generated_tests": all_generated,
             "token_tracker": token_tracker,
             "budget_remaining_usd": new_budget,
@@ -3321,7 +3439,7 @@ async def test_generation_node(state: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "messages": messages,
-        "modified_files": new_modified,
+        "modified_files": _union(session_modified, new_modified),
         "generated_tests": all_generated,
         "exit_code": exit_code,
         "compiler_errors": raw_diags,

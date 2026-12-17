@@ -52,3 +52,18 @@ An **infrastructure failure** — network/DNS, disk, Docker daemon, provider acc
 - A closed lid on battery still stops the run; it is detected on wake and the in-flight call is retried.
 - The detection is by output signature; a tool that words a DNS failure differently will be treated as an ordinary failure until its phrasing is added to `infra._STRONG`.
 - Not yet exercised against a real outage.
+
+## Amendment, 2026-12-17
+
+Found reviewing the code base; see SPEC_ARCHITECTURE §5.24 and §5.106.
+
+- A provider that keeps answering 429 or any 5xx is infrastructure too. Such calls used to go to a local model whose context is half a build prompt.
+- A name that does not resolve counts as the machine's fault outright only beside a host in `infra.probe_hosts`; otherwise the probe has to agree. "Read-only file system" always needs the probe. Both suspended a run over a mistake in the application.
+- Of several calls open when the machine slept, only the first to poll the shared clock noticed. Each now reads the record of wakes.
+
+Three gaps found in review the same day: calls made side by side
+(`gather(return_exceptions=True)`) took an outage for one failed call among
+others, so the run went on without it (`infra.raise_if_not_a_failure`); what an
+interrupted node had spent was never charged (`graph._charge_interrupted_work`,
+on resume); and the stall watchdog reported a deliberate wait as a stall
+(`stall_watchdog.allow`).

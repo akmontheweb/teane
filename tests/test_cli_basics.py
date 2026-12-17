@@ -91,6 +91,13 @@ class TestValidateConfigStrict:
         assert "Unknown nested key 'token_budget.hrad_cap_usd'" in msg
         assert "hard_cap_usd" in msg  # difflib suggestion
 
+    def test_a_setting_that_was_removed_from_a_nested_section_is_reported(self, openai_key):
+        cfg = _min_valid_config()
+        cfg["token_budget"]["gates"] = {"force_local_below_usd": 0.5}
+        with pytest.raises(ConfigError) as exc:
+            validate_config_strict(cfg, source="test")
+        assert "'token_budget.gates.force_local_below_usd'" in str(exc.value)
+
     def test_llm_judgment_section_accepted(self, openai_key):
         # The documented kill-switch section for the cheap judgment
         # touchpoints must validate — it was previously unregistered,
@@ -1156,7 +1163,7 @@ class TestDoctorExternalTools:
             "deployment": {"enabled": deployment_enabled},
         }
         if scanners is not None:
-            cfg["security_scan"] = {"scanners": list(scanners)}
+            cfg["security"] = {"scanners": list(scanners)}
         return cfg
 
     @staticmethod

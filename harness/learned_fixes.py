@@ -136,10 +136,20 @@ def _id(sig: str) -> str:
 # ---------------------------------------------------------------------------
 
 _CRITERION = re.compile(r"^Acceptance criterion (\S+) is not satisfied")
-#: Found after a green build, so the next green build does not clear them.
-#: They are settled when their batch is sealed, which every gate has passed.
-_LATER_GATE = re.compile(
-    r"^ACCEPTANCE_GAP$|^(?:BANDIT|SEMGREP|TRIVY|GITLEAKS|GITLEAKS-FALLBACK):", re.I)
+#: The checks that run after a green build. Only the check that found an error
+#: can say it is gone: a green build does not look for it.
+BATCH, SECURITY, DEPLOYMENT = "batch", "security", "deployment"
+_SCANNERS = re.compile(
+    r"^(?:BANDIT|SEMGREP|TRIVY|GITLEAKS|GITLEAKS-FALLBACK):", re.I)
+#: A scanner told to look away reports nothing, which is not a fix.
+_SILENCED = re.compile(r"^\+.*(?:#\s*nosec\b|\bnosemgrep\b)", re.M | re.I)
+
+
+def _gate(code: str) -> str:
+    if _SCANNERS.match(code):
+        return SECURITY
+    # Sealing a batch means acceptance and everything before it has passed.
+    return DEPLOYMENT if code.startswith("DEPLOYMENT_") else BATCH
 
 
 def _ledger(raw: Any) -> dict[str, Any]:
@@ -152,7 +162,8 @@ def _ledger(raw: Any) -> dict[str, Any]:
     }
     if isinstance(raw, Mapping):
         base.update({k: raw[k] for k in base if k in raw})
-    base["open"] = {k: dict(v) for k, v in base["open"].items()}
+    base["open"] = {
+        k: {"gate": "", "hides": False, **v} for k, v in base["open"].items()}
     base["changes"] = dict(base["changes"])
     return base
 
@@ -168,13 +179,19 @@ class Seen:
 
 
 def observe(
-    raw: Any, errors: Iterable[Mapping[str, Any]], spent: float,
+    raw: Any, errors: Iterable[Mapping[str, Any]], spent: float, *,
+    built: bool = True, cut_short: bool = False,
 ) -> tuple[dict[str, Any], Seen]:
-    """The ledger after a failing build. Asked twice about one build, the
-    second answer adds nothing."""
+    """The ledger after a check failed.
+
+    ``built``: the build found these errors; otherwise a later check may have.
+    ``cut_short``: the build stopped before it ran the tests, so it says
+    nothing about an error it did not mention.
+    """
     led = _ledger(raw)
     now: dict[str, dict[str, Any]] = {}
-    hidden = False
+    hidden = cut_short or not built
+    arrived: list[str] = []  # new errors of a kind that stops a build
     for err in errors:
         if not isinstance(err, Mapping) or (
             str(err.get("severity", "error")).lower() == "warning"):
@@ -182,16 +199,27 @@ def observe(
         sig = signature(err)
         code = str(err.get("error_code") or "")
         known = led["open"].get(_id(sig)) if sig else None
-        if _HIDES.search(code) and not (known and not known["gone"]):
-            hidden = True
+        standing = known is not None and not known["gone"]
+        if not standing and _HIDES.search(code):
+            arrived.append(_id(sig) if sig else "")
         if sig:
             found = now.setdefault(_id(sig), {
-                "error": sig, "later": False, "criteria": [],
+                "error": sig, "gate": "" if built else _gate(code),
+                "criteria": [],
+                "hides": bool(known and standing and known["hides"]),
             })
-            found["later"] = found["later"] or bool(_LATER_GATE.search(code))
             criterion = _CRITERION.match(str(err.get("message") or ""))
             if criterion:
                 found["criteria"].append(criterion[1])
+
+    # One that appeared as others disappeared hides them, and goes on doing so
+    # for as long as it stands.
+    if arrived and any(not e["gone"] and not e["gate"] and k not in now
+                       for k, e in led["open"].items()):
+        hidden = True
+        for key in filter(None, arrived):
+            now[key]["hides"] = True
+    hidden = hidden or any(found["hides"] for found in now.values())
 
     rounds = int(led["rounds"])
     working = [e for e in led["open"].values() if not e["gone"]]
@@ -211,12 +239,15 @@ def observe(
                 # Nothing was edited, so it was not tried: show it again.
                 entry["shown"] = [i for i in entry["shown"] if i != entry["hint"]]
                 entry["hint"] = 0
+            if back:
+                entry["gate"] = entry["gate"] or now[key]["gate"]
             entry["gone"] = False
-            entry["later"] = now[key]["later"]
-            entry["criteria"] = now[key]["criteria"]
+            entry["hides"] = now[key]["hides"]
+            entry["criteria"] = entry["criteria"] + [
+                c for c in now[key]["criteria"] if c not in entry["criteria"]]
             if rounds or back:
                 entry["changes"] = []
-        elif not hidden:
+        elif not hidden and not entry["gate"]:
             entry["gone"] = True
     for key, found in now.items():
         if key not in led["open"]:
@@ -265,7 +296,7 @@ def green(
 ) -> tuple[dict[str, Any], list[Fix], Seen]:
     """After a green build: what it proved, and the ledger that is left.
 
-    An error a later gate found stays, marked gone; :func:`sealed` proves it.
+    An error a later check found stays, marked gone; :func:`settled` proves it.
     """
     led = _ledger(raw)
     rounds = int(led["rounds"])
@@ -278,7 +309,7 @@ def green(
             entry["cost"] += share
             seen.worked.append((key, entry["error"], rounds, share))
         entry["gone"] = True
-    proven = [k for k, e in led["open"].items() if not e["later"]]
+    proven = [k for k, e in led["open"].items() if not e["gate"]]
     fixes = _fixes(led, proven)
     for key in proven:
         del led["open"][key]
@@ -286,16 +317,39 @@ def green(
     return (_trim(led) if led["open"] else {}), fixes, seen
 
 
-def sealed(raw: Any, deferred: Iterable[str] = ()) -> list[Fix]:
-    """What a sealed batch proved: the later gates' errors still gone.
+def settled(
+    raw: Any, gate: str, *, deferred: Iterable[str] = (),
+    scanners: Optional[Iterable[str]] = None,
+) -> tuple[dict[str, Any], list[Fix]]:
+    """What a later check proved by passing, and the ledger that is left.
 
-    ``deferred`` are the criteria the batch was sealed without: still failing
-    when their repair rounds ran out, or not checked again.
+    ``deferred`` are the criteria a batch was sealed without: still failing
+    when their repair rounds ran out, or not checked again. ``scanners`` are
+    those that ran to the end; another's findings stay open.
     """
     led, deferred = _ledger(raw), set(deferred)
-    return _fixes(led, [
+    ran = None if scanners is None else {s.lower() for s in scanners}
+    answered = [
         k for k, e in led["open"].items()
-        if e["gone"] and not deferred & set(e["criteria"])])
+        if e["gate"] == gate and e["gone"]
+        and (ran is None or e["error"].split(":", 1)[0].lower() in ran)]
+    fixes = _fixes(led, [
+        k for k in answered if not deferred & set(led["open"][k]["criteria"])])
+    for key in answered:
+        del led["open"][key]
+    return (_trim(led) if led["open"] else {}), [
+        f for f in fixes if gate != SECURITY or not _SILENCED.search(f.diff)]
+
+
+def given_up(
+    raw: Any, errors: Iterable[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """The ledger without errors that stopped failing the build while still
+    there."""
+    led = _ledger(raw)
+    for err in errors:
+        led["open"].pop(_id(signature(err)), None)
+    return _trim(led) if led["open"] else {}
 
 
 def _fixes(led: dict[str, Any], keys: Iterable[str]) -> list[Fix]:

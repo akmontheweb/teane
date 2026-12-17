@@ -89,9 +89,14 @@ def _play(*steps, led=None):
     seen = lf.Seen([], [])
     for step in steps:
         if isinstance(step, list):
-            led, found = lf.observe(led, step, spent)
-            seen.worked += found.worked
-            seen.missed += found.missed
+            # As the graph does: the build reports, then the repair round asks
+            # with whatever is failing, which a later check may have found.
+            later = [e for e in step if lf._gate(e["error_code"]) != lf.BATCH
+                     or e["error_code"] == "ACCEPTANCE_GAP"]
+            for built in ([False] if later else [True, False]):
+                led, found = lf.observe(led, step, spent, built=built)
+                seen.worked += found.worked
+                seen.missed += found.missed
         else:
             spent += 1.0
             led = lf.changed(led, ["a.py"] if step else [], step or "")
@@ -162,12 +167,75 @@ def test_what_a_later_gate_found_waits_for_the_batch():
     led, fixes, _ = lf.green(led, spent)
     assert fixes == []
     # Its criterion was set aside, not met.
-    assert lf.sealed(led, ["STORY-006.AC-1"]) == []
-    assert [f.diff for f in lf.sealed(led, ["STORY-001.AC-1"])] == ["route"]
+    assert _settled(led, lf.BATCH, deferred=["STORY-006.AC-1"]) == []
+    assert _settled(led, lf.BATCH, deferred=["STORY-001.AC-1"]) == ["route"]
     # The gate runs again and still finds it.
     led, spent, _ = _play([_err(GAP, "ACCEPTANCE_GAP")], "again", led=led)
     led, _, _ = lf.green(led, spent)
-    assert [f.diff for f in lf.sealed(led)] == ["again"]
+    assert _settled(led, lf.BATCH) == ["again"]
+
+
+def _settled(led, gate, **passed):
+    return [f.diff for f in lf.settled(led, gate, **passed)[1]]
+
+
+SQLI = _err("bandit/B608 in app/a.py:9: SQL injection", "BANDIT:B608")
+
+
+def test_a_red_build_says_nothing_about_what_a_later_check_found():
+    """The build it broke on the way does not end the search for the fix."""
+    led, spent, _ = _play([SQLI], "half", [_err(BOOL)], "rest")
+    led, fixes, _ = lf.green(led, spent)
+    assert {f.error: f.diff for f in fixes} == {BOOL: "rest"}
+    assert _settled(led, lf.SECURITY, scanners=["bandit"]) == ["half\nrest"]
+
+
+def test_only_the_check_that_found_it_can_say_it_is_gone():
+    down = _err("[DEPLOYMENT FAULT]: container api exited early",
+                "DEPLOYMENT_CONTAINER_EXITED")
+    for err, gate in ((SQLI, lf.SECURITY), (down, lf.DEPLOYMENT)):
+        led, spent, _ = _play([err], "fix")
+        led, fixes, _ = lf.green(led, spent)
+        assert fixes == []
+        for other in {lf.BATCH, lf.SECURITY, lf.DEPLOYMENT} - {gate}:
+            assert _settled(led, other) == []
+        left, _ = lf.settled(led, gate)
+        assert _settled(led, gate) == ["fix"] and left == {}
+    led, spent, _ = _play([SQLI], "fix")
+    led, _, _ = lf.green(led, spent)
+    assert _settled(led, lf.SECURITY, scanners=["semgrep"]) == []
+
+
+def test_telling_the_scanner_to_look_away_is_not_a_fix():
+    led, spent, _ = _play([SQLI], "+    run(sql)  # nosec B608\n")
+    led, _, _ = lf.green(led, spent)
+    assert _settled(led, lf.SECURITY, scanners=["bandit"]) == []
+
+
+def test_an_error_the_build_no_longer_minds_was_not_fixed():
+    opinion = _err("route /api/x is called but not served", "ROUTE_MISSING")
+    led, spent, _ = _play([opinion, _err(BOOL)], "tried", [opinion], "again")
+    led = lf.given_up(led, [opinion])
+    _, fixes, _ = lf.green(led, spent)
+    assert [f.error for f in fixes] == [BOOL]
+
+
+def test_a_build_cut_short_hides_what_it_does_not_mention():
+    link = _err("./x resolves to no file", "LINK_BROKEN")
+    led, _ = lf.observe(None, [_err(BOOL)], 0.0)
+    led = lf.changed(led, ["a.py"], "breaks a link")
+    for _ in range(2):
+        led, _ = lf.observe(led, [link], 1.0, cut_short=True)
+    led = lf.changed(led, ["a.py"], "mends both")
+    _, fixes, _ = lf.green(led, 2.0)
+    assert {f.error.split(":")[0]: f.diff for f in fixes} == {
+        "TypeError": "breaks a link\nmends both", "LINK_BROKEN": "mends both"}
+
+
+def test_an_import_error_that_stood_beside_it_hides_nothing():
+    missing = _err("No module named 'x.y'", "ImportError")
+    got = _proved([_err(BOOL), missing], "one", [missing], "two")
+    assert got[BOOL][0] == "one"
 
 
 def test_the_state_carries_only_changes_that_may_matter():

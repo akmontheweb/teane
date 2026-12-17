@@ -69,6 +69,15 @@ def mark_phase(phase: str) -> None:
     if scope is not None:
         scope.mark(phase)
 
+
+
+def allow(seconds: float) -> None:
+    """The watched block is about to wait this long on purpose: no stall."""
+    scope = _current.get()
+    if scope is not None:
+        scope.next_dump += seconds
+
+
 #: Where stall dumps are written. Deliberately outside ``~/.harness/debug``.
 STALL_DIR = os.path.expanduser("~/.harness/stalls")
 

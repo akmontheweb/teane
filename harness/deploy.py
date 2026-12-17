@@ -26,6 +26,8 @@ import time as time_module
 from pathlib import Path
 from typing import Any, Optional
 
+from harness import learned_fixes
+
 logger = logging.getLogger(__name__)
 
 
@@ -737,6 +739,12 @@ async def deployment_node(state: dict[str, Any]) -> dict[str, Any]:
             set(state.get("modified_files") or []) | set(ab.owned_files_present(workspace_path)))
     if state.get("confirm_promote"):
         out["confirm_promote"] = False
+    counters = dict(out.get("loop_counter") or state.get("loop_counter") or {})
+    if result.get("success") and counters.get(learned_fixes.KEY):
+        from harness.graph import learn_from_gate
+
+        learn_from_gate(state, counters, learned_fixes.DEPLOYMENT)
+        out["loop_counter"] = counters
     return out
 
 

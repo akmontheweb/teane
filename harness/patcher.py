@@ -30,7 +30,6 @@ import json
 import logging
 import os
 import re
-import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
@@ -60,17 +59,6 @@ logger = logging.getLogger(__name__)
 _VALIDATED_SUFFIXES = (".py", ".json")
 
 
-# Names that look undefined to a static checker but are injected at runtime.
-# A file using any of these opts out of the undefined-name gate entirely —
-# a false positive here ROLLS BACK A GOOD PATCH, which is strictly worse
-# than missing a bad one.
-_DYNAMIC_NAME_MARKERS = (
-    "globals()", "locals()", "exec(", "eval(",
-    "import *",          # star-import: the names genuinely are not visible
-    "# noqa: F821", "# type: ignore",
-)
-
-
 def _undefined_names(content: str) -> Optional[str]:
     """Return a message naming undefined references in ``content``, else None.
 
@@ -91,7 +79,7 @@ def _undefined_names(content: str) -> Optional[str]:
     the model got RIGHT:
 
       * anything with dynamic name injection or a star-import is skipped
-        wholesale (see :data:`_DYNAMIC_NAME_MARKERS`)
+        wholesale (see :func:`harness.static_preflight.undefined_names`)
       * ruff runs ``--isolated`` so a workspace config cannot widen the rule
       * only F821 is selected -- not unused imports, not style
       * any failure to run ruff at all returns None rather than blocking
@@ -100,42 +88,17 @@ def _undefined_names(content: str) -> Optional[str]:
     reverted when the file was CLEAN before and is BROKEN after, so a
     pre-existing undefined name never blocks an edit.
     """
-    if any(marker in content for marker in _DYNAMIC_NAME_MARKERS):
-        return None
-    import subprocess
     import tempfile
+
+    from harness.static_preflight import undefined_names
     try:
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".py", delete=False, encoding="utf-8",
-        ) as fh:
-            fh.write(content)
-            tmp = fh.name
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "edited.py"), "w", encoding="utf-8") as fh:
+                fh.write(content)
+            hits = undefined_names(tmp, ["edited.py"], timeout=10)
     except OSError:
         return None
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-m", "ruff", "check",
-             "--isolated", "--select", "F821",
-             "--output-format", "concise", tmp],
-            capture_output=True, text=True, timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        # Ruff absent or unrunnable in this runtime. Skip rather than block
-        # patches on our own missing tooling -- same contract as the
-        # ``packaging`` import below.
-        return None
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-    if proc.returncode == 0 or not proc.stdout.strip():
-        return None
-    names: list[str] = []
-    for line in proc.stdout.splitlines():
-        m = re.search(r"Undefined name `([^`]+)`", line)
-        if m and m.group(1) not in names:
-            names.append(m.group(1))
+    names = list(dict.fromkeys(name for _path, _line, _col, name in hits))
     if not names:
         return None
     joined = ", ".join(f"`{n}`" for n in names[:5])
@@ -236,6 +199,28 @@ def _already_applied(content: str, search: str, replace: str) -> bool:
         return False
     results = _whole_occurrences(content, replace)
     return results > 0 and content.count(search) == results * replace.count(search)
+
+
+def _line_meant(line: str) -> str:
+    """``line`` without what a formatter decides: its indent, which quotes it
+    uses and the semicolon at its end."""
+    return _quote_normalize(line).strip().rstrip(";")
+
+
+def _removal_is_done(content: str, search: str, replace: str) -> bool:
+    """False when an edit that only takes lines away still has them in the file.
+
+    What stays (``replace``) is in the file before such an edit as well as
+    after it, so finding it there does not show that the edit was made: a
+    deletion whose ``search`` missed was reported as done.
+    """
+    kept = {_line_meant(ln) for ln in replace.splitlines()}
+    asked = {_line_meant(ln) for ln in search.splitlines()}
+    if not kept <= asked:
+        return True
+    # A line of brackets or ``pass`` proves nothing either way.
+    gone = {ln for ln in asked - kept if sum(c.isalnum() for c in ln) > 4}
+    return not gone & {_line_meant(ln) for ln in content.splitlines()}
 
 
 def _validate_syntax(filepath: str, content: str) -> Optional[str]:
@@ -413,6 +398,8 @@ class PatchResult:
     # Refused because the file already holds the edit's result. Neither a
     # search that missed nor the model claiming the file is correct.
     already_applied: bool = False
+    # Applied, found to break a file that worked, and taken back.
+    rolled_back: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -2287,7 +2274,7 @@ class TextPatcher(BasePatcher):
             # the resume continues cleanly. We require the replacement
             # to appear exactly once to avoid false positives where the
             # text happens to appear elsewhere.
-            if replace and (
+            if replace and _removal_is_done(original, search, replace) and (
                 original.count(replace) == 1
                 or len(_whitespace_tolerant_match(original, replace)) == 1
                 or len(_whitespace_tolerant_match(
@@ -2743,6 +2730,35 @@ class TextPatcher(BasePatcher):
 
         n_matches = original.count(search)
         if n_matches == 0:
+            # The text is there as a formatter left it: that is what was meant.
+            regions = (
+                _whitespace_tolerant_match(original, search, normalize=str.strip)
+                or _whitespace_tolerant_match(original, search, normalize=_line_meant))
+            if len(regions) == 1:
+                rest = original[regions[0]:].splitlines(keepends=True)
+                modified = original[:regions[0]] + "".join(rest[len(search.splitlines()):])
+                try:
+                    await _awrite(full_path, modified)
+                except OSError as exc:
+                    return PatchResult(
+                        success=False, file=filepath,
+                        operation=OperationType.DELETE_BLOCK, error=str(exc))
+                return PatchResult(
+                    success=True, file=filepath, operation=OperationType.DELETE_BLOCK,
+                    message=f"Deleted block from {filepath} (tolerant match)",
+                    lines_changed=_count_diff_lines(original, modified),
+                )
+            if not _removal_is_done(original, search, ""):
+                return PatchResult(
+                    success=False, file=filepath, operation=OperationType.DELETE_BLOCK,
+                    error=(
+                        f"Delete block not found in {filepath}, and some of its "
+                        "lines are still there: nothing was deleted. Copy the "
+                        "text to delete from the current content.\n"
+                        "Current file content (around closest match):\n"
+                        f"{_find_closest_match(original, search)}"
+                    ),
+                )
             # Idempotency: DELETE_BLOCK's post-condition is exactly "this
             # text is not in the file". If it's already gone, we are
             # done — a resume of a partially-applied patch batch picks
@@ -3775,36 +3791,74 @@ class HybridPatcher:
             List of PatchResult objects, one per block. Length always
             equals ``len(blocks)``.
         """
-        results: list[PatchResult] = []
-        for block in blocks:
-            # Snapshot pre-patch state for post-patch validation rollback.
-            # Skip validation entirely for extensions we don't check —
-            # keeps the fast path allocation-free for non-Python files.
-            pre_snapshot: Optional[tuple[Optional[str], bool]] = None
-            if block.file.endswith(_VALIDATED_SUFFIXES):
-                abs_path = _safe_resolve(self.workspace_root, block.file)
-                if abs_path is not None and os.path.isfile(abs_path):
-                    try:
-                        with open(abs_path, encoding="utf-8") as f:
-                            pre_content = f.read()
-                        pre_snapshot = (pre_content, True)
-                    except (OSError, UnicodeDecodeError):
-                        # Unreadable / binary — skip validation for this block.
-                        pre_snapshot = None
-                else:
-                    pre_snapshot = (None, False)
-
-            result = await self.apply_patch(block)
-            result = self._validate_and_maybe_rollback(block, result, pre_snapshot)
-            results.append(result)
+        results = [await self._apply_checked(block) for block in blocks]
+        await self._retry_rolled_back(blocks, results)
+        for block, result in zip(blocks, results):
             if not result.success:
                 logger.error(
                     "[patcher:hybrid] Patch failed at %s (%s): %s",
-                    block.file,
-                    block.operation.value,
-                    result.error,
+                    block.file, block.operation.value, result.error,
                 )
         return results
+
+    async def _retry_rolled_back(
+        self, blocks: list[PatchBlock], results: list[PatchResult],
+    ) -> None:
+        """Give an edit that broke its file alone another go after the rest.
+
+        Edits of one batch can need each other: one uses a name, a later one
+        imports it. First each is tried again by itself, for as long as that
+        gets one in; what is left of a file is then applied together and
+        checked once, and taken back together when that is still broken. Only
+        edits that find their place by text: line numbers have moved by now.
+        """
+        by_text = (OperationType.REPLACE_BLOCK, OperationType.DELETE_BLOCK,
+                   OperationType.INSERT_AT_BLOCK)
+        waiting = [i for i, r in enumerate(results)
+                   if r.rolled_back and blocks[i].operation in by_text]
+        if len(blocks) < 2:
+            return
+        landed = True
+        while waiting and landed:
+            landed = False
+            for i in list(waiting):
+                again = await self._apply_checked(blocks[i])
+                if again.success:
+                    results[i], landed = again, True
+                    waiting.remove(i)
+        for path in dict.fromkeys(blocks[i].file for i in waiting):
+            mine = [i for i in waiting if blocks[i].file == path]
+            before = self._snapshot(path) if len(mine) > 1 else None
+            if before is None:
+                continue
+            tried = [await self.apply_patch(blocks[i]) for i in mine]
+            checked = self._validate_and_maybe_rollback(blocks[mine[-1]], PatchResult(
+                success=True, file=path, operation=blocks[mine[-1]].operation), before)
+            if checked.success and all(r.success for r in tried):
+                for i, result in zip(mine, tried):
+                    results[i] = result
+            elif checked.success:
+                self._restore(os.path.join(self.workspace_root, path), *before)
+
+    def _snapshot(self, path: str) -> Optional[tuple[Optional[str], bool]]:
+        """The file's content and whether it exists; None when it is not one
+        that is checked after an edit, or cannot be read."""
+        if not path.endswith(_VALIDATED_SUFFIXES):
+            return None
+        abs_path = _safe_resolve(self.workspace_root, path)
+        if abs_path is None or not os.path.isfile(abs_path):
+            return None, False
+        try:
+            with open(abs_path, encoding="utf-8") as f:
+                return f.read(), True
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    async def _apply_checked(self, block: PatchBlock) -> PatchResult:
+        """Apply one block, and take it back when it broke a working file."""
+        before = self._snapshot(block.file)
+        return self._validate_and_maybe_rollback(
+            block, await self.apply_patch(block), before)
 
     @staticmethod
     def _restore(abs_path: str, pre_content: Optional[str], pre_existed: bool) -> None:
@@ -3868,7 +3922,7 @@ class HybridPatcher:
             logger.info(
                 "[patcher:validate] Rolled back %s: %s", block.file, repeated)
             return PatchResult(
-                success=False,
+                success=False, rolled_back=True,
                 file=block.file,
                 operation=block.operation,
                 error=(
@@ -3906,7 +3960,7 @@ class HybridPatcher:
             block.file, post_err,
         )
         return PatchResult(
-            success=False,
+            success=False, rolled_back=True,
             file=block.file,
             operation=block.operation,
             error=(
@@ -4865,6 +4919,9 @@ async def apply_patch_blocks(
                 block.file, _rel,
             )
             block.file = _rel
+        elif block.file.strip() and not os.path.isabs(block.file):
+            # ``./a.py``: what the model was shown is recorded under ``a.py``.
+            block.file = os.path.normpath(block.file.strip()).replace(os.sep, "/")
 
     # If an allowlist is configured, partition blocks into allowed/rejected
     # *before* applying. Rejected blocks become failure PatchResults so the

@@ -1355,7 +1355,7 @@ class TestRetiringAProofThatNoLongerDescribesTheBuild:
 
     def test_every_compile_checks(self):
         src = HARNESS_SRC["graph.py"]
-        body = src[src.index("async def compiler_node("):]
+        body = src[src.index("async def _compile("):]
         body = body[:body.index("\nasync def ", 10)]
         assert "_retire_stale_contradiction(loop_counter, compiler_errors, exit_code)" in body
 

@@ -175,6 +175,8 @@ class AcceptanceScenario:
     name: str
     body: str              # pytest test body
     rationale: str = ""    # short note: what it checks
+    on_disk: bool = False
+    """The suite already holds this test; it is run as it stands there."""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1185,6 +1187,211 @@ def verifies_by_function(source: str) -> dict[str, tuple[str, int, int]]:
     return out
 
 
+def suite_file_name(story_key: str) -> str:
+    """The module holding the acceptance tests of ``story_key``."""
+    return f"test_{story_key.lower().replace('-', '_')}_acceptance.py"
+
+
+def scenarios_in(source: str) -> list[AcceptanceScenario]:
+    """The scenarios a generated suite module already holds, marked ``on_disk``."""
+    import ast
+    import textwrap
+
+    spans = verifies_by_function(source)
+    if not spans:
+        return []
+    lines = source.splitlines()
+    out: list[AcceptanceScenario] = []
+    for node in ast.parse(source).body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                or node.name not in spans:
+            continue
+        ac_key, _first, last = spans[node.name]
+        body = textwrap.dedent("\n".join(lines[node.body[0].lineno - 1:last]))
+        out.append(AcceptanceScenario(ac_key, node.name, body, on_disk=True))
+    return out
+
+
+def merge_integration_scenarios(
+    source: str, story_key: str, scenarios: list[AcceptanceScenario],
+) -> str:
+    """``source`` with ``scenarios`` in place of its tests for the same criteria.
+
+    The tests of the story's other criteria stay: they are the standing proof
+    of what was verified before. A module that does not parse holds no test
+    that could be kept and is written afresh.
+    """
+    if not verifies_by_function(source):
+        return render_integration_file(story_key, scenarios)
+    kept = splice_integration_scenarios(
+        source, {sc.verifies: None for sc in scenarios})
+    new = render_integration_file(story_key, scenarios)
+    return kept.rstrip("\n") + "\n\n\n" + new[new.index("# @verifies:"):]
+
+
+def claim_function_names(
+    scenarios: list[AcceptanceScenario], taken: set[str],
+) -> None:
+    """Give every new scenario a test name nothing else in the suite uses.
+
+    Outcomes are read back by function name, so a name shared by two criteria
+    would hand one of them the other's result.
+    """
+    used = set(taken)
+    for sc in scenarios:
+        name = integration_function_name(sc)
+        if name in used:
+            name = f"{name}_{_ident(sc.verifies)}"
+        serial, base = 2, name
+        while name in used:
+            name, serial = f"{base}_{serial}", serial + 1
+        sc.name = name
+        used.add(name)
+
+
+CRITERION_TEXT_FILE = "criterion_text.json"
+
+
+def text_digest(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(" ".join((text or "").split()).encode()).hexdigest()[:16]
+
+
+def load_criterion_texts(suite_dir: str) -> dict[str, str]:
+    """AC key → digest of the criterion text its test on disk was written from."""
+    try:
+        with open(os.path.join(suite_dir, CRITERION_TEXT_FILE), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def record_criterion_texts(suite_dir: str, texts: dict[str, str]) -> None:
+    data = {**load_criterion_texts(suite_dir),
+            **{k: text_digest(v) for k, v in texts.items()}}
+    with open(os.path.join(suite_dir, CRITERION_TEXT_FILE), "w",
+              encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, sort_keys=True)
+
+
+_HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete"})
+_UNKNOWN = "\0"  # a part of a path only known when the test runs
+
+
+def _requests_in(body: str) -> list[tuple[str, str]]:
+    """``(METHOD, path)`` of every request a scenario makes whose path can be
+    read off it; what is filled in at run time is :data:`_UNKNOWN`."""
+    import ast
+    import textwrap
+
+    try:
+        tree = ast.parse(textwrap.dedent(body or ""))
+    except SyntaxError:
+        return []
+    values: dict[str, list[ast.expr]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    values.setdefault(target.id, []).append(node.value)
+        elif isinstance(node, (ast.For, ast.comprehension)):
+            if isinstance(node.target, ast.Name) and isinstance(
+                    node.iter, (ast.List, ast.Tuple)):
+                values.setdefault(node.target.id, []).extend(node.iter.elts)
+
+    def _texts(node: Any, depth: int = 0) -> list[str]:
+        if isinstance(node, ast.Constant):
+            return [str(node.value)]
+        if isinstance(node, ast.Name) and node.id in values and depth < 4:
+            return [t for v in values[node.id][:8] for t in _texts(v, depth + 1)]
+        parts: list[Any] = []
+        if isinstance(node, ast.JoinedStr):
+            parts = list(node.values)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            parts = [node.left, node.right]
+        elif isinstance(node, ast.FormattedValue):
+            return _texts(node.value, depth)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+            return [re.sub(r"%[sdri]", _UNKNOWN, t) for t in _texts(node.left, depth)]
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr == "format"):
+            return [re.sub(r"\{[^{}]*\}", _UNKNOWN, t)
+                    for t in _texts(node.func.value, depth)]
+        if not parts:
+            return [_UNKNOWN]
+        out = [""]
+        for part in parts:
+            out = [a + b for a in out for b in _texts(part, depth)][:16]
+        return out
+
+    found: list[tuple[str, str]] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        args = list(node.args)
+        methods = [node.func.attr.upper()]
+        if node.func.attr == "request":
+            methods = _texts(args.pop(0)) if args else []
+        elif node.func.attr not in _HTTP_METHODS:
+            continue
+        url = next((k.value for k in node.keywords if k.arg == "url"),
+                   args[0] if args else None)
+        if url is not None:
+            found.extend(
+                (m.upper(), t.split("?", 1)[0]) for m in methods for t in _texts(url)
+                if t.startswith("/"))
+    return found
+
+
+def _parameters_filled(route: str, path: str) -> Optional[int]:
+    """How many parameters of ``route`` the end of ``path`` fills; None when the
+    route does not answer it. A router's mount prefix may be missing from the
+    route, unless it is nothing but parameters."""
+    have = [p for p in route.split("/") if p]
+    want = [p for p in path.split("/") if p]
+    if want and want[-1].endswith(_UNKNOWN) and want[-1] != _UNKNOWN:
+        want[-1] = want[-1].rstrip(_UNKNOWN)  # f"/pets{query}"
+    extra = len(want) - len(have)
+    if extra < 0 or (extra and all("{" in p for p in have)):
+        return None
+    filled = 0
+    for part, asked in zip(have, want[extra:]):
+        if "{" in part:
+            filled += 1
+        elif part != asked:
+            return None
+    return filled
+
+
+def requests_unbuilt_route(
+    body: str, routes: list[dict[str, str]],
+    planned: Iterable[dict[str, Any]] = (),
+) -> bool:
+    """Whether the scenario asks for a route the application does not have yet.
+
+    ``planned`` are the endpoints the architecture lists: ``/pets/upcoming`` is
+    not built while only ``/pets/{id}`` answers it. A body whose requests cannot
+    be read counts as asking for one: nothing says the route is there.
+    """
+    def _best(listed: Iterable[dict[str, Any]], method: str, path: str) -> Optional[int]:
+        return min((n for r in listed if str(r.get("method", "")).upper() == method
+                    and (n := _parameters_filled(str(r.get("path", "")), path)) is not None),
+                   default=None)
+
+    def _built(method: str, path: str) -> bool:
+        filled = _best(routes, method, path)
+        if filled is None:
+            return False
+        meant = _best(planned, method, path)
+        return meant is None or filled <= meant
+
+    planned = list(planned)
+    requests = _requests_in(body)
+    return not requests or not all(_built(m, p) for m, p in requests)
+
+
 def splice_integration_scenarios(
     source: str, replacements: dict[str, Optional[AcceptanceScenario]],
 ) -> str:
@@ -1200,8 +1407,9 @@ def splice_integration_scenarios(
          if span[0] in replacements),
         key=lambda sp: sp[1], reverse=True,
     )
+    first_of = {key: first for key, first, _last in spans}  # the topmost, read last
     for ac_key, first, last in spans:
-        sc = replacements[ac_key]
+        sc = replacements[ac_key] if first == first_of[ac_key] else None
         new = [] if sc is None else [
             f"# @verifies: {sc.verifies}",
             f"def {integration_function_name(sc)}(client):",
@@ -1249,25 +1457,23 @@ def quarantine_criterion(
     statement by somebody, and removing it silently is not this function's
     business.
     """
-    span = None
-    for fn_name, (key, first, last) in verifies_by_function(source).items():
-        if key == ac_key:
-            span = (fn_name, first, last)
-            break
-    if span is None:
-        return None
-    _fn, first, _last = span
-    # ``first`` is the 1-indexed ``# @verifies:`` line, so the 0-indexed def
-    # line is ``first`` — the decorator belongs between the marker and the def
-    # so the marker parser still sees the marker.
-    return _insert_quarantine_marker(
-        source, first,
-        reason or "parked over the acceptance repair cap",
-    )
+    firsts = sorted((first for key, first, _last in verifies_by_function(source).values()
+                     if key == ac_key), reverse=True)
+    marked: Optional[str] = None
+    for first in firsts:  # bottom up, so that the lines above keep their numbers
+        # ``first`` is the 1-indexed ``# @verifies:`` line, so the 0-indexed def
+        # line is ``first`` — the decorator belongs between the marker and the
+        # def so the marker parser still sees the marker.
+        marked = _insert_quarantine_marker(
+            marked or source, first,
+            reason or "parked over the acceptance repair cap",
+            add_import=False,
+        ) or marked
+    return None if marked is None else _with_pytest_import(marked)
 
 
 def _insert_quarantine_marker(
-    source: str, def_idx: int, reason: str,
+    source: str, def_idx: int, reason: str, *, add_import: bool = True,
 ) -> Optional[str]:
     """Insert the tagged xfail marker immediately above line ``def_idx``.
 
@@ -1289,7 +1495,11 @@ def _insert_quarantine_marker(
         f'{_indent}@pytest.mark.xfail(reason="{_QUARANTINE_TAG}: {_reason}", '
         f'strict=False)'
     ))
-    text = "\n".join(lines)
+    text = "\n".join(lines).rstrip("\n") + "\n"
+    return _with_pytest_import(text) if add_import else text
+
+
+def _with_pytest_import(text: str) -> str:
     if not re.search(r"^import pytest$", text, re.MULTILINE):
         text = _ensure_pytest_import(text)
     return text.rstrip("\n") + "\n"
@@ -1385,13 +1595,6 @@ def _ensure_pytest_import(text: str) -> str:
 # ---------------------------------------------------------------------------
 # Context gathering
 # ---------------------------------------------------------------------------
-
-_ROUTE_DECORATOR_RE = re.compile(
-    r"@(?:app|router)\.(get|post|put|patch|delete)\(\s*[\"']([^\"']*)[\"']",
-    re.IGNORECASE,
-)
-_ROUTER_PREFIX_RE = re.compile(r"APIRouter\([^)]*prefix\s*=\s*[\"']([^\"']+)[\"']")
-
 
 #: Class-name suffixes that mark a model as an HTTP RESPONSE shape, so
 #: ordinary request/DB models don't flood the prompt.
@@ -1523,41 +1726,98 @@ def _route_declared_models(tree: Any) -> set[str]:
     return found
 
 
-def discover_routes(workspace_path: str, *, max_files: int = 200) -> list[dict[str, str]]:
-    """Best-effort HTTP route discovery by scanning Python for FastAPI decorators.
+def _literal_argument(call: Any, name: str, position: Optional[int] = None) -> Optional[str]:
+    """A call's string argument by name or position; None when it is not a
+    plain string."""
+    import ast
 
-    Resolves a file's routes against the first ``APIRouter(prefix=...)`` declared
-    in that same file. Router-relative when no prefix is found — passed to the LLM
-    as a hint, not a contract.
-    """
-    routes: list[dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    scanned = 0
-    for root, _dirs, files in os.walk(workspace_path):
-        if any(part in root for part in (os.sep + "node_modules", os.sep + ".venv",
-                                         os.sep + ".git", os.sep + "__pycache__")):
+    node = next((k.value for k in call.keywords if k.arg == name), None)
+    if node is None and position is not None and len(call.args) > position:
+        node = call.args[position]
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _router_prefixes(tree: Any) -> dict[str, str]:
+    """The ``APIRouter`` variables of a module → the prefix each is given."""
+    import ast
+
+    out: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if not (isinstance(node, (ast.Assign, ast.AnnAssign))
+                and isinstance(node.value, ast.Call)):
             continue
-        for name in files:
-            if not name.endswith(".py"):
+        made = node.value.func
+        if (getattr(made, "id", "") or getattr(made, "attr", "")) != "APIRouter":
+            continue
+        for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+            if isinstance(target, ast.Name):
+                out[target.id] = _literal_argument(node.value, "prefix") or ""
+    return out
+
+
+def discover_routes(workspace_path: str, *, max_files: int = 200) -> list[dict[str, str]]:
+    """Best-effort HTTP route discovery from the application's FastAPI code.
+
+    A route carries the prefix of the ``APIRouter`` it is declared on and the
+    one ``include_router`` mounts that router under, where those are plain
+    strings. A prefix that is computed is left out, so a path may lack its
+    beginning: a hint, not a contract.
+    """
+    import ast
+
+    declared: list[tuple[str, str, str, str]] = []  # file stem, router, METHOD, path
+    mounts: dict[tuple[str, str], str] = {}         # file stem, router → prefix
+    skipped = {"node_modules", ".venv", ".git", "__pycache__"}
+    scanned = 0
+    for root, dirs, files in os.walk(workspace_path):
+        dirs[:] = sorted(d for d in dirs if d not in skipped)
+        for name in sorted(files):
+            if not name.endswith(".py") or scanned >= max_files:
                 continue
-            if scanned >= max_files:
-                return routes
             scanned += 1
-            path = os.path.join(root, name)
             try:
-                with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                    text = fh.read()
-            except OSError:
+                with open(os.path.join(root, name), "r", encoding="utf-8",
+                          errors="replace") as fh:
+                    tree = ast.parse(fh.read())
+            except (OSError, SyntaxError, ValueError):
                 continue
-            pm = _ROUTER_PREFIX_RE.search(text)
-            prefix = pm.group(1) if pm else ""
-            for method, sub in _ROUTE_DECORATOR_RE.findall(text):
-                full = (prefix + sub) or "/"
-                key = (method.upper(), full)
-                if key in seen:
-                    continue
-                seen.add(key)
-                routes.append({"method": method.upper(), "path": full})
+            stem = os.path.basename(root) if name == "__init__.py" else name[:-3]
+            prefixes = _router_prefixes(tree)
+            origin: dict[str, tuple[str, str]] = {}  # local name → where it is from
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        origin[alias.asname or alias.name] = (
+                            (node.module or "").rsplit(".", 1)[-1], alias.name)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for deco in node.decorator_list:
+                        func = getattr(deco, "func", None)
+                        if not (isinstance(deco, ast.Call) and isinstance(func, ast.Attribute)
+                                and isinstance(func.value, ast.Name)
+                                and func.attr in _HTTP_METHODS):
+                            continue
+                        path = _literal_argument(deco, "path", 0)
+                        if path is not None and (not path or path.startswith("/")):
+                            on = func.value.id
+                            declared.append((stem, on, func.attr.upper(),
+                                             prefixes.get(on, "") + path))
+                elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                      and node.func.attr == "include_router" and node.args):
+                    prefix = _literal_argument(node, "prefix", 1)
+                    router = node.args[0]
+                    if not prefix:
+                        continue
+                    if isinstance(router, ast.Attribute) and isinstance(router.value, ast.Name):
+                        module = origin.get(router.value.id, ("", router.value.id))[1]
+                        mounts[(module, router.attr)] = prefix
+                    elif isinstance(router, ast.Name):
+                        mounts[origin.get(router.id, (stem, router.id))] = prefix
+    routes: list[dict[str, str]] = []
+    for stem, on, method, path in declared:
+        route = {"method": method, "path": (mounts.get((stem, on), "") + path) or "/"}
+        if route not in routes:
+            routes.append(route)
     return routes
 
 
@@ -1735,12 +1995,11 @@ def discover_route_response_literals(
                 tree = ast.parse(text)
             except SyntaxError:
                 continue
-            pm = _ROUTER_PREFIX_RE.search(text)
-            prefix = pm.group(1) if pm else ""
+            prefixes = _router_prefixes(tree)
             for node in ast.walk(tree):
                 if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
-                route = _route_of(node, prefix)
+                route = _route_of(node, prefixes)
                 if route is None:
                     continue
                 method, full_path, declares_shape = route
@@ -1753,7 +2012,7 @@ def discover_route_response_literals(
 
 
 def _route_of(
-    node: Any, prefix: str,
+    node: Any, prefixes: dict[str, str],
 ) -> "Optional[tuple[str, str, bool]]":
     """``(METHOD, path, declares_a_shape)`` for a route handler, else None."""
     import ast
@@ -1781,7 +2040,8 @@ def _route_of(
             }
             declares = bool(names - {"dict", "Dict", "Any", "None", "list",
                                      "List"})
-        return method, (prefix + sub) or "/", declares
+        on = getattr(dec.func.value, "id", "")
+        return method, (prefixes.get(on, "") + sub) or "/", declares
     return None
 
 

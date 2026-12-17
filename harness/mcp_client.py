@@ -255,6 +255,8 @@ class StdioMcpClient:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
+                # asyncio's default is 64 KB, and a tool list is longer.
+                limit=self._MAX_RPC_LINE_BYTES,
                 # POSIX: start_new_session; Windows: CREATE_NEW_PROCESS_GROUP.
                 # Either way the child is the root of its own group so the
                 # shutdown path can reap the whole tree cleanly.

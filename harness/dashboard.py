@@ -35,6 +35,7 @@ import html
 import http.server
 import json
 import logging
+import math
 import os
 import re
 import socketserver
@@ -43,7 +44,7 @@ import threading
 import urllib.parse
 
 from harness import _platform
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Iterator, Optional
 
@@ -114,6 +115,31 @@ class DashboardConfig:
     # ``token_env`` set. Operators who want an unauthenticated public
     # dashboard must explicitly flip this true.
     allow_unauthenticated_bind: bool = False
+    # Host names (without port) a request may carry in its Host header
+    # when no bearer token is configured, in addition to the loopback
+    # names and the bind host. Refusing any other Host stops a web page
+    # that re-points its own DNS name at 127.0.0.1 ("DNS rebinding") from
+    # reading and driving this server. Ignored when a token is set (the
+    # token already keeps such a page out) and when
+    # allow_unauthenticated_bind is on.
+    allowed_hosts: list[str] = field(default_factory=list)
+    # Largest request body the server reads, in bytes; bigger gets 413.
+    max_request_bytes: int = 8 * 1024 * 1024
+    # Seconds a connection may sit idle in the middle of a request before
+    # it is closed (a client that opens a socket and says nothing would
+    # otherwise hold a thread forever).
+    request_timeout_seconds: float = 30.0
+    # The /cost chart plots at most this many points. A long build logs
+    # tens of thousands of LLM calls; the chart is built from every one
+    # of them and then merged into this many buckets (cumulative spend
+    # stays exact, per-call cost is the bucket's sum).
+    cost_burn_max_points: int = 2000
+    # A log written to within this many seconds, with no session_end, is a
+    # live run even when this dashboard did not start it (a CLI run).
+    live_log_window_seconds: float = 180.0
+    # Lines of recent history a live view is sent when it connects (or
+    # reconnects) before it follows new ones.
+    sse_replay_lines: int = 200
 
     @classmethod
     def from_config(cls, config: Optional[dict[str, Any]]) -> "DashboardConfig":
@@ -162,6 +188,19 @@ class DashboardConfig:
             allow_unauthenticated_bind=bool(
                 section.get("allow_unauthenticated_bind", False)
             ),
+            allowed_hosts=[
+                str(h).strip().lower() for h in (section.get("allowed_hosts") or [])
+                if str(h).strip()
+            ],
+            max_request_bytes=max(1024, int(section.get("max_request_bytes", 8 * 1024 * 1024))),
+            request_timeout_seconds=max(
+                1.0, float(section.get("request_timeout_seconds", 30.0)),
+            ),
+            cost_burn_max_points=max(10, int(section.get("cost_burn_max_points", 2000))),
+            live_log_window_seconds=max(
+                1.0, float(section.get("live_log_window_seconds", 180.0)),
+            ),
+            sse_replay_lines=max(0, int(section.get("sse_replay_lines", 200))),
         )
 
 
@@ -322,6 +361,9 @@ def _browse_response(query_path: str) -> tuple[int, str, str]:
     no-auth-on-loopback puts a browser inside the same origin. Audit §3.13.
     """
     raw = (query_path or "").strip() or os.path.expanduser("~")
+    if "\x00" in raw:
+        return 400, "application/json; charset=utf-8", json.dumps(
+            {"ok": False, "error": "path contains a NUL byte", "path": ""})
     abs_path = os.path.abspath(os.path.expanduser(raw))
     roots: list[str] = []
     try:
@@ -551,6 +593,58 @@ class SessionSummary:
     log_path: str = ""
 
 
+def _num(value: Any) -> float:
+    """A finite float from a log field, else 0.0. A log line is data, not
+    a contract: ``"cost_usd": "n/a"`` or ``Infinity`` must not take down
+    every page that sums costs."""
+    try:
+        out = float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return out if math.isfinite(out) else 0.0
+
+
+def _whole(value: Any) -> int:
+    return int(_num(value))
+
+
+def session_log_files(path: str) -> list[str]:
+    """``path`` plus its rotated backups (``path.1`` …), oldest first.
+
+    The log handler rotates a long session's file and keeps the older
+    parts as ``<id>.jsonl.1``, ``.2``…, the highest number being the
+    oldest. Reading only ``<id>.jsonl`` left a rotated session without its
+    ``session_start`` and with most of its cost missing."""
+    out: list[tuple[int, str]] = []
+    directory = os.path.dirname(path) or "."
+    base = os.path.basename(path)
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        names = []
+    for name in names:
+        if name.startswith(base + ".") and name[len(base) + 1:].isdigit():
+            out.append((int(name[len(base) + 1:]), os.path.join(directory, name)))
+    ordered = [p for _n, p in sorted(out, reverse=True)]
+    if os.path.isfile(path):
+        ordered.append(path)
+    return ordered
+
+
+def iter_session_events(path: str):
+    """Every decodable event of a session's log, rotated parts included,
+    oldest first. Streams; never holds the whole log."""
+    for part in session_log_files(path):
+        try:
+            with open(part, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    event = _safe_json(line)
+                    if event:
+                        yield event
+        except OSError:
+            continue
+
+
 def list_sessions(cfg: DashboardConfig) -> list[SessionSummary]:
     """Walk the log dir and parse one summary per session JSONL file.
 
@@ -614,42 +708,39 @@ def _parse_session_log(session_id: str, path: str) -> SessionSummary:
     first_event: Optional[dict[str, Any]] = None
     last_event: Optional[dict[str, Any]] = None
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                event = _safe_json(line)
-                if not event:
-                    continue
-                if first_event is None:
-                    first_event = event
-                last_event = event
-                # Lightweight accumulation across the full log. ``llm_call``
-                # is the chat-completion path; ``embedding_call`` is the
-                # opt-in /v1/embeddings path from repo_index.py — both
-                # carry cost_usd / tokens_in and must sum into the same
-                # session totals so this view matches `teane metrics` and
-                # the end-of-run summary.
-                evt_name = event.get("event")
-                if evt_name == "llm_call" or evt_name == "embedding_call":
-                    summary.llm_calls += 1
-                    summary.total_cost_usd += float(event.get("cost_usd", 0.0) or 0.0)
-                    # tokens_in became the full-rate slice on 2026-11-05;
-                    # prompt_tokens carries the whole prompt. Prefer it when
-                    # present and fall back to the bare tokens_in for older
-                    # logs, where adding cached_tokens would double-count the
-                    # hits DeepSeek used to fold into tokens_in.
-                    summary.total_input_tokens += int(
-                        event.get("prompt_tokens")
-                        or event.get("tokens_in", 0)
-                        or 0
-                    )
-                    summary.total_output_tokens += int(event.get("tokens_out", 0) or 0)
-                if event.get("event") == "session_end":
-                    summary.ended_at = _event_timestamp(event) or summary.ended_at
-                    if event.get("exit_code") is not None:
+        for event in iter_session_events(path):
+            if first_event is None:
+                first_event = event
+            last_event = event
+            # Lightweight accumulation across the full log. ``llm_call``
+            # is the chat-completion path; ``embedding_call`` is the
+            # opt-in /v1/embeddings path from repo_index.py — both
+            # carry cost_usd / tokens_in and must sum into the same
+            # session totals so this view matches `teane metrics` and
+            # the end-of-run summary.
+            evt_name = event.get("event")
+            if evt_name == "llm_call" or evt_name == "embedding_call":
+                summary.llm_calls += 1
+                summary.total_cost_usd += _num(event.get("cost_usd"))
+                # tokens_in became the full-rate slice on 2026-11-05;
+                # prompt_tokens carries the whole prompt. Prefer it when
+                # present and fall back to the bare tokens_in for older
+                # logs, where adding cached_tokens would double-count the
+                # hits DeepSeek used to fold into tokens_in.
+                summary.total_input_tokens += _whole(
+                    event.get("prompt_tokens") or event.get("tokens_in")
+                )
+                summary.total_output_tokens += _whole(event.get("tokens_out"))
+            if event.get("event") == "session_end":
+                summary.ended_at = _event_timestamp(event) or summary.ended_at
+                if event.get("exit_code") is not None:
+                    try:
                         summary.exit_code = int(event["exit_code"])
-                if event.get("event") == "session_start":
-                    summary.started_at = _event_timestamp(event) or summary.started_at
-                    summary.workspace_path = str(event.get("workspace_path") or summary.workspace_path)
+                    except (TypeError, ValueError, OverflowError):
+                        summary.exit_code = 1
+            if event.get("event") == "session_start":
+                summary.started_at = _event_timestamp(event) or summary.started_at
+                summary.workspace_path = str(event.get("workspace_path") or summary.workspace_path)
         # Fallback timestamps when explicit session_start/end events
         # weren't emitted.
         if not summary.started_at and first_event:
@@ -673,11 +764,13 @@ def _parse_iso_utc(value: str) -> Optional[datetime]:
         # Trailing 'Z' is not accepted pre-3.11 — normalise it.
         normalised = value[:-1] + "+00:00" if value.endswith("Z") else value
         dt = datetime.fromisoformat(normalised)
-    except (TypeError, ValueError):
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: a year-0001 stamp with an offset cannot be
+        # moved to UTC. It is garbage either way.
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def summarize_sessions_window(
@@ -796,21 +889,16 @@ def list_running_sessions(cfg: DashboardConfig) -> list[dict[str, Any]]:
             has_session_start = False
             started_at = ""
             workspace_path = ""
-            try:
-                with open(path, "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        evt = _safe_json(line)
-                        if not evt:
-                            continue
-                        if evt.get("event") == "session_start":
-                            has_session_start = True
-                            started_at = _event_timestamp(evt)
-                            workspace_path = str(evt.get("workspace_path") or "")
-                            break
-                        if not started_at:
-                            started_at = _event_timestamp(evt)
-            except OSError:
-                pass
+            # Rotated parts too: a long run's session_start sits in the
+            # oldest part, and without it the run was dropped from here.
+            for evt in iter_session_events(path):
+                if evt.get("event") == "session_start":
+                    has_session_start = True
+                    started_at = _event_timestamp(evt)
+                    workspace_path = str(evt.get("workspace_path") or "")
+                    break
+                if not started_at:
+                    started_at = _event_timestamp(evt)
             if not has_session_start:
                 continue
             rows[sid] = {
@@ -840,23 +928,32 @@ def list_running_sessions(cfg: DashboardConfig) -> list[dict[str, Any]]:
 
 
 def session_events(path: str, *, max_events: int = 1000) -> list[dict[str, Any]]:
-    """Read the per-session JSONL log and return a capped list of
-    decoded events for the detail view."""
-    if not os.path.isfile(path):
-        return []
+    """The first ``max_events`` events of a session's log (rotated parts
+    included)."""
     out: list[dict[str, Any]] = []
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                event = _safe_json(line)
-                if event is None:
-                    continue
-                out.append(event)
-                if len(out) >= max_events:
-                    break
-    except OSError:
-        return []
+    for event in iter_session_events(path):
+        out.append(event)
+        if len(out) >= max_events:
+            break
     return out
+
+
+def session_event_window(
+    path: str, *, head: int, tail: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """``(first head events, last tail events, total)`` of a session's
+    log, read in one streaming pass. The two lists never overlap."""
+    import collections
+    first: list[dict[str, Any]] = []
+    last: collections.deque = collections.deque(maxlen=max(1, tail))
+    total = 0
+    for event in iter_session_events(path):
+        total += 1
+        if len(first) < head:
+            first.append(event)
+        else:
+            last.append(event)
+    return first, list(last), total
 
 
 def cost_burn_series(cfg: DashboardConfig) -> dict[str, Any]:
@@ -875,23 +972,29 @@ def cost_burn_series(cfg: DashboardConfig) -> dict[str, Any]:
     """
     sessions = list_sessions(cfg)
     rows: list[tuple[str, float]] = []
-    for s in sessions:
-        for evt in session_events(s.log_path, max_events=5000):
+    for sess in sessions:
+        # Every call, not the first few thousand: a long build logs far
+        # more, and the chart used to stop partway through its spend.
+        for evt in iter_session_events(sess.log_path):
             evt_name = evt.get("event")
             if evt_name == "llm_call" or evt_name == "embedding_call":
                 ts = _event_timestamp(evt)
-                cost = float(evt.get("cost_usd", 0.0) or 0.0)
-                if ts:
-                    rows.append((ts, cost))
+                if ts and _parse_iso_utc(ts) is not None:
+                    rows.append((ts, _num(evt.get("cost_usd"))))
     rows.sort()
     labels: list[str] = []
     per_call: list[float] = []
     cumulative: list[float] = []
     running = 0.0
-    for ts, cost in rows:
-        labels.append(ts)
-        per_call.append(cost)
-        running += cost
+    # Merge neighbours so the chart stays drawable; the running total is
+    # exact at every point, the per-call figure is the merged bucket's sum.
+    size = max(1, -(-len(rows) // cfg.cost_burn_max_points))
+    for i in range(0, len(rows), size):
+        chunk = rows[i:i + size]
+        bucket = sum(c for _t, c in chunk)
+        running += bucket
+        labels.append(chunk[-1][0])
+        per_call.append(round(bucket, 6))
         cumulative.append(round(running, 6))
     return {
         "labels": labels,
@@ -899,6 +1002,7 @@ def cost_burn_series(cfg: DashboardConfig) -> dict[str, Any]:
             {"label": "Cumulative spend ($)", "data": cumulative},
             {"label": "Per-call cost ($)", "data": per_call},
         ],
+        "sessions_counted": len(sessions),
     }
 
 
@@ -1028,6 +1132,13 @@ def resolve_expected_token(cfg: DashboardConfig) -> Optional[str]:
     return value
 
 
+def _ct_equal(a: str, b: str) -> bool:
+    """Constant-time string equality. Compares the UTF-8 bytes:
+    ``hmac.compare_digest`` raises TypeError on non-ASCII ``str``, which
+    a client could send to crash the request thread."""
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
 def check_auth(
     expected_token: Optional[str], header_value: Optional[str],
 ) -> AuthOutcome:
@@ -1038,7 +1149,7 @@ def check_auth(
     if not header_value.startswith("Bearer "):
         return AuthOutcome(ok=False, detail="Authorization header must start with 'Bearer '")
     provided = header_value[len("Bearer "):]
-    if not hmac.compare_digest(provided, expected_token):
+    if not _ct_equal(provided, expected_token):
         return AuthOutcome(ok=False, detail="token mismatch")
     return AuthOutcome(ok=True, detail="ok")
 
@@ -1198,56 +1309,27 @@ def _render_side_nav(active: str) -> str:
     )
 
 
-def _redact_secret_fields_for_audit(section: Any, parsed: Any) -> Any:
-    """Redact any dotted-key value declared ``secret=True`` in ``section``
-    before the ``parsed`` payload is JSON-serialised into web.db's
-    ``audit_log.detail`` column. Audit §3.9.
+_SECRET_KEY_NAME = re.compile(r"(api_key|token|secret|password)", re.IGNORECASE)
 
-    ``section`` is the :class:`FormSection` shape returned by
-    ``web_forms.build_section`` — each ``FormField`` carries a
-    ``secret: bool`` and a ``dotted_key`` (e.g. ``dashboard.token_env``).
 
-    ``parsed`` is the SECTION-RELATIVE payload (without the section
-    prefix), so we strip the section name from each field's dotted_key
-    before matching against the walk-derived paths.
+def _redact_secrets_for_audit(value: Any) -> Any:
+    """A copy of a saved config section with every non-empty string whose
+    key looks like a credential (api_key, token, secret, password) replaced
+    by ``[REDACTED]``. The audit log is a plain table in web.db: a key
+    saved through the config editor must not be readable there. The same
+    key pattern masks the field on the page (``config_tree._is_secret_path``).
     """
-    try:
-        from harness.web_forms import FormSection  # noqa: F401 — type hint only
-        section_name = getattr(section, "section", "") or ""
-        prefix = f"{section_name}." if section_name else ""
-        secret_keys: set[str] = set()
-        for field in getattr(section, "fields", []) or []:
-            if getattr(field, "secret", False):
-                full = getattr(field, "dotted_key", "") or ""
-                # Strip the section prefix so the key matches the walk
-                # path produced from the section-relative parsed dict.
-                if prefix and full.startswith(prefix):
-                    secret_keys.add(full[len(prefix):])
-                else:
-                    secret_keys.add(full)
-        if not secret_keys:
-            return parsed
-    except Exception:  # noqa: BLE001 — best-effort
-        return parsed
-
-    def _walk(value: Any, path: str) -> Any:
-        if path in secret_keys:
-            return "[REDACTED]"
-        if isinstance(value, dict):
-            return {
-                k: _walk(v, f"{path}.{k}" if path else str(k))
-                for k, v in value.items()
-            }
-        if isinstance(value, list):
-            return [
-                _walk(v, f"{path}.{i}") for i, v in enumerate(value)
-            ]
-        return value
-
-    return _walk(parsed, "")
+    if isinstance(value, dict):
+        return {
+            k: ("[REDACTED]" if isinstance(v, str) and v and _SECRET_KEY_NAME.search(str(k))
+                else _redact_secrets_for_audit(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_secrets_for_audit(v) for v in value]
+    return value
 
 
-_DEFAULT_CARBON_CSS_URL = "https://unpkg.com/carbon-components/css/carbon-components.min.css"
 _DEFAULT_CHART_JS_URL = "https://cdn.jsdelivr.net/npm/chart.js"
 
 # Allowlist of hosts permitted as ``carbon_css_url`` / ``chart_js_url``
@@ -1341,8 +1423,8 @@ def _layout(title: str, body: str, cfg: DashboardConfig, active: str = "") -> st
 <script src="{html.escape(safe_chart)}"></script>
 <script defer src="/static/vendor/htmx-1.9.12.min.js?v={htmx_v}"></script>
 <script defer src="/static/vendor/htmx-sse-1.9.12.min.js?v={htmx_sse_v}"></script>
-<script defer src="/static/vendor/alpine-3.14.1.min.js?v={alpine_v}"></script>
 <script defer src="/static/js/dashboard.js?v={dashboard_js_v}"></script>
+<script defer src="/static/vendor/alpine-3.14.1.min.js?v={alpine_v}"></script>
 </head>
 <body class="bx--body">
 <header class="bx--header" role="banner">
@@ -1480,6 +1562,12 @@ def _render_sessions(cfg: DashboardConfig) -> str:
     )
 
 
+# How much of a session's log the detail page shows: the start (what it
+# was asked to do) and the end (how it finished) matter most.
+_DETAIL_HEAD_EVENTS = 60
+_DETAIL_TAIL_EVENTS = 140
+
+
 def _render_session_detail(cfg: DashboardConfig, session_id: str) -> str:
     log_path = os.path.join(os.path.expanduser(cfg.log_dir), f"{session_id}.jsonl")
     crumb = _breadcrumb([
@@ -1488,24 +1576,32 @@ def _render_session_detail(cfg: DashboardConfig, session_id: str) -> str:
     ])
     if not os.path.isfile(log_path):
         return crumb + f"<p class='fail'>No log file for session {_esc(session_id)}.</p>"
-    events = session_events(log_path, max_events=2000)
-    if not events:
+    first, last, total = session_event_window(
+        log_path, head=_DETAIL_HEAD_EVENTS, tail=_DETAIL_TAIL_EVENTS,
+    )
+    if not total:
         return crumb + f"<p class='muted'>Session {_esc(session_id)} log is empty or unparseable.</p>"
     body = [crumb]
-    body.append(f"<div class='card'><h2>Events ({len(events)})</h2>")
-    rows = []
-    for evt in events[:200]:
-        ts = _esc(evt.get("timestamp") or "")
-        name = _esc(evt.get("event") or "?")
-        details = {k: v for k, v in evt.items() if k not in ("event", "timestamp")}
-        rows.append(
-            f"<tr><td>{ts}</td><td>{name}</td>"
+    body.append(f"<div class='card'><h2>Events ({total})</h2>")
+
+    def _row(evt: dict[str, Any]) -> str:
+        details = {k: v for k, v in evt.items() if k not in ("event", "timestamp", "ts")}
+        return (
+            f"<tr><td>{_esc(_event_timestamp(evt))}</td>"
+            f"<td>{_esc(evt.get('event') or '?')}</td>"
             f"<td><pre>{html.escape(json.dumps(details, indent=2, default=str))}</pre></td></tr>"
         )
+
+    rows = [_row(e) for e in first]
+    skipped = total - len(first) - len(last)
+    if skipped > 0:
+        rows.append(
+            f"<tr><td colspan='3' class='muted'>… {skipped} events not shown "
+            f"(the first {len(first)} and the last {len(last)} are) …</td></tr>"
+        )
+    rows += [_row(e) for e in last]
     body.append("<table><tr><th>time</th><th>event</th><th>details</th></tr>"
                 + "".join(rows) + "</table>")
-    if len(events) > 200:
-        body.append(f"<p class='muted'>(showing first 200 of {len(events)})</p>")
     body.append("</div>")
     return "".join(body)
 
@@ -1515,9 +1611,19 @@ def _render_cost(cfg: DashboardConfig) -> str:
 <div class='card'>
   <h2>Cumulative cost burn</h2>
   <canvas id='costChart' width='800' height='320'></canvas>
+  <p id='costNote' class='muted'></p>
 </div>
 <script>
 fetch('/api/cost-burn').then(r => r.json()).then(data => {{
+  document.getElementById('costNote').textContent =
+    data.sessions_counted + ' most recent session(s) counted (dashboard.sessions_max).';
+  if (typeof Chart === 'undefined') {{
+    document.getElementById('costNote').textContent +=
+      ' The chart library could not be loaded (it comes from ' +
+      {json.dumps(cfg.chart_js_url)} + '); the final total is $' +
+      (data.datasets[0].data.slice(-1)[0] || 0).toFixed(4) + '.';
+    return;
+  }}
   const ctx = document.getElementById('costChart').getContext('2d');
   new Chart(ctx, {{
     type: 'line',
@@ -1547,7 +1653,10 @@ def _render_schedule_jobs_card(
     """
     csrf_token = resolve_csrf_token(cfg) or ""
     cfg_data = read_config_file(cfg)
-    jobs = cfg_data.get("schedule", {}).get("jobs", []) if isinstance(cfg_data, dict) else []
+    sched_section = cfg_data.get("schedule") if isinstance(cfg_data, dict) else None
+    jobs = (sched_section.get("jobs") if isinstance(sched_section, dict) else None) or []
+    if not isinstance(jobs, list):
+        jobs = []
 
     flash_html = f"<div class='card ok'>{_esc(flash)}</div>" if flash else ""
 
@@ -1559,6 +1668,7 @@ def _render_schedule_jobs_card(
             name = str(j.get("name") or "")
             sched = str(j.get("schedule") or "")
             workspace = str(j.get("workspace") or "")
+            command = str(j.get("subcommand") or "build")
             enabled = bool(j.get("enabled", True))
             enabled_tag = (
                 "<span class='bx--tag bx--tag--green'>enabled</span>"
@@ -1568,13 +1678,14 @@ def _render_schedule_jobs_card(
                 "<tr>"
                 f"<td><code>{_esc(name)}</code></td>"
                 f"<td><code>{_esc(sched)}</code></td>"
+                f"<td><code>teane {_esc(command)}</code></td>"
                 f"<td>{_esc(workspace)}</td>"
                 f"<td>{enabled_tag}</td>"
                 "</tr>"
             )
         table = (
             "<div class='table-wrap'><table class='w-100'>"
-            "<thead><tr><th>Name</th><th>Schedule</th>"
+            "<thead><tr><th>Name</th><th>Schedule</th><th>Command</th>"
             "<th>Workspace</th><th>Enabled</th></tr></thead>"
             "<tbody>" + "".join(rows) + "</tbody></table></div>"
         )
@@ -1590,9 +1701,20 @@ def _render_schedule_jobs_card(
             "<label class='bx--label'>Job name</label>"
             "<input class='bx--text-input' name='name' type='text' "
             "placeholder='nightly-retest' required>"
-            "<label class='bx--label'>Schedule (cron expression or interval)</label>"
+            "<label class='bx--label'>Schedule (UTC: <code>every 6h</code>, "
+            "<code>hourly :15</code>, <code>daily 03:00</code>, "
+            "<code>weekly mon 03:00</code>)</label>"
             "<input class='bx--text-input' name='schedule' type='text' "
-            "placeholder='0 3 * * *' required>"
+            "placeholder='daily 03:00' required>"
+            "<label class='bx--label'>Command</label>"
+            "<select class='bx--select-input w-100' name='subcommand'>"
+            + "".join(
+                f"<option value='{c}'{' selected' if c == 'test' else ''}>teane {c}</option>"
+                for c in ("test", "audit", "patch", "deploy", "build")
+            ) +
+            "</select>"
+            "<p class='muted'>A <code>build</code> job deletes what the workspace "
+            "holds and needs <code>-y</code> in its arguments to run unattended.</p>"
             "<label class='bx--label'>Workspace path</label>"
             "<input class='bx--text-input' name='workspace' type='text' "
             "placeholder='/path/to/repo' required>"
@@ -1603,6 +1725,9 @@ def _render_schedule_jobs_card(
             "<input type='checkbox' name='enabled' value='true' checked> "
             "Enabled</label>"
             "<p><button class='bx--btn bx--btn--primary'>Add job</button></p>"
+            "<p class='muted'>Config jobs run while <code>teane web start</code> is "
+            "up and <code>schedule.enabled</code> is true; a new job is picked up "
+            "when the dashboard restarts.</p>"
             "</form>"
         )
     return (
@@ -1622,7 +1747,7 @@ def _render_schedule(cfg: DashboardConfig) -> str:
         runs_section = (
             "<div class='card'><h2>Run history</h2>"
             "<p class='muted'>No scheduled-job runs recorded yet. "
-            "Configure jobs above and start <code>teane schedule run</code>.</p>"
+            "Jobs run while <code>teane web start</code> is up.</p>"
             "</div>"
         )
         return jobs_card + runs_section
@@ -1635,7 +1760,10 @@ def _render_schedule(cfg: DashboardConfig) -> str:
             cls, status = "muted", "running"
         else:
             cls, status = "fail", f"exit {ec}"
-        duration = r["duration_sec"]
+        try:
+            duration = None if r["duration_sec"] is None else float(r["duration_sec"])
+        except (TypeError, ValueError):
+            duration = None
         rows.append(
             f"<tr>"
             f"<td>{_esc(r['job_name'])}</td>"
@@ -1900,8 +2028,11 @@ def _render_wizard_setup_step(state: Any, csrf_token: str) -> str:
         "<input class='input' id='wiz-key' name='api_key' type='password' "
         "autocomplete='off' placeholder='sk-... or hf_...'>"
         "<p class='help'>The key is saved to <code>~/.teane/env.sh</code> "
-        "(mode 0600) so it's available to the CLI too. It's never written "
-        "into <code>config.json</code>.</p>"
+        "(mode 0600); run <code>source ~/.teane/env.sh</code> in a terminal "
+        "to use it from the CLI. If <code>config.json</code> does not use "
+        "this provider yet, its model slots are pointed at it and the "
+        "previous file is kept beside it as <code>config.json.bak-&hellip;</code>. "
+        "The key is never written into <code>config.json</code>.</p>"
         "<div class='cluster'>"
         "<button type='submit' class='btn btn--primary'>Save &amp; continue</button>"
         "</div>"
@@ -1967,6 +2098,10 @@ def _render_wizard_build_step(state: Any, csrf_token: str) -> str:
         "<input class='input' id='wiz-workspace' name='workspace' "
         "x-model='workspace' required placeholder='~/teane-projects/my-app'>"
         "<p class='help'>Teane will create the directory if it doesn't exist. "
+        "Use an empty folder (a <code>product_spec/</code> folder is fine): a "
+        "build deletes what a workspace already holds, and this page cannot "
+        "ask you to confirm that. To build over existing files use the "
+        "<a href='/run'>Run</a> page and choose to replace them. "
         "Nothing outside this path is touched.</p>"
         "<div class='cluster'>"
         "<button type='submit' class='btn btn--primary'>Start build</button>"
@@ -2161,6 +2296,13 @@ def _route_config_presets(cfg: DashboardConfig, _params: dict[str, str]) -> tupl
 # already-running session, not a way to launch new work.
 
 _MOBILE_COOKIE_NAME = "teane_mobile_auth"
+
+
+def _mobile_cookie_value(token: str) -> str:
+    """What the phone's cookie holds: a digest of the bearer token, so
+    the token itself never sits in a browser cookie jar."""
+    import hashlib
+    return hashlib.sha256(b"teane-mobile-cookie:" + token.encode("utf-8")).hexdigest()
 
 
 def _render_mobile_session(cfg: DashboardConfig, session_id: str) -> str:
@@ -2371,18 +2513,19 @@ def _render_status(cfg: DashboardConfig) -> str:
     return section_a + section_b + section_c
 
 
-def _render_run_flag_input(flag: Any) -> str:
+def _render_run_flag_input(flag: Any, chosen: Optional[str] = None) -> str:
     """Render one CLI flag's input element. Mirrors the Carbon styling of
     the config form so the two screens feel consistent."""
     from harness.web_forms import (
         FORM_KIND_NUMBER_INT, FORM_KIND_SELECT, FORM_KIND_YES_NO,
     )
     name = html.escape(flag.field_id)
-    default = "" if flag.default is None else html.escape(str(flag.default))
+    shown = flag.default if chosen is None else chosen
+    default = "" if shown is None else html.escape(str(shown))
     if flag.kind == FORM_KIND_YES_NO:
         opts = []
         for choice in ("no", "yes"):
-            sel = "selected" if str(flag.default).lower() == choice else ""
+            sel = "selected" if str(shown).lower() == choice else ""
             opts.append(f"<option value='{choice}' {sel}>{choice.capitalize()}</option>")
         return (
             f"<select class='bx--select-input w-100' name='{name}'>"
@@ -2391,7 +2534,7 @@ def _render_run_flag_input(flag: Any) -> str:
     if flag.kind == FORM_KIND_SELECT:
         opts = []
         for choice in flag.choices:
-            sel = "selected" if str(flag.default) == choice else ""
+            sel = "selected" if str(shown) == choice else ""
             opts.append(
                 f"<option value='{html.escape(choice)}' {sel}>{html.escape(choice)}</option>"
             )
@@ -2417,7 +2560,9 @@ def _render_run_flag_input(flag: Any) -> str:
     )
 
 
-def _render_run_flag_rows(subcommand: str = "build") -> str:
+def _render_run_flag_rows(
+    subcommand: str = "build", values: Optional[dict[str, str]] = None,
+) -> str:
     """CLI-flag rows for the Run Harness form table.
 
     When ``subcommand`` is one of {build, patch, deploy}, only the flags
@@ -2435,7 +2580,7 @@ def _render_run_flag_rows(subcommand: str = "build") -> str:
             f"<code class='muted fs-sm'>{html.escape(flag.flag)}</code>"
             f"</label></td>"
             f"<td class='muted'>{html.escape(flag.description)}</td>"
-            f"<td>{_render_run_flag_input(flag)}</td>"
+            f"<td>{_render_run_flag_input(flag, (values or {}).get(flag.field_id))}</td>"
             f"</tr>"
         )
     return "".join(rows)
@@ -3389,6 +3534,14 @@ def render_markdown_minimal(text: str) -> str:
     return "\n".join(out)
 
 
+_MD_SAFE_URL = re.compile(
+    r"https?://[^\s\"'<>]+"                 # absolute http(s)
+    r"|/(?!/)[^\s\"'<>:]*"                  # same-site path (not //host)
+    r"|#[\w\-]*"                            # anchor
+    r"|[A-Za-z0-9_.\-][A-Za-z0-9_./\-]*(?:#[\w\-]*)?"  # relative path, no scheme
+)
+
+
 def _md_inline(text: str) -> str:
     """Inline markdown: escape first, then apply code/bold/italic/link
     on the escaped string. Order matters — code spans first so backtick
@@ -3397,13 +3550,17 @@ def _md_inline(text: str) -> str:
     # Inline `code`. Capture is greedy-safe because we limit to backtick
     # pairs on the same line.
     escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
-    # Links [text](url) — only allow http(s), relative, and anchor URLs
-    # to avoid javascript: payloads.
+    # Links [text](url). The WHOLE url must be http(s), a same-site path,
+    # an anchor, or a plain relative path. A prefix test is not enough:
+    # "javascript:alert(1)" starts with letters a relative path may start
+    # with. The text is already html-escaped, so no raw quote can end the
+    # attribute early.
     def _link(m: "re.Match[str]") -> str:
         text_part, url = m.group(1), m.group(2)
-        if not re.match(r"^(https?:|/|#|[A-Za-z0-9_./\-]+)", url):
-            return m.group(0)
-        return f'<a href="{url}">{text_part}</a>'
+        if _MD_SAFE_URL.fullmatch(url):
+            rel = ' rel="noopener noreferrer"' if url.startswith("http") else ""
+            return f'<a href="{url}"{rel}>{text_part}</a>'
+        return m.group(0)
     escaped = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", _link, escaped)
     # Bold **x** before italic *x* so ** doesn't get consumed as italic.
     escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
@@ -3516,7 +3673,17 @@ def dispatch(
     for pattern, handler in _ROUTES:
         match = pattern.match(decoded)
         if match:
-            return handler(cfg, match.groupdict())
+            # Query-string values reach the handler too (``?workspace=``,
+            # ``?preset=``, ``?path=``); they were dropped, so the preset
+            # "Use" link, the test-prerequisite banner and the traceability
+            # page all rendered as if no query had been sent. A name in the
+            # URL path wins over a query parameter of the same name.
+            params = {
+                k: v[-1] for k, v in
+                urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()
+            }
+            params.update(match.groupdict())
+            return handler(cfg, params)
     return 404, "text/html; charset=utf-8", _layout(
         "Not found",
         "<p class='fail'>404 — no route matches this path.</p>",
@@ -3540,7 +3707,19 @@ def make_request_handler(
     if csrf_token is None:
         csrf_token = resolve_csrf_token(cfg)
 
+    # The webhook always has a secret. Left empty in config, a random one
+    # is made for this boot and put back on ``cfg`` so every run this
+    # dashboard starts is handed it (the spawners export it as
+    # HARNESS_HITL_WEBHOOK_SECRET). Without one anybody who can reach the
+    # port could post fake prompts or hold threads.
+    if not cfg.hitl_webhook_secret:
+        cfg.hitl_webhook_secret = _secrets.token_hex(32)
+
     class _Handler(http.server.BaseHTTPRequestHandler):
+        # Idle sockets are dropped (StreamRequestHandler applies this).
+        timeout = cfg.request_timeout_seconds
+        _head_only = False
+
         # Quieter access logs — the harness's logging subsystem owns
         # the noisy channel.
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -3558,24 +3737,43 @@ def make_request_handler(
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", cache_control)
             self.send_header("X-Content-Type-Options", "nosniff")
+            # No other site may frame the dashboard (click-jacking), and
+            # no <base>/<object> tricks.
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header(
+                "Content-Security-Policy",
+                "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+            )
+            self.send_header("Referrer-Policy", "no-referrer")
             for k, v in (extra_headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
+            if self._head_only:
+                return
             try:
                 self.wfile.write(data)
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+        def _guard_host(self) -> bool:
+            """Refuse a Host header that is not this server (DNS
+            rebinding). True when the request may continue."""
+            if host_header_allowed(
+                cfg, self.headers.get("Host"), has_token=expected_token is not None,
+            ):
+                return True
+            self._send(403, "text/plain; charset=utf-8",
+                       "403: Host header not allowed (see dashboard.allowed_hosts)\n")
+            return False
+
         # ---- Auth helpers -------------------------------------------------
 
         def _is_authed(self) -> tuple[bool, str]:
-            # Phase 7: for /m/* mobile routes, allow either the normal
-            # bearer header OR the mobile-auth cookie (bootstrapped via
-            # one-shot ?t=<token> below). The desktop routes remain
-            # header-only to avoid surprises for CSRF-checked writes.
-            parsed = urllib.parse.urlparse(self.path)
-            decoded = urllib.parse.unquote(parsed.path)
-            if expected_token is not None and decoded.startswith("/m/"):
+            # Either the normal bearer header OR the mobile-auth cookie
+            # (bootstrapped via one-shot /m/<sid>?t=<token>). A write
+            # authenticated by the cookie still needs the CSRF pair, and
+            # the cookie is SameSite=Strict.
+            if expected_token is not None:
                 cookie_val = None
                 for raw in (self.headers.get("Cookie") or "").split(";"):
                     if "=" not in raw:
@@ -3584,7 +3782,7 @@ def make_request_handler(
                     if k.strip() == _MOBILE_COOKIE_NAME:
                         cookie_val = v.strip()
                         break
-                if cookie_val and hmac.compare_digest(cookie_val, expected_token):
+                if cookie_val and _ct_equal(cookie_val, _mobile_cookie_value(expected_token)):
                     return True, "ok (mobile cookie)"
             auth = check_auth(expected_token, self.headers.get("Authorization"))
             return auth.ok, auth.detail
@@ -3604,19 +3802,26 @@ def make_request_handler(
             token = (q.get("t") or [""])[0]
             if not token:
                 return False
-            if not hmac.compare_digest(token, expected_token):
+            if not _ct_equal(token, expected_token):
                 return False
             # Strip the token from the URL so it doesn't linger in
-            # browser history. Preserve any other query params.
+            # browser history. Preserve any other query params. The path
+            # was percent-decoded above; encode it again so a %0d%0a in
+            # the request cannot become a header line.
             other = {k: v for k, v in q.items() if k != "t"}
             new_query = urllib.parse.urlencode(other, doseq=True)
-            new_path = decoded + (f"?{new_query}" if new_query else "")
+            new_path = urllib.parse.quote(decoded, safe="/") + (
+                f"?{new_query}" if new_query else ""
+            )
             self.send_response(302)
             self.send_header("Location", new_path)
+            # The cookie holds a value derived from the token, never the
+            # token. Path=/ because the phone page also calls /api and
+            # /sessions routes.
             self.send_header(
                 "Set-Cookie",
-                f"{_MOBILE_COOKIE_NAME}={expected_token}; "
-                f"Path=/m/; SameSite=Strict; HttpOnly; Max-Age=86400",
+                f"{_MOBILE_COOKIE_NAME}={_mobile_cookie_value(expected_token)}; "
+                f"Path=/; SameSite=Strict; HttpOnly; Max-Age=86400",
             )
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -3669,6 +3874,8 @@ def make_request_handler(
             # auth gate so they render correctly on the 401 page itself
             # and so air-gap mirrors don't need a token. They're public
             # by design: nothing in static_dir is sensitive.
+            if not self._guard_host():
+                return
             if self._maybe_serve_static():
                 return
             # Phase 7: mobile bearer-via-querystring bootstrap. Handles
@@ -3758,6 +3965,8 @@ def make_request_handler(
             self._send(status, ctype, body, extra_headers=extra)
 
         def do_HEAD(self) -> None:  # noqa: N802
+            # Same routing and headers as GET, no body.
+            self._head_only = True
             self.do_GET()
 
         # ---- SSE ----------------------------------------------------------
@@ -3766,15 +3975,17 @@ def make_request_handler(
             log_dir = os.path.expanduser(cfg.log_dir)
             if mode == "stdout":
                 source = os.path.join(log_dir, f"{session_id}.jsonl.stdout")
-                generator = tail_session_stdout(source, follow=True, max_lines=2000)
+                generator = tail_session_stdout(source, follow=True, replay_lines=cfg.sse_replay_lines)
             else:
                 source = os.path.join(log_dir, f"{session_id}.jsonl")
-                generator = tail_session_events(source, follow=True, max_lines=2000)
+                generator = tail_session_events(source, follow=True, replay_lines=cfg.sse_replay_lines)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
+            if self._head_only:
+                return
             try:
                 for evt in generator:
                     line = "data: " + json.dumps(evt, default=str) + "\n\n"
@@ -3795,6 +4006,14 @@ def make_request_handler(
             # rather than CSRF (the harness's HttpChannel POSTs to it).
             parsed = urllib.parse.urlparse(self.path)
             path = urllib.parse.unquote(parsed.path)
+            if not self._guard_host():
+                return
+            # A browser tells the server which page sent a POST. Only
+            # this server's own pages may; the harness and curl send no
+            # Origin at all.
+            if not origin_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+                self._send(403, "text/plain; charset=utf-8", "403: cross-origin request\n")
+                return
             if path == "/hitl/webhook" or path.startswith("/hitl/webhook?"):
                 self._handle_hitl_webhook(parsed)
                 return
@@ -3809,10 +4028,9 @@ def make_request_handler(
                 self._send(403, "text/plain", f"403: {detail}\n")
                 return
 
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = 0
+            length = self._content_length()
+            if length is None:
+                return
             raw = self.rfile.read(length) if length > 0 else b""
             content_type = self.headers.get("Content-Type") or ""
 
@@ -3832,6 +4050,27 @@ def make_request_handler(
 
             # Route the POST to the right handler.
             self._dispatch_write(path, form)
+
+        def _content_length(self) -> Optional[int]:
+            """The declared body size, or None after answering 400/413.
+            The cap is checked BEFORE reading, so a huge declared body is
+            never pulled into memory."""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._send(400, "text/plain", "400: bad Content-Length\n")
+                return None
+            if length < 0:
+                self._send(400, "text/plain", "400: bad Content-Length\n")
+                return None
+            if length > cfg.max_request_bytes:
+                self._send(
+                    413, "text/plain",
+                    f"413: body of {length} bytes is over "
+                    f"dashboard.max_request_bytes ({cfg.max_request_bytes})\n",
+                )
+                return None
+            return length
 
         def _dispatch_write(self, path: str, form: dict[str, Any]) -> None:
             # /config-tree/<section> — the new tree-shaped editor.
@@ -3973,13 +4212,29 @@ def make_request_handler(
             # ``rebuilt`` is the section dict (or list/scalar); the
             # paths the renderer emits are all prefixed with the section
             # name, so rebuilt looks like ``{section_name: <value>}``.
-            section_value = rebuilt.get(section_name) if isinstance(rebuilt, dict) else rebuilt
-            if section_value is None:
-                # Either the operator cleared every field, or the section
-                # was never present. Save an empty container so the validator
-                # sees an explicit shape rather than vanishing.
-                section_value = {}
+            if isinstance(rebuilt, dict):
+                if section_name not in rebuilt:
+                    # Nothing for this section came in (an empty or
+                    # hand-made POST). Saving {} would wipe the section.
+                    self._send(
+                        400, "text/plain; charset=utf-8",
+                        f"no fields for {section_name!r} were submitted; "
+                        f"nothing saved. Reload the page and save again.\n",
+                    )
+                    return
+                section_value = rebuilt[section_name]
+            else:
+                section_value = rebuilt
             base_mtime_ns = _extract_base_mtime_ns(form)
+            if base_mtime_ns is None:
+                # The page always sends the version it was drawn from. A
+                # save without it could silently overwrite a newer file.
+                self._send(
+                    400, "text/plain; charset=utf-8",
+                    "the form carries no __base_mtime_ns (the version of "
+                    "config.json it was drawn from); reload the page and save again.\n",
+                )
+                return
             ok, msg = write_config_section_atomic(
                 cfg, section_name, section_value,
                 expected_base_mtime_ns=base_mtime_ns,
@@ -4013,7 +4268,7 @@ def make_request_handler(
                 append_audit(
                     db_path=cfg.web_db_path, action="config_tree_save",
                     target=section_name,
-                    detail=json.dumps(section_value, default=str)[:4096],
+                    detail=json.dumps(_redact_secrets_for_audit(section_value), default=str)[:4096],
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -4162,13 +4417,14 @@ def make_request_handler(
             if not workspace:
                 self._send(400, "text/plain", "workspace required\n")
                 return
-            workspace_resolved = os.path.expanduser(workspace)
+            workspace_resolved = os.path.abspath(os.path.expanduser(workspace))
             if not os.path.isdir(workspace_resolved):
                 self._send(
                     400, "text/plain",
                     f"workspace not found: {workspace}\n",
                 )
                 return
+            workspace = workspace_resolved
 
             from harness.web_forms import PROMPTLESS_SUBCOMMANDS
             wants_prompt = subcommand not in PROMPTLESS_SUBCOMMANDS
@@ -4266,6 +4522,14 @@ def make_request_handler(
             if not session_id:
                 self._send(400, "text/plain", "resume_session_id required\n")
                 return
+            if not is_valid_session_id(session_id):
+                self._send(400, "text/plain", "not a valid session id\n")
+                return
+            if not os.path.isfile(os.path.join(
+                os.path.expanduser(cfg.log_dir), f"{session_id}.jsonl",
+            )):
+                self._send(404, "text/plain", f"no session {session_id}\n")
+                return
             # Workspace/prompt are optional; the resume CLI auto-detects
             # workspace from the checkpoint if omitted. The Resume-panel
             # inputs carry their own field names (``resume_workspace`` /
@@ -4276,18 +4540,35 @@ def make_request_handler(
             workspace = str(form.get("resume_workspace") or "").strip() or None
             prompt = str(form.get("resume_prompt") or "").strip() or None
             if workspace:
-                workspace_resolved = os.path.expanduser(workspace)
+                workspace_resolved = os.path.abspath(os.path.expanduser(workspace))
                 if not os.path.isdir(workspace_resolved):
                     self._send(
                         400, "text/plain",
                         f"workspace not found: {workspace}\n",
                     )
                     return
+                workspace = workspace_resolved
             if prompt and len(prompt) > _RUN_PROMPT_MAX_CHARS:
                 self._send(
                     400, "text/plain",
                     f"prompt too long ({len(prompt)} chars; "
                     f"max {_RUN_PROMPT_MAX_CHARS})\n",
+                )
+                return
+            reg = get_process_registry()
+            running = reg.get(session_id)
+            if running is not None and running.is_running:
+                self._send(409, "text/plain",
+                           f"session {session_id} is already running\n")
+                return
+            # Same one-run-per-workspace rule as a new run. Without a
+            # workspace override the CLI reads it from the checkpoint,
+            # so only the override can be reserved here.
+            if workspace and not reg.acquire_pending(workspace):
+                self._send(
+                    409, "text/plain",
+                    f"A run is already in progress for {workspace}. "
+                    f"Try again once that cycle completes.\n",
                 )
                 return
             try:
@@ -4298,15 +4579,20 @@ def make_request_handler(
             except Exception as exc:  # noqa: BLE001
                 self._send(500, "text/plain", f"resume spawn failed: {exc}\n")
                 return
+            finally:
+                if workspace:
+                    reg.release_pending(workspace)
             self.send_response(303)
             self.send_header("Location", f"/run/console/{wp.session_id}")
             self.end_headers()
 
         def _handle_wizard_setup(self, form: dict[str, Any]) -> None:
             """Phase 3: /home/wizard/setup — accept provider + API key,
-            write a minimal config.json plus a ~/.teane/env.sh sidecar,
-            then redirect back to /home (which will now render the
-            build step)."""
+            save the key to ~/.teane/env.sh and, if the config does not
+            already use that provider, route its models there, then
+            redirect back to /home (which will now render the build
+            step). The existing config is changed in place, never
+            replaced."""
             from harness.web_wizard import apply_wizard_choice
             provider = str(form.get("provider") or "").strip().lower()
             api_key = str(form.get("api_key") or "")
@@ -4392,6 +4678,23 @@ def make_request_handler(
                         f"could not create workspace {workspace!r}: {exc}\n",
                     )
                     return
+            try:
+                holds = sorted(
+                    e for e in os.listdir(workspace_resolved)
+                    if e != "product_spec" and not e.startswith(".")
+                )
+            except OSError:
+                holds = []
+            if holds:
+                self._send(
+                    409, "text/plain",
+                    f"{workspace} already holds files ({', '.join(holds[:5])}"
+                    f"{', ...' if len(holds) > 5 else ''}). A build deletes "
+                    f"them, and this page cannot ask you to confirm. Use an "
+                    f"empty folder, or start the build from the Run page and "
+                    f"choose to replace existing content.\n",
+                )
+                return
             reg = get_process_registry()
             if not reg.acquire_pending(workspace_resolved):
                 self._send(
@@ -4436,10 +4739,28 @@ def make_request_handler(
                     "name must match [A-Za-z0-9._-]{1,64}; got: " + name[:64] + "\n",
                 )
                 return
+            subcommand = str(form.get("subcommand") or "build").strip()
+            from harness.dashboard_runlike import is_valid_subcommand
+            if not is_valid_subcommand(subcommand):
+                self._send(400, "text/plain", f"unknown subcommand: {subcommand}\n")
+                return
             if not workspace or not fire_raw:
                 self._send(400, "text/plain", "workspace and fire_at_utc required\n")
                 return
-            if not prompt and not spec_file_path:
+            workspace = os.path.abspath(os.path.expanduser(workspace))
+            if not os.path.isdir(workspace):
+                self._send(400, "text/plain", f"workspace not found: {workspace}\n")
+                return
+            from harness.web_forms import PROMPTLESS_SUBCOMMANDS
+            wants_prompt = subcommand not in PROMPTLESS_SUBCOMMANDS
+            if prompt and len(prompt) > _RUN_PROMPT_MAX_CHARS:
+                self._send(
+                    400, "text/plain",
+                    f"prompt too long ({len(prompt)} chars; "
+                    f"max {_RUN_PROMPT_MAX_CHARS})\n",
+                )
+                return
+            if wants_prompt and not prompt and not spec_file_path:
                 self._send(
                     400, "text/plain",
                     "Provide a product requirement: either enter text or "
@@ -4453,6 +4774,13 @@ def make_request_handler(
                     fire_at = fire_at.replace(tzinfo=_tz.utc)
             except ValueError as exc:
                 self._send(400, "text/plain", f"fire_at_utc invalid: {exc}\n")
+                return
+            from datetime import timezone as _tz2
+            if fire_at <= _dt.now(_tz2.utc):
+                self._send(
+                    400, "text/plain",
+                    "fire_at_utc is in the past; pick a time after now (UTC).\n",
+                )
                 return
             # Block back-to-back schedules — two jobs landing on the same
             # daemon tick can race on the same workspace or saturate the
@@ -4475,12 +4803,12 @@ def make_request_handler(
                     f"Pick a time at least 10 minutes apart, e.g. {suggested}.\n",
                 )
                 return
-            extra_args, flag_errors = _collect_run_argv(form)
+            extra_args, flag_errors = _collect_run_argv(form, subcommand=subcommand)
             if flag_errors:
                 self._send(400, "text/plain",
                            "invalid run options:\n  - " + "\n  - ".join(flag_errors) + "\n")
                 return
-            if spec_file_path and prompt:
+            if wants_prompt and spec_file_path and prompt:
                 try:
                     _write_web_input_sidecar(workspace, prompt)
                 except OSError as exc:
@@ -4489,15 +4817,17 @@ def make_request_handler(
                 row_id = add_oneshot_job(
                     db_path=cfg.web_db_path, name=name,
                     fire_at_utc=fire_at, workspace=workspace,
-                    prompt=prompt or "(see product_spec/)",
+                    prompt=(prompt or "(see product_spec/)") if wants_prompt else "",
                     harness_args=extra_args,
+                    subcommand=subcommand,
                 )
             except Exception as exc:  # noqa: BLE001
                 self._send(500, "text/plain", f"enqueue failed: {exc}\n")
                 return
             try:
                 append_audit(db_path=cfg.web_db_path, action="run_schedule",
-                             target=str(row_id), detail=f"fire_at={fire_at.isoformat()}")
+                             target=str(row_id),
+                             detail=f"{subcommand} fire_at={fire_at.isoformat()}")
             except Exception:  # noqa: BLE001
                 pass
             self.send_response(303)
@@ -4654,13 +4984,11 @@ def make_request_handler(
             # directory in PATH (``./harness`` if cwd is in PATH, a
             # writable ~/bin entry) can't shadow our binary and gain RCE
             # in the dashboard's privilege. Audit §3.6.
-            import shutil as _shutil
-            harness_bin = _shutil.which("harness")
-            if not harness_bin or not os.path.isabs(harness_bin):
-                self._send(
-                    500, "text/plain",
-                    "harness CLI not found on PATH; cannot purge.\n",
-                )
+            from harness.dashboard_runlike import resolve_binary
+            try:
+                harness_bin = resolve_binary()
+            except FileNotFoundError as exc:
+                self._send(500, "text/plain", f"cannot purge: {exc}\n")
                 return
             argv = [harness_bin, "purge", "--session-id", session_id]
             try:
@@ -4774,6 +5102,7 @@ def make_request_handler(
                 "workspace": str(form.get("workspace") or "").strip(),
                 "prompt": str(form.get("prompt") or ""),
                 "enabled": form.get("enabled") in ("on", "true", "1", True),
+                "subcommand": str(form.get("subcommand") or "test").strip(),
             }
             ok, msg = add_schedule_job_to_config(cfg, job=job)
             if not ok:
@@ -4792,35 +5121,39 @@ def make_request_handler(
         # other side) ------------------------------------------------------
 
         def _handle_hitl_webhook(self, parsed_url: urllib.parse.ParseResult) -> None:
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = 0
+            # The harness never sends an Origin header; a browser always
+            # does. A page cannot be allowed to post here.
+            if self.headers.get("Origin") is not None:
+                self._send(403, "text/plain", "403 hitl webhook is not for browsers\n")
+                return
+            length = self._content_length()
+            if length is None:
+                return
             raw = self.rfile.read(length) if length > 0 else b""
-            # Optional shared-secret check. The harness's HttpChannel signs
-            # the body with it; another client may send the secret itself.
+            # Shared secret, always required (see make_request_handler).
+            # The harness's HttpChannel signs the body with it; another
+            # client may send the secret itself.
             secret_required = cfg.hitl_webhook_secret
-            if secret_required:
-                qs = urllib.parse.parse_qs(parsed_url.query)
-                provided = (
-                    self.headers.get("X-HITL-Secret")
-                    or (qs.get("secret") or [""])[0]
-                )
-                signature = "sha256=" + hmac.new(
-                    secret_required.encode("utf-8"), raw, "sha256").hexdigest()
-                if not (
-                    (provided and hmac.compare_digest(
-                        provided.encode("utf-8"), secret_required.encode("utf-8")))
-                    or hmac.compare_digest(
-                        (self.headers.get("X-Harness-Signature") or "").encode("utf-8"),
-                        signature.encode("utf-8"))
-                ):
-                    self._send(401, "text/plain", "401 hitl webhook secret mismatch\n")
-                    return
+            qs = urllib.parse.parse_qs(parsed_url.query)
+            provided = (
+                self.headers.get("X-HITL-Secret")
+                or (qs.get("secret") or [""])[0]
+            )
+            signature = "sha256=" + hmac.new(
+                secret_required.encode("utf-8"), raw, "sha256").hexdigest()
+            if not (
+                (provided and _ct_equal(provided, secret_required))
+                or _ct_equal(self.headers.get("X-Harness-Signature") or "", signature)
+            ):
+                self._send(401, "text/plain", "401 hitl webhook secret mismatch\n")
+                return
             try:
                 prompt = json.loads(raw.decode("utf-8")) if raw else {}
             except (ValueError, UnicodeDecodeError):
                 prompt = {"raw": raw.decode("utf-8", errors="replace")}
+            if not isinstance(prompt, dict):
+                self._send(400, "text/plain", "400 hitl webhook body must be a JSON object\n")
+                return
             qs = urllib.parse.parse_qs(parsed_url.query)
             session_id = (qs.get("session") or [""])[0] or str(prompt.get("session_id") or "unknown")
             import uuid as _uuid
@@ -4907,7 +5240,8 @@ def start_server(
     compatibility (the threat model there is local-account-only).
     """
     host_lower = (cfg.host or "").strip().lower()
-    loopback = host_lower in ("127.0.0.1", "::1", "localhost", "")
+    # "" binds every interface, so it is NOT loopback.
+    loopback = host_lower in ("127.0.0.1", "::1", "localhost")
     allow_unauth = bool(getattr(cfg, "allow_unauthenticated_bind", False))
     if not loopback and not cfg.token_env and not allow_unauth:
         raise RuntimeError(
@@ -4976,6 +5310,7 @@ from harness.web_state import (  # noqa: E402  (intentional late import)
     find_oneshot_jobs_near,
     get_hitl_queue,
     get_process_registry,
+    is_valid_session_id,
     list_pending_oneshot_jobs,
     list_run_presets,
     pending_chat_notes,
@@ -5014,6 +5349,54 @@ def resolve_csrf_token(cfg: DashboardConfig) -> Optional[str]:
     return _secrets.token_hex(32)
 
 
+_LOOPBACK_HOST_NAMES = ("127.0.0.1", "localhost", "::1")
+
+
+def _host_name_of(host_header: Optional[str]) -> str:
+    """The host name in a ``Host`` header, lower-cased, without port:
+    ``example.com:80`` -> ``example.com``, ``[::1]:8729`` -> ``::1``."""
+    value = (host_header or "").strip().lower()
+    if value.startswith("["):
+        end = value.find("]")
+        return value[1:end] if end > 0 else value
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+def host_header_allowed(cfg: "DashboardConfig", host_header: Optional[str],
+                        *, has_token: bool) -> bool:
+    """Whether a request's ``Host`` header names this server.
+
+    Only enforced while the server has no bearer token and is not on an
+    opted-in exposed bind: that is the setup a DNS-rebinding page can
+    reach. The allowed names are the loopback names, the bind host, and
+    ``dashboard.allowed_hosts``.
+    """
+    if has_token or cfg.allow_unauthenticated_bind:
+        return True
+    name = _host_name_of(host_header)
+    if not name:
+        return False
+    allowed = set(_LOOPBACK_HOST_NAMES)
+    bind = (cfg.host or "").strip().lower()
+    if bind and bind not in ("0.0.0.0", "::"):
+        allowed.add(bind)
+    allowed.update(h.lower() for h in cfg.allowed_hosts)
+    return name in allowed
+
+
+def origin_allowed(origin: Optional[str], host_header: Optional[str]) -> bool:
+    """A browser sends ``Origin`` on cross-site and on same-site POSTs.
+    When it is there it must be this server's own address. No ``Origin``
+    (curl, the harness) is fine: it is not a browser acting for a page."""
+    if origin is None:
+        return True
+    try:
+        netloc = urllib.parse.urlparse(origin).netloc.lower()
+    except ValueError:
+        return False
+    return bool(netloc) and netloc == (host_header or "").strip().lower()
+
+
 def check_csrf(
     expected_token: Optional[str], header_value: Optional[str],
     cookie_value: Optional[str],
@@ -5027,8 +5410,8 @@ def check_csrf(
         return AuthOutcome(ok=False, detail="missing X-CSRF-Token header")
     if not cookie_value:
         return AuthOutcome(ok=False, detail="missing csrf cookie")
-    if not (hmac.compare_digest(header_value, expected_token)
-            and hmac.compare_digest(cookie_value, expected_token)):
+    if not (_ct_equal(header_value, expected_token)
+            and _ct_equal(cookie_value, expected_token)):
         return AuthOutcome(ok=False, detail="csrf token mismatch")
     return AuthOutcome(ok=True, detail="ok")
 
@@ -5079,6 +5462,31 @@ def config_file_mtime_ns(cfg: DashboardConfig) -> Optional[int]:
 CONFIG_STALE_MARKER = "__config_stale__"
 
 
+# One writer at a time for config.json. Every save reads the file,
+# changes one section and writes it back; two overlapping saves used to
+# share one ``.tmp`` file and could leave config.json unparseable, or
+# start from the same old text and lose one of the changes. Re-entrant so
+# a caller that reads-then-writes can hold it across both.
+_CONFIG_WRITE_LOCK = threading.RLock()
+
+
+def _write_text_atomic(path: str, text: str) -> None:
+    """Write ``text`` to ``path`` through a temp file of its own, so
+    overlapping writers never share one."""
+    import uuid as _uuid
+    tmp = f"{path}.{os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def write_config_section_atomic(
     cfg: DashboardConfig, section: str, new_section_value: Any,
     *,
@@ -5094,46 +5502,44 @@ def write_config_section_atomic(
     rewritten the file since the operator opened the page, and we
     refuse the save with a message prefixed by :data:`CONFIG_STALE_MARKER`
     so the caller can surface a "reload to see latest values" banner
-    instead of a generic validation error."""
-    path = _config_file_path(cfg)
-    if not os.path.isfile(path):
-        return False, f"config file not found at {path}"
-    if expected_base_mtime_ns is not None:
+    instead of a generic validation error.
+
+    Runs under :data:`_CONFIG_WRITE_LOCK`, so the stale check, the read
+    and the write cannot interleave with another save."""
+    with _CONFIG_WRITE_LOCK:
+        path = _config_file_path(cfg)
+        if not os.path.isfile(path):
+            return False, f"config file not found at {path}"
+        if expected_base_mtime_ns is not None:
+            try:
+                current_mtime_ns = os.stat(path).st_mtime_ns
+            except OSError as exc:
+                return False, f"could not stat config: {exc}"
+            if current_mtime_ns != expected_base_mtime_ns:
+                return False, (
+                    f"{CONFIG_STALE_MARKER} config.json was modified outside "
+                    f"this browser tab since the page was loaded. Reload to "
+                    f"see the current values, then re-apply your edits."
+                )
         try:
-            current_mtime_ns = os.stat(path).st_mtime_ns
+            with open(path, "r", encoding="utf-8") as f:
+                full = json.load(f)
+        except (OSError, ValueError) as exc:
+            return False, f"could not read existing config: {exc}"
+        if not isinstance(full, dict):
+            return False, "existing config is not a JSON object"
+        full[section] = new_section_value
+        # Strict validation BEFORE writing.
+        try:
+            from harness.cli import validate_config_strict, _strip_comments
+            validate_config_strict(_strip_comments(dict(full)), source=path)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"validation failed: {exc}"
+        try:
+            _write_text_atomic(path, json.dumps(full, indent=4) + "\n")
         except OSError as exc:
-            return False, f"could not stat config: {exc}"
-        if current_mtime_ns != expected_base_mtime_ns:
-            return False, (
-                f"{CONFIG_STALE_MARKER} config.json was modified outside "
-                f"this browser tab since the page was loaded. Reload to "
-                f"see the current values, then re-apply your edits."
-            )
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            full = json.load(f)
-    except (OSError, ValueError) as exc:
-        return False, f"could not read existing config: {exc}"
-    full[section] = new_section_value
-    # Strict validation BEFORE writing.
-    try:
-        from harness.cli import validate_config_strict, _strip_comments
-        validate_config_strict(_strip_comments(dict(full)), source=path)
-    except Exception as exc:  # noqa: BLE001
-        return False, f"validation failed: {exc}"
-    tmp = path + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(full, f, indent=4)
-            f.write("\n")
-        os.replace(tmp, path)
-    except OSError as exc:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        return False, f"write failed: {exc}"
-    return True, "ok"
+            return False, f"write failed: {exc}"
+        return True, "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -5150,16 +5556,9 @@ def write_memory_file(
     mem_dir = os.path.expanduser(cfg.memory_dir)
     os.makedirs(mem_dir, exist_ok=True)
     path = os.path.join(mem_dir, name)
-    tmp = path + ".tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.replace(tmp, path)
+        _write_text_atomic(path, content)
     except OSError as exc:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
         return False, f"write failed: {exc}"
     return True, path
 
@@ -5182,63 +5581,25 @@ def add_schedule_job_to_config(
         return False, "job name required"
     if not job.get("workspace"):
         return False, "workspace required"
-    full = read_config_file(cfg)
-    schedule_section = dict(full.get("schedule") or {})
-    jobs = list(schedule_section.get("jobs") or [])
-    # Replace by name; preserves ordering for unchanged jobs.
-    jobs = [j for j in jobs if isinstance(j, dict) and j.get("name") != job["name"]]
-    jobs.append(job)
-    schedule_section["jobs"] = jobs
-    return write_config_section_atomic(cfg, "schedule", schedule_section)
-
-
-def remove_schedule_job_from_config(
-    cfg: DashboardConfig, name: str,
-) -> tuple[bool, str]:
-    full = read_config_file(cfg)
-    schedule_section = dict(full.get("schedule") or {})
-    jobs = [
-        j for j in (schedule_section.get("jobs") or [])
-        if isinstance(j, dict) and j.get("name") != name
-    ]
-    schedule_section["jobs"] = jobs
-    return write_config_section_atomic(cfg, "schedule", schedule_section)
+    from harness.web_forms import RUN_SUBCOMMANDS
+    if str(job.get("subcommand") or "build") not in RUN_SUBCOMMANDS:
+        return False, f"subcommand must be one of {list(RUN_SUBCOMMANDS)}"
+    # Read, change and write under one lock: two saves at once must not
+    # both start from the same old file and lose one of the changes.
+    with _CONFIG_WRITE_LOCK:
+        full = read_config_file(cfg)
+        schedule_section = dict(full.get("schedule") or {})
+        jobs = list(schedule_section.get("jobs") or [])
+        # Replace by name; preserves ordering for unchanged jobs.
+        jobs = [j for j in jobs if isinstance(j, dict) and j.get("name") != job["name"]]
+        jobs.append(job)
+        schedule_section["jobs"] = jobs
+        return write_config_section_atomic(cfg, "schedule", schedule_section)
 
 
 # ---------------------------------------------------------------------------
 # Subprocess management (Tier C — Run now)
 # ---------------------------------------------------------------------------
-
-def spawn_harness_run(
-    cfg: DashboardConfig,
-    *,
-    workspace: str,
-    prompt: str,
-    extra_args: Optional[list[str]] = None,
-    harness_binary: str = "harness",
-) -> WebProcess:
-    """Deprecated thin shim — delegates to
-    :func:`harness.dashboard_runlike.spawn_harness_subcommand` with
-    ``subcommand="build"``.
-
-    The legacy ``teane run`` subparser no longer exists; ``build`` is
-    the closest historical analogue (greenfield, destructive). New
-    callers should invoke ``spawn_harness_subcommand`` directly so they
-    can pick the right subcommand for the operator's intent.
-    """
-    import warnings
-    warnings.warn(
-        "spawn_harness_run is deprecated; "
-        "use harness.dashboard_runlike.spawn_harness_subcommand",
-        DeprecationWarning, stacklevel=2,
-    )
-    from harness.dashboard_runlike import spawn_harness_subcommand
-    return spawn_harness_subcommand(
-        cfg, subcommand="build",
-        workspace=workspace, prompt=prompt,
-        extra_args=extra_args, harness_binary=harness_binary,
-    )
-
 
 def spawn_harness_resume(
     cfg: DashboardConfig,
@@ -5247,10 +5608,11 @@ def spawn_harness_resume(
     workspace: Optional[str] = None,
     prompt: Optional[str] = None,
     extra_args: Optional[list[str]] = None,
-    harness_binary: str = "harness",
+    harness_binary: str = "teane",
 ) -> WebProcess:
     """Spawn a ``teane resume --session-id <id>`` subprocess for an
-    existing checkpointed session. Mirrors :func:`spawn_harness_run`'s
+    existing checkpointed session. Mirrors
+    :func:`harness.dashboard_runlike.spawn_harness_subcommand`'s
     registry / log-tail / HITL webhook wiring so the dashboard tracks
     the resumed session the same way it tracks a fresh one.
 
@@ -5258,20 +5620,23 @@ def spawn_harness_resume(
     checkpoint if omitted. ``prompt`` is optional and, when provided,
     appended to the resumed conversation.
 
-    ``harness_binary`` is resolved via :func:`shutil.which` to an absolute
-    path so a writable directory earlier in PATH can't shadow the binary
-    (audit §3.6).
+    ``harness_binary`` goes through
+    :func:`harness.dashboard_runlike.resolve_binary`.
     """
-    import shutil as _shutil
     import subprocess as _sub
+
+    from harness.dashboard_runlike import resolve_binary
 
     if not session_id:
         raise ValueError("session_id is required for resume")
+    if not is_valid_session_id(session_id):
+        # The id becomes a file name under the log directory and an
+        # argv value, so a path separator or a leading "-" is refused.
+        raise ValueError(f"not a valid session id: {session_id[:80]!r}")
 
-    if not os.path.isabs(harness_binary):
-        resolved = _shutil.which(harness_binary)
-        if resolved and os.path.isabs(resolved):
-            harness_binary = resolved
+    harness_binary = resolve_binary(harness_binary)
+    if workspace:
+        workspace = os.path.abspath(os.path.expanduser(workspace))
 
     log_dir = os.path.expanduser(cfg.log_dir)
     os.makedirs(log_dir, exist_ok=True)
@@ -5280,6 +5645,7 @@ def spawn_harness_resume(
     # again in the dashboard's session list.
     log_path = os.path.join(log_dir, f"{session_id}.jsonl")
     # Ensure the log file exists so the SSE tail can attach immediately.
+    created_log = not os.path.exists(log_path)
     open(log_path, "a", encoding="utf-8").close()
 
     argv: list[str] = [harness_binary, "resume", "--session-id", session_id]
@@ -5300,13 +5666,15 @@ def spawn_harness_resume(
         str(float(cfg.hitl_webhook_timeout_seconds or 600.0) + 30.0),
     )
 
-    # See spawn_harness_run for why we close the parent FD after Popen.
+    # Close the parent's copy of the stdout FD after Popen (the child
+    # holds its own), so the dashboard leaks no FD per resumed run.
     stdout_fh = open(log_path + ".stdout", "ab")
     proc_ok = False
     try:
         try:
             proc = _sub.Popen(
                 argv,
+                stdin=_sub.DEVNULL,
                 stdout=stdout_fh,
                 stderr=_sub.STDOUT,
                 env=env,
@@ -5317,10 +5685,16 @@ def spawn_harness_resume(
             stdout_fh.close()
     finally:
         if not proc_ok:
-            try:
-                os.unlink(log_path + ".stdout")
-            except OSError:
-                pass
+            # Drop what this call created; an existing session's log is
+            # left alone.
+            leftovers = [log_path + ".stdout"]
+            if created_log:
+                leftovers.append(log_path)
+            for leftover in leftovers:
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
     spawn_pgid: Optional[int] = None
     if hasattr(os, "getpgid"):
         try:
@@ -5408,16 +5782,86 @@ def cancel_session(session_id: str) -> bool:
 # SSE event stream (Tier C)
 # ---------------------------------------------------------------------------
 
+def _read_complete_lines(path: str, pos: int) -> tuple[list[str], int]:
+    """Lines of ``path`` from byte ``pos`` that are finished (end in a
+    newline), and the position after the last of them.
+
+    The writer appends while we read, so the last line may be half
+    written. Consuming it would lose that event (the half parses as
+    nothing and the position has already moved past it); it is left for
+    the next pass. A file shorter than ``pos`` was rotated or truncated:
+    start again from the top."""
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if size < pos:
+                pos = 0
+            f.seek(pos)
+            data = f.read()
+    except OSError:
+        return [], pos
+    end = data.rfind(b"\n")
+    if end < 0:
+        return [], pos
+    chunk = data[:end + 1]
+    return (
+        [ln.decode("utf-8", errors="replace") for ln in chunk.splitlines()],
+        pos + len(chunk),
+    )
+
+
+def _start_offset_of_last_lines(path: str, count: int) -> int:
+    """Byte offset where the last ``count`` complete lines of ``path``
+    begin (0 when the file has fewer); ``count`` 0 gives the end of the
+    last complete line. A viewer joining a long-running session shows its
+    recent past, not a replay of everything."""
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            seen = 0                    # newlines found, counting back
+            end = size
+            block = 64 * 1024
+            while end > 0:
+                start = max(0, end - block)
+                f.seek(start)
+                data = f.read(end - start)
+                i = len(data)
+                while True:
+                    i = data.rfind(b"\n", 0, i)
+                    if i < 0:
+                        break
+                    seen += 1
+                    if seen == max(0, count) + 1:
+                        return start + i + 1
+                end = start
+    except OSError:
+        return 0
+    return 0
+
+
+def _registry_entry_for(path_matches) -> Optional[Any]:
+    try:
+        for proc in get_process_registry().list_all():
+            if path_matches(proc):
+                return proc
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def tail_session_events(
     log_path: str, *,
-    max_lines: int = 5000,
+    replay_lines: int = 200,
     poll_interval: float = 0.5,
     follow: bool = True,
     idle_polls_before_giveup: int = 600,
 ) -> Iterator[dict[str, Any]]:
     """Generator that yields decoded JSON event lines as they appear in
-    the log file. Stops when ``follow`` is False and we hit EOF, or
-    when the caller breaks out.
+    the log file. Starts ``replay_lines`` lines before the end (the whole
+    file when ``follow`` is False), so a browser that connects to a long
+    run, or reconnects after a drop, is shown the recent past rather than
+    a replay of everything. Stops when ``follow`` is False and we hit EOF,
+    or when the caller breaks out.
 
     Idle-watchdog (audit §1.7): if ``idle_polls_before_giveup`` consecutive
     poll cycles pass with NO new bytes AND no matching live entry in the
@@ -5426,113 +5870,74 @@ def tail_session_events(
     entry and spin forever — one leaked ``ThreadingMixIn`` worker per
     stale browser tab.
     """
-    pos = 0
-    yielded = 0
+    pos = _start_offset_of_last_lines(log_path, replay_lines) if follow else 0
     idle_polls = 0
     while True:
-        produced_this_pass = False
-        try:
-            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                f.seek(pos)
-                line = f.readline()
-                while line:
-                    pos = f.tell()
-                    if line.strip():
-                        evt = _safe_json(line)
-                        if evt is not None:
-                            yield evt
-                            produced_this_pass = True
-                            yielded += 1
-                            if yielded >= max_lines:
-                                return
-                    line = f.readline()
-        except OSError:
-            pass
+        lines, pos = _read_complete_lines(log_path, pos)
+        produced = False
+        for line in lines:
+            evt = _safe_json(line) if line.strip() else None
+            if evt is not None:
+                produced = True
+                yield evt
         if not follow:
             return
         time.sleep(poll_interval)
-        # Heuristic shutdown: if the process for this log is gone +
-        # terminated, stop following after one more pass.
-        registry_match: Optional[Any] = None
-        try:
-            reg = get_process_registry()
-            for proc in reg.list_all():
-                if proc.log_path == log_path:
-                    registry_match = proc
-                    if not proc.is_running:
-                        # Drain remaining and exit.
-                        try:
-                            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                                f.seek(pos)
-                                for tail_line in f:
-                                    evt = _safe_json(tail_line)
-                                    if evt is not None:
-                                        yield evt
-                        except OSError:
-                            pass
-                        return
-                    break
-        except Exception:  # noqa: BLE001
-            pass
-        # Idle-watchdog accounting. Reset whenever we produced a line
-        # OR a matching registry entry exists (run hasn't been pruned).
-        if produced_this_pass or registry_match is not None:
+        proc = _registry_entry_for(lambda p: p.log_path == log_path)
+        if proc is not None and not proc.is_running:
+            # Drain what was written since the last pass, then finish.
+            lines, pos = _read_complete_lines(log_path, pos)
+            for line in lines:
+                evt = _safe_json(line) if line.strip() else None
+                if evt is not None:
+                    yield evt
+            return
+        if produced or proc is not None:
             idle_polls = 0
         else:
             idle_polls += 1
             if idle_polls >= idle_polls_before_giveup:
-                # No new bytes for ~ idle_polls × poll_interval AND the
-                # registry no longer knows about this run — assume the
-                # operator's tab is stale and stop following.
                 return
 
 
 def tail_session_stdout(
     stdout_path: str, *,
-    max_lines: int = 5000,
+    replay_lines: int = 200,
     poll_interval: float = 0.5,
     follow: bool = True,
+    idle_polls_before_giveup: int = 600,
 ) -> Iterator[dict[str, Any]]:
     """Generator that yields raw stdout/stderr lines as they appear in
     the harness subprocess's combined stdout file. Each yield is a dict
     ``{"text": <line>}`` so the SSE framing stays uniform with
-    ``tail_session_events``. Stops when ``follow`` is False and we hit
-    EOF, or when the registered subprocess for this log has exited."""
-    pos = 0
-    yielded = 0
+    ``tail_session_events``. Same start point, partial-line handling and
+    idle watchdog as ``tail_session_events``; also stops when the
+    registered subprocess for this log has exited."""
+    pos = _start_offset_of_last_lines(stdout_path, replay_lines) if follow else 0
+    idle_polls = 0
     while True:
-        try:
-            with open(stdout_path, "r", encoding="utf-8", errors="replace") as f:
-                f.seek(pos)
-                line = f.readline()
-                while line:
-                    pos = f.tell()
-                    text = line.rstrip("\n")
-                    yield {"text": text}
-                    yielded += 1
-                    if yielded >= max_lines:
-                        return
-                    line = f.readline()
-        except OSError:
-            pass
+        lines, pos = _read_complete_lines(stdout_path, pos)
+        for line in lines:
+            yield {"text": line}
         if not follow:
             return
         time.sleep(poll_interval)
-        try:
-            reg = get_process_registry()
-            for proc in reg.list_all():
-                if (proc.log_path and proc.log_path + ".stdout" == stdout_path
-                        and not proc.is_running):
-                    try:
-                        with open(stdout_path, "r", encoding="utf-8", errors="replace") as f:
-                            f.seek(pos)
-                            for tail_line in f:
-                                yield {"text": tail_line.rstrip("\n")}
-                    except OSError:
-                        pass
-                    return
-        except Exception:  # noqa: BLE001
-            pass
+
+        def _mine(p: Any) -> bool:
+            return bool(p.log_path) and p.log_path + ".stdout" == stdout_path
+
+        proc = _registry_entry_for(_mine)
+        if proc is not None and not proc.is_running:
+            lines, pos = _read_complete_lines(stdout_path, pos)
+            for line in lines:
+                yield {"text": line}
+            return
+        if lines or proc is not None:
+            idle_polls = 0
+        else:
+            idle_polls += 1
+            if idle_polls >= idle_polls_before_giveup:
+                return
 
 
 import time  # noqa: E402  # imported here to keep section local
@@ -5541,31 +5946,6 @@ import time  # noqa: E402  # imported here to keep section local
 # ---------------------------------------------------------------------------
 # Render — config view + edit form (Tier A + B)
 # ---------------------------------------------------------------------------
-
-def _render_config_index(cfg: DashboardConfig) -> str:
-    from harness.web_forms import all_sections
-    current = read_config_file(cfg)
-    sections = all_sections(current_config=current)
-    rows = []
-    for s in sections:
-        link = f"<a href='/config/{_esc(s.section)}'>{_esc(s.section)}</a>"
-        count = len(s.fields)
-        rows.append(
-            f"<tr><td>{link}</td><td>{count} field(s)</td>"
-            f"<td>{('editable' if cfg.writes_enabled else 'view only')}</td></tr>"
-        )
-    write_state = (
-        "Writes are <strong>enabled</strong>. Forms can save changes."
-        if cfg.writes_enabled else
-        "Writes are disabled by <code>dashboard.writes_enabled: false</code> "
-        "in <code>config.json</code>."
-    )
-    return (
-        f"<div class='card'><p>{write_state}</p></div>"
-        "<table><tr><th>section</th><th>fields</th><th>mode</th></tr>"
-        + "".join(rows) + "</table>"
-    )
-
 
 def _render_field_input(f: Any, error: str = "") -> str:
     from harness.web_forms import (
@@ -5705,44 +6085,6 @@ def _render_progress_warn_badge(log_path: str) -> str:
     )
 
 
-def _render_live(cfg: DashboardConfig) -> str:
-    reg = get_process_registry()
-    live = reg.list_running()
-    recent = [p for p in reg.list_all() if not p.is_running][:10]
-    rows = []
-    for p in live:
-        warn_badge = _render_progress_warn_badge(p.log_path or "")
-        rows.append(
-            f"<tr><td><a href='/sessions/{_esc(p.session_id)}'>{_esc(p.session_id)}</a></td>"
-            f"<td>{_esc(p.workspace_path)}</td>"
-            f"<td>{_esc(p.prompt[:80])}</td>"
-            f"<td><span class='ok'>running</span> {warn_badge}</td>"
-            f"<td>"
-            f"<form method='post' action='/sessions/{_esc(p.session_id)}/cancel' style='display:inline'>"
-            f"<input type='hidden' name='csrf_token' value=''>"
-            f"<button>Cancel</button></form></td></tr>"
-        )
-    for p in recent:
-        cls = "ok" if p.exit_code == 0 else "fail"
-        status = "success" if p.exit_code == 0 else f"exit {p.exit_code}"
-        rows.append(
-            f"<tr><td><a href='/sessions/{_esc(p.session_id)}'>{_esc(p.session_id)}</a></td>"
-            f"<td>{_esc(p.workspace_path)}</td>"
-            f"<td>{_esc(p.prompt[:80])}</td>"
-            f"<td class='{cls}'>{status}</td><td>—</td></tr>"
-        )
-    table = (
-        "<table><tr><th>session</th><th>workspace</th><th>prompt</th>"
-        "<th>status</th><th>actions</th></tr>"
-        + "".join(rows) + "</table>"
-    ) if rows else "<p class='muted'>No runs in flight.</p>"
-    new_run_button = (
-        "<p><a href='/run/new'><button>+ New run</button></a></p>"
-        if cfg.writes_enabled else ""
-    )
-    return new_run_button + table
-
-
 def _render_memory_edit(cfg: DashboardConfig, name: str, csrf_token: Optional[str], flash: str = "") -> tuple[int, str]:
     content = read_memory_file(cfg, name)
     if content is None:
@@ -5760,38 +6102,6 @@ def _render_memory_edit(cfg: DashboardConfig, name: str, csrf_token: Optional[st
     else:
         body = f"<div class='card'><h3>{_esc(name)}</h3><pre>{html.escape(content)}</pre></div>"
     return 200, body
-
-
-def _render_run_new(cfg: DashboardConfig, csrf_token: Optional[str], flash: str = "") -> str:
-    if not cfg.writes_enabled or csrf_token is None:
-        return (
-            "<p class='muted'>Writes are disabled by "
-            "<code>dashboard.writes_enabled: false</code> in "
-            "<code>config.json</code>; cannot start runs from the web.</p>"
-        )
-    flash_html = f"<div class='card ok'>{html.escape(flash)}</div>" if flash else ""
-    return (
-        f"{flash_html}"
-        "<form method='post' action='/run/now'>"
-        f"<input type='hidden' name='csrf_token' value='{html.escape(csrf_token)}'>"
-        "<div class='card'><h3>Start a run</h3>"
-        "<label>Workspace path<br><input type='text' name='workspace' style='width:80%' required></label><br><br>"
-        "<label>Prompt<br><textarea name='prompt' rows='4' cols='80' required></textarea></label><br><br>"
-        "<label>Extra args (space-separated)<br>"
-        "<input type='text' name='extra_args' placeholder='--new-build false --allow-network true' style='width:80%'></label>"
-        "<p><button type='submit'>Run now</button></p></div></form>"
-        "<form method='post' action='/run/schedule'>"
-        f"<input type='hidden' name='csrf_token' value='{html.escape(csrf_token)}'>"
-        "<div class='card'><h3>Schedule for later</h3>"
-        "<label>Workspace path<br><input type='text' name='workspace' style='width:80%' required></label><br><br>"
-        "<label>Prompt<br><textarea name='prompt' rows='4' cols='80' required></textarea></label><br><br>"
-        "<label>Fire at (UTC, ISO8601 e.g. 2026-06-20T03:00:00Z)<br>"
-        "<input type='text' name='fire_at_utc' placeholder='2026-06-20T03:00:00Z' required></label><br><br>"
-        "<label>Job name<br><input type='text' name='name' placeholder='nightly retest'></label><br><br>"
-        "<label>Extra args (space-separated)<br>"
-        "<input type='text' name='extra_args' style='width:80%'></label>"
-        "<p><button type='submit'>Schedule</button></p></div></form>"
-    )
 
 
 _HITL_TYPE_HEADLINE: dict[str, str] = {
@@ -6378,6 +6688,18 @@ def _process_is_running(session_id: str) -> bool:
     return False
 
 
+def _log_is_live(cfg: DashboardConfig, log_path: str) -> bool:
+    """A run this dashboard did not start (a CLI run) is still going when
+    its log is being written to and has no ``session_end``. Without this
+    the page told the operator a live run was "killed externally" and
+    offered a Resume form for it, which would start a second writer."""
+    try:
+        age = time.time() - os.path.getmtime(log_path)
+    except OSError:
+        return False
+    return age <= cfg.live_log_window_seconds and _last_event_name(log_path) != "session_end"
+
+
 def _render_session_end_card(
     cfg: DashboardConfig, session_id: str, log_path: str,
 ) -> str:
@@ -6388,7 +6710,7 @@ def _render_session_end_card(
         STATUS_OK, STATUS_CRASHED, STATUS_KILLED, STATUS_RUNNING,
         explain_session_end,
     )
-    if _process_is_running(session_id):
+    if _process_is_running(session_id) or _log_is_live(cfg, log_path):
         return ""
     events = _read_session_events_tail(cfg, session_id)
     stderr_tail = _session_stderr_tail(cfg, session_id)
@@ -6696,8 +7018,11 @@ _SUBCOMMAND_LABELS = {
 
 def _render_run_subcommand_page(
     cfg: DashboardConfig, subcommand: str, *, prereq_warning: str = "",
+    prefill: Optional[dict[str, Any]] = None,
 ) -> str:
-    """Render the focused single-subcommand Run form.
+    """Render the focused single-subcommand Run form. ``prefill`` holds
+    ``workspace``, ``prompt`` and ``harness_args`` to start the form with
+    (a saved preset, or ``?workspace=``).
 
     ``subcommand`` ∈ {build, patch, deploy, test, audit}.
     """
@@ -6711,7 +7036,11 @@ def _render_run_subcommand_page(
         )
     csrf_token = resolve_csrf_token(cfg) or ""
     label, blurb = _SUBCOMMAND_LABELS.get(subcommand, (subcommand.title(), ""))
-    flag_rows = _render_run_flag_rows(subcommand)
+    prefill = prefill or {}
+    from harness.web_forms import form_values_from_argv
+    flag_rows = _render_run_flag_rows(
+        subcommand, form_values_from_argv(subcommand, list(prefill.get("harness_args") or [])),
+    )
     flag_table_html = (
         "<fieldset class='field-group'>"
         "<legend class='bx--label'>Run options</legend>"
@@ -6730,13 +7059,16 @@ def _render_run_subcommand_page(
             "<div class='field'>"
             "<label class='bx--label' for='prompt'>Product Requirement</label>"
             "<textarea class='bx--text-area' id='prompt' name='prompt' rows='4' "
-            "placeholder='Enter the engineering task description (required unless a spec file is uploaded).'></textarea>"
+            "placeholder='Enter the engineering task description (required unless a spec file is uploaded).'>"
+            + html.escape(str(prefill.get("prompt") or "")) + "</textarea>"
             "</div>"
         )
 
     warning_html = ""
+    if prefill.get("notice"):
+        warning_html += f"<div class='card'><p class='muted'>{_esc(prefill['notice'])}</p></div>"
     if prereq_warning:
-        warning_html = (
+        warning_html += (
             "<div class='card hitl-alert'>"
             f"<p><strong>Prerequisite not met:</strong> {_esc(prereq_warning)}</p>"
             "<p><a href='/run/deploy'>Go to deploy</a></p>"
@@ -6753,7 +7085,7 @@ def _render_run_subcommand_page(
     <div class='field'>
       <label class='bx--label' for='workspace'>Workspace path</label>
       <input class='bx--text-input' id='workspace' name='workspace' type='text'
-             placeholder='/path/to/repo' required>
+             placeholder='/path/to/repo' value='{html.escape(str(prefill.get("workspace") or ""), quote=True)}' required>
     </div>
     {prompt_html}
     {flag_table_html}
@@ -6763,7 +7095,7 @@ def _render_run_subcommand_page(
       <a href='/run/presets'>/run/presets</a> later. Re-using an existing
       name overwrites that preset.</p>
       <input class='bx--text-input' name='preset_name' type='text'
-             placeholder='nightly-retest'>
+             placeholder='nightly-retest' value='{html.escape(str(prefill.get("preset_name") or ""), quote=True)}'>
     </fieldset>
     <div class='actions'>
       <button class='bx--btn bx--btn--primary' type='submit'>{_icon("play")}Run {_esc(label)}</button>
@@ -6853,27 +7185,6 @@ def _render_run_presets_page(
     )
 
 
-def _render_run_index(cfg: DashboardConfig) -> str:
-    """Landing page listing the five run-like subcommands as cards.
-
-    Each card links to the focused per-subcommand page. Operators
-    looking for the historical resume / schedule UI still use
-    ``/run``'s rich page directly — this index is for picking the
-    intent first.
-    """
-    cards: list[str] = []
-    for sub in ("build", "patch", "deploy", "test", "audit"):
-        label, blurb = _SUBCOMMAND_LABELS[sub]
-        cards.append(
-            "<div class='card'>"
-            f"<h3>{_esc(label)} <code class='muted fs-sm'>teane {sub}</code></h3>"
-            f"<p class='muted'>{_esc(blurb)}</p>"
-            f"<a href='/run/{sub}' class='bx--btn bx--btn--primary'>Open</a>"
-            "</div>"
-        )
-    return "".join(cards)
-
-
 def _route_run_subcommand(
     cfg: DashboardConfig, params: dict[str, str],
 ) -> tuple[int, str, str]:
@@ -6883,22 +7194,35 @@ def _route_run_subcommand(
     if not is_valid_subcommand(subcommand):
         return 404, "text/plain", "404 not found\n"
     prereq_warning = ""
+    prefill: dict[str, Any] = {}
+    preset_name = params.get("preset", "")
+    if preset_name:
+        try:
+            for pr in list_run_presets(db_path=cfg.web_db_path):
+                if pr["name"] == preset_name:
+                    prefill = {**pr, "preset_name": pr["name"]}
+                    break
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[presets] could not load %r: %s", preset_name, exc)
+        if not prefill:
+            prefill = {"notice": f"No saved preset named {preset_name!r}."}
+    elif params.get("workspace"):
+        prefill = {"workspace": params["workspace"]}
     # /run/test needs a deployed image that is not out of date — surface
     # the gap as a banner so the operator knows what to do first.
     if subcommand == "test":
         try:
             from harness.flow_state import check_test_prereqs
-            # Read the operator-supplied workspace from the query string
-            # so the prereq check has a target; bare /run/test lands
-            # without one and we render the page without the banner.
-            workspace = params.get("workspace", "")
+            workspace = params.get("workspace") or str(prefill.get("workspace") or "")
             if workspace:
                 ok, reason = check_test_prereqs(workspace)
                 if not ok:
                     prereq_warning = reason
         except Exception:  # noqa: BLE001
             pass
-    body = _render_run_subcommand_page(cfg, subcommand, prereq_warning=prereq_warning)
+    body = _render_run_subcommand_page(
+        cfg, subcommand, prereq_warning=prereq_warning, prefill=prefill,
+    )
     label, _ = _SUBCOMMAND_LABELS.get(subcommand, (subcommand.title(), ""))
     return 200, "text/html; charset=utf-8", _layout(
         f"Run · {label}", body, cfg, active="dashboards",

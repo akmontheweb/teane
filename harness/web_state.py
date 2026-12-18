@@ -24,9 +24,9 @@ contracts directly.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -75,7 +75,8 @@ CREATE TABLE IF NOT EXISTS web_oneshot_jobs (
     prompt TEXT,
     harness_args TEXT,         -- JSON list
     created_at TEXT NOT NULL,
-    consumed_at TEXT
+    consumed_at TEXT,
+    subcommand TEXT NOT NULL DEFAULT 'build'
 );
 CREATE INDEX IF NOT EXISTS idx_oneshot_pending
     ON web_oneshot_jobs (consumed_at, fire_at_utc);
@@ -112,6 +113,19 @@ def _apply_sqlite_pragmas(conn: sqlite3.Connection) -> None:
         pass
 
 
+def _migrate_oneshot_subcommand(conn: sqlite3.Connection) -> None:
+    """Add ``web_oneshot_jobs.subcommand`` to a database made before the
+    column existed. Rows queued earlier get ``build``, the only thing a
+    one-shot could start then."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(web_oneshot_jobs)")}
+    if "subcommand" not in cols:
+        conn.execute(
+            "ALTER TABLE web_oneshot_jobs "
+            "ADD COLUMN subcommand TEXT NOT NULL DEFAULT 'build'"
+        )
+        conn.commit()
+
+
 def open_web_db(path: str = _DEFAULT_WEB_DB) -> sqlite3.Connection:
     """Open (creating + migrating if needed) the web.db SQLite store.
 
@@ -130,6 +144,7 @@ def open_web_db(path: str = _DEFAULT_WEB_DB) -> sqlite3.Connection:
     try:
         _apply_sqlite_pragmas(conn)
         conn.executescript(_SCHEMA_SQL)
+        _migrate_oneshot_subcommand(conn)
     except Exception:
         try:
             conn.close()
@@ -280,7 +295,7 @@ class ProcessRegistry:
         nearly-simultaneous /run/now requests would both pass the check
         and both spawn before either was registered.
         """
-        wanted = (workspace or "").strip()
+        wanted = _normalise_workspace(workspace)
         if not wanted:
             return False
         with self._lock:
@@ -288,7 +303,7 @@ class ProcessRegistry:
             if wanted in self._pending_workspaces:
                 return True
             return any(
-                p.is_running and (p.workspace_path or "").strip() == wanted
+                p.is_running and _normalise_workspace(p.workspace_path) == wanted
                 for p in self._procs.values()
             )
 
@@ -296,7 +311,7 @@ class ProcessRegistry:
         """Reserve ``workspace`` for an in-progress spawn. Returns True
         if the reservation was granted; False if another reservation or
         running entry already covers it. Audit §1.10."""
-        wanted = (workspace or "").strip()
+        wanted = _normalise_workspace(workspace)
         if not wanted:
             return False
         with self._lock:
@@ -304,7 +319,7 @@ class ProcessRegistry:
             if wanted in self._pending_workspaces:
                 return False
             if any(
-                p.is_running and (p.workspace_path or "").strip() == wanted
+                p.is_running and _normalise_workspace(p.workspace_path) == wanted
                 for p in self._procs.values()
             ):
                 return False
@@ -313,7 +328,7 @@ class ProcessRegistry:
 
     def release_pending(self, workspace: str) -> None:
         """Release a reservation taken by ``acquire_pending``."""
-        wanted = (workspace or "").strip()
+        wanted = _normalise_workspace(workspace)
         if not wanted:
             return
         with self._lock:
@@ -686,6 +701,26 @@ def pending_chat_notes(*, db_path: str, session_id: str) -> list[dict[str, Any]]
         conn.close()
 
 
+def _normalise_workspace(workspace: Optional[str]) -> str:
+    """``~/ws``, ``/x/ws/`` and ``/x/y/../ws`` are one folder; the
+    one-run-per-workspace check must see them as one."""
+    text = (workspace or "").strip()
+    if not text:
+        return ""
+    return os.path.abspath(os.path.expanduser(text))
+
+
+_SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def is_valid_session_id(value: object) -> bool:
+    """Whether ``value`` can be a session id: it names a file in the log
+    directory and goes into argv and a redirect header, so no path
+    separator, no control character, no leading "-" or ".".
+    """
+    return isinstance(value, str) and _SESSION_ID_PATTERN.fullmatch(value) is not None
+
+
 # ---------------------------------------------------------------------------
 # 5. One-shot scheduled jobs — bridge to harness/schedule.py
 # ---------------------------------------------------------------------------
@@ -698,19 +733,31 @@ def add_oneshot_job(
     workspace: str,
     prompt: str = "",
     harness_args: Optional[list[str]] = None,
+    subcommand: str = "build",
 ) -> int:
     """Insert a one-shot job the schedule daemon will pick up at or
-    after ``fire_at_utc``. Returns the row id."""
+    after ``fire_at_utc``. Returns the row id.
+
+    The time is stored in UTC whatever offset it came with: the daemon
+    compares the stored text with the current time as text, and
+    ``+05:30`` text sorts wrongly against ``+00:00`` text.
+    """
     import json
     if fire_at_utc.tzinfo is None:
         raise ValueError("fire_at_utc must be tz-aware (UTC)")
+    from harness.web_forms import RUN_SUBCOMMANDS
+    if subcommand not in RUN_SUBCOMMANDS:
+        raise ValueError(
+            f"unknown subcommand {subcommand!r}; expected one of {list(RUN_SUBCOMMANDS)}"
+        )
+    fire_at_utc = fire_at_utc.astimezone(timezone.utc)
     conn = open_web_db(db_path)
     try:
         with conn:
             cur = conn.execute(
                 "INSERT INTO web_oneshot_jobs "
-                "(name, fire_at_utc, workspace, prompt, harness_args, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "(name, fire_at_utc, workspace, prompt, harness_args, created_at, "
+                "subcommand) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     str(name).strip() or "oneshot",
                     fire_at_utc.isoformat(timespec="seconds"),
@@ -718,6 +765,7 @@ def add_oneshot_job(
                     str(prompt or ""),
                     json.dumps(list(harness_args or [])),
                     _utcnow_iso(),
+                    subcommand,
                 ),
             )
             return int(cur.lastrowid or 0)
@@ -736,8 +784,8 @@ def list_pending_oneshot_jobs(
     conn = open_web_db(db_path)
     try:
         rows = conn.execute(
-            "SELECT id, name, fire_at_utc, workspace, prompt, harness_args "
-            "FROM web_oneshot_jobs "
+            "SELECT id, name, fire_at_utc, workspace, prompt, harness_args, "
+            "subcommand FROM web_oneshot_jobs "
             "WHERE consumed_at IS NULL AND fire_at_utc <= ? "
             "ORDER BY fire_at_utc",
             (now.isoformat(timespec="seconds"),),
@@ -755,6 +803,7 @@ def list_pending_oneshot_jobs(
                 "workspace": str(r[3]),
                 "prompt": str(r[4] or ""),
                 "harness_args": args,
+                "subcommand": str(r[6] or "build"),
             })
         return out
     finally:
@@ -816,8 +865,8 @@ def find_oneshot_jobs_near(
     conn = open_web_db(db_path)
     try:
         rows = conn.execute(
-            "SELECT id, name, fire_at_utc, workspace, prompt, harness_args "
-            "FROM web_oneshot_jobs "
+            "SELECT id, name, fire_at_utc, workspace, prompt, harness_args, "
+            "subcommand FROM web_oneshot_jobs "
             "WHERE consumed_at IS NULL AND fire_at_utc BETWEEN ? AND ? "
             "ORDER BY fire_at_utc",
             (lo, hi),
@@ -832,6 +881,7 @@ def find_oneshot_jobs_near(
                 "id": int(r[0]), "name": str(r[1]),
                 "fire_at_utc": str(r[2]), "workspace": str(r[3]),
                 "prompt": str(r[4] or ""), "harness_args": args,
+                "subcommand": str(r[6] or "build"),
             })
         return out
     finally:
@@ -849,7 +899,7 @@ def list_all_oneshot_jobs(
     try:
         rows = conn.execute(
             f"SELECT id, name, fire_at_utc, workspace, prompt, harness_args, "
-            f"created_at, consumed_at FROM web_oneshot_jobs {where} "
+            f"created_at, consumed_at, subcommand FROM web_oneshot_jobs {where} "
             f"ORDER BY id DESC LIMIT ?",
             (max(1, min(1000, int(limit))),),
         ).fetchall()
@@ -865,6 +915,7 @@ def list_all_oneshot_jobs(
                 "prompt": str(r[4] or ""), "harness_args": args,
                 "created_at": str(r[6]),
                 "consumed_at": str(r[7]) if r[7] else None,
+                "subcommand": str(r[8] or "build"),
             })
         return out
     finally:
@@ -1040,43 +1091,3 @@ def delete_run_preset(*, db_path: str, name: str) -> None:
 # ---------------------------------------------------------------------------
 # 8. Subprocess lifecycle helpers used by the "Run now" endpoint
 # ---------------------------------------------------------------------------
-
-async def _watch_subprocess(
-    proc: WebProcess,
-    registry: ProcessRegistry,
-    *,
-    audit_db_path: Optional[str] = None,
-) -> None:
-    """Background coroutine: await the asyncio subprocess, then mark
-    the registry entry terminated. ``audit_db_path`` is optional —
-    when supplied we record the exit code under ``action='run_exit'``
-    so the audit log carries it."""
-    popen = proc.popen
-    try:
-        if hasattr(popen, "wait") and asyncio.iscoroutinefunction(popen.wait):
-            exit_code = await popen.wait()
-        else:
-            # Sync subprocess.Popen fallback (used by tests).
-            loop = asyncio.get_running_loop()
-            exit_code = await loop.run_in_executor(None, popen.wait)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[web_state] subprocess wait error for %s: %s",
-                       proc.session_id, exc)
-        exit_code = -1
-    # Preserve None and -1 distinctly. ``int(exit_code or 0)`` coerced
-    # both None and -1 to 0, silently reporting success on a wait-error
-    # path. Use -1 as the "no real code captured" sentinel so the
-    # dashboard/audit distinguish it from a clean exit.
-    if isinstance(exit_code, int):
-        normalised_exit = exit_code
-    else:
-        normalised_exit = -1
-    registry.mark_terminated(proc.session_id, normalised_exit)
-    if audit_db_path:
-        try:
-            append_audit(
-                db_path=audit_db_path, action="run_exit",
-                target=proc.session_id, detail=f"exit_code={exit_code}",
-            )
-        except Exception as exc:  # noqa: BLE001 — audit never blocks the loop
-            logger.debug("[web_state] audit_log write failed: %s", exc)

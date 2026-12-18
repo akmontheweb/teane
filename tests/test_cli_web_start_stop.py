@@ -351,3 +351,35 @@ def test_e2e_marker_pid_must_match_child_not_parent(tmp_path):
         [sys.executable, "-m", "harness.cli", "web", "stop"],
         env=env, capture_output=True, text=True, timeout=10,
     )
+
+
+# ---------------------------------------------------------------------------
+# A reused pid is not the web server
+# ---------------------------------------------------------------------------
+
+def test_marker_process_identity_uses_the_recorded_command(monkeypatch):
+    me = os.getpid()
+    mine = cli._process_command(me)
+    assert mine                                   # ps works on this host
+    assert cli._marker_process_is_alive({"pid": me, "command": mine})
+    # Same pid, different program: the server died and the pid was reused.
+    assert not cli._marker_process_is_alive({"pid": me, "command": "teane web start --port 1"})
+    # An older marker has no command: the plain pid check stands.
+    assert cli._marker_process_is_alive({"pid": me})
+    assert not cli._marker_process_is_alive({"pid": 999_999, "command": mine})
+    # ps unreadable: do not call a live pid foreign.
+    monkeypatch.setattr(cli, "_process_command", lambda pid: None)
+    assert cli._marker_process_is_alive({"pid": me, "command": "x"})
+
+
+def test_stop_never_signals_a_process_that_only_shares_the_pid(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_web_marker_path", lambda: str(tmp_path / "web.lock"))
+    cli._write_web_marker({"pid": os.getpid(), "port": 9000,
+                           "command": "teane web start --port 9000"})
+    sent: list = []
+    monkeypatch.setattr(cli.os, "kill",
+                        lambda pid, sig: sent.append((pid, sig)) if sig else None)
+    assert cli.cmd_web_stop(argparse.Namespace()) == 0
+    assert "stale" in capsys.readouterr().out
+    assert sent == []                              # nothing was signalled
+    assert cli._read_web_marker() is None

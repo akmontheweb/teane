@@ -307,6 +307,7 @@ def test_run_flags_covers_run_parser_bools():
     names = {f.name for f in run_flags()}
     assert names == {
         "git",
+        "yes",
         "spec_discovery",
         "generate_specs",
         "install_doc",
@@ -348,33 +349,33 @@ def test_run_flags_for_subcommand_partitions_correctly():
 def test_build_run_argv_empty_form_produces_no_args():
     """A wholly-default form should not emit any CLI flag, so the
     harness's own defaults take over."""
-    from harness.web_forms import build_run_argv_from_form
-    argv, errors = build_run_argv_from_form({})
+    from harness.web_forms import build_subcommand_argv_from_form
+    argv, errors = build_subcommand_argv_from_form({}, subcommand='build')
     assert errors == []
     assert argv == []
 
 
 def test_build_run_argv_spec_discovery_true_emits_flag():
-    from harness.web_forms import build_run_argv_from_form
-    argv, errors = build_run_argv_from_form({"flag.spec_discovery": "true"})
+    from harness.web_forms import build_subcommand_argv_from_form
+    argv, errors = build_subcommand_argv_from_form({"flag.spec_discovery": "true"}, subcommand='build')
     assert errors == []
     assert "--spec-discovery=true" in argv
 
 
 def test_build_run_argv_spec_discovery_false_omits_flag():
-    from harness.web_forms import build_run_argv_from_form
-    argv, errors = build_run_argv_from_form({"flag.spec_discovery": "false"})
+    from harness.web_forms import build_subcommand_argv_from_form
+    argv, errors = build_subcommand_argv_from_form({"flag.spec_discovery": "false"}, subcommand='build')
     assert errors == []
     # The CLI already defaults to false, so emitting the token would be noise.
     assert not any(a.startswith("--spec-discovery") for a in argv)
 
 
 def test_build_run_argv_select_emits_flag_equals_value():
-    from harness.web_forms import build_run_argv_from_form
-    argv, errors = build_run_argv_from_form({
+    from harness.web_forms import build_subcommand_argv_from_form
+    argv, errors = build_subcommand_argv_from_form({
         "flag.git": "true",
         "flag.spec_discovery": "true",
-    })
+    }, subcommand="build")
     assert errors == []
     assert "--git=true" in argv
     assert "--spec-discovery=true" in argv
@@ -385,13 +386,13 @@ def test_build_run_argv_hitl_flags_at_default_emit_nothing():
     # the operator leaves them alone the CLI argparse default (None)
     # then defers to config.json's hitl.* block, falling back to the
     # in-code default of True.
-    from harness.web_forms import build_run_argv_from_form
-    argv, errors = build_run_argv_from_form({
+    from harness.web_forms import build_subcommand_argv_from_form
+    argv, errors = build_subcommand_argv_from_form({
         "flag.hitl_requirement": "(default)",
         "flag.hitl_architecture": "(default)",
         "flag.hitl_repair": "(default)",
         "flag.hitl_layout_divergence": "(default)",
-    })
+    }, subcommand="build")
     assert errors == []
     assert not any(a.startswith("--hitl-") for a in argv)
 
@@ -438,8 +439,8 @@ def test_build_run_argv_workspace_only_commands_yield_no_flags(subcommand):
 
 
 def test_build_run_argv_select_rejects_unknown_choice():
-    from harness.web_forms import build_run_argv_from_form
-    argv, errors = build_run_argv_from_form({"flag.git": "bogus"})
+    from harness.web_forms import build_subcommand_argv_from_form
+    argv, errors = build_subcommand_argv_from_form({"flag.git": "bogus"}, subcommand='build')
     assert any("git" in e for e in errors)
     # Even on error the argv list is well-formed (no partial flags).
     assert "--git" not in " ".join(argv)

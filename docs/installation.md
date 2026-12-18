@@ -68,7 +68,7 @@ The biggest operator-facing changes since the layered-config era (bullets below 
 - **Auto test generation** — after every patching round, a node writes stack-canonical unit tests for the modified source files and runs them deterministically in the sandbox before lintgate. Requires a configured LLM API key. See **§8.5 Test generation** below.
 - **End-of-run `INSTALLATION.md`** — on successful greenfield builds, the harness writes `<workspace>/docs/INSTALLATION.md` describing how to install, configure, run locally, and (when `--deploy-dev true` started the application) deploy the generated app. The doc is grounded in the actual artifacts: workspace telemetry, root manifests (`requirements.txt`, `package.json`, `Makefile`, `.env.example`), the Build & Run section of `SPEC_ARCHITECTURE.md`, and the deployed services when present. Controlled by `--install-doc true|false`; defaults to the value of `--new-build` (on for greenfield, off for change-request runs). Best-effort — a synthesis failure logs `[installation_doc] Synthesis failed; INSTALLATION.md not written: …` and does not roll back the build.
 - **Carbon web UI** — `teane web start` / `teane web stop` runs a single-instance dashboard (default bind `127.0.0.1:9000`) for browsing sessions, editing config, viewing memory, scheduling runs, and answering HITL prompts in-browser. See §11.
-- **Scheduled-job daemon** — `teane schedule run` fires `teane run` jobs from `config.json` on a cron-style timer. See §11.
+- **Scheduled-job daemon** — `teane web start` fires scheduled jobs (`schedule.jobs` while `schedule.enabled` is true, and runs queued from the dashboard) on a cron-style timer. See §11.
 - **Repo-index, per-repo memory, MCP client pool** — opt-in subsystems controlled from `config.json`. See the per-section comments in the shipped file for the contract.
 
 ## 2.5 Pre-flight Check (first step on any machine)
@@ -635,27 +635,9 @@ WorkingDirectory=/srv/harness/workspace
 ExecStart=/srv/harness/.venvs/teane/bin/teane patch -w . -p "..."
 ```
 
-Scheduled-job daemon (`teane schedule run` — fires `schedule.jobs` from
-`config/config.json` on a cron-style timer; restart-on-failure recommended):
-```ini
-# /etc/systemd/system/harness-schedule.service
-[Unit]
-Description=teane scheduled-job daemon
-After=network-online.target
-
-[Service]
-Type=simple
-User=harness
-Environment=HOME=/srv/harness
-Environment=ANTHROPIC_API_KEY=sk-...
-WorkingDirectory=/srv/harness/teane
-ExecStart=/srv/harness/.venvs/teane/bin/teane schedule run
-Restart=on-failure
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-```
+Scheduled jobs have no unit of their own: the dashboard below runs the scheduler
+while it is up (`schedule.jobs` when `schedule.enabled` is true, plus the runs
+queued from the Schedule page).
 
 Web dashboard (`teane web start` foreground; writes enabled by default — set
 `dashboard.writes_enabled: false` in `config.json` for a read-only deployment).

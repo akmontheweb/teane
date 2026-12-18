@@ -1,18 +1,15 @@
 """Subcommand-aware spawn + form helpers for the Run Harness page.
 
-The legacy ``spawn_harness_run`` in :mod:`harness.dashboard` hardcoded
-``argv = [harness_binary, "run", ...]``. The ``run`` subparser has since
-been removed from :mod:`harness.cli` (operators pick
-``build``/``patch``/``deploy``/``test``/``audit`` based on intent), so
-the historical spawner emits an argv the CLI will reject. This module
-replaces it with a subcommand-aware spawner that:
+The CLI has no ``run`` command: operators pick
+``build``/``patch``/``deploy``/``test``/``audit`` based on intent. This
+module holds the one spawner every web-started run goes through, and it:
 
 - Takes a ``subcommand`` parameter ∈ {``build``, ``patch``, ``deploy``,
   ``test``, ``audit``}.
 - Uses ``-w`` (the canonical workspace flag in
   ``_add_runlike_common`` at :mod:`harness.cli`), not the dead ``-r``.
-- Drops ``--prompt`` for ``audit`` (the audit subparser only accepts
-  ``--workspace``).
+- Gives ``audit`` only ``--workspace``: its subparser accepts nothing
+  else, so no ``--prompt`` and no ``--session-id``.
 - Tags the audit-log row with the subcommand
   (``action=f"run_{subcommand}"``) so operators can filter the audit
   trail by what kind of run fired.
@@ -34,6 +31,7 @@ import threading
 from typing import Any, Optional
 
 from harness import _platform
+from harness.web_forms import RUN_SUBCOMMANDS
 from harness.web_state import (
     WebProcess,
     append_audit,
@@ -43,9 +41,41 @@ from harness.web_state import (
 logger = logging.getLogger(__name__)
 
 
-_VALID_SUBCOMMANDS: frozenset[str] = frozenset({
-    "build", "patch", "deploy", "test", "audit",
-})
+_VALID_SUBCOMMANDS: frozenset[str] = frozenset(RUN_SUBCOMMANDS)
+
+#: The installed console script (``[project.scripts]`` in pyproject.toml).
+DEFAULT_BINARY = "teane"
+
+
+def resolve_binary(name: str = DEFAULT_BINARY) -> str:
+    """Absolute path of the ``teane`` command a web run should start.
+
+    An absolute ``name`` is used as given. Otherwise ``PATH`` is searched,
+    then the folder of the running interpreter (the dashboard started from
+    a virtualenv that is not activated has ``teane`` there but not on
+    ``PATH``). A name that is nowhere raises :class:`FileNotFoundError`
+    with a message the page can show, rather than a spawn that fails
+    later and leaves an empty session behind.
+
+    Resolving to an absolute path also stops a planted ``./teane`` or a
+    writable earlier ``PATH`` entry from shadowing the real command.
+    """
+    import shutil as _shutil
+    import sys as _sys
+
+    if os.path.isabs(name):
+        return name
+    found = _shutil.which(name)
+    if found and os.path.isabs(found):
+        return found
+    sibling = os.path.join(os.path.dirname(os.path.abspath(_sys.executable)), name)
+    if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
+        return sibling
+    raise FileNotFoundError(
+        f"the {name!r} command was not found on PATH or next to "
+        f"{_sys.executable}; install teane into the environment the "
+        f"dashboard runs from (pip install -e .)"
+    )
 
 
 def is_valid_subcommand(subcommand: str) -> bool:
@@ -60,7 +90,7 @@ def spawn_harness_subcommand(
     workspace: str,
     prompt: str = "",
     extra_args: Optional[list[str]] = None,
-    harness_binary: str = "harness",
+    harness_binary: str = DEFAULT_BINARY,
 ) -> WebProcess:
     """Spawn ``teane <subcommand>`` as a subprocess, register it, and
     return the :class:`WebProcess` handle.
@@ -76,11 +106,8 @@ def spawn_harness_subcommand(
     POSTs HITL prompts back to this dashboard, mirroring the legacy
     spawner.
 
-    Resolves ``harness_binary`` via :func:`shutil.which` when not
-    absolute so a same-host attacker who plants ``./harness`` in cwd
-    or a writable PATH entry can't shadow the real binary (audit §3.6).
+    ``harness_binary`` goes through :func:`resolve_binary`.
     """
-    import shutil as _shutil
     import subprocess as _sub
     import uuid as _uuid
 
@@ -94,10 +121,10 @@ def spawn_harness_subcommand(
     if not workspace:
         raise ValueError("workspace is required")
 
-    if not os.path.isabs(harness_binary):
-        resolved = _shutil.which(harness_binary)
-        if resolved and os.path.isabs(resolved):
-            harness_binary = resolved
+    harness_binary = resolve_binary(harness_binary)
+    # The child's cwd is not the user's home, so a typed "~/ws" must be
+    # expanded here or the child makes a folder literally named "~".
+    workspace = os.path.abspath(os.path.expanduser(workspace))
 
     # uuid4, not uuid7: a truncated uuid7 is mostly timestamp bits, so
     # short ids minted close together would collide.
@@ -115,7 +142,8 @@ def spawn_harness_subcommand(
     ]
     if subcommand not in PROMPTLESS_SUBCOMMANDS:
         argv.extend(["-p", prompt or ""])
-    argv.extend(["--session-id", session_id])
+    if subcommand != "audit":
+        argv.extend(["--session-id", session_id])
     argv.extend(list(extra_args or []))
 
     env = dict(os.environ)
@@ -141,6 +169,9 @@ def spawn_harness_subcommand(
         try:
             proc = _sub.Popen(
                 argv,
+                # No terminal behind a web run: a prompt on stdin must
+                # fail at once, not wait on the dashboard's own stdin.
+                stdin=_sub.DEVNULL,
                 stdout=stdout_fh,
                 stderr=_sub.STDOUT,
                 env=env,
@@ -151,13 +182,14 @@ def spawn_harness_subcommand(
             stdout_fh.close()
     finally:
         if not proc_ok:
-            # Popen raised — drop the empty stdout file we created so
-            # the log dir doesn't accumulate zero-byte detritus
-            # (audit §2.11).
-            try:
-                os.unlink(log_path + ".stdout")
-            except OSError:
-                pass
+            # Popen raised — drop the two empty files we created. A
+            # leftover empty .jsonl would show up in the sessions list
+            # as a session that never ran.
+            for leftover in (log_path + ".stdout", log_path):
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
 
     # Capture pgid immediately after spawn so the cancel path can
     # target the original process group even if the kernel later

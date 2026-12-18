@@ -759,7 +759,14 @@
         "web_db_path": "~/.harness/web.db",
         "config_path": "",
         "docs_dir": "",
-        "sessions_max": 200
+        "sessions_max": 200,
+        "allow_unauthenticated_bind": false,
+        "allowed_hosts": [],
+        "max_request_bytes": 8388608,
+        "request_timeout_seconds": 30.0,
+        "cost_burn_max_points": 2000,
+        "live_log_window_seconds": 180.0,
+        "sse_replay_lines": 200
     },
     "schedule": {
         "enabled": false,

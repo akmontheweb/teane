@@ -176,7 +176,7 @@ def test_render_empty_list_includes_container_marker():
     """Empty containers must round-trip back as empty containers so the
     validator sees the same shape."""
     html = render_tree([], path="mcp/command_allowlist")
-    assert "name='__container[]' value='mcp/command_allowlist'" in html
+    assert "name='__container[]' value='[]:mcp/command_allowlist'" in html
 
 
 # ---------------------------------------------------------------------------
@@ -788,3 +788,52 @@ def test_empty_mcp_servers_uses_default_server_schema_for_template():
     for required in ("name", "transport"):
         assert "mcp/servers/__INDEX__/" + required in template, \
             f"default server template missing {required!r}"
+
+
+# ---------------------------------------------------------------------------
+# Web review, item 5: the editor saves what the page showed
+# ---------------------------------------------------------------------------
+
+def _form(*rows, containers=()):
+    return {
+        "__path[]": [r[0] for r in rows],
+        "__type[]": [r[1] for r in rows],
+        "__value[]": [r[2] for r in rows],
+        "__container[]": list(containers),
+    }
+
+
+def test_an_empty_list_comes_back_as_a_list_not_a_dict():
+    from harness.config_tree import parse_tree, render_tree
+    html = render_tree({"servers": [], "allow": {}}, path="mcp")
+    markers = [m for m in re.findall(r"name='__container\[\]' value='([^']*)'", html)
+               if "__INDEX__" not in m]      # the add-entry template has its own
+    assert sorted(markers) == ["[]:mcp/servers", "mcp/allow"]
+    assert parse_tree(_form(containers=markers)) == {"mcp": {"servers": [], "allow": {}}}
+
+
+def test_deleting_the_middle_entry_does_not_leave_a_null_or_empty_record():
+    from harness.config_tree import parse_tree
+    # entries 0 and 2 of a scalar list; entry 1 was removed in the browser
+    got = parse_tree(_form(("s/jobs/0", "str", "a"), ("s/jobs/2", "str", "c")))
+    assert got == {"s": {"jobs": ["a", "c"]}}
+    # and for a list of records
+    got = parse_tree(_form(
+        ("s/jobs/0/name", "str", "a"),
+        ("s/jobs/2/name", "str", "c"),
+    ))
+    assert got == {"s": {"jobs": [{"name": "a"}, {"name": "c"}]}}
+
+
+def test_a_real_null_in_a_list_is_kept():
+    from harness.config_tree import parse_tree
+    got = parse_tree(_form(("s/x/0", "str", "a"), ("s/x/1", "null", ""), ("s/x/2", "str", "c")))
+    assert got == {"s": {"x": ["a", None, "c"]}}
+
+
+def test_a_huge_list_index_is_refused_not_built():
+    from harness.config_tree import TreeParseError, parse_tree
+    with pytest.raises(TreeParseError, match="larger than"):
+        parse_tree(_form(("s/x/20000000", "str", "a")))
+    with pytest.raises(TreeParseError):
+        parse_tree(_form(containers=["[]:s/x/9999999"]))

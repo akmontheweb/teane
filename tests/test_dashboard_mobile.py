@@ -93,10 +93,12 @@ def test_mobile_bootstrap_exchanges_query_token_for_cookie(tmp_path, monkeypatch
         assert resp.status == 302, f"expected 302 bootstrap redirect, got {resp.status}"
         # Landed on the token-less URL.
         assert resp.getheader("Location") == "/m/sess-x"
-        # Cookie set for /m/* only, with the right attributes.
+        # The cookie holds a digest, never the bearer token, and is sent
+        # on every path (the phone page also calls /api and /sessions).
         set_cookie = resp.getheader("Set-Cookie") or ""
-        assert "teane_mobile_auth=sekret-mobile-token" in set_cookie
-        assert "Path=/m/" in set_cookie
+        assert "teane_mobile_auth=" in set_cookie
+        assert "sekret-mobile-token" not in set_cookie
+        assert "Path=/;" in set_cookie
         assert "HttpOnly" in set_cookie
         assert "SameSite=Strict" in set_cookie
     finally:
@@ -110,9 +112,10 @@ def test_mobile_cookie_auths_subsequent_requests(tmp_path, monkeypatch):
     handle = _start_server(cfg)
     try:
         conn = http.client.HTTPConnection("127.0.0.1", handle.port, timeout=4.0)
+        from harness.dashboard import _mobile_cookie_value
         conn.request(
             "GET", "/m/sess-x",
-            headers={"Cookie": "teane_mobile_auth=sekret-mobile-token"},
+            headers={"Cookie": "teane_mobile_auth=" + _mobile_cookie_value("sekret-mobile-token")},
         )
         resp = conn.getresponse()
         body = resp.read().decode("utf-8", errors="replace")

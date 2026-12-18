@@ -850,8 +850,9 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset({
     # Default off — the planner is unchanged when disabled. See
     # harness/repo_index.py.
     "repo_index",
-    # Cron-driven scheduled job daemon. Started with `teane schedule
-    # run`. Default off. See harness/schedule.py.
+    # Scheduled runs. The daemon runs inside `teane web start`; jobs under
+    # schedule.jobs run only while schedule.enabled is true. See
+    # harness/schedule.py.
     "schedule",
     # Read-only web dashboard. Started with `teane web`. Default
     # bind 127.0.0.1; optional bearer-token auth. See harness/dashboard.py.
@@ -1459,6 +1460,10 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "web_db_path", "config_path",
         # Carbon Design System shell + docs viewer.
         "carbon_css_url", "carbon_js_url", "docs_dir",
+        # Network exposure + request limits.
+        "allow_unauthenticated_bind", "allowed_hosts",
+        "max_request_bytes", "request_timeout_seconds",
+        "cost_burn_max_points", "live_log_window_seconds", "sse_replay_lines",
     }),
     # GitHub integration. gh_path lets ops point at a non-PATH `gh`.
     # default_owner / default_repo supply the fallback for PR creation
@@ -1925,6 +1930,13 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "dashboard.carbon_css_url": (str,),
     "dashboard.carbon_js_url": (str,),
     "dashboard.docs_dir": (str,),
+    "dashboard.allow_unauthenticated_bind": (bool,),
+    "dashboard.allowed_hosts": (list,),
+    "dashboard.max_request_bytes": (int,),
+    "dashboard.request_timeout_seconds": (int, float),
+    "dashboard.cost_burn_max_points": (int,),
+    "dashboard.sse_replay_lines": (int,),
+    "dashboard.live_log_window_seconds": (int, float),
     "github.gh_path": (str,),
     "github.default_owner": (str,),
     "github.default_repo": (str,),
@@ -2139,7 +2151,15 @@ def validate_config_strict(config: dict[str, Any], source: str) -> None:
             errors.append(f"Unknown top-level key '{key}'{hint}")
             continue
         known_nested = _KNOWN_NESTED_KEYS.get(key)
-        if known_nested is None or not isinstance(value, dict):
+        if known_nested is None:
+            continue
+        if not isinstance(value, dict):
+            # A section with named settings is an object. A list, string
+            # or null there was accepted before and then crashed whatever
+            # read it (the config editor could save one).
+            errors.append(
+                f"'{key}' must be an object, got {type(value).__name__}"
+            )
             continue
         for nested_key in value.keys():
             if nested_key in known_nested:
@@ -12568,6 +12588,42 @@ def _delete_web_marker() -> None:
         logger.warning("[web] could not remove marker %s: %s", _web_marker_path(), exc)
 
 
+def _process_command(pid: int) -> Optional[str]:
+    """The command line of ``pid`` as ``ps`` shows it, or None where
+    that cannot be read (no ``ps``, Windows, a vanished process)."""
+    if not isinstance(pid, int) or pid <= 0 or os.name != "posix":
+        return None
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True, text=True, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = (out.stdout or "").strip()
+    return text if out.returncode == 0 and text else None
+
+
+def _marker_process_is_alive(marker: dict[str, Any]) -> bool:
+    """Whether the process the web marker names is still the web server.
+
+    A pid can be reused after the server died without cleaning up. A bare
+    "is something at this pid" check would then refuse to start a new
+    server, or let ``web stop`` kill an unrelated program. The marker
+    records the server's own command line; a live pid with a different
+    one is somebody else's process. A marker without a recorded command
+    (older server) falls back to the plain pid check.
+    """
+    pid = marker.get("pid")
+    if not isinstance(pid, int) or not _is_pid_alive(pid):
+        return False
+    recorded = marker.get("command")
+    if not recorded:
+        return True
+    current = _process_command(pid)
+    return current is None or current == recorded
+
+
 def _is_pid_alive(pid: int) -> bool:
     """True if a process with this pid currently exists on the system.
     Signal 0 is the POSIX 'check existence' probe — it doesn't actually
@@ -12604,7 +12660,7 @@ def cmd_web_start(args: argparse.Namespace) -> int:
     existing = _read_web_marker()
     if existing is not None:
         ex_pid = existing.get("pid")
-        if isinstance(ex_pid, int) and _is_pid_alive(ex_pid):
+        if isinstance(ex_pid, int) and _marker_process_is_alive(existing):
             host = existing.get("host", "?")
             port = existing.get("port", "?")
             mode = existing.get("mode", "?")
@@ -12636,7 +12692,10 @@ def cmd_web_start(args: argparse.Namespace) -> int:
     host, port = _resolve_web_bind(_host_flag, _port_flag)
 
     if background:
-        return _web_start_background(host=host, port=port)
+        return _web_start_background(
+            host=host, port=port,
+            print_mobile_url=bool(getattr(args, "print_mobile_url", False)),
+        )
     return _web_start_foreground(
         host=host, port=port,
         print_mobile_url=bool(getattr(args, "print_mobile_url", False)),
@@ -12682,6 +12741,13 @@ def _web_start_foreground(*, host: str, port: int, print_mobile_url: bool = Fals
 
     from harness.dashboard import DashboardConfig, start_server
     dash_cfg = DashboardConfig.from_config(config)
+    # Keys the first-run wizard saved, so runs started from the page have
+    # them after a restart. A variable already in the environment wins.
+    try:
+        from harness.web_wizard import load_env_sh_into_environ
+        load_env_sh_into_environ()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[web] ~/.teane/env.sh not loaded: %s", exc)
     if not dash_cfg.enabled:
         logger.warning(
             "[web] dashboard.enabled is false in config; running anyway "
@@ -12717,9 +12783,26 @@ def _web_start_foreground(*, host: str, port: int, print_mobile_url: bool = Fals
         "mode": "foreground",
         "log_path": "",
         "started_at": _utc_iso_now(),
+        # Lets a later `web start`/`web stop` tell this server from an
+        # unrelated process that was given the same pid afterwards.
+        "command": _process_command(os.getpid()) or "",
     })
 
     shutdown_evt = _threading.Event()
+
+    # Scheduled runs: one-shot jobs queued from the Schedule form, and
+    # schedule.jobs while schedule.enabled is on. A fault here must not
+    # stop the dashboard from serving.
+    scheduler = None
+    try:
+        from harness.schedule import start_background_scheduler
+        from harness.web_state import get_process_registry
+        scheduler = start_background_scheduler(
+            config, web_db_path=dash_cfg.web_db_path,
+            workspace_busy=get_process_registry().has_running_for_workspace,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[web] scheduler not started: %s", exc)
 
     try:
         # Signal handler runs in a separate thread so it can call
@@ -12838,6 +12921,8 @@ def _web_start_foreground(*, host: str, port: int, print_mobile_url: bool = Fals
             except Exception:  # noqa: BLE001
                 pass
     finally:
+        if scheduler is not None:
+            scheduler.stop()
         # Release every resource the server is holding so the process
         # exits clean. Order matters: shut down the server (in case
         # the signal handler didn't get to), close the listening
@@ -12863,7 +12948,9 @@ def _web_start_foreground(*, host: str, port: int, print_mobile_url: bool = Fals
     return 0
 
 
-def _web_start_background(*, host: str, port: int) -> int:
+def _web_start_background(
+    *, host: str, port: int, print_mobile_url: bool = False,
+) -> int:
     """Re-exec ourselves in foreground mode, fully detached, with
     stdout/stderr redirected to ~/.harness/web.log. The child writes
     the marker with its own pid; we wait briefly to confirm startup
@@ -12887,6 +12974,9 @@ def _web_start_background(*, host: str, port: int) -> int:
         sys.executable, "-m", "harness.cli", "web", "start",
         "--host", host, "--port", str(port), "--background", "no",
     ]
+    if print_mobile_url:
+        # The child prints the URL; its output is the log file.
+        argv.append("--print-mobile-url")
     try:
         proc = subprocess.Popen(
             argv,
@@ -12938,7 +13028,16 @@ def _web_start_background(*, host: str, port: int) -> int:
 
     # Annotate the marker with the background flag + log path so
     # operators (and `web stop`) can find the logs later.
-    marker = _read_web_marker() or {}
+    marker = _read_web_marker()
+    if not marker or marker.get("pid") != proc.pid:
+        # The child never wrote its marker (the 5 s wait above ran out).
+        # A marker without its pid would make `web stop` and the
+        # single-instance check useless, so record the child we spawned.
+        marker = {
+            "pid": proc.pid, "host": host, "port": port,
+            "started_at": _utc_iso_now(),
+            "command": _process_command(proc.pid) or "",
+        }
     marker["mode"] = "background"
     marker["log_path"] = log_path
     try:
@@ -12952,6 +13051,8 @@ def _web_start_background(*, host: str, port: int) -> int:
         f"[web] marker: {_web_marker_path()}\n"
         f"[web] stop with: teane web stop",
     )
+    if print_mobile_url:
+        print(f"[web] the mobile URL is printed in {log_path}")
     return 0
 
 
@@ -12973,7 +13074,7 @@ def cmd_web_stop(args: argparse.Namespace) -> int:
     pid = marker.get("pid")
     host = marker.get("host", "?")
     port = marker.get("port", "?")
-    if not isinstance(pid, int) or not _is_pid_alive(pid):
+    if not isinstance(pid, int) or not _marker_process_is_alive(marker):
         print(
             f"[web] marker is stale (pid {pid!r} not alive); cleaning up.",
         )
@@ -13029,160 +13130,6 @@ def cmd_web_stop(args: argparse.Namespace) -> int:
         file=sys.stderr,
     )
     return 1
-
-
-def _resolve_schedule_config(args: argparse.Namespace) -> "Any":
-    """Load the schedule section from the canonical config. Returns a
-    ScheduleConfig; raises ConfigError to the outer handler when the
-    config itself doesn't load (subcommand exits with code 2)."""
-    workspace_path = (
-        os.path.abspath(args.workspace) if getattr(args, "workspace", None)
-        else os.getcwd()
-    )
-    try:
-        config = discover_config(workspace_path)
-    except ConfigError:
-        config = {}
-    from harness.schedule import ScheduleConfig
-    return ScheduleConfig.from_config(config)
-
-
-async def cmd_schedule_run(args: argparse.Namespace) -> int:
-    cfg = _resolve_schedule_config(args)
-    if not cfg.enabled:
-        print(
-            "error: schedule.enabled is false. Flip it on in config.json "
-            "before starting the daemon.",
-            file=sys.stderr,
-        )
-        return 1
-    if not cfg.jobs:
-        print("error: schedule.jobs is empty — nothing to run.", file=sys.stderr)
-        return 1
-    from harness.schedule import ScheduleDaemon
-    daemon = ScheduleDaemon(cfg)
-    print(f"teane schedule — {len(cfg.jobs)} job(s), tick={cfg.tick_seconds}s. Ctrl-C to stop.")
-    return await daemon.run_forever()
-
-
-def cmd_schedule_list(args: argparse.Namespace) -> int:
-    cfg = _resolve_schedule_config(args)
-    from harness.schedule import (
-        build_run_command, last_run_for_job, next_run,
-    )
-    from datetime import datetime as _dt, timezone as _tz
-    now = _dt.now(_tz.utc)
-    if not cfg.jobs:
-        print("No jobs configured. Add entries under schedule.jobs in config.json.")
-        return 0
-    print(f"{'NAME':<24} {'ENABLED':<8} {'SCHEDULE':<24} {'NEXT (UTC)':<20} {'LAST EXIT':<10}")
-    for job in cfg.jobs:
-        last = last_run_for_job(cfg, job.name)
-        last_started = None
-        last_exit = "-"
-        if last:
-            if last.get("exit_code") is not None:
-                last_exit = str(last["exit_code"])
-            try:
-                last_started = _dt.fromisoformat(last["started_at"])
-                if last_started.tzinfo is None:
-                    last_started = last_started.replace(tzinfo=_tz.utc)
-            except (TypeError, ValueError):
-                pass
-        nxt = next_run(job.schedule, after=now, last_started=last_started)
-        print(
-            f"{job.name[:24]:<24} {('yes' if job.enabled else 'no'):<8} "
-            f"{job.schedule.raw[:24]:<24} "
-            f"{nxt.strftime('%Y-%m-%d %H:%M'):<20} {last_exit:<10}"
-        )
-        print(f"  cmd: {' '.join(build_run_command(cfg, job))}")
-    return 0
-
-
-def cmd_schedule_validate(args: argparse.Namespace) -> int:
-    """Parse the section, print problems, exit non-zero on any."""
-    workspace_path = (
-        os.path.abspath(args.workspace) if getattr(args, "workspace", None)
-        else os.getcwd()
-    )
-    try:
-        config = discover_config(workspace_path)
-    except ConfigError as exc:
-        print(f"[harness] {exc}", file=sys.stderr)
-        return 2
-    raw_jobs = ((config.get("schedule") or {}).get("jobs") or [])
-    problems = 0
-    from harness.schedule import parse_schedule
-    for i, raw in enumerate(raw_jobs):
-        if not isinstance(raw, dict):
-            print(f"  jobs[{i}]: not an object — skipped.")
-            problems += 1
-            continue
-        name = raw.get("name") or f"(unnamed @ index {i})"
-        if not raw.get("workspace"):
-            print(f"  {name}: missing 'workspace'.")
-            problems += 1
-        if not raw.get("schedule"):
-            print(f"  {name}: missing 'schedule'.")
-            problems += 1
-            continue
-        try:
-            parse_schedule(str(raw.get("schedule")))
-            print(f"  {name}: OK — schedule {raw.get('schedule')!r}")
-        except ValueError as exc:
-            print(f"  {name}: {exc}")
-            problems += 1
-    if problems:
-        print(f"\n{problems} problem(s) found.")
-        return 1
-    print(f"\nAll {len(raw_jobs)} job(s) validate cleanly.")
-    return 0
-
-
-async def cmd_schedule_once(args: argparse.Namespace) -> int:
-    cfg = _resolve_schedule_config(args)
-    job = next((j for j in cfg.jobs if j.name == args.name), None)
-    if job is None:
-        print(
-            f"error: no job named {args.name!r}. Known jobs: "
-            f"{[j.name for j in cfg.jobs]}",
-            file=sys.stderr,
-        )
-        return 1
-    from harness.schedule import execute_job_once
-    result = await execute_job_once(cfg, job)
-    print(
-        f"{result['job_name']}: exit={result['exit_code']} "
-        f"duration={result['duration_sec']:.1f}s log={result['log_path']}"
-    )
-    return 0 if result["exit_code"] == 0 else 1
-
-
-def cmd_schedule_history(args: argparse.Namespace) -> int:
-    cfg = _resolve_schedule_config(args)
-    from harness.schedule import history_for_job
-    job_names = [args.job] if args.job else [j.name for j in cfg.jobs]
-    if not job_names:
-        print("No jobs configured.")
-        return 0
-    for name in job_names:
-        rows = history_for_job(cfg, name, limit=args.limit)
-        if not rows:
-            print(f"{name}: no recorded runs.")
-            continue
-        print(f"\n{name}:")
-        print(f"  {'STARTED (UTC)':<20} {'EXIT':<5} {'DUR (s)':<8} LOG")
-        for r in rows:
-            started = r['started_at'] or '-'
-            ec = r['exit_code']
-            dur = r['duration_sec']
-            print(
-                f"  {started[:19]:<20} "
-                f"{(str(ec) if ec is not None else '?'):<5} "
-                f"{(f'{dur:.1f}' if dur is not None else '?'):<8} "
-                f"{r['log_path'] or '-'}"
-            )
-    return 0
 
 
 async def cmd_chat(args: argparse.Namespace) -> int:
@@ -14861,10 +14808,9 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    # `teane schedule` was removed from the CLI. The ScheduleDaemon module
-    # (harness/schedule.py) and its config section are preserved so the
-    # web dashboard can drive scheduled runs in a future iteration. Don't
-    # re-register a parser here.
+    # There is no `teane schedule` command: the schedule daemon runs
+    # inside `teane web start` (harness/schedule.py). Don't register a
+    # parser for it here.
 
     # --- `teane chat` (#8) ---
     chat_parser = subparsers.add_parser(
@@ -15267,8 +15213,6 @@ def _dispatch_command() -> int:
                 return cmd_web_stop(args)
             parser.parse_args([args.command, "--help"])
             return 1
-        # `teane schedule` was removed from the CLI surface — the daemon
-        # module remains importable for web-driven invocation later.
         elif args.command == "learned":
             return cmd_learned(args)
 

@@ -451,6 +451,10 @@ class RunFlag:
 _TRI_DEFAULT = "(default)"
 _TRI_CHOICES = (_TRI_DEFAULT, "false", "true")
 
+#: Every ``teane`` subcommand a web or scheduled run can start. There is
+#: no ``run`` command.
+RUN_SUBCOMMANDS = ("build", "patch", "deploy", "test", "audit")
+
 #: They read the workspace and nothing else: no prompt, no options.
 PROMPTLESS_SUBCOMMANDS = ("test", "audit")
 
@@ -476,6 +480,15 @@ _RUN_FLAGS: tuple[RunFlag, ...] = (
         default="false",
         choices=("false", "true"),
         subcommands=("build", "patch"),
+    ),
+    RunFlag(
+        name="yes",
+        label="Replace existing workspace content",
+        description="A build into a workspace that already holds files deletes them first. A run started from this page has no terminal to ask on, so it stops with an error unless this is 'yes'. Leave 'no' for an empty folder.",
+        kind=FORM_KIND_YES_NO,
+        flag="--yes",
+        default="no",
+        subcommands=("build",),
     ),
     # --- patch only ---
     RunFlag(
@@ -576,6 +589,37 @@ def _flag_value_from_form(
     return str(raw).strip()
 
 
+def form_values_from_argv(subcommand: str, args: list[str]) -> dict[str, str]:
+    """The inverse of :func:`build_subcommand_argv_from_form`: the form
+    values (keyed by ``RunFlag.field_id``) that would produce ``args``.
+    Used to put a saved preset's options back into the Run form. A flag
+    absent from ``args`` keeps its form default, which is what the
+    builder assumed when it left the flag out."""
+    out: dict[str, str] = {}
+    tokens = [str(a) for a in (args or [])]
+    for f in _RUN_FLAGS:
+        if not f.applies_to(subcommand) or not f.flag:
+            continue
+        found = None
+        for i, tok in enumerate(tokens):
+            if tok == f.flag:
+                found = (i, None)
+                break
+            if tok.startswith(f.flag + "="):
+                found = (i, tok[len(f.flag) + 1:])
+                break
+        if f.kind == FORM_KIND_YES_NO:
+            present = found is not None
+            out[f.field_id] = "yes" if present == f.yes_emits_flag else "no"
+        elif found is not None:
+            i, inline = found
+            if inline is not None:
+                out[f.field_id] = inline
+            elif i + 1 < len(tokens):
+                out[f.field_id] = tokens[i + 1]
+    return out
+
+
 def build_subcommand_argv_from_form(
     post_data: dict[str, Any],
     *,
@@ -590,8 +634,7 @@ def build_subcommand_argv_from_form(
     the Patch page without the build-only ``--spec-discovery`` flag
     leaking through).
 
-    Returns the same shape as the legacy ``build_run_argv_from_form``:
-    a list of CLI tokens and a list of per-flag operator-facing error
+    Returns ``(argv, errors)``: a list of CLI tokens and a list of per-flag operator-facing error
     strings suitable for re-rendering the form.
     """
     if subcommand in PROMPTLESS_SUBCOMMANDS:
@@ -656,19 +699,6 @@ def build_subcommand_argv_from_form(
             continue
         # Unknown kind — skip silently.
     return argv, errors
-
-
-def build_run_argv_from_form(
-    post_data: dict[str, Any],
-) -> tuple[list[str], list[str]]:
-    """Build-only alias of :func:`build_subcommand_argv_from_form`.
-
-    Retained for the legacy ``/run/now`` POST handler whose form maps
-    to ``teane build``. New per-subcommand routes call
-    :func:`build_subcommand_argv_from_form` directly with the right
-    ``subcommand``.
-    """
-    return build_subcommand_argv_from_form(post_data, subcommand="build")
 
 
 # ---------------------------------------------------------------------------

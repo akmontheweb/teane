@@ -1,42 +1,47 @@
-"""``teane schedule`` — cron-driven background daemon (#13).
+"""Scheduled runs: a cron-style daemon that starts ``teane`` commands.
 
 Why this exists
 ===============
-``teane run`` is a workstation tool — operator runs it, watches it,
-walks away when it's done. Many of the highest-value harness workloads
-are recurring: "every night, ingest open Renovate PRs and regenerate
-failing tests", "every Monday, run the security review on main".
-Standing those up today means wrapping ``teane run`` in cron or
-systemd timers and reinventing per-job state, retry, and notification
-for each. The schedule daemon turns that into a config-driven
-primitive.
+Many of the highest-value harness workloads are recurring: "every
+night, run the tests on main", "every Monday, run the security audit".
+Wrapping ``teane`` in cron or systemd timers means reinventing per-job
+state, retry, and notification each time. The schedule daemon turns
+that into a config-driven primitive.
+
+Who runs it
+===========
+``teane web start`` runs the daemon on a background thread
+(:class:`BackgroundScheduler`) for as long as the dashboard is up. There
+is no separate ``teane schedule`` command. Two kinds of job are served:
+
+- jobs listed under ``schedule.jobs`` in ``config.json``, only while
+  ``schedule.enabled`` is true;
+- one-shot jobs the dashboard's "Schedule A Run" form puts in
+  ``web.db``, always.
+
+Each job names the ``teane`` command it starts (``subcommand``: build,
+patch, deploy, test or audit). There is no ``teane run`` command.
 
 Scope of v1
 ===========
 - **Hand-rolled cron syntax subset.** ``every 15m`` / ``every 6h`` /
   ``every 3d`` / ``hourly :MM`` / ``daily HH:MM`` / ``weekly mon HH:MM``.
   Covers >90% of real scheduled-job use cases without depending on
-  ``croniter``. Full POSIX cron is a follow-up if the demand
-  materialises (clean upgrade path: drop in an opt-in backend the
-  same way ``repo_index.backend`` flips ``tfidf`` → ``openai_embeddings``).
+  ``croniter``.
 - **Generic shell hooks** for ``on_success`` and ``on_failure``. The
   operator wires Slack / Discord / PagerDuty / email via curl in one
-  config line. No built-in notifiers in v1 — keeps the daemon small
-  and the security review trivial.
-- **Subprocess job execution.** Each job runs as ``teane run`` in
-  its own subprocess so a crash never takes the daemon down. Stdout
-  / stderr are streamed to per-job log files under
+  config line. No built-in notifiers in v1.
+- **Subprocess job execution.** Each job runs as its own ``teane``
+  subprocess so a crash never takes the daemon down. Stdout / stderr
+  are streamed to per-job log files under
   ``~/.harness/schedule_logs/<job>/<iso8601>.log``.
-- **SQLite-backed history** so ``teane schedule list`` /
-  ``teane schedule history`` survive restarts.
+- **SQLite-backed history** so run history survives restarts.
 
 Not in scope
 ============
-- Filesystem-watch mode (``harness watch``) — separate slice if anyone
-  asks for it.
-- Built-in Slack/Discord notifiers — follow-up.
-- Distributed scheduling across hosts — out of scope; operators run
-  the daemon under their orchestrator of choice.
+- Filesystem-watch mode.
+- Built-in Slack/Discord notifiers.
+- Distributed scheduling across hosts.
 """
 
 from __future__ import annotations
@@ -49,12 +54,14 @@ import re
 import shlex
 import sqlite3
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from harness import _platform
+from harness.web_forms import PROMPTLESS_SUBCOMMANDS, RUN_SUBCOMMANDS
 
 logger = logging.getLogger(__name__)
 
@@ -231,14 +238,14 @@ def next_run(
 
 @dataclass
 class Job:
-    """One scheduled job. The daemon spawns ``teane run`` in a
+    """One scheduled job. The daemon spawns ``teane <subcommand>`` in a
     subprocess per fire and shells the hooks afterwards.
 
     ``on_success`` / ``on_failure`` are arbitrary shell commands. Two
     environment variables are exported to the hook:
 
         HARNESS_JOB_NAME          — the job's ``name``.
-        HARNESS_JOB_EXIT_CODE     — the exit code of ``teane run``.
+        HARNESS_JOB_EXIT_CODE     — the exit code of the ``teane`` run.
         HARNESS_JOB_DURATION_SEC  — wall-clock seconds.
         HARNESS_JOB_LOG_PATH      — path to the run's captured log file.
     """
@@ -251,6 +258,10 @@ class Job:
     on_failure: str = ""
     enabled: bool = True
     harness_args: list[str] = field(default_factory=list)
+    #: Which ``teane`` command the job starts (one of ``RUN_SUBCOMMANDS``).
+    #: ``build`` rebuilds the workspace, so a job that must not do that
+    #: names ``patch`` or ``test`` instead.
+    subcommand: str = "build"
 
 
 @dataclass
@@ -260,7 +271,7 @@ class ScheduleConfig:
     history_db: str = _DEFAULT_HISTORY_DB
     log_dir: str = _DEFAULT_LOG_DIR
     tick_seconds: int = _DEFAULT_TICK_SECONDS
-    harness_binary: str = "harness"  # operators using a venv set "/path/to/venv/bin/teane"
+    harness_binary: str = "teane"  # operators using a venv set "/path/to/venv/bin/teane"
     # Path to the dashboard's web.db. When set (default
     # ``~/.harness/web.db``), the daemon polls ``web_oneshot_jobs`` for
     # one-shot runs the dashboard enqueued via ``POST /run/schedule`` and
@@ -293,7 +304,7 @@ class ScheduleConfig:
             history_db=str(section.get("history_db", _DEFAULT_HISTORY_DB)),
             log_dir=str(section.get("log_dir", _DEFAULT_LOG_DIR)),
             tick_seconds=tick_seconds,
-            harness_binary=str(section.get("harness_binary", "harness")),
+            harness_binary=str(section.get("harness_binary", "teane")),
             web_db_path=str(section.get("web_db_path", "~/.harness/web.db")),
         )
 
@@ -309,6 +320,12 @@ class ScheduleConfig:
         if not workspace:
             raise ValueError("job is missing 'workspace'")
         sched = parse_schedule(sched_raw)
+        subcommand = str(raw.get("subcommand") or "build").strip()
+        if subcommand not in RUN_SUBCOMMANDS:
+            raise ValueError(
+                f"unknown subcommand {subcommand!r}; "
+                f"expected one of {list(RUN_SUBCOMMANDS)}"
+            )
         return Job(
             name=name,
             schedule=sched,
@@ -318,6 +335,7 @@ class ScheduleConfig:
             on_failure=str(raw.get("on_failure") or ""),
             enabled=bool(raw.get("enabled", True)),
             harness_args=[str(a) for a in (raw.get("harness_args") or []) if isinstance(a, str)],
+            subcommand=subcommand,
         )
 
 
@@ -420,7 +438,7 @@ def record_run_started(
 
     Audit §1.16: if a row already exists for the (job_name, started_at)
     pair (two runs colliding in the same second — leap-second tick, a
-    manual ``teane schedule once`` racing a daemon tick), bump the
+    two schedulers racing the same tick), bump the
     timestamp by 1 µs until the insert succeeds rather than replacing
     the prior row's log_path / pid.
     """
@@ -624,11 +642,11 @@ def _safe_filename(text: str) -> str:
 
 
 def build_run_command(cfg: ScheduleConfig, job: Job) -> list[str]:
-    """Build the argv for ``teane run`` for this job. Pure function;
-    no I/O. Used by ``teane schedule list`` for transparency too.
+    """Build the argv for the ``teane`` command this job starts. Pure
+    function; no I/O. ``test`` and ``audit`` take no prompt.
     """
-    cmd = [cfg.harness_binary, "run", "-w", job.workspace]
-    if job.prompt:
+    cmd = [cfg.harness_binary, job.subcommand, "-w", job.workspace]
+    if job.prompt and job.subcommand not in PROMPTLESS_SUBCOMMANDS:
         cmd += ["-p", job.prompt]
     cmd += list(job.harness_args)
     return cmd
@@ -639,9 +657,9 @@ async def execute_job_once(
     *,
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    """Spawn ``teane run`` for this job, await completion, fire the
+    """Spawn the job's ``teane`` command, await completion, fire the
     success/failure hook. Returns a dict summary so the caller can
-    print or log it (``teane schedule once`` does both).
+    log it.
     """
     started_at = now or _utcnow()
     log_path = _log_path_for(cfg, job.name, started_at)
@@ -649,13 +667,19 @@ async def execute_job_once(
     record_run_started(cfg, job_name=job.name, started_at=started_at, log_path=log_path)
 
     argv = build_run_command(cfg, job)
-    logger.info("[schedule:%s] launching: %s", job.name, " ".join(shlex.quote(a) for a in argv))
     monotonic_start = time.monotonic()
     exit_code = -1
     try:
+        # A bare "teane" is looked up on PATH and next to the running
+        # interpreter, so a daemon started from an unactivated venv
+        # still finds it. A name found nowhere lands in the job's log.
+        from harness.dashboard_runlike import resolve_binary
+        argv[0] = resolve_binary(argv[0])
+        logger.info("[schedule:%s] launching: %s", job.name, " ".join(shlex.quote(a) for a in argv))
         with open(log_path, "wb") as log_fh:
             proc = await asyncio.create_subprocess_exec(
-                *argv, stdout=log_fh, stderr=subprocess.STDOUT,
+                *argv, stdin=subprocess.DEVNULL,
+                stdout=log_fh, stderr=subprocess.STDOUT,
                 **_platform.new_process_group_kwargs(),
             )
             # Update the row with the live pid so orphan-detection on
@@ -792,8 +816,15 @@ class ScheduleDaemon:
     daemon tracks in-flight jobs in memory.
     """
 
-    def __init__(self, cfg: ScheduleConfig):
+    def __init__(
+        self, cfg: ScheduleConfig,
+        *, workspace_busy: Optional[Any] = None,
+    ):
         self.cfg = cfg
+        # ``workspace_busy(path) -> bool``: when it says a run is already
+        # going in that workspace, a one-shot waits for a later tick
+        # rather than starting a second run beside it.
+        self._workspace_busy = workspace_busy
         self._in_flight: set[str] = set()
         self._next_due: dict[str, datetime] = {}
 
@@ -927,7 +958,13 @@ class ScheduleDaemon:
             logger.debug("[schedule] web_state import failed: %s", exc)
             return []
         try:
-            return list_pending_oneshot_jobs(db_path=self.cfg.web_db_path)
+            rows = list_pending_oneshot_jobs(db_path=self.cfg.web_db_path)
+            if self._workspace_busy is None:
+                return rows
+            return [
+                r for r in rows
+                if not self._workspace_busy(str(r.get("workspace") or ""))
+            ]
         except Exception as exc:  # noqa: BLE001
             logger.debug(
                 "[schedule] web_oneshot poll failed for %s: %s",
@@ -942,7 +979,7 @@ class ScheduleDaemon:
         tick (operators re-enqueue from the UI if they want a retry).
 
         Claims the row atomically BEFORE firing so a second daemon /
-        manual ``teane schedule once`` invocation can't race ahead
+        second scheduler can't race ahead
         and run the same job twice. Audit §1.1.
         """
         # Atomic claim: any concurrent firer trying to grab the same
@@ -977,6 +1014,7 @@ class ScheduleDaemon:
             workspace=str(row["workspace"]),
             prompt=str(row.get("prompt") or ""),
             harness_args=list(row.get("harness_args") or []),
+            subcommand=str(row.get("subcommand") or "build"),
         )
         result = await execute_job_once(self.cfg, job)
         result["oneshot_id"] = row["id"]
@@ -987,7 +1025,7 @@ class ScheduleDaemon:
         (Ctrl-C / SIGTERM).
 
         On cancellation, signals SIGTERM to every still-running
-        ``schedule_runs`` row's pid so the spawned ``teane run``
+        ``schedule_runs`` row's pid so the spawned ``teane``
         subprocesses don't continue as orphans after the daemon exits
         (audit §2.1). Without this drain, repeated daemon stop/start
         cycles accumulated stray harness processes.
@@ -1013,7 +1051,7 @@ class ScheduleDaemon:
     def _drain_inflight_subprocesses(self) -> None:
         """Send SIGTERM (then SIGKILL after 5 s) to every in-flight pid.
 
-        On a clean daemon shutdown we don't want spawned ``teane run``
+        On a clean daemon shutdown we don't want spawned ``teane``
         children to continue as orphans (audit §2.1). Best-effort: any
         process we can't signal (gone, EPERM) is just left alone.
         """
@@ -1058,3 +1096,81 @@ class ScheduleDaemon:
                 _platform.kill_process_tree(pid, force=True)
             except Exception:  # noqa: BLE001 — best-effort cleanup
                 pass
+
+
+# ---------------------------------------------------------------------------
+# 6. Running the daemon inside ``teane web start``
+# ---------------------------------------------------------------------------
+
+class BackgroundScheduler:
+    """Runs a :class:`ScheduleDaemon` on its own thread and event loop.
+
+    ``teane web start`` owns one for as long as the dashboard is up.
+    :meth:`stop` cancels the loop, which makes the daemon stop the runs
+    it started (see :meth:`ScheduleDaemon._drain_inflight_subprocesses`).
+    """
+
+    def __init__(
+        self, cfg: ScheduleConfig,
+        *, workspace_busy: Optional[Any] = None,
+    ) -> None:
+        self.daemon = ScheduleDaemon(cfg, workspace_busy=workspace_busy)
+        self._thread: Optional[Any] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._task: Optional[asyncio.Task] = None
+        self._ready = threading.Event()
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="harness-schedule", daemon=True,
+        )
+        self._thread.start()
+        self._ready.wait(timeout=5.0)
+
+    def _run(self) -> None:
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+        asyncio.set_event_loop(loop)
+        self._task = loop.create_task(self.daemon.run_forever())
+        self._ready.set()
+        try:
+            loop.run_until_complete(self._task)
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001 — a scheduler fault must not kill the dashboard
+            logger.exception("[schedule] background scheduler stopped on an error")
+        finally:
+            loop.close()
+
+    def stop(self, timeout: float = 15.0) -> None:
+        loop, task = self._loop, self._task
+        if loop is not None and task is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+            self._thread = None
+
+
+def start_background_scheduler(
+    config: Optional[dict[str, Any]], *, web_db_path: str,
+    workspace_busy: Optional[Any] = None,
+) -> BackgroundScheduler:
+    """Build the hosted scheduler from the loaded ``config`` and start it.
+
+    The one-shot queue is the dashboard's own ``web_db_path``, whatever
+    ``schedule.web_db_path`` says, so a run queued from the page is the
+    run this scheduler fires. Jobs under ``schedule.jobs`` are served
+    only while ``schedule.enabled`` is true.
+    """
+    cfg = ScheduleConfig.from_config(config)
+    cfg.web_db_path = web_db_path
+    if not cfg.enabled:
+        cfg.jobs = []
+    scheduler = BackgroundScheduler(cfg, workspace_busy=workspace_busy)
+    scheduler.start()
+    return scheduler

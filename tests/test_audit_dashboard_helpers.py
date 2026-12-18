@@ -2,7 +2,7 @@
 
 Covers:
   - _safe_cdn_url validates scheme + host allowlist                  (§3.8)
-  - _redact_secret_fields_for_audit strips FormField.secret values   (§3.9)
+  - _redact_secrets_for_audit hides credentials in the audit log       (§3.9)
   - _browse_response enforces home/cwd/tmp allowlist                 (§3.13)
   - get_process_registry double-checked locking init                 (§1.17)
   - start_server refuses non-loopback bind without token             (§3.10)
@@ -55,62 +55,28 @@ class TestSafeCdnUrl:
 
 
 # ---------------------------------------------------------------------------
-# _redact_secret_fields_for_audit (audit §3.9)
+# _redact_secrets_for_audit (audit §3.9)
 # ---------------------------------------------------------------------------
 
 
-class TestRedactSecretFieldsForAudit:
-    def test_replaces_secret_field_values(self):
-        # Build a fake FormSection with one secret field. The redactor
-        # looks up FormField.dotted_key on each field and substitutes
-        # any matching dotted-path leaf in parsed.
-        from harness.web_forms import FormField, FormSection
-        section = FormSection(
-            section="dashboard",
-            fields=[
-                FormField(
-                    section="dashboard",
-                    name="api_key",
-                    kind="text",
-                    type_tuple=(str,),
-                    secret=True,
-                ),
-            ],
-        )
-        parsed = {"api_key": "sk-ant-api03-LIVE-TOKEN"}
-        out = dash._redact_secret_fields_for_audit(section, parsed)
-        # The section prefix "dashboard." is stripped before matching
-        # against walk paths, so the secret field "dashboard.api_key"
-        # matches the leaf at "api_key" in section-relative parsed.
-        assert out["api_key"] == "[REDACTED]"
+class TestRedactSecretsForAudit:
+    def test_replaces_credential_values_at_any_depth(self):
+        section = {
+            "models": {"m": {"api_key": "sk-LIVE", "model_id": "x"}},
+            "token_env": "",
+            "list": [{"password": "pw", "name": "n"}],
+            "hitl_webhook_secret": "s3",
+        }
+        out = dash._redact_secrets_for_audit(section)
+        assert out["models"]["m"] == {"api_key": "[REDACTED]", "model_id": "x"}
+        assert out["list"] == [{"password": "[REDACTED]", "name": "n"}]
+        assert out["hitl_webhook_secret"] == "[REDACTED]"
+        assert out["token_env"] == ""            # empty stays empty
+        assert section["models"]["m"]["api_key"] == "sk-LIVE"   # input untouched
 
-    def test_no_secret_fields_returns_unchanged(self):
-        from harness.web_forms import FormField, FormSection
-        section = FormSection(
-            section="general",
-            fields=[
-                FormField(
-                    section="general",
-                    name="flag",
-                    kind="checkbox",
-                    type_tuple=(bool,),
-                    secret=False,
-                ),
-            ],
-        )
-        parsed = {"flag": True}
-        # Same object identity returned when nothing to redact.
-        assert dash._redact_secret_fields_for_audit(section, parsed) is parsed
-
-    def test_handles_section_without_fields_attribute(self):
-        """Defensive: a section-like object with no fields attr returns the
-        parsed payload unchanged."""
-
-        class _Bare:
-            pass
-
-        parsed = {"x": 1}
-        assert dash._redact_secret_fields_for_audit(_Bare(), parsed) is parsed
+    def test_non_secret_data_is_unchanged(self):
+        data = {"a": [1, 2, {"b": "c"}], "flag": True}
+        assert dash._redact_secrets_for_audit(data) == data
 
 
 # ---------------------------------------------------------------------------

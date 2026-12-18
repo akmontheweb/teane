@@ -20,7 +20,6 @@ from harness.web_wizard import (
     PROVIDER_ENV_VAR,
     StarterTemplate,
     apply_wizard_choice,
-    build_default_config,
     load_starter_templates,
     wizard_state,
     write_env_sh,
@@ -36,98 +35,150 @@ class _StubCfg:
 
 
 # ---------------------------------------------------------------------------
-# build_default_config — the shape validate_config_strict wants
+# apply_wizard_choice — changes the existing config, never replaces it
 # ---------------------------------------------------------------------------
 
-def test_build_default_config_has_required_routing_and_throttle_keys():
-    cfg = build_default_config("anthropic", "anthropic:claude-sonnet-4-6")
-    # These three model_routing keys are required by validate_config_strict.
-    for k in ("planning_primary", "patching_primary", "repair_primary"):
-        assert cfg["model_routing"][k] == "anthropic:claude-sonnet-4-6"
-    assert cfg["node_throttle"]["max_patch_repair_iterations"] == 3
+_SHIPPED = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "config", "config.json",
+)
+_KEY_VARS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY",
+             "MOONSHOT_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY")
 
 
-# ---------------------------------------------------------------------------
-# apply_wizard_choice — writes config + env sidecar
-# ---------------------------------------------------------------------------
+@pytest.fixture
+def shipped_copy(tmp_path, monkeypatch):
+    """A copy of the repo's real config plus a clean key environment."""
+    import shutil
+    for var in _KEY_VARS:
+        monkeypatch.setenv(var, "x")   # registers the restore
+        monkeypatch.delenv(var)
+    dest = tmp_path / "config.json"
+    shutil.copy(_SHIPPED, dest)
+    return dest
 
-def test_apply_rejects_unknown_provider(tmp_path):
-    cfg = DashboardConfig.from_config({"dashboard": {"log_dir": str(tmp_path / "logs")}})
-    result = apply_wizard_choice(
-        provider="not-a-provider", api_key="k", dashboard_cfg=cfg,
-        dest_config_path=str(tmp_path / "config.json"),
-        dest_env_sh_path=str(tmp_path / "env.sh"),
-        validate=False,
+
+def _cfg(tmp_path):
+    return DashboardConfig.from_config({"dashboard": {"log_dir": str(tmp_path / "logs")}})
+
+
+def _apply(tmp_path, provider, key, config, **kw):
+    return apply_wizard_choice(
+        provider=provider, api_key=key, dashboard_cfg=_cfg(tmp_path),
+        dest_config_path=str(config), dest_env_sh_path=str(tmp_path / "env.sh"), **kw,
     )
+
+
+def test_apply_rejects_unknown_provider(tmp_path, shipped_copy):
+    result = _apply(tmp_path, "not-a-provider", "k", shipped_copy)
     assert not result.ok
     assert "unknown provider" in result.error
 
 
-def test_apply_rejects_missing_key_for_remote_provider(tmp_path):
-    cfg = DashboardConfig.from_config({"dashboard": {"log_dir": str(tmp_path / "logs")}})
-    result = apply_wizard_choice(
-        provider="anthropic", api_key="   ", dashboard_cfg=cfg,
-        dest_config_path=str(tmp_path / "config.json"),
-        dest_env_sh_path=str(tmp_path / "env.sh"),
-        validate=False,
-    )
+def test_apply_rejects_missing_key_for_remote_provider(tmp_path, shipped_copy):
+    result = _apply(tmp_path, "anthropic", "   ", shipped_copy)
     assert not result.ok
     assert "ANTHROPIC_API_KEY" in result.error
 
 
-def test_apply_allows_local_ollama_without_key(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    cfg = DashboardConfig.from_config({"dashboard": {"log_dir": str(tmp_path / "logs")}})
+def test_key_for_the_provider_the_config_uses_changes_only_the_env_file(tmp_path, shipped_copy):
+    """The shipped config routes to deepseek. Saving a deepseek key must
+    not touch the config at all (the old wizard replaced the whole file
+    with a three-key stub and then failed validation)."""
+    before = shipped_copy.read_bytes()
+    result = _apply(tmp_path, "deepseek", "  sk-test-1234  ", shipped_copy)
+    assert result.ok, result.error
+    assert shipped_copy.read_bytes() == before
+    assert result.backup_path == ""
+    body = (tmp_path / "env.sh").read_text()
+    assert "export DEEPSEEK_API_KEY='sk-test-1234'" in body  # surrounding spaces gone
+    assert os.environ["DEEPSEEK_API_KEY"] == "sk-test-1234"
+
+
+def test_other_provider_routes_every_slot_and_keeps_everything_else(tmp_path, shipped_copy):
+    original = json.loads(shipped_copy.read_text())
+    result = _apply(tmp_path, "openai", "sk-o", shipped_copy)
+    assert result.ok, result.error
+    new = json.loads(shipped_copy.read_text())
+    routing = new["model_routing"]
+    for name, value in original["model_routing"].items():
+        if name.endswith(("_primary", "_fallback")) and value:
+            assert routing[name] == "openai:gpt-4o-mini", name
+        else:
+            assert routing[name] == value, name   # modes, flags, empty slots
+    for section in original:
+        if section != "model_routing":
+            assert new[section] == original[section], section
+    # the previous file is kept
+    assert result.backup_path and json.loads(open(result.backup_path).read()) == original
+
+
+def test_a_failing_choice_leaves_config_and_env_untouched(tmp_path, shipped_copy):
+    """ollama with no ollama model in the registry: refuse before any write."""
+    data = json.loads(shipped_copy.read_text())
+    data["models"] = {k: v for k, v in data["models"].items() if v["provider"] != "ollama"}
+    data["model_routing"]["ollama_local_model"] = ""
+    shipped_copy.write_text(json.dumps(data))
+    before = shipped_copy.read_bytes()
+    result = _apply(tmp_path, "ollama", "", shipped_copy)
+    assert not result.ok and "ollama" in result.error
+    assert shipped_copy.read_bytes() == before
+    assert not (tmp_path / "env.sh").exists()
+
+
+def test_validation_failure_changes_nothing_and_restores_the_environment(tmp_path, shipped_copy, monkeypatch):
+    import harness.cli as cli
+    def _boom(*a, **k):
+        raise cli.ConfigError("bad")
+    monkeypatch.setattr(cli, "validate_config_strict", _boom)
+    before = shipped_copy.read_bytes()
+    result = _apply(tmp_path, "openai", "sk-o", shipped_copy)
+    assert not result.ok and "nothing was changed" in result.error
+    assert shipped_copy.read_bytes() == before
+    assert not (tmp_path / "env.sh").exists()
+    assert "OPENAI_API_KEY" not in os.environ
+
+
+def test_missing_or_broken_config_is_never_replaced(tmp_path, shipped_copy):
+    shipped_copy.write_text("{ not json")
+    result = _apply(tmp_path, "openai", "sk-o", shipped_copy)
+    assert not result.ok and "restore" in result.error
+    assert shipped_copy.read_text() == "{ not json"
+    missing = _apply(tmp_path, "openai", "sk-o", tmp_path / "nope.json")
+    assert not missing.ok
+    assert not (tmp_path / "nope.json").exists()
+
+
+def test_the_wizard_honours_dashboard_config_path(tmp_path, shipped_copy):
+    cfg = DashboardConfig.from_config({"dashboard": {
+        "log_dir": str(tmp_path / "logs"), "config_path": str(shipped_copy)}})
     result = apply_wizard_choice(
-        provider="ollama", api_key="", dashboard_cfg=cfg,
-        dest_config_path=str(tmp_path / "config.json"),
+        provider="openai", api_key="sk-o", dashboard_cfg=cfg,
         dest_env_sh_path=str(tmp_path / "env.sh"),
-        validate=False,
     )
-    assert result.ok, result.error
-    with open(result.config_path, "r", encoding="utf-8") as f:
-        written = json.load(f)
-    assert written["model_routing"]["patching_primary"] == "ollama:llama3.2"
-    # No env sidecar for local providers.
-    assert result.env_sh_path == ""
+    assert result.ok and result.config_path == str(shipped_copy)
 
 
-def test_apply_remote_provider_writes_env_sidecar(tmp_path, monkeypatch):
-    cfg = DashboardConfig.from_config({"dashboard": {"log_dir": str(tmp_path / "logs")}})
-    env_path = tmp_path / "env.sh"
-    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    result = apply_wizard_choice(
-        provider="deepseek", api_key="sk-test-1234", dashboard_cfg=cfg,
-        dest_config_path=str(tmp_path / "config.json"),
-        dest_env_sh_path=str(env_path),
-        validate=False,
-    )
-    assert result.ok, result.error
-    assert env_path.exists()
-    body = env_path.read_text()
-    assert "export DEEPSEEK_API_KEY='sk-test-1234'" in body
-    # Loaded into the process's env so the SAME wizard flow can spawn a
-    # child harness process without a shell reload.
-    assert os.environ.get("DEEPSEEK_API_KEY") == "sk-test-1234"
-
-
-def test_apply_config_omits_api_key_from_json(tmp_path, monkeypatch):
+def test_apply_config_omits_api_key_from_json(tmp_path, shipped_copy):
     """The env-var-only architecture requires that the wizard NEVER
-    write secrets into config.json — a leaked config file must stay
-    safe to check into (private) source control."""
-    cfg = DashboardConfig.from_config({"dashboard": {"log_dir": str(tmp_path / "logs")}})
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    result = apply_wizard_choice(
-        provider="openai", api_key="sk-secret",
-        dashboard_cfg=cfg,
-        dest_config_path=str(tmp_path / "config.json"),
-        dest_env_sh_path=str(tmp_path / "env.sh"),
-        validate=False,
-    )
+    write secrets into config.json."""
+    result = _apply(tmp_path, "openai", "sk-secret", shipped_copy)
     assert result.ok, result.error
-    body = json.loads(open(result.config_path).read())
-    # Walk the whole config and assert the secret isn't anywhere.
-    assert "sk-secret" not in json.dumps(body)
+    assert "sk-secret" not in shipped_copy.read_text()
+
+
+def test_saved_keys_load_back_into_the_environment(tmp_path, monkeypatch):
+    env = tmp_path / "env.sh"
+    write_env_sh({"DEEPSEEK_API_KEY": "it's-a-key", "OPENAI_API_KEY": "o"}, dest=str(env))
+    env.write_text(env.read_text() + "rm -rf /\nexport lower='x'\n")  # never executed or read
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "already-set")
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    monkeypatch.delenv("OPENAI_API_KEY")
+    from harness.web_wizard import load_env_sh_into_environ, read_env_sh
+    assert read_env_sh(path=str(env)) == {"DEEPSEEK_API_KEY": "it's-a-key", "OPENAI_API_KEY": "o"}
+    assert load_env_sh_into_environ(path=str(env)) == ["OPENAI_API_KEY"]
+    assert os.environ["DEEPSEEK_API_KEY"] == "already-set"   # a set variable wins
+    monkeypatch.delenv("OPENAI_API_KEY")
 
 
 # ---------------------------------------------------------------------------

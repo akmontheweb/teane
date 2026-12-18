@@ -41,7 +41,6 @@ from harness.dashboard import (
     get_hitl_queue,
     get_process_registry,
     reset_shared_state,
-    spawn_harness_run,
     start_server,
 )
 from harness.web_state import list_pending_oneshot_jobs, pending_chat_notes
@@ -102,6 +101,9 @@ def _writeable_config(tmp_path) -> str:
     }
     cfg_path.write_text(json.dumps(cfg, indent=2))
     return str(cfg_path)
+
+
+from harness.dashboard_runlike import spawn_harness_subcommand  # noqa: E402
 
 
 def _make_cfg(tmp_path, **overrides) -> DashboardConfig:
@@ -256,13 +258,13 @@ def test_memory_save_round_trip(tmp_path):
 # 4. Run-now spawns subprocess + registers
 # ---------------------------------------------------------------------------
 
-def test_spawn_harness_run_registers_process(tmp_path):
+def test_spawn_harness_subcommand_registers_process(tmp_path):
     cfg = _make_cfg(tmp_path)
     cfg.host = "127.0.0.1"
     cfg.port = _free_port()
     # Use python -c as the stand-in binary so we don't need a real harness.
-    wp = spawn_harness_run(
-        cfg, workspace=str(tmp_path), prompt="ignored",
+    wp = spawn_harness_subcommand(
+        cfg, subcommand="build", workspace=str(tmp_path), prompt="ignored",
         harness_binary=sys.executable,
         extra_args=["-c", "import sys; sys.exit(0)"],
     )
@@ -429,11 +431,50 @@ def test_run_schedule_blocks_when_within_10_minutes(tmp_path):
         handle.shutdown()
 
 
+def test_run_schedule_refuses_a_time_in_the_past(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    handle, base_url = _start(cfg)
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            _post(
+                base_url + "/run/schedule",
+                body={"workspace": str(tmp_path), "prompt": "x",
+                      "fire_at_utc": (datetime.now(UTC) - timedelta(minutes=5)).isoformat()},
+                csrf=handle.csrf_token,
+            )
+        assert exc.value.code == 400
+        assert b"past" in exc.value.read()
+    finally:
+        handle.shutdown()
+
+
+def test_run_schedule_keeps_the_chosen_subcommand(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    handle, base_url = _start(cfg)
+    try:
+        try:
+            _post(
+                base_url + "/run/schedule",
+                body={"workspace": str(tmp_path), "subcommand": "test",
+                      "fire_at_utc": (datetime.now(UTC) + timedelta(hours=1)).isoformat()},
+                csrf=handle.csrf_token,
+            )
+        except urllib.error.HTTPError:
+            pass
+    finally:
+        handle.shutdown()
+    rows = list_pending_oneshot_jobs(
+        db_path=cfg.web_db_path, now=datetime.now(UTC) + timedelta(hours=2),
+    )
+    assert [r["subcommand"] for r in rows] == ["test"]
+    assert rows[0]["prompt"] == ""
+
+
 def test_run_schedule_enqueues_oneshot_row(tmp_path):
     cfg = _make_cfg(tmp_path)
     handle, base_url = _start(cfg)
     csrf = handle.csrf_token
-    fire_at = (datetime.now(UTC) - timedelta(seconds=10)).isoformat()
+    fire_at = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
     try:
         # urllib auto-follows the 303 redirect to /schedule; either it
         # returns the redirect target's body (200) or a 4xx if Auth/CSRF
@@ -455,8 +496,11 @@ def test_run_schedule_enqueues_oneshot_row(tmp_path):
             pass
     finally:
         handle.shutdown()
-    pending = list_pending_oneshot_jobs(db_path=cfg.web_db_path)
+    pending = list_pending_oneshot_jobs(
+        db_path=cfg.web_db_path, now=datetime.now(UTC) + timedelta(hours=2),
+    )
     assert len(pending) == 1
+    assert pending[0]["subcommand"] == "build"
     assert pending[0]["name"] == "test-one"
     assert pending[0]["workspace"] == str(tmp_path)
 
@@ -470,8 +514,8 @@ def test_cancel_endpoint_signals_running_process(tmp_path):
     handle, base_url = _start(cfg)
     csrf = handle.csrf_token
     # Start a long-running stub process.
-    wp = spawn_harness_run(
-        cfg, workspace=str(tmp_path), prompt="ignored",
+    wp = spawn_harness_subcommand(
+        cfg, subcommand="build", workspace=str(tmp_path), prompt="ignored",
         harness_binary=sys.executable,
         extra_args=["-c", "import time; time.sleep(30)"],
     )
@@ -529,7 +573,7 @@ def test_note_endpoint_queues_into_web_db(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_hitl_webhook_round_trip(tmp_path):
-    cfg = _make_cfg(tmp_path)
+    cfg = _make_cfg(tmp_path, hitl_webhook_secret="tsecret")
     handle, base_url = _start(cfg)
     csrf = handle.csrf_token
     received: dict = {}
@@ -541,7 +585,7 @@ def test_hitl_webhook_round_trip(tmp_path):
         req = urllib.request.Request(
             base_url + "/hitl/webhook?session=sess-1",
             data=body.encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "X-HITL-Secret": "tsecret"},
             method="POST",
         )
         try:
@@ -586,7 +630,8 @@ def test_hitl_webhook_timeout_purges_pending_entry(tmp_path):
     would keep surfacing a stale "REQUIREMENT REFINEMENT GATE" for a
     session that's already torn down."""
     # 200ms — fast enough that the test doesn't take 10 minutes.
-    cfg = _make_cfg(tmp_path, hitl_webhook_timeout_seconds=0.2)
+    cfg = _make_cfg(tmp_path, hitl_webhook_timeout_seconds=0.2,
+                    hitl_webhook_secret="tsecret")
     handle, base_url = _start(cfg)
     received: dict = {}
 
@@ -595,7 +640,7 @@ def test_hitl_webhook_timeout_purges_pending_entry(tmp_path):
         req = urllib.request.Request(
             base_url + "/hitl/webhook?session=sess-abandon",
             data=body.encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "X-HITL-Secret": "tsecret"},
             method="POST",
         )
         try:
@@ -1413,10 +1458,10 @@ def test_http_channel_emits_hitl_pending_and_resolved_events(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 9c. spawn_harness_run propagates the operator-wait timeout to the harness
+# 9c. spawn_harness_subcommand propagates the operator-wait timeout to the harness
 # ---------------------------------------------------------------------------
 
-def test_spawn_harness_run_propagates_hitl_webhook_timeout(tmp_path, monkeypatch):
+def test_spawn_harness_subcommand_propagates_hitl_webhook_timeout(tmp_path, monkeypatch):
     """The dashboard's hitl_webhook_timeout_seconds (default 600s) is
     how long the webhook handler will block waiting for an operator
     answer. The harness's HttpChannel default request timeout is 30s,
@@ -1441,8 +1486,8 @@ def test_spawn_harness_run_propagates_hitl_webhook_timeout(tmp_path, monkeypatch
     cfg = _make_cfg(tmp_path, hitl_webhook_timeout_seconds=420.0)
     cfg.host = "127.0.0.1"
     cfg.port = _free_port()
-    spawn_harness_run(
-        cfg, workspace=str(tmp_path), prompt="x",
+    spawn_harness_subcommand(
+        cfg, subcommand="build", workspace=str(tmp_path), prompt="x",
         harness_binary=sys.executable,
     )
     env = captured["env"]
@@ -1451,7 +1496,7 @@ def test_spawn_harness_run_propagates_hitl_webhook_timeout(tmp_path, monkeypatch
     assert float(env["HARNESS_HITL_WEBHOOK_TIMEOUT"]) == pytest.approx(450.0)
 
 
-def test_spawn_harness_run_honors_preexisting_timeout_env(tmp_path, monkeypatch):
+def test_spawn_harness_subcommand_honors_preexisting_timeout_env(tmp_path, monkeypatch):
     """Operators who pin HARNESS_HITL_WEBHOOK_TIMEOUT in the dashboard's
     own environment win — the spawn uses ``env.setdefault`` so that
     explicit override survives."""
@@ -1472,8 +1517,8 @@ def test_spawn_harness_run_honors_preexisting_timeout_env(tmp_path, monkeypatch)
     cfg = _make_cfg(tmp_path, hitl_webhook_timeout_seconds=600.0)
     cfg.host = "127.0.0.1"
     cfg.port = _free_port()
-    spawn_harness_run(
-        cfg, workspace=str(tmp_path), prompt="x",
+    spawn_harness_subcommand(
+        cfg, subcommand="build", workspace=str(tmp_path), prompt="x",
         harness_binary=sys.executable,
     )
     assert captured["env"]["HARNESS_HITL_WEBHOOK_TIMEOUT"] == "77"
@@ -1513,11 +1558,12 @@ def test_what_is_answered_in_the_dashboard_reaches_the_harness(
     from harness.hitl import HttpChannel
     from harness.web_state import queue_chat_note
 
-    cfg = _make_cfg(tmp_path)
+    cfg = _make_cfg(tmp_path, hitl_webhook_secret="tsecret")
     handle, base_url = _start(cfg)
     queue_chat_note(db_path=cfg.web_db_path, session_id="sess-a", note="queued")
     received: dict = {}
-    channel = HttpChannel(base_url + "/hitl/webhook?session=sess-a", timeout=6.0, max_retries=0)
+    channel = HttpChannel(base_url + "/hitl/webhook?session=sess-a", secret="tsecret",
+                          timeout=6.0, max_retries=0)
     thread = threading.Thread(target=lambda: received.update(answer=ask(channel)))
     thread.start()
     try:
@@ -1563,3 +1609,57 @@ def test_the_dashboard_accepts_the_harness_signature(tmp_path):
                 channel.notes("Database?")
     finally:
         handle.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# First-run wizard keeps a working config
+# ---------------------------------------------------------------------------
+
+def test_wizard_setup_route_never_leaves_a_stub_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEANE_HOME", str(tmp_path / "teane_home"))
+    cfg = _make_cfg(tmp_path)
+    before = open(cfg.config_path, "rb").read()
+    handle, base_url = _start(cfg)
+    try:
+        # openai is not in this config's model registry: a clear 400, and
+        # the file is byte for byte what it was.
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            _post(
+                base_url + "/home/wizard/setup",
+                body={"provider": "openai", "api_key": "sk-x"},
+                csrf=handle.csrf_token,
+            )
+        assert exc.value.code == 400
+        assert b"no openai model" in exc.value.read()
+        assert open(cfg.config_path, "rb").read() == before
+        assert not os.path.exists(tmp_path / "teane_home" / "env.sh")
+        # ollama is what the config already uses: accepted, file untouched.
+        try:
+            _post(
+                base_url + "/home/wizard/setup",
+                body={"provider": "ollama", "api_key": ""},
+                csrf=handle.csrf_token,
+            )
+        except urllib.error.HTTPError as exc2:
+            assert exc2.code != 400, exc2.read()
+        assert open(cfg.config_path, "rb").read() == before
+    finally:
+        handle.shutdown()
+
+
+def test_wizard_start_refuses_a_folder_that_holds_files(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "keep.txt").write_text("precious")
+    handle, base_url = _start(cfg)
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            _post(base_url + "/home/wizard/start",
+                  body={"prompt": "an app", "workspace": str(ws)},
+                  csrf=handle.csrf_token)
+        assert exc.value.code == 409
+        assert b"keep.txt" in exc.value.read()
+    finally:
+        handle.shutdown()
+    assert (ws / "keep.txt").read_text() == "precious"

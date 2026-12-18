@@ -1387,8 +1387,9 @@
   // Phase 2: Alpine components — activity feed + running cost meter.
   //
   // Exposed as globals so `x-data="teaneCostMeter(...)"` resolves the
-  // function regardless of whether Alpine has already booted when
-  // dashboard.js executes. Both components subscribe to the window
+  // function. Alpine looks them up when it starts, so dashboard.js must
+  // run BEFORE the Alpine script (both are `defer`, which keeps document
+  // order; see _layout). Both components subscribe to the window
   // `teane:sse:event` bus (dispatched from wireEventStream) rather than
   // opening their own EventSource — one connection, N consumers.
   // -----------------------------------------------------------------

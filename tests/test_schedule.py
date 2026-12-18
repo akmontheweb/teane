@@ -281,7 +281,9 @@ def test_build_run_command_includes_prompt_and_extra_args():
     )
     cfg = ScheduleConfig()
     argv = build_run_command(cfg, job)
-    assert "run" in argv
+    # There is no `teane run`: a job without a subcommand starts a build.
+    assert argv[:2] == ["teane", "build"]
+    assert "run" not in argv
     assert "-w" in argv and "/tmp/ws" in argv
     assert "-p" in argv and "do the thing" in argv
     assert "--new-build" in argv and "false" in argv and "-v" in argv

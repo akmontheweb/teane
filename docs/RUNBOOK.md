@@ -352,44 +352,43 @@ grep cache_prefix_drift ~/.harness/logs/<id>.jsonl |
 
 ---
 
-## 8. Schedule daemon stuck — jobs not firing
+## 8. Scheduled runs not firing
+
+The scheduler is not a separate process. `teane web start` runs it on a
+background thread, so scheduled runs fire only while the dashboard is up.
 
 ### Symptom
-- `teane schedule list` shows a job that should have fired hours ago.
+- The Schedule page shows a job that should have fired hours ago.
 - `~/.harness/schedule.db` has no `schedule_runs` row for the expected
-  fire time.
+  fire time (config jobs), or the one-shot row in
+  `~/.harness/web.db:web_oneshot_jobs` still has `consumed_at` empty.
 
 ### Diagnose
 ```bash
-# Is the daemon actually running?
-ps aux | grep "teane schedule run" | grep -v grep
-systemctl status harness-schedule.service   # under systemd
-
-# What does the daemon think the next fire times are?
-teane schedule list
-
-# Validate the cron syntax:
-teane schedule validate
+# Is the dashboard (and so the scheduler) running?
+teane web start --background yes   # refuses if one is already up
+tail ~/.harness/web.log            # "[web] scheduler not started" means it failed to start
 ```
 
 ### Fix
-- **Daemon not running:** Start it (`teane schedule run`). The daemon
-  does not auto-launch on `teane build` / `teane patch`; it's a separate process.
-- **`schedule.enabled` is `false`:** Flip to `true` in
-  `config/config.json` and restart the daemon.
-- **Job marked `enabled: false`:** Flip to `true` on the per-job entry
-  in `schedule.jobs[]` and restart the daemon.
-- **Cron syntax silently fell through:** `teane schedule validate`
-  surfaces the rejection. Supported subset: `every 15m` / `every 6h` /
-  `every 3d` / `hourly :MM` / `daily HH:MM` / `weekly DAY HH:MM` (all
-  times UTC; DAY ∈ `mon`–`sun`). Full POSIX cron like `30 2 * * mon` is
-  NOT supported — use the subset above.
-- **Run a job out of band:** `teane schedule once <name>` fires it
-  immediately, regardless of schedule.
-- **In-flight job stuck:** Check the per-job log under
-  `~/.harness/schedule_logs/<job>/` — the daemon won't fire a second
-  instance while the previous one is alive. Kill the stale process
-  if the workspace lock is held.
+- **Dashboard not running:** start it (`teane web start`). Nothing else
+  fires scheduled runs.
+- **A config job never fires:** `schedule.enabled` must be `true` and the
+  job's own `enabled` must not be `false`. Restart the dashboard after
+  editing `config/config.json`.
+- **A one-shot waits:** it is held back while another run is going in the
+  same workspace, and fires on a later tick once that run ends.
+- **Cron syntax rejected:** the log says `dropping job`. Supported subset:
+  `every 15m` / `every 6h` / `every 3d` / `hourly :MM` / `daily HH:MM` /
+  `weekly DAY HH:MM` (all times UTC; DAY in `mon`-`sun`). Full POSIX cron
+  like `30 2 * * mon` is NOT supported.
+- **A job starts the wrong command:** set `subcommand` on the job (`build`,
+  `patch`, `deploy`, `test` or `audit`); the default is `build`, which
+  rebuilds the workspace.
+- **In-flight job stuck:** check the per-job log under
+  `~/.harness/schedule_logs/<job>/`. The scheduler won't fire a second
+  instance while the previous one is alive. Kill the stale process if the
+  workspace lock is held.
 
 ---
 
@@ -427,6 +426,24 @@ curl -fsS -H "Authorization: Bearer $DASH_TOKEN" \
   after starting `teane web start`, something in `config/config.json`
   set `dashboard.writes_enabled: false` — flip it back to `true`
   (or remove the override entirely).
+- **403 "host not allowed" behind a reverse proxy or on a LAN name:**
+  With no token set, the dashboard only answers requests whose `Host`
+  is a loopback name, the bind host or an entry of `dashboard.allowed_hosts`
+  (this stops DNS-rebinding). Add the name people type
+  (`"allowed_hosts": ["teane.lan"]`), or set `dashboard.token_env`.
+- **403 "cross-origin request" on a form post:** the browser sent an
+  `Origin` that is not this server's. Open the dashboard at the address
+  it is served on (not through a different host name).
+- **413 on an upload:** the body is over `dashboard.max_request_bytes`
+  (default 8 MiB).
+- **A run you started in a terminal cannot reach the dashboard's HITL
+  panel (401 on `/hitl/webhook`):** the webhook always needs the shared
+  secret. Runs the dashboard starts get it automatically; for one you
+  start yourself, export `HARNESS_HITL_WEBHOOK_SECRET` with the value of
+  `dashboard.hitl_webhook_secret` (or set that key so it survives restarts).
+- **`teane web stop` says the marker is stale though the server is up:**
+  the marker's pid now belongs to another program. Nothing was signalled;
+  stop the server by its real pid.
 - **Browser refuses to set cookies on HTTP:** Default
   `SameSite=Strict` cookies work on `http://localhost` but some
   browsers tighten this. Use a real domain + HTTPS via a reverse

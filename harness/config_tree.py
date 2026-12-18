@@ -557,12 +557,18 @@ def _render_scalar_row(path: str, key_segment: str, value: Any) -> str:
     )
 
 
-def _render_empty_marker(path: str) -> str:
+_LIST_MARKER_PREFIX = "[]:"
+
+
+def _render_empty_marker(path: str, *, is_list: bool = False) -> str:
     """Hidden marker that says "this container exists but is empty so
     the parser must rebuild it as {} / [] even though no leaves point
     inside". Important for sections like ``mcp.command_allowlist: []``
-    where losing the empty list would change validation."""
-    return _hidden("__container[]", path)
+    where losing the empty list would change validation. A list is
+    marked with a ``[]:`` prefix; without it the parser rebuilt every
+    empty list as ``{}`` (and ``mcp``, ``speculative`` and ``schedule``
+    could not be saved)."""
+    return _hidden("__container[]", (_LIST_MARKER_PREFIX if is_list else "") + path)
 
 
 def _render_list_of_scalars(path: str, items: list[Any]) -> str:
@@ -570,7 +576,7 @@ def _render_list_of_scalars(path: str, items: list[Any]) -> str:
     out: list[str] = []
     out.append(f"<div class='ct-list ct-list--scalars' data-path='{html.escape(path)}'>")
     if not items:
-        out.append(_render_empty_marker(path))
+        out.append(_render_empty_marker(path, is_list=True))
     for i, item in enumerate(items):
         item_path = _join_path(path, str(i))
         out.append(
@@ -643,7 +649,7 @@ def _render_list_of_records(path: str, items: list[dict[str, Any]]) -> str:
     out: list[str] = []
     out.append(f"<div class='ct-list ct-list--records' data-path='{html.escape(path)}'>")
     if not items:
-        out.append(_render_empty_marker(path))
+        out.append(_render_empty_marker(path, is_list=True))
     template_record = items[0] if items else (default_record_schema(path) or {})
     for i, record in enumerate(items):
         item_path = _join_path(path, str(i))
@@ -966,6 +972,27 @@ def _ensure_container_for(root_kind: str) -> Any:
     return [] if root_kind == "list" else {}
 
 
+class _Hole:
+    """Placeholder for a list index nobody submitted. Removing entry 1 of
+    three leaves indices 0 and 2 in the form; the gap is dropped when the
+    list is rebuilt, not filled with ``None`` / ``{}`` (which saved a
+    ``null`` or an empty record in place of the deleted one)."""
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return "<hole>"
+
+
+_HOLE = _Hole()
+
+
+def _compact_holes(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _compact_holes(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_compact_holes(v) for v in value if v is not _HOLE]
+    return value
+
+
 def _set_at_path(root: Any, segments: list[str], value: Any) -> Any:
     """Walk ``segments`` from ``root``, creating intermediate dicts /
     lists as needed; set the leaf to ``value``. Numeric segments are
@@ -986,8 +1013,9 @@ def _set_at_path(root: Any, segments: list[str], value: Any) -> Any:
         if isinstance(cur, list):
             idx = int(seg)
             while len(cur) <= idx:
-                cur.append({} if not next_is_int else [])
-            if cur[idx] is None or (isinstance(cur[idx], list) and not next_is_int) \
+                cur.append(_HOLE)
+            if cur[idx] is _HOLE or cur[idx] is None \
+                    or (isinstance(cur[idx], list) and not next_is_int) \
                     or (isinstance(cur[idx], dict) and next_is_int):
                 cur[idx] = {} if not next_is_int else []
             cur = cur[idx]
@@ -1002,7 +1030,7 @@ def _set_at_path(root: Any, segments: list[str], value: Any) -> Any:
     if isinstance(cur, list):
         idx = int(last)
         while len(cur) <= idx:
-            cur.append(None)
+            cur.append(_HOLE)
         cur[idx] = value
     else:
         cur[last] = value
@@ -1084,6 +1112,7 @@ def parse_tree(form_data: dict[str, Any]) -> Any:
         if tag not in _KNOWN_TYPES:
             raise TreeParseError(f"unknown __type {tag!r} for path {path!r}")
         segments = _parse_path(path)
+        _check_indices(segments, len(paths))
         if path in seen_index_by_path and tag == TYPE_BOOL:
             # Two bool entries for the same path — keep the "true" one.
             idx = seen_index_by_path[path]
@@ -1114,16 +1143,29 @@ def parse_tree(form_data: dict[str, Any]) -> Any:
 
     # Preserve empty containers.
     for cpath in _normalize_form_field(form_data.get("__container[]")):
+        is_list = cpath.startswith(_LIST_MARKER_PREFIX)
+        if is_list:
+            cpath = cpath[len(_LIST_MARKER_PREFIX):]
         segments = _parse_path(cpath)
         if not segments:
             continue
+        _check_indices(segments, len(paths) + 1)
         # Skip if the path already has any leaves under it — those win.
         already_set = _ensure_empty_at(root, segments)
         if isinstance(already_set, (list, dict)) and (already_set or _has_value(root, segments)):
             continue
-        next_is_int = False  # default empty containers to dict
-        root = _set_at_path(root, segments, [] if next_is_int else {})
-    return root
+        root = _set_at_path(root, segments, [] if is_list else {})
+    return _compact_holes(root)
+
+
+def _check_indices(segments: list[str], submitted: int) -> None:
+    """A list index above the number of submitted fields cannot be a real
+    entry; building a list that long (``a/200000``) only costs memory."""
+    for seg in segments:
+        if _INT_SEGMENT.match(seg) and int(seg) > submitted:
+            raise TreeParseError(
+                f"list index {seg} is larger than the {submitted} field(s) submitted"
+            )
 
 
 def _has_value(root: Any, segments: list[str]) -> bool:

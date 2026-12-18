@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from typing import Any, Iterable, Literal, Optional, cast
 
@@ -39,7 +40,12 @@ from harness import (
     spec_questions,
 )
 from harness.sandbox import BUILDER_IMAGE
-from harness.spec_files import list_spec_files, read_product_spec, read_spec_file
+from harness.spec_files import (
+    DEFAULT_CHANGE_REQUEST_MAX_CHARS,
+    list_spec_files,
+    read_change_request_file,
+    read_product_spec,
+)
 from harness.stack_policy import (
     FORBIDDEN_BACKEND,
     FORBIDDEN_FRONTEND,
@@ -308,8 +314,6 @@ class AgentState(TypedDict, total=False):
     # Empty string when install_doc=False or the node failed; consumers
     # (tests, log aggregators) read it as telemetry only.
     installation_doc_path: str
-    # Operator deployment policy from ``deployment_defaults`` in config.json.
-    deployment_defaults: dict[str, Any]
     run_prod_import_smoke_check: bool
     # Client↔server route contract check. When True (default), compiler_node
     # verifies every high-confidence client HTTP call resolves to a real
@@ -329,6 +333,10 @@ class AgentState(TypedDict, total=False):
     # by the archival helper at session end and by the patching/repair
     # prompts (PR-2+) for CR-N marker injection.
     change_request_files: list[dict[str, Any]]
+    # Set by ingest_change_requests_node when the requests cannot be used
+    # (an id collision, or none of them readable): the run ends, nothing is
+    # archived, and the message says what to fix.
+    change_requests_aborted: bool
     archive_target_dir: str
     # Loaded from the "change_requests" section of config.json by run_graph.
     # Read by reverse_engineer_architecture_node for the budget cap.
@@ -22013,6 +22021,21 @@ async def reverse_engineer_architecture_node(state: AgentState) -> dict[str, Any
     }
 
 
+def _abort_change_requests(state: AgentState, why: str) -> dict[str, Any]:
+    """End the run because the change requests cannot be used. Nothing was
+    numbered, bridged or archived, so the same files can be fixed and run again."""
+    message = f"Change-request ingestion failed: {why}"
+    logger.error("[change_requests] %s", message)
+    print(f"\n{message}\n", file=sys.stderr)
+    return {
+        "messages": list(state.get("messages", [])) + [
+            MessageDict(role="system", content=message)],
+        "exit_code": 1,
+        "change_requests_aborted": True,
+        "change_request_files": [],
+    }
+
+
 async def ingest_change_requests_node(state: AgentState) -> dict[str, Any]:
     """Consume the change_requests/ folder and inject the requests as the
     LLM's task description.
@@ -22052,24 +22075,35 @@ async def ingest_change_requests_node(state: AgentState) -> dict[str, Any]:
         )
         return {}
 
+    # Read every request before numbering them: one that cannot be read is
+    # reported and stays where it is (pending, unnumbered), instead of being
+    # numbered, bridged to a story and archived as used.
+    max_chars = int(
+        (state.get("change_requests_config") or {}).get(
+            "max_file_chars", DEFAULT_CHANGE_REQUEST_MAX_CHARS))
+    contents: dict[str, str] = {}
+    unusable: list[tuple[str, str]] = []
+    for name in pending:
+        try:
+            contents[name] = read_change_request_file(os.path.join(cr_dir, name), max_chars)
+        except (OSError, ValueError) as exc:
+            unusable.append((name, str(exc)))
+    if unusable:
+        listing = "\n".join(f"  - {n}: {why}" for n, why in unusable)
+        logger.error("[change_requests] not used (left in %s):\n%s", cr_dir, listing)
+        print(
+            f"\nThese change requests cannot be used and were left in {cr_dir}:\n{listing}\n",
+            file=sys.stderr)
+    if not contents:
+        return _abort_change_requests(
+            state, "none of the change requests in "
+            f"{cr_dir} can be used; fix them (see above) and run again.")
+
     try:
-        records = _assign_change_request_ids(pending, archive_root)
+        records = _assign_change_request_ids(list(contents), archive_root)
     except ValueError as exc:
         logger.error("[change_requests] %s", exc)
-        # Surface as a system message so the session terminates cleanly
-        # rather than crashing the graph runtime.
-        return {
-            "messages": list(state.get("messages", [])) + [
-                MessageDict(
-                    role="system",
-                    content=(
-                        f"Change-request ingestion failed: {exc}\n"
-                        "Resolve the collision and re-run."
-                    ),
-                )
-            ],
-            "exit_code": 1,
-        }
+        return _abort_change_requests(state, f"{exc}")
 
     # Attach absolute paths now that IDs are assigned.
     for rec in records:
@@ -22093,14 +22127,7 @@ async def ingest_change_requests_node(state: AgentState) -> dict[str, Any]:
         "",
     ]
     for rec in records:
-        try:
-            content = read_spec_file(rec["abs_path"])
-        except (OSError, ValueError) as exc:
-            logger.warning(
-                "[change_requests] Could not read %s: %s — skipping.",
-                rec["abs_path"], exc,
-            )
-            continue
+        content = contents[rec["original_name"]]
         sections.append(f"# === CR-{rec['cr_id']}: {rec['original_name']} ===")
         sections.append("")
         # Neutralize any harness control tokens (<<<CREATE_FILE>>> etc.) an
@@ -22835,6 +22862,30 @@ async def reverse_spec_node(state: AgentState) -> dict[str, Any]:
     }
 
 
+def _parse_reopen_verdicts(content: str) -> Optional[list[dict[str, Any]]]:
+    """The ``verdicts`` list of a reopen reply, tolerating a code fence and
+    prose around the JSON. ``None`` when no JSON object can be read at all."""
+    from harness.trust import strip_code_fences
+
+    text = strip_code_fences((content or "").strip())
+    candidates = [text]
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        candidates.append(text[start:end + 1])
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content or "", re.S)
+    if fenced:
+        candidates.append(fenced.group(1))
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            verdicts = data.get("verdicts", [])
+            return verdicts if isinstance(verdicts, list) else []
+    return None
+
+
 async def story_reopen_node(state: AgentState) -> dict[str, Any]:
     """Re-classify existing DONE stories after a patch-flow spec revision.
 
@@ -22955,20 +23006,17 @@ async def story_reopen_node(state: AgentState) -> dict[str, Any]:
         conn.close()
         return {"budget_remaining_usd": budget}
 
-    raw = (response.content or "").strip()
-    if raw.startswith("```"):
-        raw = raw.split("```", 2)[-1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-        raw = raw.rsplit("```", 1)[0].strip()
+    parsed = _parse_reopen_verdicts(response.content or "")
+    if parsed is None:
+        message = (
+            "[story_reopen] the reply could not be read as the JSON asked for, so no "
+            "built story was checked against the revised spec. A story whose "
+            "criteria changed will NOT be rebuilt this run.")
+        logger.error(message)
+        print(f"\n{message}\n", file=sys.stderr)
+    verdicts: list[dict[str, Any]] = parsed or []
 
-    verdicts: list[dict[str, Any]] = []
-    try:
-        data = json.loads(raw)
-        verdicts = data.get("verdicts", []) if isinstance(data, dict) else []
-    except json.JSONDecodeError as exc:
-        logger.warning("[story_reopen] verdict JSON parse failed: %s", exc)
-
+    known = {story_state._canon(str(s.get("story_key") or "")) for s in existing}
     reopened: list[str] = []
     for v in verdicts:
         if not isinstance(v, dict):
@@ -22976,6 +23024,9 @@ async def story_reopen_node(state: AgentState) -> dict[str, Any]:
         key = v.get("story_key")
         verdict = v.get("verdict")
         if verdict == "reopen" and isinstance(key, str):
+            if story_state._canon(key) not in known:
+                logger.warning("[story_reopen] verdict names %s, which is not a done story.", key)
+                continue
             try:
                 changed = story_state.mark_reopened(conn, app, key)
                 if changed:
@@ -22984,6 +23035,21 @@ async def story_reopen_node(state: AgentState) -> dict[str, Any]:
                 logger.warning(
                     "[story_reopen] mark_reopened(%s) failed: %s", key, exc,
                 )
+
+    # The reopened stories are built and tested again, against what the revised
+    # spec says now: criteria it retitled or dropped go, ones it added come in.
+    if reopened and os.path.isfile(spec_req_path):
+        try:
+            from harness import spec_criteria
+
+            changes = spec_criteria.refresh_story_criteria(conn, app, spec_req_path, reopened)
+            spec_criteria.sync_from_spec(conn, app, spec_req_path)
+            for key, (removed, added) in changes.items():
+                logger.info(
+                    "[story_reopen] %s criteria brought up to the spec: %d removed, %d added.",
+                    key, removed, added)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[story_reopen] could not refresh the criteria of %s: %s", reopened, exc)
 
     conn.close()
     logger.info(
@@ -23011,6 +23077,25 @@ def _story_entry(state: AgentState) -> Literal["story_reopen_node", "decompositi
     return "decomposition_node"
 
 
+def route_after_ingest(state: AgentState) -> Literal[
+    "reverse_spec_node",
+    "reverse_engineer_architecture_node",
+    "__end__",
+]:
+    """After the change requests are read: end the run when they could not
+    be used; reverse-engineer both specifications when the patch has to
+    generate them; otherwise the one-shot architecture pass (a no-op when
+    SPEC_ARCHITECTURE.md exists)."""
+    if state.get("change_requests_aborted"):
+        from langgraph.graph import END
+
+        return END  # type: ignore[return-value]
+    if state.get("flow") == FLOW_PATCH and state.get("generate_specs", False):
+        logger.info("[router] flow=patch + generate_specs. Routing ingest → reverse_spec_node.")
+        return "reverse_spec_node"
+    return "reverse_engineer_architecture_node"
+
+
 def route_after_start(state: AgentState) -> Literal[
     "requirements_discovery_node",
     "decomposition_node",
@@ -23023,12 +23108,14 @@ def route_after_start(state: AgentState) -> Literal[
     Precedence:
       1. ``flow == "deploy"`` → straight to deployment_node, which needs no
          model (ADR-0015).
-      2. ``flow == "patch"`` with ``generate_specs`` resolved active →
-         reverse_spec_node first, then through the discovery / spec_review
-         pipeline as usual.
-      3. ``change_request_mode`` → ingest_change_requests_node (a populated
+      2. ``change_request_mode`` → ingest_change_requests_node (a populated
          change_requests/ folder always overrides skip_discovery so a
-         misconfigured run still goes through the gatekeeper pipeline).
+         misconfigured run still goes through the gatekeeper pipeline). With
+         ``generate_specs`` active, ingest hands on to reverse_spec_node
+         (:func:`route_after_ingest`) so the requests are read first.
+      3. ``flow == "patch"`` with ``generate_specs`` resolved active and no
+         change requests → reverse_spec_node, then through the discovery /
+         spec_review pipeline as usual.
       4. ``skip_discovery`` → enter the story pipeline at decomposition_node.
          The common case is specs synthesised pre-graph in cmd_run. (A
          patch always has change requests: ``teane patch`` refuses to run
@@ -23039,18 +23126,21 @@ def route_after_start(state: AgentState) -> Literal[
     if flow == FLOW_DEPLOY:
         logger.info("[router] flow=deploy. Routing START → deployment_node.")
         return "deployment_node"
+    if state.get("change_request_mode", False):
+        # Always first: the requests are what the patch is for. When specs
+        # have to be generated too, ingest hands on to reverse_spec_node
+        # (route_after_ingest), so no request is left unread.
+        logger.info(
+            "[router] change_request_mode active. "
+            "Routing START → ingest_change_requests_node."
+        )
+        return "ingest_change_requests_node"
     if flow == FLOW_PATCH and state.get("generate_specs", False):
         logger.info(
             "[router] flow=patch + generate_specs. "
             "Routing START → reverse_spec_node."
         )
         return "reverse_spec_node"
-    if state.get("change_request_mode", False):
-        logger.info(
-            "[router] change_request_mode active. "
-            "Routing START → ingest_change_requests_node."
-        )
-        return "ingest_change_requests_node"
     if state.get("skip_discovery", False):
         # Specs were synthesised pre-graph: enter the per-batch story
         # pipeline directly.
@@ -26263,8 +26353,12 @@ async def _emit_application_usage_guide(
     # A verified-only build built and tested the image but left nothing
     # running, so there is no URL to announce.
     verified_only = isinstance(deployment_state, dict) and deployment_state.get("verified_only")
+    operations = (
+        str(deployment_state.get("operations") or "")
+        if isinstance(deployment_state, dict) else "")
     hints = "" if verified_only else render_access_hints(
         blueprint=blueprint, healthy=healthy_services,
+        **({"compose_prefix": operations} if operations else {}),
     )
 
     if not hints:
@@ -27268,8 +27362,14 @@ def build_graph() -> Any:
     # patching. The ingest node sets ``skip_discovery=False`` in its
     # returned state so the downstream nodes don't short-circuit to
     # gatekeeper-only.
-    graph.add_edge(
-        "ingest_change_requests_node", "reverse_engineer_architecture_node",
+    graph.add_conditional_edges(
+        "ingest_change_requests_node",
+        route_after_ingest,
+        {
+            "reverse_spec_node": "reverse_spec_node",
+            "reverse_engineer_architecture_node": "reverse_engineer_architecture_node",
+            END: END,
+        },
     )
     graph.add_edge(
         "reverse_engineer_architecture_node", "requirements_discovery_node",
@@ -28122,7 +28222,6 @@ _CONFIG_STATE_CHANNELS: tuple[str, ...] = (
     "diagnostics_config",
     "learned_fixes_config",
     "deployment_config",
-    "deployment_defaults",
     "test_generation_config",
     "test_regeneration_config",
     "acceptance_config",
@@ -28653,7 +28752,6 @@ async def run_graph(
     diagnostics_config: Optional[dict[str, Any]] = None,
     learned_fixes_config: Optional[dict[str, Any]] = None,
     deployment_config: Optional[dict[str, Any]] = None,
-    deployment_defaults: Optional[dict[str, Any]] = None,
     sandbox_config: Optional[dict[str, Any]] = None,
     test_generation_config: Optional[dict[str, Any]] = None,
     test_regeneration_config: Optional[dict[str, Any]] = None,
@@ -28755,8 +28853,6 @@ async def run_graph(
         initial_state["learned_fixes_config"] = learned_fixes_config
     if deployment_config is not None:
         initial_state["deployment_config"] = deployment_config
-    if deployment_defaults is not None:
-        initial_state["deployment_defaults"] = deployment_defaults
     if test_generation_config is not None:
         initial_state["test_generation_config"] = test_generation_config
     if test_regeneration_config is not None:

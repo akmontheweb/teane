@@ -85,6 +85,49 @@ def read_spec_file(path: str) -> str:
         return f.read()
 
 
+#: Longest change request taken whole, in characters, when the config does not
+#: say (``change_requests.max_file_chars``).
+DEFAULT_CHANGE_REQUEST_MAX_CHARS = 200_000
+
+
+def read_change_request_file(path: str, max_chars: int = DEFAULT_CHANGE_REQUEST_MAX_CHARS) -> str:
+    """The text of one change request, or a ``ValueError`` saying why it
+    cannot be used: empty, not text, undecodable, or longer than ``max_chars``.
+
+    Unlike :func:`read_spec_file` this never hands a model garbage: a request
+    that is not read is reported and left where it is, not archived as used.
+    UTF-8 (with or without a byte-order mark) and UTF-16 with a byte-order mark
+    (what Windows Notepad writes) are accepted.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pdf":
+        text = read_spec_file(path)  # ValueError when the PDF cannot be parsed
+    else:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            try:
+                text = raw.decode("utf-16")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"not valid UTF-16 text: {exc}") from exc
+        else:
+            if b"\x00" in raw[:8192]:
+                raise ValueError("not a text file (it holds binary data)")
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    "not valid UTF-8 text; save it as UTF-8 and run again") from exc
+    if not text.strip():
+        raise ValueError(
+            "it holds no text" + (" (a scanned PDF has no text to read)" if ext == ".pdf" else ""))
+    if len(text) > max_chars:
+        raise ValueError(
+            f"it is {len(text):,} characters, over the {max_chars:,} limit "
+            "(change_requests.max_file_chars); split it into smaller requests")
+    return text
+
+
 def consolidate_spec_files(directory: str) -> str:
     """Every spec file at the top of ``directory`` as one document.
 

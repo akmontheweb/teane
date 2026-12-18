@@ -40,6 +40,15 @@ logger = logging.getLogger(__name__)
 # 1. GitGuardian — Git State Tracking & Clean Rollback
 # ---------------------------------------------------------------------------
 
+#: Files the harness itself leaves in a workspace root. They are not the
+#: user's changes: they never make a tree "dirty" and are never committed.
+_OWN_WORKSPACE_FILES = frozenset({".harness_session.lock"})
+
+#: Most untracked paths remembered at the start of a session (see
+#: ``GitGuardian._snapshot_untracked``).
+_UNTRACKED_SNAPSHOT_CAP = 200_000
+
+
 class GitGuardian:
     """
     Manages git state across a harness session.
@@ -60,6 +69,16 @@ class GitGuardian:
         self._original_branch: Optional[str] = None
         self._patch_branch: Optional[str] = None
         self._branch_created = False
+        #: Message of the stash this session made, so only that one is popped.
+        self._stash_message: str = ""
+        #: Untracked and ignored paths present before the session started: the
+        #: user's, so a rollback never deletes them. ``None`` = not recorded
+        #: (or too many to record), in which case nothing untracked is deleted.
+        self._preexisting_untracked: Optional[set[str]] = None
+        #: Why a patch branch could not be made (for the caller to say).
+        self.unavailable_reason: str = ""
+        #: Why the last commit did not happen.
+        self.last_error: str = ""
 
     def _git(self, *args: str, capture: bool = True) -> subprocess.CompletedProcess[str]:
         """Run a git command in the workspace directory."""
@@ -90,35 +109,89 @@ class GitGuardian:
         return branch
 
     def has_uncommitted_changes(self) -> bool:
-        """Check for uncommitted changes (staged OR unstaged) in the working tree."""
+        """Check for uncommitted changes (staged OR unstaged) in the working tree.
+        The harness's own files (its session lock) are not changes."""
         result = self._git("status", "--porcelain")
-        return len(result.stdout.strip()) > 0
+        return any(
+            line[3:].strip().strip('"') not in _OWN_WORKSPACE_FILES
+            for line in result.stdout.splitlines() if line.strip()
+        )
 
-    def stash_if_dirty(self) -> bool:
+    def _stash_refs(self) -> list[tuple[str, str]]:
+        """``(ref, message)`` of every stash, newest first."""
+        result = self._git("stash", "list", "--format=%gd%x09%s")
+        if result.returncode != 0:
+            return []
+        out = []
+        for line in result.stdout.splitlines():
+            ref, _, subject = line.partition("\t")
+            out.append((ref, subject))
+        return out
+
+    def stash_if_dirty(self, session_id: str = "") -> bool:
         """
         If the working tree has uncommitted changes before we start,
         stash them to keep them safe from our patch operations.
 
-        Returns True if something was stashed.
+        Returns True only when a stash was really made. ``pop_stash`` gives
+        back that one stash and nothing else.
         """
-        if self.has_uncommitted_changes():
-            logger.info("[gitguardian] Stashing pre-existing uncommitted changes.")
-            result = self._git("stash", "push", "-m", "[harness] auto-stash before agent session")
-            if result.returncode == 0:
-                return True
+        if not self.has_uncommitted_changes():
+            return False
+        message = f"[harness] auto-stash before agent session {session_id}".rstrip()
+        before = len(self._stash_refs())
+        logger.info("[gitguardian] Stashing pre-existing uncommitted changes.")
+        result = self._git("stash", "push", "-m", message)
+        if result.returncode != 0:
             logger.warning("[gitguardian] Stash failed: %s", result.stderr.strip())
+            return False
+        if len(self._stash_refs()) <= before:
+            return False  # nothing tracked to stash (only untracked files)
+        self._stash_message = message
+        return True
+
+    def expect_stash(self, session_id: str) -> bool:
+        """On resume: adopt the stash the original run of ``session_id`` made,
+        if it is still there, so this run's ending gives it back."""
+        message = f"[harness] auto-stash before agent session {session_id}".rstrip()
+        if any(subject.endswith(message) for _ref, subject in self._stash_refs()):
+            self._stash_message = message
+            return True
         return False
 
     def pop_stash(self) -> bool:
-        """Restore stashed changes after harness completes."""
-        result = self._git("stash", "pop")
+        """Give back the changes this session stashed. Nothing else is touched:
+        a stash the user made earlier stays where it is."""
+        if not self._stash_message:
+            return False
+        ref = next((r for r, subject in self._stash_refs()
+                    if subject.endswith(self._stash_message)), "")
+        if not ref:
+            self._stash_message = ""
+            return False
+        result = self._git("stash", "pop", ref)
         if result.returncode == 0:
             logger.info("[gitguardian] Restored stashed changes.")
+            self._stash_message = ""
             return True
-        # stash list may be empty; that's fine
+        logger.warning(
+            "[gitguardian] Your earlier uncommitted changes could not be put back "
+            "(%s). They are still saved in %s; run `git stash pop %s` once the "
+            "conflict is resolved.", result.stderr.strip()[:200], ref, ref)
         return False
 
-    def create_patch_branch(self, session_id: str) -> bool:
+    def _snapshot_untracked(self) -> None:
+        """Remember what untracked and ignored files exist now: they are the
+        user's, not the harness's."""
+        result = self._git("ls-files", "--others", "-z")
+        if result.returncode != 0:
+            self._preexisting_untracked = None
+            return
+        paths = [p for p in result.stdout.split("\0") if p]
+        self._preexisting_untracked = (
+            set(paths) if len(paths) <= _UNTRACKED_SNAPSHOT_CAP else None)
+
+    def create_patch_branch(self, session_id: str, resume: bool = False) -> bool:
         """
         Create an isolated patch branch for this harness session.
 
@@ -128,27 +201,40 @@ class GitGuardian:
             1. Record the current branch name
             2. Create and switch to agent/patch-{session_id[:8]}
 
-        Returns True on success, False if git is unavailable or branch exists.
+        A branch of that name left by another session is not reused (its work
+        is not this session's, and a failed run would delete it): the new one
+        gets a numeric suffix. A resumed session reuses its own.
+
+        Returns True on success, False if git is unavailable.
         """
         if not self.is_git_repo():
+            self.unavailable_reason = "the workspace is not a git repository"
             logger.warning("[gitguardian] Workspace is not a git repository. Skipping branch creation.")
             return False
 
         self._original_branch = self.get_current_branch()
         if self._original_branch is None:
+            self.unavailable_reason = (
+                "HEAD is detached (not on a branch); check out a branch first")
             logger.warning("[gitguardian] Detached HEAD. Skipping branch creation.")
             return False
 
+        self._snapshot_untracked()
         short_id = session_id[:8] if len(session_id) >= 8 else session_id
         self._patch_branch = f"agent/patch-{short_id}"
 
         # Check if branch already exists
         result = self._git("rev-parse", "--verify", self._patch_branch)
-        if result.returncode == 0:
+        if result.returncode == 0 and resume:
             logger.warning("[gitguardian] Branch '%s' already exists. Using existing branch.", self._patch_branch)
             self._git("checkout", self._patch_branch)
             self._branch_created = True
             return True
+        suffix = 1
+        while result.returncode == 0:
+            suffix += 1
+            self._patch_branch = f"agent/patch-{short_id}-{suffix}"
+            result = self._git("rev-parse", "--verify", self._patch_branch)
 
         # Create and switch to the new branch
         result = self._git("checkout", "-b", self._patch_branch)
@@ -280,6 +366,7 @@ class GitGuardian:
             return True
 
         if not modified_files:
+            self.last_error = "the run recorded no modified files, so nothing was staged"
             logger.warning(
                 "[gitguardian] Working tree is dirty but modified_files is empty. "
                 "Refusing to `git add -A` (would commit user files). Skipping commit."
@@ -294,6 +381,7 @@ class GitGuardian:
             return True
         result = self._git("add", "-A", "--", *modified_files)
         if result.returncode != 0:
+            self.last_error = f"git add failed: {result.stderr.strip()}"
             logger.warning("[gitguardian] git add failed: %s", result.stderr.strip())
             return False
 
@@ -311,11 +399,23 @@ class GitGuardian:
 
         result = self._git("commit", "-m", message)
         if result.returncode != 0:
+            self.last_error = (
+                result.stderr.strip() or result.stdout.strip()
+                or "git commit exited with an error (a commit hook may have refused it)")[:400]
             logger.warning("[gitguardian] git commit failed: %s", result.stderr.strip())
             return False
 
         logger.info("[gitguardian] Committed %d file(s) on branch '%s'.", len(modified_files), self._patch_branch)
         return True
+
+    @property
+    def branch_ready(self) -> bool:
+        """Is a patch branch checked out for this session?"""
+        return self._branch_created
+
+    @property
+    def patch_branch(self) -> Optional[str]:
+        return self._patch_branch
 
     def rollback(self, modified_files: Optional[Sequence[str]] = None) -> bool:
         """
@@ -405,6 +505,18 @@ class GitGuardian:
             if result.returncode == 0:
                 continue  # tracked — checkout will handle it
 
+            rel = os.path.relpath(abs_real, ws_real).replace(os.sep, "/")
+            if self._preexisting_untracked is None or rel in self._preexisting_untracked:
+                # The user's own file (an ignored .env, a scratch script) that the
+                # run edited: git holds no copy to restore, and deleting it would
+                # destroy what they had. It is left as the run edited it.
+                if os.path.isfile(abs_real):
+                    logger.warning(
+                        "[gitguardian] %s is not tracked by git and was there before "
+                        "this run; it is left as the run edited it (git has no copy "
+                        "to restore).", filepath)
+                continue
+
             if os.path.isfile(abs_real):
                 try:
                     os.remove(abs_real)
@@ -418,6 +530,15 @@ class GitGuardian:
         Used when the harness succeeds — the patch branch remains for manual review/merge.
         """
         if not self.is_git_repo() or not self._original_branch:
+            return False
+
+        tracked = self._git("status", "--porcelain", "--untracked-files=no")
+        if tracked.stdout.strip():
+            # The commit did not happen: switching would carry the patch onto
+            # the user's own branch. Stay on the patch branch where it is safe.
+            logger.warning(
+                "[gitguardian] The patch is not committed, so the workspace stays on "
+                "'%s' (it holds uncommitted changes).", self._patch_branch)
             return False
 
         result = self._git("checkout", self._original_branch)

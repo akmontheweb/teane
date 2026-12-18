@@ -138,6 +138,10 @@ Auto-generate stack-specific unit tests for modified source files after patching
 
 **`pre_repair_triage`** — toggles the ADR-0005 pre-repair triage gate (default off). When the freshly generated tests fail, the gate classifies each failure as a test-authoring bug vs a real code-gap and regenerates only the unambiguous test-bugs (via the ADR-0001 machinery), re-running once before routing the residual failures to the repair loop. Conservative — ambiguous failures always go to repair, so it can never mask a code defect. `triage_gate_max_regens` caps how many distinct test files it regenerates in one pass (default 3).
 
+## `change_requests`
+
+How `teane patch` reads change requests (the `.txt` / `.md` / `.pdf` files in `change_requests_dir`). **`reverse_engineer_budget_usd`** (default 0.5) — the patch's one-shot walk of the codebase that writes `SPEC_ARCHITECTURE.md` when it is missing is skipped when the remaining session budget is below this figure. **`max_file_chars`** (default 200000) — the longest change request taken whole, in characters; a longer one is reported and left in the folder (split it into smaller requests). A request that is empty, binary, not valid UTF-8/UTF-16 text or a PDF with no text is likewise reported and left pending, never numbered or archived; when none can be used the run stops before spending anything. A failed run leaves its change requests pending; only a finished or cancelled run moves them to `applied/<session>/`.
+
 ## `test_regeneration`
 
 ADR-0001 test-author regeneration: rewrite one defective UNIT test file as a comprehensive suite for its 1:1-mapped code module, anchored on the code contract — not the SRS. It runs at generation time only, called by `test_generation_node`'s two gates (the ADR-0005 triage gate and the ADR-0010 birth gate). Until ADR-0010 step 4 the repair loop also reached it through an escape ladder, because repair could not edit a test; that ladder is gone, and with it the keys `enabled`, `max_attempts_per_test` and `tier_b_auto`, which only the ladder read. require_code_linkage rejects a regeneration that drops its `# @tests: <source>` marker (unit tests link to code, never to ACs). coverage_nonregression rejects a regeneration that weakens assertion coverage. max_noop_rounds bounds consecutive entries that name no test.
@@ -272,135 +276,7 @@ Repository semantic-retrieval index — **grounding** for both planning and code
 
 ADR-0015 — deterministic build and deploy (`harness/appbuild.py`, `harness/appdeploy.py`). Applies to Python builds; a Java backend is not managed. The harness renders the build files, locks dependencies, builds one image, verifies it as a throwaway stack and promotes that image.
 
-**`python_image`**, **`node_image`**, **`postgres_image`**, **`redis_image`** — base images **with digests**. Changing one is a reviewed edit; get a new digest with `docker buildx imagetools inspect <tag>`. **`app_shell`** (default true) — before a new build's first code, write an empty application where the architecture's inventory names `server/app/main.py` (and `client/src/App.tsx`), then install, start and build it. A failure is logged as a toolchain or environment fault and the build goes on. An empty file counts as unwritten until a story changes it. **`lock_dependencies`** (default true) — keep a hashed `server/requirements.lock` and a `client/package-lock.json`, regenerated only when a manifest changes. The image installs from them, so a Dockerfile build needs this on. **`run_tests_in_image`** (default true) — build the image's `test` stage (pytest) before the runtime stage. **`verify_image`** (default true) — run the built image as a disposable compose project and check it (frontend served, client-route fallback, authentication enforced, no error or traceback in its logs) before any promotion; also the final gate of a build without `--deploy-dev`. Evidence is saved under `~/.harness/deploy/<session>/`. **`image_build_timeout_seconds`** (default 900, clamped [60,7200]); **`verify_timeout_seconds`** (default 180, [10,3600]) — stack start and health; **`lock_timeout_seconds`** (default 600, [30,3600]). A failed, repaired build or verification is run again up to `deployment.max_deployment_attempts` (default 3) before HITL. **`environments`** (default `{}`) — named targets for `teane deploy --environment <name>`; `local` always exists. Each entry: `platform` (e.g. `linux/amd64`; blank = this machine), `registry` (repository to push to; the target then runs the pushed digest), `docker_context` (a context you configured, e.g. over SSH; without a registry the image is transferred to it), `env_file` (secrets, outside the repository). A target with a registry or context needs `--confirm-promote` (or a typed yes) on every deploy; credentials are your own Docker/SSH configuration.
-
-## `deployment_defaults`
-
-Operator deployment policy. **Since ADR-0015 deployment involves no model and no interview**, so of this section only `network.public_http_port` is applied (it is the port the deployed app publishes; default 8000), and `storage` paths are still checked by `teane doctor`. The other fields below are accepted and ignored — in particular no reverse proxy or TLS is generated.
-
-### `deployment_defaults.network`
-
-Sector 1: NETWORK TOPOLOGY. Org-wide answers for reverse proxy, TLS, public ports, host-side port allocation, Docker networking, and DNS.
-
-### `deployment_defaults.network.reverse_proxy`
-
-Reverse proxy that fronts the app and terminates TLS. Possible values: caddy | nginx | traefik | envoy | haproxy | none.
-
-### `deployment_defaults.network.tls_strategy`
-
-How TLS certificates are obtained and renewed. Possible values: letsencrypt | self-signed | manual | none.
-
-### `deployment_defaults.network.tls_contact_email`
-
-Email handed to the ACME provider for expiry notices. Free text; REQUIRED when tls_strategy=letsencrypt, ignored otherwise.
-
-### `deployment_defaults.network.public_http_port`
-
-Host port that serves plain HTTP (used by ACME HTTP-01 challenges and HTTP→HTTPS redirects). Integer 1–65535; typically 80, sometimes 8080 on rootless hosts.
-
-### `deployment_defaults.network.public_https_port`
-
-Host port that serves HTTPS. Integer 1–65535; typically 443, sometimes 8443 on rootless hosts.
-
-### `deployment_defaults.network.host_port_range`
-
-Range [min, max] (two integers, 1–65535, min<max) of ephemeral host ports the harness may auto-allocate when publishing per-service containers. Pick a band that does not collide with other tenants on the host.
-
-### `deployment_defaults.network.docker_network_mode`
-
-Docker network driver applied to the project compose stack. Possible values: bridge | host | overlay | macvlan | none.
-
-### `deployment_defaults.network.primary_domain`
-
-Fully-qualified domain name where the deployed app is reachable from the public internet. Free text (FQDN); used as the SAN in the issued certificate and as the default vhost on the reverse proxy.
-
-### `deployment_defaults.network.dns_provider`
-
-DNS provider whose API the harness may call for DNS-01 challenges and record management. Possible values: cloudflare | route53 | gcp | azure | manual | none.
-
-### `deployment_defaults.storage`
-
-Sector 2: DATA & STORAGE PERSISTENCE. Org-wide answers for volume layout, container UID/GID convention, backup destination, and multi-host storage. Stack-specific volume paths (e.g. /var/lib/postgresql/data) are still derived from telemetry — this section captures the policy decisions that wrap them.
-
-### `deployment_defaults.storage.volume_root`
-
-Host path under which the harness lays out per-service data directories (e.g. <volume_root>/postgres, <volume_root>/redis). Default '~/.harness/deploy/volumes'; export TEANE_VOLUME_ROOT to override per machine (the harness expands ${TEANE_*} placeholders and ~ at load time). Point it at a dedicated data mount when the host has one.
-
-### `deployment_defaults.storage.persistence_mode`
-
-How container data is persisted on the host. Possible values: bind (host directory bind-mount) | volume (named Docker volume) | tmpfs (ephemeral RAM, data lost on restart) | none.
-
-### `deployment_defaults.storage.container_uid`
-
-Numeric UID the harness asks containers to run as (and chowns bind-mounts to). Integer ≥ 0; 1000 is the typical first non-root user on Linux. Set to match the host operator account that owns volume_root.
-
-### `deployment_defaults.storage.container_gid`
-
-Numeric GID counterpart of container_uid. Integer ≥ 0; usually identical to container_uid on single-user hosts.
-
-### `deployment_defaults.storage.backup_destination`
-
-Where the backup driver writes service snapshots. Possible values: s3 | gcs | azure_blob | local | none.
-
-### `deployment_defaults.storage.backup_path`
-
-Destination URI matching backup_destination. Examples: 's3://acme-backups/' for s3, 'gs://acme-backups/' for gcs, 'https://<account>.blob.core.windows.net/<container>/' for azure_blob, '~/.harness/deploy/backup/' or absolute path for local. Ignored when backup_destination=none. Default '~/.harness/deploy/backup'; export TEANE_BACKUP_PATH to override per machine.
-
-### `deployment_defaults.storage.multi_host_storage`
-
-Shared storage layer for multi-host deployments. Possible values: none (single-host) | nfs | ceph | glusterfs | longhorn.
-
-### `deployment_defaults.secrets`
-
-Sector 3: SECRETS & IDENTITY MANAGEMENT. Org-wide answers for secret manager choice, CI injection method, rotation policy, and log masking. Specific secret values are NEVER stored here — only the policy describing where and how the harness fetches them.
-
-### `deployment_defaults.secrets.manager`
-
-Backend the harness reads secrets from at deploy time. Possible values: vault (HashiCorp Vault) | aws_secrets_manager | gcp_secret_manager | azure_key_vault | sops (encrypted files in git) | env_file (plain .env) | none.
-
-### `deployment_defaults.secrets.manager_endpoint`
-
-URL of the secret-manager API. Required for vault / aws_secrets_manager / gcp_secret_manager / azure_key_vault; leave empty for sops, env_file, or none.
-
-### `deployment_defaults.secrets.env_file_path`
-
-Path to the .env file the harness loads when manager=env_file, relative to the workspace root. Ignored for all other managers. Free text path.
-
-### `deployment_defaults.secrets.ci_secret_injection`
-
-How secrets are injected into the CI pipeline that builds the app. Possible values: github_actions | gitlab_ci | jenkins | circleci | none.
-
-### `deployment_defaults.secrets.rotation_policy_days`
-
-Maximum age in days before a secret must be rotated. Integer ≥ 0; 0 disables the policy (secrets never expire).
-
-### `deployment_defaults.secrets.mask_in_logs`
-
-Whether the harness's log-redaction layer must scrub matched secret strings before writing them to disk or stdout. Boolean: true | false.
-
-### `deployment_defaults.infra_sync`
-
-Sector 4: PARTIAL INFRASTRUCTURE SYNC. Org-wide policy for handling pre-existing containers, reserved ports, protected volumes, and legacy compatibility. reserved_ports lists host ports the harness must NEVER bind. protect_containers / protect_volumes name resources the harness must NEVER destroy or recreate. conflict_policy ∈ {skip, overwrite, rename, abort} — default 'abort' is the safest (refuses to touch anything contested).
-
-### `deployment_defaults.infra_sync.conflict_policy`
-
-What the harness does when a container/volume/port it wants to create already exists. Possible values: skip (leave the existing resource alone, do not deploy that piece) | overwrite (destroy and recreate) | rename (deploy alongside under a new name) | abort (refuse to proceed; safest default).
-
-### `deployment_defaults.infra_sync.reserved_ports`
-
-Host ports the harness must NEVER bind, even if free. List of integers 1–65535. Use this to fence off ports owned by SSH, the host DB, monitoring agents, etc.
-
-### `deployment_defaults.infra_sync.protect_containers`
-
-Container names the harness must NEVER destroy or recreate, even on conflict. List of strings (Docker container names). Use for legacy containers managed outside the harness.
-
-### `deployment_defaults.infra_sync.protect_volumes`
-
-Volume names the harness must NEVER destroy or recreate. List of strings (Docker named-volume identifiers, or absolute bind-mount paths).
-
-### `deployment_defaults.infra_sync.legacy_compat_mode`
-
-Relaxes shape and naming checks so the harness can co-exist with a pre-existing legacy compose stack. Boolean: true | false. Default false; flip to true only when adopting the harness on an already-running deployment.
+**`python_image`**, **`node_image`**, **`postgres_image`**, **`redis_image`** — base images **with digests**. Changing one is a reviewed edit; get a new digest with `docker buildx imagetools inspect <tag>`. **`app_shell`** (default true) — before a new build's first code, write an empty application where the architecture's inventory names `server/app/main.py` (and `client/src/App.tsx`), then install, start and build it. A failure is logged as a toolchain or environment fault and the build goes on. An empty file counts as unwritten until a story changes it. **`lock_dependencies`** (default true) — keep a hashed `server/requirements.lock` and a `client/package-lock.json`, regenerated only when a manifest changes. The image installs from them, so a Dockerfile build needs this on. **`run_tests_in_image`** (default true) — build the image's `test` stage (pytest) before the runtime stage. **`verify_image`** (default true) — run the built image as a disposable compose project and check it (frontend served, client-route fallback, authentication enforced, no error or traceback in its logs) before any promotion; also the final gate of a build without `--deploy-dev`. Evidence is saved under `~/.harness/deploy/<session>/`. **`image_build_timeout_seconds`** (default 900, clamped [60,7200]); **`verify_timeout_seconds`** (default 180, [10,3600]) — stack start and health; **`lock_timeout_seconds`** (default 600, [30,3600]). **`host_port`** (default 8000, [1,65535]) — the host port the application is published on; the compose file maps it to the container's 8000. **`bind_address`** (default `127.0.0.1`) — the host address that port is published on, so a local deploy is reachable from this machine only. Set `0.0.0.0` to expose it on the network. An environment with a `docker_context` (a remote Docker host) publishes on every address regardless, since that port has to be reachable from elsewhere. A failed, repaired build or verification is run again up to `deployment.max_deployment_attempts` (default 3) before HITL. **`environments`** (default `{}`) — named targets for `teane deploy --environment <name>`; `local` always exists. Each entry: `platform` (e.g. `linux/amd64`; blank = this machine), `registry` (repository to push to; the target then runs the pushed digest), `docker_context` (a context you configured, e.g. over SSH; without a registry the image is transferred to it), `env_file` (secrets, outside the repository). A target with a registry or context needs `--confirm-promote` (or a typed yes) on every deploy; credentials are your own Docker/SSH configuration.
 
 ## `agile_defaults`
 

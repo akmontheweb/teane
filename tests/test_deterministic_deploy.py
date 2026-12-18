@@ -816,9 +816,9 @@ class TestFlagsAndConfig:
         with pytest.raises(cli.ConfigError):
             cli.validate_config_strict(raw, source="c")
 
-    def test_the_port_is_the_operators_network_policy_and_java_is_unmanaged(self):
+    def test_the_port_is_a_build_setting_and_java_is_unmanaged(self):
         raw = self._raw()
-        raw["deployment_defaults"]["network"]["public_http_port"] = 9100
+        raw["build"]["host_port"] = 9100
         cli._init_build_config(raw)
         assert ab.get_config().host_port == 9100 and ab.get_config().managed
         raw["core_languages"] = {**raw["core_languages"], "backend_language": "Java"}

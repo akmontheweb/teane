@@ -741,7 +741,7 @@ _CONFIG_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (
         "deployment",
         "Deployment",
-        ("deployment", "deployment_defaults"),
+        ("deployment",),
     ),
     (
         "scheduling",

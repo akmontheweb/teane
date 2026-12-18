@@ -610,6 +610,56 @@ def sync_from_spec(conn: Any, workspace: str, spec_path: str) -> SyncReport:
     return report
 
 
+def refresh_story_criteria(
+    conn: Any, workspace: str, spec_path: str, story_keys: Iterable[str],
+) -> dict[str, tuple[int, int]]:
+    """Make the criteria of the named stories the specification's.
+
+    Used when a patch reopens a built story: a criterion the revised spec
+    retitled or dropped is removed together with the proof of it, and one the
+    spec added is created, so the story is built and tested against what the
+    spec says now and nothing still counts as verified for words that are gone.
+    A criterion whose title is unchanged keeps its row (its steps are brought up
+    to date by :func:`sync_from_spec`). Returns ``{story_key: (removed, added)}``
+    for the stories the spec has a section for.
+    """
+    from harness import story_state
+    from harness.spec_reconciler import parse_spec_requirements
+
+    with open(spec_path, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    wanted = {story_state._canon(story["story_key"]): story.get("acceptance_criteria") or []
+              for story in parse_spec_requirements(text)["stories"]}
+    done: dict[str, tuple[int, int]] = {}
+    for raw in story_keys:
+        key = story_state._canon(raw)
+        story = story_state.get_story(conn, workspace, key)
+        if story is None or key not in wanted:
+            continue
+        existing = story_state.list_acceptance_criteria(conn, workspace, story["id"])
+        titles = {_norm(t) for t in wanted[key]}
+        have = {_norm(str(ac.get("text") or "")) for ac in existing}
+        removed = 0
+        for ac in existing:
+            if _norm(str(ac.get("text") or "")) not in titles:
+                conn.execute("DELETE FROM acceptance_criteria WHERE id = ?", (int(ac["id"]),))
+                removed += 1
+        next_n = 1 + max(
+            (int(str(ac["ac_key"]).rsplit("-", 1)[-1]) for ac in existing
+             if str(ac["ac_key"]).rsplit("-", 1)[-1].isdigit()), default=0)
+        added = 0
+        for ordinal, title in enumerate(wanted[key], start=1):
+            if _norm(title) in have:
+                continue
+            story_state.create_acceptance_criteria(conn, workspace, story["id"], [{
+                "ac_key": f"{key}.AC-{next_n}", "text": title, "ordinal": ordinal}])
+            next_n += 1
+            added += 1
+        conn.commit()
+        done[key] = (removed, added)
+    return done
+
+
 def sync_workspace(workspace_path: str) -> Optional[SyncReport]:
     """:func:`sync_from_spec` for a workspace. None when there is nothing to
     sync from or it failed — never raises."""

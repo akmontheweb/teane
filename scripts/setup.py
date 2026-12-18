@@ -350,7 +350,7 @@ def _build_default_config(provider: str, model_key: str) -> dict:
     Reads the shipped ``config/config.json`` as the base template — that
     file IS the canonical, strictly-validated config with every required
     section (product_spec_dir, models registry, sandbox, token_budget,
-    persistence, deployment_defaults, mcp, …). We then patch ONLY the
+    persistence, build, mcp, …). We then patch ONLY the
     provider-specific ``model_routing.*_primary`` fields so the operator's
     provider choice is honoured. Every other section is preserved
     verbatim.

@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -51,27 +52,35 @@ def _auto_approve_deploy() -> bool:
     )
 
 
-def _read_preview(workspace_path: str, generated_files: list[str]) -> str:
+def _read_preview(
+    workspace_path: str, generated_files: list[str],
+    overrides: Optional[dict[str, str]] = None,
+) -> str:
     """
-    Build a human-readable preview of the LLM-generated deploy artifacts.
-    Reads docker-compose.yml, all Dockerfile(s), and Caddyfile if present.
+    Build a human-readable preview of the deploy files: docker-compose.yml, the
+    Dockerfile(s) and a Caddyfile if present. ``overrides`` maps a file to the
+    text that is about to be written to it, shown instead of what is on disk.
     """
     seen: set[str] = set()
     sections: list[str] = []
+    overrides = overrides or {}
 
     def _emit(rel: str) -> None:
         if rel in seen:
             return
         seen.add(rel)
         abs_path = os.path.join(workspace_path, rel)
-        if not os.path.isfile(abs_path):
+        if rel in overrides:
+            body = overrides[rel]
+        elif not os.path.isfile(abs_path):
             return
-        try:
-            with open(abs_path, "r", encoding="utf-8") as f:
-                body = f.read()
-        except OSError as e:
-            sections.append(f"--- {rel} (read failed: {e}) ---")
-            return
+        else:
+            try:
+                with open(abs_path, "r", encoding="utf-8") as f:
+                    body = f.read()
+            except OSError as e:
+                sections.append(f"--- {rel} (read failed: {e}) ---")
+                return
         if len(body) > _PREVIEW_MAX_CHARS:
             body = body[:_PREVIEW_MAX_CHARS] + f"\n... [truncated; full file is {len(body)} chars]"
         sections.append(f"--- {rel} ---\n{body}")
@@ -90,10 +99,12 @@ def _read_preview(workspace_path: str, generated_files: list[str]) -> str:
     return "\n\n".join(sections)
 
 
-async def _prompt_deploy_approval(preview: str) -> bool:
+async def _prompt_deploy_approval(
+    preview: str, question: str = "Start these containers?",
+) -> bool:
     """
     Show the deploy preview and require explicit confirmation before any
-    `docker-compose up` runs.
+    container is started.
 
     Routing:
     - HARNESS_AUTO_APPROVE / CI → auto-approve (opt-in, logged as warning).
@@ -104,7 +115,7 @@ async def _prompt_deploy_approval(preview: str) -> bool:
     channel = _get_channel()
 
     print("\n" + "=" * 72, file=sys.stderr)
-    print(" DEPLOY PREVIEW — LLM-generated containers about to be launched", file=sys.stderr)
+    print(" DEPLOY PREVIEW — containers about to be started", file=sys.stderr)
     print("=" * 72, file=sys.stderr)
     print(preview, file=sys.stderr)
     print("=" * 72, file=sys.stderr)
@@ -121,9 +132,7 @@ async def _prompt_deploy_approval(preview: str) -> bool:
         )
         return False
 
-    return channel.confirm(
-        "Proceed with `docker-compose up --build -d`?", default=False
-    )
+    return channel.confirm(question, default=False)
 
 
 # ---------------------------------------------------------------------------
@@ -473,6 +482,38 @@ async def _get_compose_services(workspace_path: str, compose_file: str) -> list[
         return []
 
 
+async def _service_container(
+    workspace_path: str, compose_file: str, service: str,
+) -> str:
+    """The id of ``service``'s container, which Compose names
+    ``<project>-<service>-<n>`` (or whatever ``container_name`` says), so the
+    service name alone is not something ``docker inspect`` can find. ``""`` when
+    there is none yet."""
+    from harness.sandbox import run_subprocess_kill_on_timeout
+
+    try:
+        rc, stdout, _stderr, timed_out = await run_subprocess_kill_on_timeout(
+            [*_compose_argv_for(workspace_path), "-f", os.path.join(workspace_path, compose_file),
+             "ps", "--all", "--quiet", service],
+            timeout=15.0, cwd=workspace_path,
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+    if timed_out or rc != 0:
+        return ""
+    ids = [ln.strip() for ln in stdout.decode("utf-8", errors="replace").splitlines()
+           if re.fullmatch(r"[0-9a-f]{12,64}", ln.strip())]
+    return ids[0] if ids else ""
+
+
+async def _inspect_service(workspace_path: str, compose_file: str, service: str) -> dict[str, Any]:
+    cid = await _service_container(workspace_path, compose_file, service)
+    if not cid:
+        return {"name": service, "status": "not_found", "health": "none", "exit_code": -1,
+                "running": False, "error": "no container has been created for this service"}
+    return {**await _run_docker_inspect(cid), "name": service}
+
+
 async def health_check_loop(
     workspace_path: str,
     compose_file: str = "docker-compose.yml",
@@ -495,7 +536,7 @@ async def health_check_loop(
         current: dict[str, str] = {}
 
         for svc in services:
-            result = await _run_docker_inspect(svc)
+            result = await _inspect_service(workspace_path, compose_file, svc)
             if result.get("error"):
                 all_healthy = False
                 current[svc] = f"error: {result['error']}"
@@ -682,7 +723,10 @@ async def _deploy_operator_files(
         return _blocked(
             state, "no_compose_file", phase="operator_files",
             detail=f"{', '.join(files)} present but no compose file to run.")
-    if not await _prompt_deploy_approval(_read_preview(workspace_path, [compose_file, *files])):
+    if not await _prompt_deploy_approval(
+        _read_preview(workspace_path, [compose_file, *files]),
+        "Run `docker compose up --build -d` on these files, as written?",
+    ):
         return _skipped("user_declined_preview", phase="preview_gate")
     if state.get("clean_deploy", False):
         await teardown_containers(workspace_path, compose_file, remove_volumes=True)
@@ -714,7 +758,11 @@ async def _deploy_operator_files(
     return {
         "exit_code": 0,
         "compiler_errors": [],
-        "node_state": {"deployment": {"success": True, "healthy": health["healthy"]}},
+        "node_state": {"deployment": {
+            "success": True, "healthy": health["healthy"],
+            "operations": ad.compose_command(
+                workspace_path, ad.LOCAL, {}, compose_file),
+        }},
     }
 
 
@@ -732,7 +780,8 @@ async def deployment_node(state: dict[str, Any]) -> dict[str, Any]:
     result = (out.get("node_state") or {}).get("deployment") or {}
     out["deployment_status"] = {
         k: result[k] for k in (
-            "success", "skipped", "reason", "phase", "image", "verified_only") if k in result
+            "success", "skipped", "reason", "phase", "image", "verified_only",
+            "operations") if k in result
     }
     workspace_path = str(state.get("workspace_path", "") or "")
     if result.get("success") and result.get("image"):
@@ -873,7 +922,11 @@ async def _deploy(state: dict[str, Any]) -> dict[str, Any]:
         approved = True  # --hitl-deployment false / hitl.deployment
     else:
         approved = await _prompt_deploy_approval(
-            _read_preview(workspace_path, ["Dockerfile"]))
+            _read_preview(
+                workspace_path, ["Dockerfile"],
+                {ab.COMPOSE_FILE: ad.compose_text(
+                    workspace_path, shape, cfg, image=image, env_name=env_name, env=env)}),
+            f"Start this stack in '{env_name}' with `docker compose up -d`?")
     if not approved:
         return _skipped("user_declined_preview", phase="preview_gate", image=image)
 
@@ -900,6 +953,7 @@ async def _deploy(state: dict[str, Any]) -> dict[str, Any]:
         "node_state": {"deployment": {
             "success": True, "healthy": list(blueprint["services"]), "image": info["image"],
             "environment": env_name, "evidence": evidence, "blueprint": blueprint,
+            "operations": ad.compose_command(workspace_path, env_name, env),
         }},
     }
 
@@ -975,6 +1029,7 @@ def render_access_hints(
     blueprint: Optional[dict[str, Any]],
     healthy: Optional[list[str]] = None,
     base_host: str = "localhost",
+    compose_prefix: str = "docker compose",
 ) -> str:
     """Render a deterministic "your app is running, here's how to use it"
     paragraph from a deployment blueprint.
@@ -1069,9 +1124,9 @@ def render_access_hints(
         out.extend(cli_lines)
     out.append("")
     out.append(" Operations:")
-    out.append("  • View logs:     docker-compose logs -f")
-    out.append("  • Stop stack:    docker-compose down")
-    out.append("  • Restart:       docker-compose restart")
+    out.append(f"  • View logs:     {compose_prefix} logs -f")
+    out.append(f"  • Stop stack:    {compose_prefix} down")
+    out.append(f"  • Restart:       {compose_prefix} restart")
     out.append(border)
     return "\n".join(out)
 

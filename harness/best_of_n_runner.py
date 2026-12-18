@@ -26,7 +26,7 @@ import re
 import signal
 import subprocess
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from harness.best_of_n import (
     SELECT_FIRST_SUCCESS,
@@ -112,6 +112,27 @@ def _worktree_path(workspace: str, session: str, variant_id: int) -> str:
     base = os.path.join(os.path.dirname(os.path.abspath(workspace)),
                         f".teane_bon_{session[:8]}")
     return os.path.join(base, f"v{variant_id}")
+
+
+def seed_worktree(workspace: str, wt: str, dirs: Sequence[str]) -> None:
+    """Copy folders that git does not carry into a variant's worktree.
+
+    A worktree is built from ``HEAD``, so a folder the user has not committed
+    (a patch's ``change_requests/``, the ``docs/`` specifications) is missing
+    from it and the variant would have nothing to work from. ``applied/``
+    subfolders (already-consumed requests) are not copied."""
+    import shutil
+
+    for rel in dirs:
+        src = os.path.join(workspace, rel)
+        if not os.path.isdir(src):
+            continue
+        dst = os.path.join(wt, rel)
+        try:
+            shutil.copytree(
+                src, dst, dirs_exist_ok=True, ignore=shutil.ignore_patterns("applied"))
+        except OSError as exc:
+            logger.warning("[best_of_n] could not copy %s into %s: %s", rel, wt, exc)
 
 
 def make_worktree(workspace: str, session: str, variant_id: int) -> str:
@@ -371,6 +392,7 @@ async def run_best_of_n_build(
     *,
     variant_runner: VariantRunner,
     diff_applier: DiffApplier = apply_winner_diff,
+    seed_dirs: Sequence[str] = (),
 ) -> tuple[Optional[TrajectoryResult], list[TrajectoryResult]]:
     """Run N trajectories in worktrees, select a winner, apply it.
 
@@ -391,6 +413,7 @@ async def run_best_of_n_build(
     async def solve(variant_id: int) -> TrajectoryResult:
         wt = make_worktree(workspace, session, variant_id)
         worktrees[variant_id] = wt
+        seed_worktree(workspace, wt, seed_dirs)
         exit_code, changed, lines, cost = await variant_runner(variant_id, wt, cfg)
         # Prefer the runner's counts; fall back to a git diffstat of the worktree.
         if changed <= 0:

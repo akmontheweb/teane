@@ -11,6 +11,10 @@
     },
     "allow_network": true,
     "product_spec_dir": "product_spec",
+    "change_requests": {
+        "reverse_engineer_budget_usd": 0.5,
+        "max_file_chars": 200000
+    },
     "sandbox": {
         "backend": "auto",
         "docker_image": "harness-builder:latest",
@@ -786,55 +790,9 @@
         "image_build_timeout_seconds": 900,
         "verify_timeout_seconds": 180,
         "lock_timeout_seconds": 600,
+        "host_port": 8000,
+        "bind_address": "127.0.0.1",
         "environments": {}
-    },
-    "deployment_defaults": {
-        "network": {
-            "reverse_proxy": "none",
-            "tls_strategy": "none",
-            "tls_contact_email": "none",
-            "public_http_port": 8000,
-            "public_https_port": 9000,
-            "host_port_range": [
-                7999,
-                9999
-            ],
-            "docker_network_mode": "bridge",
-            "primary_domain": "localhost",
-            "dns_provider": "none"
-        },
-        "storage": {
-            "volume_root": "${TEANE_VOLUME_ROOT:-~/.harness/deploy/volumes}",
-            "persistence_mode": "volume",
-            "container_uid": 1000,
-            "container_gid": 1000,
-            "backup_destination": "none",
-            "backup_path": "${TEANE_BACKUP_PATH:-~/.harness/deploy/backup}",
-            "multi_host_storage": "none"
-        },
-        "secrets": {
-            "manager": "env_file",
-            "manager_endpoint": "",
-            "env_file_path": ".env",
-            "ci_secret_injection": "none",
-            "rotation_policy_days": 0,
-            "mask_in_logs": true
-        },
-        "infra_sync": {
-            "conflict_policy": "overwrite",
-            "reserved_ports": [
-                22,
-                5432,
-                6379
-            ],
-            "protect_containers": [
-                "legacy-db"
-            ],
-            "protect_volumes": [
-                "legacy-data"
-            ],
-            "legacy_compat_mode": false
-        }
     },
     "agile_defaults": {
         "batch_size": 5,

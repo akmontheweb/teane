@@ -117,7 +117,6 @@ harness/
 │   ├── _get_harness_version()   # importlib.metadata lookup feeding --version / -v
 │   ├── _acquire_workspace_lock()# fcntl single-writer lock (FR-038); --force-lock override
 │   ├── discover_config()        # Load + strictly validate the single canonical config/config.json (a workspace .harness_config.json is ignored with a one-shot INFO)
-│   ├── load_deployment_defaults()  # Optional org-wide policy from config.json deployment_defaults section (FR-048)
 │   ├── cmd_run (shared body) / cmd_resume / cmd_status / cmd_purge / cmd_metrics
 │   ├── cmd_doctor()             # Doctor healthchecks via collect_doctor_results (config first; the rest are skipped when config fails) (FR-025)
 │   ├── _doctor_check_git / global_config / api_keys / sandbox / checkpoint_db / config
@@ -205,7 +204,7 @@ harness/
 │   ├── build_graph()             # Assemble full StateGraph
 │   ├── route_after_diagnostics() # Conditional: repair (new non-baseline diagnostics only) / compiler; never escalates to HITL
 │   ├── reverse_spec_node()       # LLM: reverse-engineer SPEC_* drafts for an existing codebase (flow=patch + generate_specs)
-│   ├── story_reopen_node()       # LLM: reclassify DONE stories after a patch-flow spec revision (unaffected / reopen / new)
+│   ├── story_reopen_node()       # LLM: reclassify DONE stories after a patch-flow spec revision (unaffected / reopen)
 │   ├── spec_review_node()        # Independent doc-reviewer critique + revise of the freshly written spec (no-op if doc_reviewer_primary empty)
 │   ├── code_review_node()        # Independent code-reviewer critique + patcher revise after a green compile (no-op if code_reviewer_primary empty)
 │   ├── installation_doc_node()   # End-of-run docs/INSTALLATION.md synthesis (best-effort)
@@ -1251,7 +1250,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | `ingest_change_requests_node` | graph.ingest_change_requests_node | Reads `change_requests/` folder, replaces seed prompt with consolidated CR text | `messages`, `change_request_files`, `skip_discovery` (forced False), `stories_db_path`, `exit_code` (error path only) |
 | `reverse_engineer_architecture_node` | graph.reverse_engineer_architecture_node | One-shot synthesis of SPEC_ARCHITECTURE.md for a repo that lacks one (CR mode). PASS-THROUGH (file-stat only) when `docs/SPEC_ARCHITECTURE.md` already exists; budget-gated by `change_requests.reverse_engineer_budget_usd` | `spec_architecture_path`, `budget_remaining_usd` |
 | `reverse_spec_node` | graph.reverse_spec_node | flow=patch + `generate_specs`: reverse-engineer SPEC drafts from the codebase and the product specification folder (`spec_files.read_product_spec`) via planning LLM; appended to messages as a system note, NOT written to disk | `messages`, `budget_remaining_usd`, ns{error} |
-| `story_reopen_node` | graph.story_reopen_node | Patch: LLM re-classifies existing DONE stories (unaffected / reopen / new) against the revised spec; flips DONE→REOPENED in the DB | `budget_remaining_usd`, ns{story_reopen_verdicts, story_reopen_reopened} |
+| `story_reopen_node` | graph.story_reopen_node | Patch: LLM re-classifies existing DONE stories (unaffected / reopen) against the revised spec; flips DONE→REOPENED in the DB | `budget_remaining_usd`, ns{story_reopen_verdicts, story_reopen_reopened} |
 
 ### Discovery / spec / gate nodes
 
@@ -1303,7 +1302,7 @@ Keys written by each node, extracted from each node's returned state fragment. `
 | `deployment_node` | deploy.deployment_node | No model. Sync owned files → locks → build image → verify as a throwaway stack → (if `dev_deployment`) approval → promote (FR-095) | `compiler_errors` (application failures only), `messages`, lc{deployment}, ns{deployment:{success|skipped, phase, image, evidence, blueprint,...}} |
 | `installation_doc_node` | graph.installation_doc_node | Synthesises `docs/INSTALLATION.md`; then runs the v5 traceability audit and sets `traceability_blocked`. **PASS-THROUGH (`{}`) unless `state["install_doc"]` is true** (= `--install-doc`, else `--new-build`; `teane patch` defaults it on). NB the traceability audit lives inside this node, so it is skipped too when `install_doc` is false | `installation_doc_path`, `budget_remaining_usd`, `exit_code` (on audit block), `loop_counter`{traceability_block_cycles}, ns{traceability_blocked, ...} |
 
-**Fields not tied to one node.** `run_graph()` / `create_initial_state()` seed the configuration snapshots (`sandbox_config`, `lintgate_config`, `deployment_config`, `diagnostics_config`, `learned_fixes_config`, `test_generation_config`, `acceptance_config`, `decomposition_config`, `speculative_config`, `compiler_config`, `repo_index_config`, `llm_dispatch_config`, `harness_config`, `full_config`, `change_requests_config`, `deployment_defaults`) and the run flags (`flow`, `generate_specs`, `commit_on_story`, `story_batch_size`, `story_repair_cap`, `dev_deployment`, `change_request_mode`, `change_requests_dir_abs`, `archive_target_dir`, `install_doc`). `compiler_node` also overwrites `build_command`, `sandbox_config` and `allow_network` when it adapts the toolchain or image. `loop_counter` is written by most nodes (not by `lintgate_node`, `speculative_node`, `decomposition_node`, `spec_reconciler_node`, `traceability_node`, `batch_planner_node` or the discovery nodes); `node_state` by nearly all.
+**Fields not tied to one node.** `run_graph()` / `create_initial_state()` seed the configuration snapshots (`sandbox_config`, `lintgate_config`, `deployment_config`, `diagnostics_config`, `learned_fixes_config`, `test_generation_config`, `acceptance_config`, `decomposition_config`, `speculative_config`, `compiler_config`, `repo_index_config`, `llm_dispatch_config`, `harness_config`, `full_config`, `change_requests_config`) and the run flags (`flow`, `generate_specs`, `commit_on_story`, `story_batch_size`, `story_repair_cap`, `dev_deployment`, `change_request_mode`, `change_requests_dir_abs`, `archive_target_dir`, `install_doc`). `compiler_node` also overwrites `build_command`, `sandbox_config` and `allow_network` when it adapts the toolchain or image. `loop_counter` is written by most nodes (not by `lintgate_node`, `speculative_node`, `decomposition_node`, `spec_reconciler_node`, `traceability_node`, `batch_planner_node` or the discovery nodes); `node_state` by nearly all.
 
 **Declared-key caveat.** LangGraph silently drops a returned key that is not declared on the `AgentState` TypedDict. Several keys that nodes return or read are not declared (see §6.1), so they do not persist across nodes.
 
@@ -1622,13 +1621,13 @@ A run stopped at a question records the answers given as `person, to apply` and 
 
 **Trade-off**: The change-request flow runs through the same HITL gates as greenfield, so users do not get to skip discovery just because the repo "already exists." Delta-mode discovery and gatekeeper short-circuits keep the friction proportional to the size of the change. The `applied/<session-id>/` archive accumulates over time; operators rotate or prune it manually.
 
-### 5.33 Optional Org-Wide `deployment_defaults` Section + Enter-to-Accept Discovery (FR-048)
+### 5.33 Enter-to-Accept Discovery (FR-048)
 
-**Decision**: Discovery prompts bake a default value into each question, and a bare Enter records the default as the answer. (The `deployment_defaults` section no longer feeds a deployment interview, which was removed by ADR-0015: of it, `network.public_http_port` sets the published port.)
+**Decision**: Discovery prompts bake a default value into each question, and a bare Enter records the default as the answer. The optional org-wide `deployment_defaults` section that once pre-resolved deployment answers was removed (§5.126): of its fields only the published port was ever applied, and that is now `build.host_port`.
 
-**Rationale**: Most teams have a fixed deployment story (same target env, same reverse proxy, same secret store across all projects). Re-answering the same questions on every project was friction with no signal. Consolidating the policy into `config.json` (rather than a second standalone file) honors the harness's "single SOLE config source" principle — one strict validator covers everything, the dashboard's generic config-tree editor renders the section for free, and operators never have to wonder which file owns which knob.
+**Rationale**: Most answers on a project are the default; re-typing them was friction with no signal.
 
-**Trade-off**: Defaults baked into discovery prompts can drift from policy if both are edited independently; the section's values win because they are loaded at startup and treated as already-resolved by the planner. The `_KNOWN_NESTED_KEYS["deployment_defaults"]` whitelist enumerates the four sub-section keys; leaf fields inside each sub-section are intentionally NOT enumerated so operators can set organisation-specific policies the harness has never heard of.
+**Trade-off**: A default baked into a prompt cannot be set per organisation; a team that needs that edits the prompt's default in the spec.
 
 ### 5.34 Setup Wizard for a Bare `teane build|patch|deploy` (FR-047)
 
@@ -2182,7 +2181,7 @@ patching → speculative → test_generation (defers: nothing generated) → lin
 
 **Rationale**: the model wrote the Dockerfile that was preferred over the templates, the Node template ran `npm run build || true`, nothing was pinned, and the image deployed was not what had been tested. lumina's frontend did not build and its own Makefile was never run.
 
-**Trade-off**: one application shape (no Flask or Java templates; those are not built into images), no generated reverse proxy or TLS, and `deployment_defaults` beyond the published port is no longer applied. Rebuilds are not byte-identical — promoting one image makes that unnecessary. The per-compile client build gate (§5.109) is kept: the image build happens only at the end of a run.
+**Trade-off**: one application shape (no Flask or Java templates; those are not built into images), no generated reverse proxy or TLS (the `deployment_defaults` section was removed with the interview it fed; the published port and its address are `build.host_port` and `build.bind_address`). Rebuilds are not byte-identical — promoting one image makes that unnecessary. The per-compile client build gate (§5.109) is kept: the image build happens only at the end of a run.
 
 ---
 
@@ -2304,7 +2303,6 @@ AgentState                            (TypedDict, total=False — 80 fields)
 ├── diagnostics_baseline: dict       # cached HEAD baseline for the diagnostics gate {commit, mode, fingerprints, shown}; shown = times repair was given each finding
 ├── learned_fixes_config: dict[str, Any]     # config["learned_fixes"] — fixes proved by earlier builds (FR-076); absent = off
 ├── deployment_config: dict[str, Any]        # config["deployment"]
-├── deployment_defaults: dict[str, Any]      # config["deployment_defaults"]; empty when absent (FR-048)
 ├── test_generation_config: dict[str, Any]   # config["test_generation"]
 ├── test_regeneration_config: dict[str, Any] # config["test_regeneration"] (ADR-0001)
 ├── acceptance_config: dict[str, Any]        # config["acceptance"] (ADR-0006); node is a no-op when disabled
@@ -2768,7 +2766,6 @@ Relationship summary: `features 1─* stories`; `features 1─* batches`; `batch
 | `schedule` | Scheduled-job daemon config: jobs, history DB, log dir, tick (CLI removed; consumed via the dashboard) |
 | `repo_index` | Semantic retrieval index (backend, chunking, top_k, index_dir) |
 | `deployment`* | `enabled`, `compose_file`, health-check interval/timeout |
-| `deployment_defaults` | Optional org-wide deployment policy (`network`/`storage`/`secrets`/`infra_sync`) treated as resolved by discovery (FR-048) |
 | `change_requests`* | `reverse_engineer_budget_usd` (default $0.50) (FR-046) |
 | `agile_defaults` | `batch_size`, `foundation_batch_size`, `commit_on_story`, `repair_cap` |
 
@@ -2801,7 +2798,7 @@ Operator-facing environment variables the harness reads (verified by grepping ev
 | `TEANE_DIAGNOSTICS` | `pytest_plugins/teane_diagnostics` (inside the sandbox) | Falsy value disables the plugin from within the run. |
 | `TEANE_DIAGNOSTICS_MODE` | same plugin | `debug` enables extra plugin output. |
 | `TEANE_SWALLOWED_MAX`, `TEANE_SWALLOWED_TB_LINES` | same plugin | Swallowed-exception report caps. **Set by the harness** from `sandbox.swallowed_exception_report_max` / `swallowed_exception_traceback_lines`. |
-| `${TEANE_*}` / `${HARNESS_*}` placeholders in config.json | `cli._expand_env_placeholders` | Any variable in those two namespaces can parametrise a config string (`${VAR:-default}`). Shipped: `TEANE_VOLUME_ROOT` (default `~/.harness/deploy/volumes`), `TEANE_BACKUP_PATH` (default `~/.harness/deploy/backup`). |
+| `${TEANE_*}` / `${HARNESS_*}` placeholders in config.json | `cli._expand_env_placeholders` | Any variable in those two namespaces can parametrise a config string (`${VAR:-default}`). None is used in the shipped config (the deployment storage paths that used them were removed, §5.126). |
 | Config-named variables | `cli` doctor / dashboard / mcp / web_tools | The *names* are config values: `dashboard.token_env` (bearer token; server refuses to start if named var is empty), `dashboard.csrf_token_env`, `web_tools.api_key_env` / `web_tools.backends[].api_key_env` (e.g. `TAVILY_API_KEY`), `mcp.servers[].api_key_env`, `acceptance.db_path_env` (the app's database-URL variable the acceptance conftest overrides). |
 | `PYTEST_CURRENT_TEST` | `cli`, `graph` | Detect a running pytest session (skip watchdog / test-only branches). |
 
@@ -2845,7 +2842,6 @@ Harness-home files (`~/.harness/…`):
 | `dashboard_static/` | optional static-asset override for `teane web` (`dashboard.static_dir`) |
 | `web.lock`, `web.log` | `teane web` start/stop marker (PID) and server log |
 | `cache/trivy/` | trivy vulnerability DB cache |
-| `deploy/volumes`, `deploy/backup` | default targets of the `TEANE_VOLUME_ROOT` / `TEANE_BACKUP_PATH` placeholders for deployed stacks |
 | `trials/` | `run_tests` trial-edit journals (`test_experiment`; `TEANE_TRIAL_JOURNAL_DIR`) |
 | `best_of_n/<session[:8]>-winner.patch` | rescue patch when applying a best-of-N winner fails |
 | `~/.teane/env.sh` | setup wizard sidecar of exported env vars (`TEANE_HOME` override) |
@@ -2900,3 +2896,30 @@ Note: `~/.harness/runs/` and `~/.harness/snapshots/` may exist on a machine but 
 **Rationale**: the earlier command had no tests to run, went through the whole build graph to say so (with no specification on disk it began writing one), and wrote its defects where `teane patch` does not look. The tests exist since phase 3; what remained was to run them on what ships.
 
 **Trade-off**: the application comes from the image but runs in the sandbox's operating system, on an empty SQLite database. `verify_stack` covers the image's own start; the data in a deployment is covered by nothing. Editing the set-aside tests changes the source hash, so the next deploy builds the image again.
+
+### 5.126 Deploy Review: Outages, Rollback, Secrets and the Published Address (FR-095)
+
+**Decision**: An outage while the stack is verified or promoted is waited out and, if it does not clear, ends the run as `InfrastructureUnavailable` (ADR-0011) instead of going to repair as an application fault: `appdeploy.run_with_recovery` wraps the image build, `compose up` in verification, `docker push`/`save`/`load` and `compose up` in promotion, and `_wait_healthy` raises when the daemon itself is down. The classifier now recognises Docker's registry failures (`dial tcp … no such host`, `i/o timeout`, `failed to resolve source metadata`, `toomanyrequests`). Promotion replaces the running stack in place; when the new one does not start or does not become healthy, the compose file of the version that was running (read back before it is overwritten, and only when this harness wrote it for the same project with a different image) is restored and started again, and a first deploy that fails is stopped; the diagnostic says which happened. `compose_text` is the one place the compose file is rendered: it names the project (`name: harness-<hash>`), so plain `docker compose` in the workspace reaches the stack, and `promote` and the approval preview show the same text. The operations printed after a deploy are `appdeploy.compose_command` (`docker [--context c] compose -p <project> [-f file]`). A repository's own compose file is health-checked by container id from `compose ps --quiet <service>`, because Compose names containers `<project>-<service>-<n>`. A generated `.env` is added to `.gitignore` (batch commits stage everything). The application's port is published on `build.bind_address` (default `127.0.0.1`) except on a remote Docker host, which has to be reachable. The image tag no longer changes for `*.db`, `*.sqlite*`, `.mypy_cache` or `.ruff_cache`, which `.dockerignore` leaves out of the image.
+
+**Rationale**: found reviewing `teane deploy`; the first three were reproduced with scripts, the rest by reading the code. None has been run against real Docker.
+
+**Trade-off**: a rollback cannot restore data a `--clean` deploy removed, and says so; the printed commands are longer.
+
+### 5.127 Patch Review: Change Requests Are Read First, Failed Runs Keep Them, Git Keeps the User's Work (FR-044, FR-045, FR-049)
+
+**Decision**: `teane patch` fixes found reviewing the patch target (reproduced with scripts unless marked read):
+
+1. **Requests are read first.** `route_after_start` takes `change_request_mode` before `generate_specs`, and `ingest_change_requests_node` hands on through `route_after_ingest` (aborted -> END; patch with `generate_specs` -> `reverse_spec_node`; else the one-shot architecture pass). Before, a patch whose specification was missing (the normal brownfield case) went to `reverse_spec_node` and never read, numbered or archived a request, and could exit 0 having done nothing.
+2. **Unusable requests stay pending.** `spec_files.read_change_request_file` rejects an empty, binary, non-UTF-8, text-less-PDF or over-`change_requests.max_file_chars` file. Those files are named on stderr and left where they are, unnumbered; none usable, or an id collision, sets `change_requests_aborted` and ends the run (nothing numbered, bridged or archived).
+3. **A failed run keeps its requests.** Only a finished (`success`, or `partial` when the exit is not clean) or cancelled run archives them; a failed one leaves them pending, so the retry reads them again and the restored `CR-n-` file no longer collides with an archived id. A second archive call does not replace an existing manifest. `teane gh issue` numbers past archived requests too.
+4. **Reopened stories take the revised criteria.** The reopen verdict is parsed tolerating a code fence or prose (an unreadable reply is reported, not taken as "nothing to reopen"); verdicts for keys that are not done stories are ignored; for each reopened story `spec_criteria.refresh_story_criteria` removes criteria the spec retitled or dropped (with their verification edges) and adds new ones, then `sync_from_spec` refreshes the steps. The `new` verdict was never implemented and is gone from the docs.
+5. **Workspace checks follow the wizard.** The "exists / holds source code / specifications present" checks are `_patch_preflight`, run from `cmd_run` once the workspace is known (and from `cmd_patch` when `-w` is given), so a bare `teane patch` no longer checks the directory it was typed in. Messages name commands that exist (`teane patch`, `teane build`), and the post-run `--deploy-dev` hint is not printed after a patch.
+6. **Best-of-N for a patch.** Variants are made from `HEAD`, which lacks uncommitted inputs, so `seed_worktree` copies the change requests, `docs/` and the product specification folder into each; after a winner is applied the parent archives the originals.
+7. **Git (`--git true`; `GitGuardian` is shared, the changes are bug fixes).** Only the stash this session made is popped (found by its message; a stash the user made earlier stays), the session lock file does not make a tree dirty, and `teane resume` takes over the original run's stash instead of stashing in-flight edits. A branch of the same 8-character name made by another session is not reused or deleted (suffix `-2`, `-3`; a resume reuses its own). A patch with `--git true` refuses to start (exit 2) when there is no branch to put it on (not a repository, detached HEAD) instead of editing in place. A rollback no longer deletes a file that was untracked or ignored before the run began (an edited `.env`); it is left as the run edited it and logged. A failed commit leaves the workspace on the patch branch with the stash kept, and says so. A failed patch commits what it completed on its branch, goes back to the user's branch and names the branch (the story database marks those batches done, so deleting their code left it claiming work that was gone); a successful one names the branch to merge. `story_loop` commits of a patch stage only the files the run modified, and never the session lock.
+8. **Files keep their style.** `_awrite` keeps the replaced file's permission bits and a pure CRLF file's line endings; a file that is not UTF-8 text is a failed patch with that message (`NotTextError`), not a crash that rolled the run back. `refusal_for` compares owned files without regard to case (macOS `makefile`). A patch cannot delete `.env` / `.env.*` (other than `.example`/`.sample`/`.template`) in a workspace the harness did not build. The lint gate never formats pre-existing files in a patch, whatever `lintgate.format_modified_files` says, and its lint-only pass no longer runs `--fix`.
+
+**Rationale**: a patch edits a codebase the user owns, so what the harness cannot undo (their stash, ignored files, file modes, requests not yet done) must not be touched. Items 1-3 are what made a normal first patch do nothing.
+
+**Not changed**: new change-request stories get keys from the same sequence as the specification's (`STORY-NNN`), so a story the spec names `STORY-004` can be filed as `STORY-007` in the database; there is no pre-patch test baseline; a patch does not build or verify an image; early refusals still exit 1, not 2; `--force-lock` still waits for a live holder.
+
+**Trade-off**: a failed patch leaves a branch the user may not want (one `git branch -D` away); a request that cannot be read stops the run instead of being skipped silently.

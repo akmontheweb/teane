@@ -114,7 +114,7 @@ A standing instance fails the determinism goal: data and volumes carry over betw
 
 ### 6. No model in deploy
 
-The blueprint synthesis, the deployment discovery interview and the model-authored Dockerfile are removed; what they asked for comes from the manifest and `deployment_defaults`. A failure during build or smoke is either an **application** defect (returned to repair, which may edit only application code) or a **template** defect (reported as a harness bug; never patched by a model).
+The blueprint synthesis, the deployment discovery interview and the model-authored Dockerfile are removed; what they asked for comes from the manifest and `build.*`. A failure during build or smoke is either an **application** defect (returned to repair, which may edit only application code) or a **template** defect (reported as a harness bug; never patched by a model).
 
 ## What is deleted
 
@@ -170,7 +170,7 @@ Differences from the design:
 - **Entry files are seeded, not owned.** No story's scope named the client shell, so `index.html`, `src/main.tsx` and `src/index.css` are written when absent (added 2026-12-04 after lumina 01a23d2a's first frontend build failed on them). `src/App.tsx` is left to the model on purpose: a placeholder would let a UI with no mounted pages pass.
 - **The Makefile skills are kept** for existing repositories and Java, with a note that harness-built workspaces own their Makefile.
 - **`--cd-discovery` is accepted and ignored** with a warning, because saved presets and schedules store it.
-- **Lost:** a generated reverse proxy / TLS, every `deployment_defaults` field except the published port, and **deploy-file generation for any other stack** — Java, or a FastAPI app in another layout, now needs its own Dockerfile and compose file.
+- **Lost:** a generated reverse proxy / TLS, the `deployment_defaults` section (its published port is now `build.host_port`, with `build.bind_address`), and **deploy-file generation for any other stack** — Java, or a FastAPI app in another layout, now needs its own Dockerfile and compose file.
 - **Adoption is explicit.** A workspace teane did not build is rewritten only with `teane deploy --adopt`.
 - **Verification reads the running app's `/openapi.json`** for the routes that need a credential, and says so when it cannot check.
 - **A refusal ends the run.** It does not go to HITL.

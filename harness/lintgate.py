@@ -403,7 +403,12 @@ async def lintgate_node(state: dict[str, Any]) -> dict[str, Any]:
     # user style in untouched regions of large files). Linting still runs
     # on all files since it's read-only.
     lintgate_cfg = state.get("lintgate_config", {}) or {}
-    format_modified = bool(lintgate_cfg.get("format_modified_files", False))
+    # A patch edits files the user wrote: it never reformats or auto-fixes them
+    # whatever this says (a rewritten whole file buries the change in the diff
+    # and breaks the project's own style), only the files the patch created.
+    is_patch = state.get("flow") == "patch"
+    format_modified = (
+        bool(lintgate_cfg.get("format_modified_files", False)) and not is_patch)
     # When true, a configured formatter that isn't on PATH is surfaced as
     # a format error rather than a silent warning — so a build can't quietly
     # ship unformatted code because the operator forgot to install ruff /
@@ -611,7 +616,9 @@ async def lintgate_node(state: dict[str, Any]) -> dict[str, Any]:
                 # Shared kill-on-timeout helper, audit §2.6.
                 from harness.sandbox import run_subprocess_kill_on_timeout
                 rc, stdout, stderr, _timed_out = await run_subprocess_kill_on_timeout(
-                    [spec.linter_command, *spec.linter_args, full_path],
+                    [spec.linter_command,
+                     *(a for a in spec.linter_args if not (is_patch and a == "--fix")),
+                     full_path],
                     timeout=60.0,
                     env=safe_subprocess_env(),
                 )

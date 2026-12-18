@@ -743,18 +743,32 @@ def _is_git_repo(workspace: str) -> bool:
 
 
 def _stage_and_commit(
-    workspace: str, message: str, log_tag: str
+    workspace: str, message: str, log_tag: str,
+    paths: Optional[list[str]] = None,
 ) -> Optional[str]:
     """Common path used by both per-story and per-batch commit helpers.
 
     Stages everything, commits with ``message``, and returns the new
     HEAD SHA. ``log_tag`` prefixes any warning logs (e.g. story_key or
     'batch_commit'). Returns None on no-op (nothing to commit) or any
-    failure (hook rejection, etc.) — commit failures are never fatal."""
+    failure (hook rejection, etc.) — commit failures are never fatal.
+
+    ``paths`` limits the commit to those files (a patch, in a repository that
+    is the user's: its other untracked files are not the patch's). Without it
+    everything is staged except the harness's own session lock."""
     if not _is_git_repo(workspace):
         return None
 
-    add = _git(workspace, "add", "-A")
+    if paths is not None:
+        from harness.security import GitGuardian
+
+        stageable = GitGuardian(workspace)._not_ignored(
+            [p for p in paths if p != ".harness_session.lock"])
+        if not stageable:
+            return None
+        add = _git(workspace, "add", "-A", "--", *stageable)
+    else:
+        add = _git(workspace, "add", "-A", "--", ".", ":(exclude).harness_session.lock")
     if add.returncode != 0:
         logger.warning(
             "[%s] git add failed: %s", log_tag, add.stderr.strip(),
@@ -777,8 +791,23 @@ def _stage_and_commit(
     return sha.stdout.strip() or None
 
 
+def _patch_paths(state: dict[str, Any], workspace: str) -> Optional[list[str]]:
+    """The files to commit for a patch (what the run modified, relative to the
+    workspace); ``None`` for a build, which owns the whole workspace."""
+    if state.get("flow") != "patch":
+        return None
+    root = os.path.realpath(workspace)
+    out: list[str] = []
+    for p in state.get("modified_files") or []:
+        rel = os.path.relpath(p, root) if os.path.isabs(p) else p
+        if not rel.startswith(".."):
+            out.append(rel)
+    return out
+
+
 def _commit_for_story(
-    workspace: str, story_key: str, title: str
+    workspace: str, story_key: str, title: str,
+    paths: Optional[list[str]] = None,
 ) -> Optional[str]:
     """Stage + commit the working tree under a ``STORY-N: title`` message.
 
@@ -790,13 +819,15 @@ def _commit_for_story(
     removal of ``story_complete_node`` will retire this helper.
     """
     message = f"{story_key}: {title}" if title else f"{story_key}: complete"
-    return _stage_and_commit(workspace, message, log_tag=f"story_complete:{story_key}")
+    return _stage_and_commit(
+        workspace, message, log_tag=f"story_complete:{story_key}", paths=paths)
 
 
 def _commit_for_batch(
     workspace: str,
     batch_id: int,
     stories: list[tuple[str, str]],
+    paths: Optional[list[str]] = None,
 ) -> Optional[str]:
     """Stage + commit the working tree under a ``BATCH-N: ...`` message.
 
@@ -815,7 +846,7 @@ def _commit_for_batch(
     else:
         message = f"BATCH-{batch_id}: complete"
     return _stage_and_commit(
-        workspace, message, log_tag=f"batch_commit:{batch_id}",
+        workspace, message, log_tag=f"batch_commit:{batch_id}", paths=paths,
     )
 
 
@@ -882,6 +913,7 @@ def story_complete_node(state: dict[str, Any]) -> dict[str, Any]:
             if state.get("commit_on_story") and story is not None:
                 committed_sha = _commit_for_story(
                     workspace_path, story_key, story.get("title") or "",
+                    paths=_patch_paths(state, workspace_path),
                 )
                 if committed_sha:
                     story_state.record_commit(
@@ -1135,6 +1167,7 @@ def batch_commit_node(state: dict[str, Any]) -> dict[str, Any]:
             commit_stories = [(k, t) for k, t, _ in stories_in_batch]
             committed_sha = _commit_for_batch(
                 workspace_path, batch_id, commit_stories,
+                paths=_patch_paths(state, workspace_path),
             )
 
         batch_message: Optional[str] = None

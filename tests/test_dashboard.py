@@ -1199,8 +1199,7 @@ def test_config_ui_renders_sandbox_section_via_tree_editor(tmp_path, monkeypatch
     assert "value='docker'" in body
     # Per-section save button preserves "Save sandbox" wording.
     assert "Save sandbox" in body
-    # Deployment defaults moved into config.json (deployment_defaults
-    # section) — the old footer pointing at deployment.json is gone.
+    # The old footer pointing at deployment.json is gone.
     assert "deployment.json" not in body
 
 

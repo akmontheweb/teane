@@ -31,7 +31,11 @@ async def test_health_loop_short_circuits_on_unhealthy(monkeypatch):
             "running": True, "error": "",
         }
 
+    async def _container(ws, cf, svc):
+        return "c0ffee000000"
+
     monkeypatch.setattr(deploy, "_run_docker_inspect", _inspect)
+    monkeypatch.setattr(deploy, "_service_container", _container)
 
     # Make a workspace dir with the compose file so the logs capture path doesn't bail.
     with tempfile.TemporaryDirectory() as ws:

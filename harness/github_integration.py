@@ -250,7 +250,12 @@ def _next_cr_number(change_requests_dir: str) -> int:
     if not os.path.isdir(change_requests_dir):
         return 1
     highest = 0
-    for name in os.listdir(change_requests_dir):
+    # The pending files AND the archived ones (applied/<session>/CR-N-...): a
+    # number an earlier patch consumed is taken, or the next patch refuses to run.
+    names = list(os.listdir(change_requests_dir))
+    for root, _dirs, files in os.walk(os.path.join(change_requests_dir, "applied")):
+        names.extend(files)
+    for name in names:
         m = re.match(r"^CR-(\d+)", name)
         if m:
             try:

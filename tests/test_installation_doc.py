@@ -551,8 +551,8 @@ class TestRenderAccessHints:
         assert "Service" in out and "http://localhost:3001" in out
         assert "Web/API" not in out
         # Universal operations footer is always present.
-        assert "docker-compose logs -f" in out
-        assert "docker-compose down" in out
+        assert "docker compose logs -f" in out
+        assert "docker compose down" in out
 
     def test_renders_web_or_api_when_no_proxy(self):
         from harness.deploy import render_access_hints
@@ -674,6 +674,7 @@ class TestApplicationUsageGuideEmit:
                 "deployment": {
                     "success": True, "blueprint": blueprint,
                     "healthy": ["api", "postgres"],
+                    "operations": "docker compose -p harness-abc123",
                 },
             },
             "budget_remaining_usd": 1.0,
@@ -684,7 +685,7 @@ class TestApplicationUsageGuideEmit:
         assert "Your app is running" in captured
         assert "http://localhost:8000" in captured
         assert "psql -h localhost -p 5432" in captured
-        # Footer commands always shown.
-        assert "docker-compose logs -f" in captured
+        # Footer commands always shown, addressed to the stack that was started.
+        assert "docker compose -p harness-abc123 logs -f" in captured
         # The pointer line still mentions INSTALLATION.md for full docs.
         assert "INSTALLATION.md" in captured

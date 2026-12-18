@@ -210,13 +210,72 @@ class _NullGitGuardian:
     def is_git_repo(self) -> bool: return False
     def get_current_branch(self): return None
     def has_uncommitted_changes(self) -> bool: return False
-    def stash_if_dirty(self) -> bool: return False
+    def stash_if_dirty(self, session_id: str = "") -> bool: return False
+    def expect_stash(self, session_id: str) -> bool: return False
     def pop_stash(self) -> bool: return False
-    def create_patch_branch(self, session_id: str) -> bool: return False
+    def create_patch_branch(self, session_id: str, resume: bool = False) -> bool: return False
+    branch_ready = False
+    patch_branch = None
+    unavailable_reason = ""
+    last_error = ""
     def commit_repair_iteration(self, *args: Any, **kwargs: Any) -> bool: return True
     def commit_all_changes(self, *args: Any, **kwargs: Any) -> bool: return True
     def rollback(self, *args: Any, **kwargs: Any) -> bool: return False
     def restore_original_branch(self) -> bool: return False
+
+
+def _keep_failed_patch(
+    git_guardian: Any, session_id: str, modified_files: list[str],
+    workspace_path: str, exit_code: int,
+) -> None:
+    """A patch that ended in failure keeps what it sealed: the batches that
+    passed are marked done in the story database, so deleting their code with
+    the branch would leave the database claiming work that is gone. What there
+    is is committed on the patch branch, the workspace goes back to the user's
+    branch, and the message says where it is."""
+    committed = git_guardian.commit_all_changes(
+        session_id, _git_paths(modified_files, workspace_path), exit_code)
+    branch = getattr(git_guardian, "patch_branch", None)
+    if committed:
+        print(
+            f"\nThe patch did not finish. What it completed is committed on branch "
+            f"'{branch}' (your branch is untouched). Review it with `git diff "
+            f"HEAD..{branch}`; delete it with `git branch -D {branch}` if you do not "
+            "want it.\n", file=sys.stderr)
+    _restore_and_unstash(git_guardian)
+
+
+def _restore_and_unstash(git_guardian: Any) -> None:
+    """Back to the user's branch, then give back what was stashed. While the
+    patch is still uncommitted on its branch, the stash stays saved (popping it
+    there would mix the user's old changes into the patch)."""
+    restored = git_guardian.restore_original_branch()
+    if restored or not getattr(git_guardian, "branch_ready", False):
+        git_guardian.pop_stash()
+    else:
+        logger.warning(
+            "[cli] Your earlier uncommitted changes stay saved in `git stash list` "
+            "until the patch branch is dealt with.")
+
+
+def _say_where_the_patch_is(git_guardian: Any, *, committed: bool, flow: str) -> None:
+    """After a patch with git on, tell the user which branch holds the change,
+    or why it was not committed. The workspace goes back to the branch it was
+    on, so without this the change looks lost."""
+    branch = getattr(git_guardian, "patch_branch", None)
+    if flow != "patch" or not branch:
+        return
+    if committed:
+        print(
+            f"\nThe patch is committed on branch '{branch}'. Your workspace is back on "
+            f"its own branch without it; review and merge with `git merge {branch}`.\n",
+            file=sys.stderr)
+    else:
+        why = getattr(git_guardian, "last_error", "") or "see the log"
+        print(
+            f"\nThe patch could NOT be committed ({why}). The files are changed in the "
+            f"working tree on branch '{branch}', which is left checked out.\n",
+            file=sys.stderr)
 
 
 def _log_hitl_suspend(git_guardian: Any, modified_files: Any, session_id: str) -> None:
@@ -578,35 +637,6 @@ def load_raw_config() -> dict[str, Any]:
     return _expand_env_placeholders(_strip_comments(raw))
 
 
-def load_deployment_defaults(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Pull the optional ``deployment_defaults`` section out of the
-    already-loaded canonical config.
-
-    Returns ``{}`` when the section is absent. When populated, the four
-    sub-sections (``network``, ``storage``, ``secrets``, ``infra_sync``)
-    are threaded into ``deployment_discovery_node`` so the planning LLM
-    treats every populated field as a resolved policy and skips emitting
-    a question for it.
-
-    Section shape (known sub-section keys, type checks) is enforced by
-    :func:`validate_config_strict` at startup, so this function is a
-    pure dict lookup + INFO log. Unknown LEAF keys inside the four
-    sub-sections are passed through verbatim — operators may set
-    organization-specific policies the harness has never heard of.
-    """
-    section = cfg.get("deployment_defaults") or {}
-    if not isinstance(section, dict):
-        return {}
-    populated = [s for s in ("network", "storage", "secrets", "infra_sync")
-                 if section.get(s)]
-    logger.info(
-        "[cli] Loaded deployment defaults from config.json "
-        "(sections populated: %s).",
-        populated or "none",
-    )
-    return section
-
-
 def discover_config(workspace_path: Optional[str] = None) -> dict[str, Any]:
     """Load and strictly validate the canonical config.
 
@@ -826,13 +856,6 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset({
     # Read-only web dashboard. Started with `teane web`. Default
     # bind 127.0.0.1; optional bearer-token auth. See harness/dashboard.py.
     "dashboard",
-    # Optional org-wide deployment policy (reverse proxy, TLS strategy,
-    # secret manager, UID/GID, backup destination, conflict policy, ...).
-    # Populated fields are treated as RESOLVED by the planning LLM in
-    # deployment_discovery_node — it skips emitting interview questions
-    # for them. Empty / absent section keeps today's full-questionnaire
-    # behaviour. See load_deployment_defaults() in this file.
-    "deployment_defaults",
     # Agile-mode tuning knobs. Replaces the --story-batch-size /
     # --commit-on-story / --story-repair-cap CLI flags which were
     # removed when `teane run` was split into `teane build`/`patch`.
@@ -1037,14 +1060,6 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "enabled", "compose_file",
         "health_check_interval_seconds", "health_check_timeout_seconds",
     }),
-    # Org-wide deployment-policy defaults. The four sub-sections are
-    # the only keys validated here; LEAF fields inside each sub-section
-    # are intentionally NOT enumerated — operators may set
-    # organization-specific policies the harness has never heard of and
-    # they're passed verbatim to the planning LLM.
-    "deployment_defaults": frozenset({
-        "network", "storage", "secrets", "infra_sync",
-    }),
     "lintgate": frozenset({
         "format_modified_files",
         "strict_missing_formatter",
@@ -1134,7 +1149,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "python_image", "node_image", "postgres_image", "redis_image",
         "lock_dependencies", "run_tests_in_image", "verify_image", "app_shell",
         "image_build_timeout_seconds", "verify_timeout_seconds",
-        "lock_timeout_seconds", "environments",
+        "lock_timeout_seconds", "host_port", "bind_address", "environments",
     }),
     # ADR-0011 — infrastructure failures are not code defects. Detection
     # probes, the in-place wait window, disk floor, sleep detection, suspend.
@@ -1465,7 +1480,7 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
     # Change-request mode knobs. reverse_engineer_budget_usd caps the
     # one-shot LLM walk in reverse_engineer_architecture_node so a large
     # codebase doesn't blow the session budget on first contact.
-    "change_requests": frozenset({"reverse_engineer_budget_usd"}),
+    "change_requests": frozenset({"reverse_engineer_budget_usd", "max_file_chars"}),
     # Default values for each --hitl-* gate switch. The CLI flag, when
     # explicitly passed, wins. See _resolve_hitl_flags.
     "hitl": frozenset({
@@ -1554,6 +1569,7 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "compiler.client_build_timeout_seconds": (int,),
     "compiler.client_build_memory_limit": (str,),
     "change_requests.reverse_engineer_budget_usd": (int, float),
+    "change_requests.max_file_chars": (int,),
     "hitl.requirement": (bool,),
     "hitl.architecture": (bool,),
     "hitl.repair": (bool,),
@@ -1766,6 +1782,8 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "build.image_build_timeout_seconds": (int,),
     "build.verify_timeout_seconds": (int,),
     "build.lock_timeout_seconds": (int,),
+    "build.host_port": (int,),
+    "build.bind_address": (str,),
     "build.environments": (dict,),
     # ADR-0011 infrastructure failures.
     "infra.enabled": (bool,),
@@ -1928,10 +1946,6 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "deployment.compose_file": (str,),
     "deployment.health_check_interval_seconds": (int,),
     "deployment.health_check_timeout_seconds": (int,),
-    "deployment_defaults.network": (dict,),
-    "deployment_defaults.storage": (dict,),
-    "deployment_defaults.secrets": (dict,),
-    "deployment_defaults.infra_sync": (dict,),
     "agile_defaults.batch_size": (int,),
     "agile_defaults.foundation_batch_size": (int,),
     "agile_defaults.commit_on_story": (bool,),
@@ -7372,6 +7386,11 @@ def _archive_consumed_change_requests(
             })
 
     manifest_path = os.path.join(archive_target_dir, "manifest.json")
+    if os.path.isfile(manifest_path) and not any(r.get("archived_as") for r in archived):
+        # A second call after everything was already moved (a resumed session
+        # finishing): the first manifest is the record; do not replace it with
+        # one that says nothing was archived.
+        return
     manifest = {
         "session_id": session_id,
         "status": status,
@@ -8288,8 +8307,21 @@ async def _run_best_of_n_flow(
         "[best_of_n] fanning out %d trajectories (strategy=%s, concurrency=%d)...",
         bon.n, bon.strategy, bon.max_concurrency,
     )
+    seed_dirs: list[str] = []
+    cr_rel = ""
+    if getattr(args, "flow", "build") == "patch":
+        # The variants start from the last commit; what a patch is given (the
+        # change requests, the specifications) is usually not committed.
+        try:
+            _cfg = _strip_comments(load_raw_config())
+        except Exception:  # noqa: BLE001
+            _cfg = {}
+        cr_rel = os.path.relpath(
+            _resolve_change_requests_dir(workspace_path, _cfg.get("change_requests_dir")),
+            workspace_path)
+        seed_dirs = [cr_rel, "docs", str(_cfg.get("product_spec_dir") or "product_spec")]
     winner, results = await run_best_of_n_build(
-        workspace_path, session, bon, variant_runner=runner,
+        workspace_path, session, bon, variant_runner=runner, seed_dirs=seed_dirs,
     )
     n_ok = sum(1 for r in results if r.compiled_ok)
     if winner is None:
@@ -8302,7 +8334,36 @@ async def _run_best_of_n_flow(
         "[best_of_n] winner v%d applied (%d/%d green, %d files changed).",
         winner.variant_id, n_ok, len(results), winner.changed_files,
     )
+    if cr_rel:
+        _archive_change_requests_after_best_of(workspace_path, cr_rel, session, winner)
     return 0
+
+
+def _archive_change_requests_after_best_of(
+    workspace_path: str, cr_rel: str, session: str, winner: Any,
+) -> None:
+    """The variants read copies of the change requests, so the originals are
+    still pending once the winner is applied: put them away as a normal
+    patch does, or the next patch would do them again."""
+    from harness.graph import _assign_change_request_ids
+
+    cr_dir = os.path.join(workspace_path, cr_rel)
+    names = _list_pending_change_request_files(cr_dir)
+    if not names:
+        return
+    archive_root = os.path.join(cr_dir, _CHANGE_REQUESTS_ARCHIVE_SUBDIR)
+    try:
+        records = _assign_change_request_ids(list(names), archive_root)
+    except ValueError as exc:
+        logger.warning("[best_of_n] change requests not archived: %s", exc)
+        return
+    for rec in records:
+        rec["abs_path"] = os.path.join(cr_dir, rec["original_name"])
+    _archive_consumed_change_requests(
+        records, os.path.join(archive_root, session[:8]),
+        session_id=session, status="success",
+        modified_files=[],
+    )
 
 
 def _approval_cannot_be_asked(config: dict[str, Any]) -> bool:
@@ -8425,6 +8486,10 @@ async def cmd_run(args: argparse.Namespace) -> int:
     # vars for routed models. By running this before _acquire_workspace_lock
     # we avoid leaving a stale lock file when the operator's config is bad.
     config = discover_config(workspace_path)
+    if getattr(args, "flow", "build") == "patch":
+        _patch_err = _patch_preflight(args, workspace_path, config)
+        if _patch_err is not None:
+            return _patch_err
     if _approval_cannot_be_asked(config):
         return 2
     _preflight_config_env_report(config)
@@ -8504,9 +8569,8 @@ async def cmd_run(args: argparse.Namespace) -> int:
             "  1. Create the folder if it does not exist.\n"
             "  2. Add one or more .txt / .md / .pdf files describing the changes.\n"
             "  3. Re-run the same teane target.\n\n"
-            "If you are starting a fresh build, pass --new-build true\n"
-            "instead — that flow uses `product_spec_dir` and skips this\n"
-            "check.\n",
+            "To create a new application instead, use `teane build` with a\n"
+            "product spec (it starts from an empty workspace).\n",
             file=sys.stderr,
         )
         print("=" * 72, file=sys.stderr)
@@ -8836,8 +8900,18 @@ async def cmd_run(args: argparse.Namespace) -> int:
     # downstream rollback/pop_stash call sites don't need to gate
     # individually.
     git_guardian = _make_git_guardian(workspace_path)
-    git_guardian.stash_if_dirty()
+    git_guardian.stash_if_dirty(session_id)
     git_guardian.create_patch_branch(session_id)
+    if (getattr(args, "flow", "build") == "patch" and _git_enabled()
+            and not git_guardian.branch_ready):
+        # --git true on a patch promises the change lands on its own branch to
+        # review; carrying on without one would edit the user's branch in place.
+        git_guardian.pop_stash()
+        print(
+            "\nerror: --git true needs a git branch to put the patch on, but "
+            f"{git_guardian.unavailable_reason or 'none could be made'}. Fix that, or "
+            "pass --git false to patch the files in place.\n", file=sys.stderr)
+        return 2
 
     # --- Requirement Refinement Layer ---
     # product_spec_dir is the SOLE source for the product spec on greenfield
@@ -9338,7 +9412,6 @@ async def cmd_run(args: argparse.Namespace) -> int:
             diagnostics_config=config.get("diagnostics", {}),
             learned_fixes_config=config.get("learned_fixes", {}),
             deployment_config=config.get("deployment", {}),
-            deployment_defaults=load_deployment_defaults(config),
             sandbox_config=config.get("sandbox", {}),
             test_generation_config=config.get("test_generation", {}),
             test_regeneration_config=config.get("test_regeneration", {}),
@@ -9436,23 +9509,26 @@ async def cmd_run(args: argparse.Namespace) -> int:
         git_guardian.pop_stash()
     elif exit_code == 0:
         # Git lifecycle: commit on success
-        git_guardian.commit_all_changes(
+        _committed = git_guardian.commit_all_changes(
             session_id, _git_paths(modified_files, workspace_path), exit_code)
-        git_guardian.restore_original_branch()
-        git_guardian.pop_stash()
+        _say_where_the_patch_is(git_guardian, committed=_committed, flow=getattr(args, "flow", "build"))
+        _restore_and_unstash(git_guardian)
         # When --deploy-dev was not passed, the harness ended right after
         # the security scan; surface the next step explicitly so operators
         # upgrading from the old auto-deploy default see why no Dockerfiles
         # / docker-compose run happened. Flutter projects always end here
         # regardless of the flag, so the hint is only useful when deployment
         # would otherwise have run.
-        if not getattr(args, "deploy_dev", False):
+        if (not getattr(args, "deploy_dev", False)
+                and getattr(args, "flow", "build") != "patch"):
             logger.info(
                 "[cli] Code generated at %s. Deployment phase skipped. "
                 "Re-run with --deploy-dev true to bring the app up "
                 "locally via docker compose.",
                 workspace_path,
             )
+    elif getattr(args, "flow", "build") == "patch" and git_guardian.branch_ready:
+        _keep_failed_patch(git_guardian, session_id, modified_files, workspace_path, exit_code)
     else:
         # Real build failure with no operator intervention — rollback as before.
         git_guardian.rollback(_git_paths(modified_files, workspace_path))
@@ -9502,14 +9578,27 @@ def _finish_run(
     _report_spec_check(workspace_path, config, flow)
     _report_repeats(config, session_id)
 
-    # A suspended session still needs its change requests where they are.
+    # A suspended session still needs its change requests where they are, and
+    # so does a failed one: the patch is rolled back, so the requests are still
+    # to do and the next run reads them again. Only a run that finished (or was
+    # cancelled on purpose) puts them away.
+    cr_status = ""
     if final_state.get("change_request_mode") and not suspended:
-        if exit_code == 0:
-            cr_status = "success"
-        elif node_state.get("hitl_abandon"):
+        if node_state.get("hitl_abandon"):
             cr_status = "cancelled"
+        elif exit_code == 0:
+            cr_status = (
+                "success" if _resolve_cli_exit_code(
+                    graph_exit_code=exit_code, final_state=final_state) == EXIT_CLEAN
+                else "partial")
         else:
-            cr_status = "failed-build"
+            left = final_state.get("change_request_files") or []
+            if left:
+                msg = (f"The run failed, so its {len(left)} change request(s) stay in the "
+                       "change_requests folder; fix the cause (or resume the session) and run again.")
+                logger.warning("[change_requests] %s", msg)
+                print(f"\n{msg}", file=sys.stderr)
+    if cr_status:
         _archive_consumed_change_requests(
             final_state.get("change_request_files") or [],
             str(final_state.get("archive_target_dir") or ""),
@@ -9806,18 +9895,13 @@ these vs. surface a spec/code problem to the operator."""
 
 
 def _init_build_config(config: dict[str, Any]) -> None:
-    """Install ``config["build"]``; the published port is the operator's
-    network policy (``deployment_defaults.network.public_http_port``)."""
+    """Install ``config["build"]``; a Java backend is not managed."""
     from harness import appbuild
     import dataclasses
 
     cfg = appbuild.configure(config.get("build"))
     if resolve_core_languages(config)["backend_language"] != "Python":
-        cfg = appbuild._config = dataclasses.replace(cfg, managed=False)
-    network = (config.get("deployment_defaults") or {}).get("network") or {}
-    port = network.get("public_http_port")
-    if isinstance(port, int) and 0 < port < 65536:
-        appbuild._config = dataclasses.replace(cfg, host_port=port)
+        appbuild._config = dataclasses.replace(cfg, managed=False)
 
 
 _INFRA_CAFFEINATE: Any = None
@@ -10125,21 +10209,20 @@ def _workspace_has_code(workspace_path: str, config: dict[str, Any]) -> bool:
     return False
 
 
-async def cmd_patch(args: argparse.Namespace) -> int:
-    """`teane patch` — brownfield reconcile.
-
-    Resolves --generate-specs (auto/true/false), pins args.flow="patch" and args.new_build=False, then delegates to
-    cmd_run.
-    """
-    args.flow = "patch"
-    args.new_build = False
-    args.deploy_dev = False
-    args.assume_yes = False  # patch never resets, -y is irrelevant
-    workspace_path = os.path.abspath(getattr(args, "workspace", None) or os.getcwd())
-    try:
-        config = _strip_comments(load_raw_config())
-    except Exception:  # noqa: BLE001
-        config = {}
+def _patch_preflight(
+    args: argparse.Namespace, workspace_path: str, config: dict[str, Any],
+) -> Optional[int]:
+    """The checks a patch makes of its workspace before anything is spent:
+    the folder exists, it holds an application's source, and the
+    specifications are there or may be generated (``--generate-specs``).
+    Returns the exit code to stop with, or ``None`` to go on. Runs once."""
+    if getattr(args, "_patch_preflight_done", False):
+        return None
+    if not os.path.isdir(workspace_path):
+        print(
+            f"error: the workspace {workspace_path} does not exist. Check the "
+            "--workspace path.", file=sys.stderr)
+        return 2
     # A patch changes an application that exists: with no code in the
     # workspace there is nothing to patch (a new application is `teane build`).
     if not _workspace_has_code(workspace_path, config):
@@ -10153,6 +10236,32 @@ async def cmd_patch(args: argparse.Namespace) -> int:
     err = _resolve_generate_specs(args, workspace_path=workspace_path)
     if err is not None:
         return err
+    args._patch_preflight_done = True
+    return None
+
+
+async def cmd_patch(args: argparse.Namespace) -> int:
+    """`teane patch` — brownfield reconcile.
+
+    Resolves --generate-specs (auto/true/false), pins args.flow="patch" and args.new_build=False, then delegates to
+    cmd_run.
+    """
+    args.flow = "patch"
+    args.new_build = False
+    args.deploy_dev = False
+    args.assume_yes = False  # patch never resets, -y is irrelevant
+    try:
+        config = _strip_comments(load_raw_config())
+    except Exception:  # noqa: BLE001
+        config = {}
+    # Without --workspace the setup wizard (in cmd_run) chooses it, so the
+    # workspace checks wait until it has: they must look at the workspace the
+    # patch will run in, not at the directory the command was typed in.
+    if getattr(args, "workspace", None) is not None:
+        err = _patch_preflight(
+            args, os.path.abspath(args.workspace), config)
+        if err is not None:
+            return err
     _resolve_story_args(args, config=config)
     # v5 Phase 6c: patches MUST run installation_doc_node so the
     # end-of-session traceability audit fires (the audit block lives
@@ -10599,8 +10708,10 @@ async def cmd_resume(args: argparse.Namespace) -> int:
     # to the agent one. When --git false, _make_git_guardian returns a
     # no-op stub matching the same interface.
     git_guardian = _make_git_guardian(workspace_path)
-    git_guardian.stash_if_dirty()
-    git_guardian.create_patch_branch(args.session_id)
+    # The run being resumed already stashed the user's changes (if any): take
+    # that stash over rather than stashing the in-flight edits on top of it.
+    git_guardian.expect_stash(args.session_id)
+    git_guardian.create_patch_branch(args.session_id, resume=True)
 
     try:
         final_state = await run_graph(
@@ -10621,7 +10732,6 @@ async def cmd_resume(args: argparse.Namespace) -> int:
             diagnostics_config=config.get("diagnostics", {}),
             learned_fixes_config=config.get("learned_fixes", {}),
             deployment_config=config.get("deployment", {}),
-            deployment_defaults=load_deployment_defaults(config),
             sandbox_config=config.get("sandbox", {}),
             test_generation_config=config.get("test_generation", {}),
             test_regeneration_config=config.get("test_regeneration", {}),
@@ -10671,10 +10781,14 @@ async def cmd_resume(args: argparse.Namespace) -> int:
         git_guardian.rollback(_git_paths(modified_files, workspace_path))
         git_guardian.pop_stash()
     elif exit_code == 0:
-        git_guardian.commit_all_changes(
+        _committed = git_guardian.commit_all_changes(
             args.session_id, _git_paths(modified_files, workspace_path), exit_code)
-        git_guardian.restore_original_branch()
-        git_guardian.pop_stash()
+        _say_where_the_patch_is(
+            git_guardian, committed=_committed, flow=str(final_state.get("flow") or ""))
+        _restore_and_unstash(git_guardian)
+    elif str(final_state.get("flow") or "") == "patch" and git_guardian.branch_ready:
+        _keep_failed_patch(
+            git_guardian, args.session_id, modified_files, workspace_path, exit_code)
     else:
         git_guardian.rollback(_git_paths(modified_files, workspace_path))
         git_guardian.pop_stash()
@@ -10994,9 +11108,6 @@ def _doctor_check_config_paths(config: dict[str, Any]) -> list[tuple[str, tuple[
 
     Fields checked:
       - ``mcp.servers[fs].command[-1]`` — filesystem MCP server root arg
-      - ``deployment_defaults.storage.volume_root``
-      - ``deployment_defaults.storage.backup_path`` (when
-        ``backup_destination`` is not none/s3/gcs/azure_blob)
       - ``sandbox.readonly_cache_mounts[*]`` — soft warn if missing
 
     Absolute paths that don't resolve on this host are flagged — this
@@ -11053,56 +11164,6 @@ def _doctor_check_config_paths(config: dict[str, Any]) -> list[tuple[str, tuple[
                     f"mcp: {name} root",
                     ("pass", f"filesystem MCP root `{expanded}` exists"),
                 ))
-
-    # --- Deployment storage paths --------------------------------------------
-    storage = ((config.get("deployment_defaults") or {}).get("storage")) or {}
-    backup_dest = str(storage.get("backup_destination") or "none").lower()
-    for field in ("volume_root", "backup_path"):
-        raw = str(storage.get(field) or "")
-        if not raw:
-            continue
-        # backup_path only relevant when backup_destination is local-ish.
-        if field == "backup_path" and backup_dest in ("none", "s3", "gcs", "azure_blob"):
-            rows.append((
-                f"deploy: {field}",
-                ("skip", f"backup_destination={backup_dest} (host path not used)"),
-            ))
-            continue
-        expanded = _expand(raw)
-        if _looks_host_specific(raw):
-            rows.append((
-                f"deploy: {field}",
-                (
-                    "fail",
-                    f"`{raw}` looks like a host-specific path from "
-                    f"another machine and doesn't exist here — set "
-                    f"deployment_defaults.storage.{field} to a "
-                    f"portable value like `~/.harness/deploy/*` or "
-                    f"an absolute path that exists on this host",
-                ),
-            ))
-        elif os.path.isabs(expanded) and not os.path.isdir(expanded):
-            # Parent-directory writability check — the harness creates
-            # these on first deploy, so missing dir is only a warning if
-            # its parent isn't writable.
-            parent = os.path.dirname(expanded) or "/"
-            if os.path.isdir(parent) and os.access(parent, os.W_OK):
-                rows.append((
-                    f"deploy: {field}",
-                    ("pass", f"`{expanded}` will be created on first deploy (parent writable)"),
-                ))
-            else:
-                rows.append((
-                    f"deploy: {field}",
-                    (
-                        "warn",
-                        f"`{expanded}` does not exist and parent `{parent}` "
-                        f"is not writable — first deploy will fail. "
-                        f"Create the parent or pick a different path.",
-                    ),
-                ))
-        else:
-            rows.append((f"deploy: {field}", ("pass", f"`{expanded}`")))
 
     # --- Sandbox readonly cache mounts --------------------------------------
     sandbox_cfg = config.get("sandbox") or {}
@@ -11906,7 +11967,7 @@ def _doctor_check_external_tools(
     # Default True to match the deploy node itself, which reads
     # `deploy_cfg.get("enabled", True)` (deploy.py). Defaulting False here
     # meant a config with no explicit `deployment` section — the shipped
-    # shape, which carries `deployment_defaults` instead — made doctor skip
+    # shape — made doctor skip
     # the compose and buildx rows while `teane deploy` would really run.
     # Doctor then reported green on a host that deploy fails on.
     deployment_enabled = bool(config.get("deployment", {}).get("enabled", True))
@@ -13292,8 +13353,8 @@ def cmd_gh_issue(args: argparse.Namespace) -> int:
         return 1
     print(f"Wrote {path}")
     print(
-        "Next: run `teane run -w {} -p \"fix CR\" --new-build false` "
-        "to process the new change request.".format(workspace_path)
+        "Next: run `teane patch -w {}` to process the new change request."
+        .format(workspace_path)
     )
     return 0
 
@@ -14341,9 +14402,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Reverse-engineer SPEC_REQUIREMENTS.md / SPEC_ARCHITECTURE.md "
             "from the existing codebase. Default (unset) = auto: generate "
-            "only when both spec files are missing. true = always "
-            "regenerate (overwrites after review). false = error if specs "
-            "are missing."
+            "when either spec file is missing. true = always "
+            "regenerate (overwrites after review). false = error if either "
+            "spec is missing."
         ),
     )
     patch_parser.add_argument(

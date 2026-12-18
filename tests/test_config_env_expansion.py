@@ -1,6 +1,6 @@
 """Env-placeholder expansion in the canonical config.
 
-Machine-local paths (MCP filesystem root, deployment storage) resolve
+Machine-local paths (the MCP filesystem root, any path in the config) resolve
 from the environment the same way API keys do: the repo commits
 ``${TEANE_X:-default}``, each machine exports overrides, and the
 default covers the common case. Only the TEANE_/HARNESS_ namespaces
@@ -10,6 +10,7 @@ pass through untouched.
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -114,6 +115,18 @@ class TestExpansion:
         assert out["a"] == "x/y"
 
 
+@pytest.fixture
+def placeholder_config(tmp_path, monkeypatch):
+    """A config file carrying the two placeholders these tests read back."""
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"paths": {
+        "volume_root": "${TEANE_VOLUME_ROOT:-~/.harness/deploy/volumes}",
+        "backup_path": "${TEANE_BACKUP_PATH:-~/.harness/deploy/backup}",
+    }}))
+    monkeypatch.setattr("harness.cli._get_global_config_path", lambda: str(path))
+    return path
+
+
 class TestShippedConfig:
     def test_repo_config_loads_with_no_leftovers(self, monkeypatch):
         # With nothing exported, every placeholder in the shipped config
@@ -137,20 +150,19 @@ class TestShippedConfig:
                     _assert_no_placeholders(v)
 
         _assert_no_placeholders(cfg)
-        storage = cfg["deployment_defaults"]["storage"]
-        assert storage["volume_root"] == os.path.expanduser(
-            "~/.harness/deploy/volumes",
-        )
 
-    def test_env_override_reaches_loaded_config(self, monkeypatch):
+    def test_default_resolves_and_env_override_reaches_loaded_config(
+        self, monkeypatch, placeholder_config,
+    ):
+        monkeypatch.delenv("TEANE_VOLUME_ROOT", raising=False)
+        assert load_raw_config()["paths"]["volume_root"] == os.path.expanduser(
+            "~/.harness/deploy/volumes")
         monkeypatch.setenv("TEANE_VOLUME_ROOT", "/data/teane-volumes")
-        cfg = load_raw_config()
-        storage = cfg["deployment_defaults"]["storage"]
-        assert storage["volume_root"] == "/data/teane-volumes"
+        assert load_raw_config()["paths"]["volume_root"] == "/data/teane-volumes"
 
 
 class TestDoctorEnvPlaceholders:
-    def test_reports_default_and_override(self, monkeypatch):
+    def test_reports_default_and_override(self, monkeypatch, placeholder_config):
         monkeypatch.setenv("TEANE_BACKUP_PATH", "/srv/backup")
         monkeypatch.delenv("TEANE_VOLUME_ROOT", raising=False)
         rows = dict(_doctor_check_env_placeholders())
@@ -158,7 +170,7 @@ class TestDoctorEnvPlaceholders:
         assert rows["env override: TEANE_VOLUME_ROOT"][0] == "pass"
         assert "default used" in rows["env override: TEANE_VOLUME_ROOT"][1]
 
-    def test_resolved_env_value_never_echoed(self, monkeypatch):
+    def test_resolved_env_value_never_echoed(self, monkeypatch, placeholder_config):
         # The placeholder mechanism accepts any ${TEANE_*} anywhere in
         # config, so the resolved value can be a credentialed URL — and the
         # detail string lands in doctor output and every session log at
@@ -170,7 +182,7 @@ class TestDoctorEnvPlaceholders:
         assert secret not in detail
         assert "hunter2" not in detail
 
-    def test_empty_env_var_reported_as_unset(self, monkeypatch):
+    def test_empty_env_var_reported_as_unset(self, monkeypatch, placeholder_config):
         # Mirrors the expander's shell ':-' semantics: empty counts as
         # unset, so the default-used row must fire, not "set in
         # environment". Uses TEANE_VOLUME_ROOT because it still carries a
@@ -196,7 +208,7 @@ class TestDoctorEnvPlaceholders:
 
 
 class TestPreflightEnvReport:
-    def test_logs_resolutions_and_warns_on_missing_fs_root(self, caplog):
+    def test_logs_resolutions_and_warns_on_missing_fs_root(self, caplog, placeholder_config):
         from harness.cli import _preflight_config_env_report
         config = {
             "mcp": {

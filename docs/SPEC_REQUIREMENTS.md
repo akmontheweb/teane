@@ -15,7 +15,7 @@
 
 ## 1. Executive Summary
 
-Teane is a production-grade, model-agnostic autonomous coding agent built on LangGraph. It accepts natural language engineering tasks (greenfield, `teane build`) OR a folder of change-request files (brownfield, `teane patch`), generates precise code patches via LLMs, verifies them through sandboxed builds — with a static diagnostics gate (FR-075) catching type errors before every compile — and OPTIONALLY brings the app up locally as a docker-compose dev environment (`teane deploy`) and runs the build's browser tests against the deployed image (`teane test`, FR-073), whose failures feed back into `teane patch` as change requests. Fixes that turned a failing build green are kept and shown to repair when the same error returns (FR-076); brownfield runs get language-server-backed semantic navigation (FR-077). It runs under budget guardrails, security scanning, and git lifecycle management. The system supports exhaustive multi-phase discovery (requirements → architecture → deployment) with per-question Enter-to-accept defaults and an optional org-wide `deployment_defaults` section in `config.json`, one-shot reverse-engineering of `SPEC_ARCHITECTURE.md` on first contact with brownfield repos, human-in-the-loop intervention points, checkpoint-based crash recovery, and cross-model speculative repair escalation. The supported stack is locked: backend is Python (FastAPI / Flask / Django) OR Java (Spring Boot); web is React + TypeScript + TailwindCSS, Vite-built. Any other stack is rejected at config-load time.
+Teane is a production-grade, model-agnostic autonomous coding agent built on LangGraph. It accepts natural language engineering tasks (greenfield, `teane build`) OR a folder of change-request files (brownfield, `teane patch`), generates precise code patches via LLMs, verifies them through sandboxed builds — with a static diagnostics gate (FR-075) catching type errors before every compile — and OPTIONALLY brings the app up locally as a docker-compose dev environment (`teane deploy`) and runs the build's browser tests against the deployed image (`teane test`, FR-073), whose failures feed back into `teane patch` as change requests. Fixes that turned a failing build green are kept and shown to repair when the same error returns (FR-076); brownfield runs get language-server-backed semantic navigation (FR-077). It runs under budget guardrails, security scanning, and git lifecycle management. The system supports exhaustive multi-phase discovery (requirements → architecture → deployment) with per-question Enter-to-accept defaults, one-shot reverse-engineering of `SPEC_ARCHITECTURE.md` on first contact with brownfield repos, human-in-the-loop intervention points, checkpoint-based crash recovery, and cross-model speculative repair escalation. The supported stack is locked: backend is Python (FastAPI / Flask / Django) OR Java (Spring Boot); web is React + TypeScript + TailwindCSS, Vite-built. Any other stack is rejected at config-load time.
 
 ---
 
@@ -415,7 +415,9 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - **Acceptance Criteria:**
   - Given an empty `change_requests/` folder under `--new-build false`, the CLI exits with a clear error directing the operator to add at least one spec file (`.txt`, `.md`, or `.pdf`).
   - Given files `feature-x.txt` + `CR-12-bugfix.md` and prior archive `applied/abcd/CR-3-old.txt`, the new IDs are CR-4 (feature-x) and CR-12 (bugfix); a collision with CR-3 aborts.
-  - Given a successful run, the consumed spec files land under `change_requests/applied/<session-id>/` (extension preserved) with `manifest.json` recording `status: "success"`.
+  - Given a successful run, the consumed spec files land under `change_requests/applied/<session-id>/` (extension preserved) with `manifest.json` recording `status: "success"` (`"partial"` when the run exits partial). Given a run that fails, the files stay in `change_requests/` and the next run reads them again.
+  - Given a request that is empty, binary, not UTF-8 text or longer than `change_requests.max_file_chars`, it is named on stderr and left pending, unnumbered; when none can be used the run stops before any model call.
+  - Given a patch with `generate_specs` active and change requests present, the requests are read first and the specifications are then reverse-engineered (a patch never skips its requests).
   - Given `CR-7` is assigned, the LLM's first user message references it inside a `# === CR-7: feature-x.txt ===` block; downstream specs, source comments, tests, and the commit trailer carry the `CR-7` marker so `grep -rn "CR-7" .` returns all linked artifacts.
 
 ### FR-046: Reverse-Engineer Architecture on First Contact
@@ -435,17 +437,19 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given `teane run -w /tmp/x -p "fix bug"`, the wizard is skipped.
 
 ### FR-048: Per-Question Discovery Defaults
-- **Description:** Each discovery question MUST accept a bare Enter (empty input) as "use the default value baked into the prompt." (The `deployment_defaults` section of `config/config.json` no longer feeds a deployment interview — removed by FR-095; `network.public_http_port` sets the published port.)
+- **Description:** Each discovery question MUST accept a bare Enter (empty input) as "use the default value baked into the prompt." (The `deployment_defaults` section of `config/config.json` was removed with the interview it fed; the published port is `build.host_port`.)
 - **Priority:** Should Have
 - **Acceptance Criteria:**
   - Given a discovery question with a documented default and the operator hits Enter, the default is recorded as the answer and a CONFIRM line is logged.
-  - Given `deployment_defaults.network.public_http_port = 9100`, the rendered compose publishes port 9100.
 
 ### FR-049: Workspace Git-Awareness Toggle (`--git true|false`)
 - **Description:** `teane run` MUST accept `--git true|false` (default `false`). When `true`, `GitGuardian` performs stash → patch-branch → commit/rollback as today and requires the workspace to be a git repo. When `false`, every git-aware step MUST be skipped (`_make_git_guardian` returns a no-op stub with the same interface) so operators whose target repo isn't under git can still run the harness. File-scanning security tools (gitleaks, bandit, semgrep) MUST still run in either mode — they scan files, not history.
 - **Priority:** Should Have
 - **Acceptance Criteria:**
-  - Given `--git true` and a non-git workspace, the CLI exits 1 with a "not a git repo" message.
+  - Given `--git true` and a non-git workspace, the CLI exits 1 with a "not a git repo" message; for `teane patch` (no branch to put the patch on: not a repository or a detached HEAD) it exits 2 before anything runs.
+  - Given a stash the user made earlier, a run never pops it; only the stash the run itself made is given back.
+  - Given a rollback, a file that was untracked or ignored before the run (an edited `.env`) is not deleted.
+  - Given a patch that fails, what it completed is committed on its `agent/patch-*` branch and the workspace returns to the user's branch.
   - Given `--git false` and a non-git workspace, the run proceeds and security scanners still execute against the file tree.
   - Given `--git false` and a HITL abandon, no rollback is attempted and the workspace is left as the LLM left it.
 
@@ -883,6 +887,11 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given an app whose routes are mounted under a prefix and whose only public GET is a health check, verification passes.
   - Given an environment with a registry, the compose file names the pushed digest; given CI auto-approve alone, a remote promotion is refused without `--confirm-promote` or a typed yes.
   - Given a failed verification that is then repaired, the image is built and verified again, at most `deployment.max_deployment_attempts` times before HITL.
+  - Given Docker or its registry unreachable while the image is built, verified or promoted (`dial tcp … no such host`, `i/o timeout`, `toomanyrequests`), the run waits and then stops as an infrastructure failure; nothing is sent to repair.
+  - Given a new version that does not start or does not become healthy, the version that was running is started again (a first deploy is stopped) and the failure says which.
+  - Given a repository's own compose file, its services are health-checked by container id and a healthy stack passes.
+  - Given a deploy, the commands printed for logs, stop and restart address the stack that was started; the approval prompt shows the compose file about to be written.
+  - Given a generated `.env`, `.gitignore` lists it; given a local deploy, the application's port is published on `build.bind_address` (default `127.0.0.1`), `build.host_port` (default 8000).
 
 ### FR-096: A Screen Criterion Is Verified on a Screen (ADR-0016 phase 1)
 - **Description:** Each acceptance criterion MUST record whether it needs an API check, a screen check or both, and MUST count as verified only when every check it needs has passed. A criterion whose own words name something seen or done on a page needs a screen check whatever the scenario writer answered; a recorded check is never removed unless the criterion's text changes. `build` and `patch` MUST NOT report such a criterion as verified on an API pass, MUST list every unverified one at the end of the run, and MUST exit `1` (partial) without rolling the work back. A planned client file that was never written MUST be asked for once per story and MUST NOT block. FR-097 opens each screen without a test; FR-098 writes and runs the tests that verify these criteria.
@@ -1043,7 +1052,7 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
 - Change-request folder mode (`change_requests/*.{txt,md,pdf}` → monotonic CR-N IDs → marker propagation through specs / source / tests / commits → `applied/<session-id>/` archive with `manifest.json`) for incremental work against existing repos
 - One-shot reverse-engineer of `SPEC_ARCHITECTURE.md` on first contact with a brownfield repo, gated by `change_requests.reverse_engineer_budget_usd` ($0.50 default)
 - Interactive setup wizard on bare `teane run` (new-vs-resume → workspace → prompt → `--git` → `--new-build` → `--spec-discovery`)
-- Per-question Enter-to-accept defaults during discovery + optional org-wide `deployment_defaults` section in `config.json` (schema documented inline in `config/config.json`) that pre-resolves deployment-discovery answers
+- Per-question Enter-to-accept defaults during discovery
 - Workspace git-awareness toggle (`--git true|false`, default `false`); when `false`, every git-aware step is a no-op so non-git workspaces still work
 - Single kitchen-sink builder image (`harness/vendor/Dockerfile.builder`, Python + Java + Node — for the React/TS/Tailwind web build) shared by compiler / lintgate / test-generation nodes; per-command image dispatch retired; build command auto-wired from workspace markers (no `build_command` config key, no `--build-cmd` CLI flag)
 - Per-stack Makefile skills (`harness/skills/makefile_python.md`, `makefile_java.md`, `makefile_node.md`) so the LLM emits a real `Makefile` for each supported stack

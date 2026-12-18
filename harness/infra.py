@@ -372,7 +372,9 @@ class Classification:
 _STRONG: list[tuple[str, re.Pattern[str]]] = [
     (KIND_NETWORK, re.compile(
         r"dns error|failed to lookup address information|getaddrinfo eai_again"
-        r"|npm (?:err!|error) code (?:eai_again|enotfound)", re.I)),
+        r"|npm (?:err!|error) code (?:eai_again|enotfound)"
+        # Docker Hub refusing an anonymous pull for now: the registry's, not the code's.
+        r"|toomanyrequests", re.I)),
     (KIND_DISK, re.compile(
         r"no space left on device|disk quota exceeded|\bENOSPC\b|database or disk is full"
         r"|disk i/o error", re.I)),
@@ -396,7 +398,10 @@ _PIP_FETCH = re.compile(r"pip\._vendor|'\)?\"?: /simple/", re.I)
 # active probe agrees (the network really is down, the disk really refuses).
 _WEAK_DISK = re.compile(r"read-only file system", re.I)
 _WEAK_NETWORK = re.compile(
-    _NAME_FAILURE.pattern + r"|network is unreachable|no route to host|"
+    _NAME_FAILURE.pattern + r"|network is unreachable|no route to host"
+    # A Docker pull or BuildKit step that could not reach its registry.
+    r"|dial tcp[^\n]*(?:no such host|i/o timeout|connection refused)"
+    r"|failed to resolve source metadata|error pulling image configuration|"
     r"failed to fetch|connection refused|connection timed out|connection reset by peer"
     r"|error sending request|max retries exceeded|readtimeouterror|ssl(?:error|: )"
     r"|tls handshake|temporary error in name|connecttimeout|connecterror"

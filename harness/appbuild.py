@@ -126,6 +126,9 @@ class BuildConfig:
     #: False for a Java backend: these templates are for the Python stack only.
     managed: bool = True
     host_port: int = 8000
+    #: Host address the app's port is published on. This machine only, unless
+    #: an environment runs on a remote Docker host.
+    bind_address: str = "127.0.0.1"
     environments: dict[str, dict[str, str]] = dataclasses.field(default_factory=dict)
 
     @classmethod
@@ -162,6 +165,7 @@ class BuildConfig:
             verify_timeout_seconds=_i("verify_timeout_seconds", 10, 3600),
             lock_timeout_seconds=_i("lock_timeout_seconds", 30, 3600),
             host_port=_i("host_port", 1, 65535),
+            bind_address=_s("bind_address"),
             environments=envs,
         )
 
@@ -290,7 +294,10 @@ def refusal_for(workspace: str, rel_path: str) -> str:
     if os.path.isabs(rel_path):
         norm = os.path.relpath(rel_path, workspace).replace(os.sep, "/")
     owned = protected_paths(workspace)
-    if not owned or (norm not in owned and norm != PROTECTED_MANIFEST):
+    # Compared without regard to case: on a case-insensitive file system
+    # (macOS, Windows) `makefile` is the owned `Makefile`.
+    folded = {p.casefold() for p in owned} | {PROTECTED_MANIFEST.casefold()}
+    if not owned or norm.casefold() not in folded:
         return ""
     hint = "Declare libraries in server/requirements.txt or client/package.json."
     if "tailwind" in norm:
@@ -478,13 +485,18 @@ def secret_env_vars(workspace: str, shape: AppShape) -> list[str]:
 def render_compose(
     workspace: str, shape: AppShape, cfg: BuildConfig, *, image: str,
     host_port: Optional[str] = None, env_file: str = ".env",
+    project: str = "", bind: str = "",
 ) -> str:
     """Compose for one verified image. Names an image — it never builds — and
     mounts only named volumes: no source file can shadow what was tested."""
-    port = host_port if host_port is not None else str(cfg.host_port)
+    port = host_port if host_port is not None else (
+        f"{bind}:{cfg.host_port}" if bind else str(cfg.host_port))
     db_var, db_value = _database_env(workspace, shape)
     lines = [
         _hdr("#").rstrip("\n"),
+        # Names the project, so plain `docker compose logs` in the workspace
+        # reaches the stack that was started with `-p`.
+        *([f"name: {project}"] if project else []),
         "services:",
         "  app:",
         f"    image: {image}",

@@ -1176,16 +1176,41 @@ def _is_reparse_or_symlink(filepath: str) -> bool:
     return False
 
 
+class NotTextError(OSError):
+    """A file the patcher was asked to edit is not UTF-8 text. An ``OSError``
+    so every edit operation reports it as a failed patch, with this message,
+    rather than crashing the run."""
+
+
 async def _aread(filepath: str) -> str:
     """Read a file asynchronously using aiofiles."""
     try:
-        import aiofiles
-        async with aiofiles.open(filepath, "r", encoding="utf-8") as f:
-            return await f.read()
-    except ImportError:
-        logger.debug("[patcher] aiofiles not installed. Falling back to sync open().")
-        with open(filepath, "r", encoding="utf-8") as f:
-            return f.read()
+        try:
+            import aiofiles
+            async with aiofiles.open(filepath, "r", encoding="utf-8") as f:
+                return await f.read()
+        except ImportError:
+            logger.debug("[patcher] aiofiles not installed. Falling back to sync open().")
+            with open(filepath, "r", encoding="utf-8") as f:
+                return f.read()
+    except UnicodeDecodeError as exc:
+        raise NotTextError(
+            f"{os.path.basename(filepath)} is not UTF-8 text (a binary file, or another "
+            "encoding), so it cannot be edited with a text patch; leave it as it is."
+        ) from exc
+
+
+def _existing_file_style(filepath: str) -> tuple[Optional[int], bool]:
+    """``(permission bits, uses Windows line endings)`` of the file about to be
+    replaced, so the rewrite keeps both: ``(None, False)`` for a new file."""
+    try:
+        st = os.stat(filepath)
+        with open(filepath, "rb") as fh:
+            head = fh.read(1 << 20)
+    except OSError:
+        return None, False
+    crlf = head.count(b"\r\n")
+    return st.st_mode & 0o7777, bool(crlf) and crlf == head.count(b"\n")
 
 
 async def _awrite(filepath: str, content: str) -> None:
@@ -1258,23 +1283,32 @@ async def _awrite(filepath: str, content: str) -> None:
         # A full or read-only disk is the machine, not the patch (ADR-0011).
         _infra.raise_if_disk_error(exc, node="patching", workspace_path=directory)
         raise
+    mode, crlf = _existing_file_style(filepath)
+    if crlf and "\r" not in content:
+        content = content.replace("\n", "\r\n")  # a CRLF file stays CRLF
+    newline = "" if crlf else None  # "" = write the text exactly as given
     try:
         try:
             import aiofiles
             # Close the os-level fd we don't need; aiofiles will open by path.
             os.close(fd)
-            async with aiofiles.open(tmp_path, "w", encoding="utf-8") as f:
+            async with aiofiles.open(tmp_path, "w", encoding="utf-8", newline=newline) as f:
                 await f.write(content)
                 await f.flush()
         except ImportError:
             logger.debug("[patcher] aiofiles not installed. Falling back to sync write.")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
                 f.write(content)
                 f.flush()
                 try:
                     os.fsync(f.fileno())
                 except OSError:
                     pass  # fsync not supported on some filesystems
+        if mode is not None:
+            try:
+                os.chmod(tmp_path, mode)  # keep the file's permissions (an executable stays one)
+            except OSError:
+                pass
         os.replace(tmp_path, filepath)
     except Exception as write_exc:
         # Clean up the temp file on any failure so we don't leak it.
@@ -3682,6 +3716,21 @@ class HybridPatcher:
                     success=False, file=block.file, operation=block.operation,
                     error=f"[protected] {refusal}",
                 )
+
+        if block.operation == OperationType.DELETE_FILE:
+            name = os.path.basename(block.file)
+            if (name == ".env" or name.startswith(".env.")) and not name.endswith(
+                    (".example", ".sample", ".template")):
+                if not appbuild.protected_paths(self.workspace_root):
+                    # Not a workspace the harness built: an environment file here
+                    # is the user's, usually git-ignored (so git holds no copy),
+                    # and holds secrets only they can restore.
+                    msg = (f"{block.file} holds the project's environment settings and "
+                           "cannot be deleted by a patch; edit it instead.")
+                    logger.warning("[patcher] %s", msg)
+                    return PatchResult(
+                        success=False, file=block.file, operation=block.operation,
+                        error=f"[protected] {msg}")
 
         if block.operation == OperationType.REPLACE_BLOCK:
             repeat = self._refuse_repeat(block)

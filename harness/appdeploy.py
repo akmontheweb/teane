@@ -34,7 +34,12 @@ logger = logging.getLogger(__name__)
 
 LOCAL = "local"
 _OUTPUT_TAIL = 4000
-_HASH_SKIP = {"node_modules", "dist", "__pycache__", ".git", ".pytest_cache", ".venv", "coverage"}
+_HASH_SKIP = {
+    "node_modules", "dist", "__pycache__", ".git", ".pytest_cache", ".venv", "coverage",
+    ".mypy_cache", ".ruff_cache",
+}
+#: What .dockerignore leaves out of the image: it must not change the tag.
+_HASH_SKIP_SUFFIXES = (".pyc", ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3")
 
 
 # ---------------------------------------------------------------------------
@@ -56,6 +61,32 @@ async def run_cmd(
     if timed_out:
         return 124, text + f"\n[timed out after {timeout:.0f}s]"
     return int(rc if rc is not None else 1), text
+
+
+async def run_with_recovery(
+    argv: list[str], *, cwd: str, timeout: float, node: str = "deployment",
+    workspace: str = "",
+) -> tuple[int, str]:
+    """:func:`run_cmd`, except that a Docker, network or disk outage is waited
+    out and the command run again; one that does not clear is raised as
+    ``InfrastructureUnavailable`` (ADR-0011) instead of being reported as a
+    fault of the application, the image or the environment."""
+    from harness import infra
+
+    attempt = 0
+    while True:
+        rc, out = await run_cmd(argv, cwd=cwd, timeout=timeout)
+        if rc == 0:
+            return rc, out
+        if rc == 127:
+            raise infra.InfrastructureUnavailable(infra.KIND_DOCKER, out, node=node)
+        hit = infra.classify_output(out)
+        if hit is not None and await infra.recover_or_suspend(
+            hit, node=node, workspace_path=workspace or cwd, attempt=attempt,
+        ):
+            attempt += 1
+            continue
+        return rc, out
 
 
 def _docker(context: str = "") -> list[str]:
@@ -83,7 +114,8 @@ def source_hash(workspace: str) -> str:
             files = []
             for root, dirs, names in os.walk(path):
                 dirs[:] = sorted(d for d in dirs if d not in _HASH_SKIP)
-                files += [os.path.join(root, n) for n in sorted(names)]
+                files += [os.path.join(root, n) for n in sorted(names)
+                          if not n.endswith(_HASH_SKIP_SUFFIXES)]
         for f in files:
             h.update(os.path.relpath(f, workspace).encode())
             try:
@@ -177,8 +209,6 @@ async def build_image(
     Returns diagnostics on a code failure. A registry or DNS outage is waited
     out and then raised as ``InfrastructureUnavailable`` (ADR-0011).
     """
-    from harness import infra
-
     cfg = cfg or ab.get_config()
     base = ["docker", "build", "--progress", "plain"]
     if platform:
@@ -188,19 +218,9 @@ async def build_image(
         steps.append([*base, "--target", "test", "."])
     steps.append([*base, "--target", "runtime", "--tag", tag, "."])
     for argv in steps:
-        recoveries = 0
-        while True:
-            rc, output = await run_cmd(argv, cwd=workspace, timeout=cfg.image_build_timeout_seconds)
-            if rc == 0:
-                break
-            if rc == 127:
-                raise infra.InfrastructureUnavailable(infra.KIND_DOCKER, output, node="deployment")
-            hit = infra.classify_output(output)
-            if hit is not None and await infra.recover_or_suspend(
-                hit, node="deployment", workspace_path=workspace, attempt=recoveries,
-            ):
-                recoveries += 1
-                continue
+        rc, output = await run_with_recovery(
+            argv, cwd=workspace, timeout=cfg.image_build_timeout_seconds)
+        if rc != 0:
             return build_diagnostics(output, timed_out=rc == 124)
     return []
 
@@ -374,6 +394,12 @@ async def _wait_healthy(compose: list[str], cwd: str, *, timeout: float) -> tupl
     last = ""
     while True:
         rc, out = await run_cmd([*compose, "ps", "--all", "--format", "json"], cwd=cwd, timeout=30)
+        if rc != 0:
+            from harness import infra
+
+            hit = infra.classify_output(out)
+            if hit is not None and hit.strong:
+                raise infra.InfrastructureUnavailable(hit.kind, hit.evidence, node="deployment")
         rows = []
         for line in out.splitlines():
             line = line.strip()
@@ -423,7 +449,9 @@ async def verify_stack(
             ).replace("restart: unless-stopped", 'restart: "no"'))
         compose = ["docker", "compose", "-p", project, "-f", ab.COMPOSE_FILE, "--env-file", ".env"]
         try:
-            rc, out = await run_cmd([*compose, "up", "-d"], cwd=tmp, timeout=cfg.verify_timeout_seconds)
+            rc, out = await run_with_recovery(
+                [*compose, "up", "-d"], cwd=tmp, timeout=cfg.verify_timeout_seconds,
+                workspace=workspace)
             if rc != 0:
                 result.checks.append(Check("stack starts", False, out.strip()[-600:]))
             else:
@@ -515,7 +543,34 @@ def ensure_env_file(workspace: str, shape: ab.AppShape, path: str = ".env") -> l
     names = ab.secret_env_vars(workspace, shape)
     _append_missing(os.path.join(workspace, ".env.example"), names, lambda: "", 0o644)
     full = path if os.path.isabs(path) else os.path.join(workspace, path)
-    return _append_missing(full, names, lambda: secrets.token_urlsafe(32), 0o600)
+    made = _append_missing(full, names, lambda: secrets.token_urlsafe(32), 0o600)
+    inside = os.path.relpath(os.path.realpath(full), os.path.realpath(workspace))
+    if not inside.startswith(".."):
+        keep_out_of_git(workspace, inside.replace(os.sep, "/"))
+    return made
+
+
+def keep_out_of_git(workspace: str, rel: str) -> None:
+    """Make sure ``.gitignore`` lists ``rel``. A batch commit stages everything
+    (``git add -A``), and the generated secrets must never reach a commit."""
+    path = os.path.join(workspace, ".gitignore")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        text = ""
+    except OSError as exc:
+        logger.warning("[deploy] could not read .gitignore: %s", exc)
+        return
+    listed = {ln.strip().lstrip("/") for ln in text.splitlines()
+              if ln.strip() and not ln.lstrip().startswith("#")}
+    if rel in listed or {".env*", "*.env", ".env.*"} & listed and rel.startswith(".env"):
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(("" if not text or text.endswith("\n") else "\n") + f"{rel}\n")
+    except OSError as exc:
+        logger.warning("[deploy] could not add %s to .gitignore: %s", rel, exc)
 
 
 def _append_missing(path: str, names: list[str], value, mode: int) -> list[str]:
@@ -544,6 +599,64 @@ def _append_missing(path: str, names: list[str], value, mode: int) -> list[str]:
     return missing
 
 
+def project_name(workspace: str, env_name: str) -> str:
+    """The compose project a workspace's stack runs under, per environment."""
+    from harness.deploy import _compose_project_name
+
+    base = _compose_project_name(workspace)
+    return base if env_name == LOCAL else f"{base}-{env_name}"
+
+
+def compose_command(
+    workspace: str, env_name: str, env: dict[str, str], compose_file: str = "",
+) -> str:
+    """The command prefix that addresses this stack from the workspace, for the
+    operations a person is shown (``<prefix> logs -f``)."""
+    parts = ["docker"]
+    if env.get("docker_context"):
+        parts += ["--context", env["docker_context"]]
+    parts += ["compose", "-p", project_name(workspace, env_name)]
+    if compose_file:
+        parts += ["-f", compose_file]
+    return " ".join(parts)
+
+
+def bind_address(env: dict[str, str], cfg: ab.BuildConfig) -> str:
+    """The host address the app's port is published on: this machine only
+    (``build.bind_address``), unless the environment is a remote Docker host,
+    whose port has to be reachable from elsewhere."""
+    return "" if env.get("docker_context") else cfg.bind_address
+
+
+def compose_text(
+    workspace: str, shape: ab.AppShape, cfg: ab.BuildConfig, *, image: str,
+    env_name: str, env: dict[str, str],
+) -> str:
+    """The compose file :func:`promote` writes and runs for ``env``."""
+    return ab.render_compose(
+        workspace, shape, cfg, image=image, env_file=env.get("env_file") or ".env",
+        project=project_name(workspace, env_name), bind=bind_address(env, cfg))
+
+
+_NAME_RE = re.compile(r"(?m)^name:\s*(\S+)\s*$")
+_IMAGE_RE = re.compile(r"(?m)^    image:\s*(\S+)\s*$")
+
+
+def _previous_compose(path: str, project: str, image: str) -> str:
+    """The compose file of the version now running, when it is one this harness
+    wrote for this same environment and holds a different image; else ``""``."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return ""
+    name = _NAME_RE.search(text)
+    first = _IMAGE_RE.search(text)
+    if ab.MARKER not in text or not name or name.group(1) != project or not first:
+        return ""
+    return text if first.group(1) != image else ""
+
+
 async def promote(
     workspace: str, tag: str, shape: ab.AppShape, env_name: str,
     env: dict[str, str], *, clean: bool = False, cfg: Optional[ab.BuildConfig] = None,
@@ -553,6 +666,10 @@ async def promote(
     With a registry the image is pushed and run by digest; with only a Docker
     context it is saved and loaded there. Registry and host credentials are the
     operator's own Docker configuration — nothing here handles them.
+
+    The new version replaces the running one. When it does not start or does
+    not become healthy, the previous version is started again (or, when none
+    was running, the new one is stopped), and the failure says which.
     """
     cfg = cfg or ab.get_config()
     context = env.get("docker_context", "")
@@ -560,21 +677,23 @@ async def promote(
     image = tag
     timeout = cfg.image_build_timeout_seconds
 
-    def _fail(step: str, out: str) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    def _fail(step: str, out: str, note: str = "") -> tuple[list[dict[str, Any]], dict[str, str]]:
         from harness.redactor import redact_text
 
         out = redact_text(out)  # may carry a target's application logs
         return [_diag(
             ab.COMPOSE_FILE, "DEPLOYMENT_PROMOTION_FAILED",
             f"[DEPLOYMENT FAULT] {step} failed for environment '{env_name}'. This is "
-            f"the environment or its credentials, not the application.\n{out.strip()[-1500:]}",
+            f"the environment or its credentials, not the application.\n"
+            f"{out.strip()[-1500:]}" + (f"\n{note}" if note else ""),
         )], {}
 
     if env.get("registry"):
         remote = f"{env['registry']}:{tag.split(':', 1)[1]}"
         rc, out = await run_cmd(["docker", "tag", tag, remote], cwd=workspace, timeout=60)
         if rc == 0:
-            rc, out = await run_cmd(["docker", "push", remote], cwd=workspace, timeout=timeout)
+            rc, out = await run_with_recovery(
+                ["docker", "push", remote], cwd=workspace, timeout=timeout)
         if rc != 0:
             return _fail("Pushing the image", out)
         rc, out = await run_cmd(
@@ -591,34 +710,55 @@ async def promote(
     elif context:
         with tempfile.TemporaryDirectory(prefix="teane-image-") as tmp:
             tar = os.path.join(tmp, "image.tar")
-            rc, out = await run_cmd(["docker", "save", "-o", tar, tag], cwd=workspace, timeout=timeout)
+            rc, out = await run_with_recovery(
+                ["docker", "save", "-o", tar, tag], cwd=workspace, timeout=timeout)
             if rc == 0:
-                rc, out = await run_cmd([*docker, "load", "-i", tar], cwd=workspace, timeout=timeout)
+                rc, out = await run_with_recovery(
+                    [*docker, "load", "-i", tar], cwd=workspace, timeout=timeout)
             if rc != 0:
                 return _fail("Transferring the image", out)
 
     env_file = env.get("env_file") or ".env"
     if env_name == LOCAL or not env.get("env_file"):
         ensure_env_file(workspace, shape, env_file)
-    with open(os.path.join(workspace, ab.COMPOSE_FILE), "w", encoding="utf-8") as fh:
-        fh.write(ab.render_compose(workspace, shape, cfg, image=image, env_file=env_file))
+    compose_path = os.path.join(workspace, ab.COMPOSE_FILE)
+    project = project_name(workspace, env_name)
+    previous = _previous_compose(compose_path, project, image)
+    with open(compose_path, "w", encoding="utf-8") as fh:
+        fh.write(compose_text(workspace, shape, cfg, image=image, env_name=env_name, env=env))
     # The path-hashed project name: two workspaces both called "app" must not
     # share containers or volumes, and a stack an earlier version started under
     # this name is replaced instead of left holding the port.
-    from harness.deploy import _compose_project_name
-
-    base = _compose_project_name(workspace)
-    project = base if env_name == LOCAL else f"{base}-{env_name}"
     compose = [*docker, "compose", "-p", project, "-f", ab.COMPOSE_FILE]
     if os.path.isfile(env_file if os.path.isabs(env_file) else os.path.join(workspace, env_file)):
         compose += ["--env-file", env_file]
     if clean:
         await run_cmd([*compose, "down", "--volumes", "--remove-orphans"], cwd=workspace, timeout=120)
-    rc, out = await run_cmd([*compose, "up", "-d", "--remove-orphans"], cwd=workspace, timeout=timeout)
+
+    async def _undo() -> str:
+        """Put the stack back as it was, or stop what failed to start."""
+        if previous:
+            with open(compose_path, "w", encoding="utf-8") as fh:
+                fh.write(previous)
+            rc, back = await run_cmd(
+                [*compose, "up", "-d", "--remove-orphans"], cwd=workspace, timeout=timeout)
+            if rc == 0:
+                ok, _status = await _wait_healthy(
+                    compose, workspace, timeout=cfg.verify_timeout_seconds)
+                if ok:
+                    return ("The previous version was started again and is healthy"
+                            + (" (its data was removed by --clean)." if clean else "."))
+            return ("The previous version could not be started again: "
+                    + back.strip()[-300:] + " The stack is down.")
+        await run_cmd([*compose, "down", "--remove-orphans"], cwd=workspace, timeout=120)
+        return "The new version was stopped; nothing was running before."
+
+    rc, out = await run_with_recovery(
+        [*compose, "up", "-d", "--remove-orphans"], cwd=workspace, timeout=timeout)
     if rc != 0:
-        return _fail("Starting the stack", out)
+        return _fail("Starting the stack", out, await _undo())
     healthy, status = await _wait_healthy(compose, workspace, timeout=cfg.verify_timeout_seconds)
     if not healthy:
         _rc, logs = await run_cmd([*compose, "logs", "--no-color", "--tail=60"], cwd=workspace, timeout=30)
-        return _fail("The health check", f"{status}\n{logs}")
+        return _fail("The health check", f"{status}\n{logs}", await _undo())
     return [], {"image": image, "project": project, "environment": env_name, "status": status}

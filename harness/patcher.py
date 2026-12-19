@@ -1200,15 +1200,30 @@ async def _aread(filepath: str) -> str:
         ) from exc
 
 
-def _existing_file_style(filepath: str) -> tuple[Optional[int], bool]:
+def _process_umask() -> int:
+    """The process umask, read once at import (``os.umask`` can only be read
+    by setting it, which is not safe once threads are running)."""
+    current = os.umask(0)
+    os.umask(current)
+    return current
+
+
+_UMASK = _process_umask()
+
+
+def _existing_file_style(filepath: str) -> tuple[int, bool]:
     """``(permission bits, uses Windows line endings)`` of the file about to be
-    replaced, so the rewrite keeps both: ``(None, False)`` for a new file."""
+    replaced, so the rewrite keeps both. A new file gets the mode any editor
+    would give it (``0666`` minus the umask, normally ``0644``); the temp file
+    it is written through is ``0600``, and a file left ``0600`` cannot be read
+    by the non-root user an app's container runs as (lumina 01a27566: the
+    deploy check failed with ``PermissionError`` on ``server/app/__init__.py``)."""
     try:
         st = os.stat(filepath)
         with open(filepath, "rb") as fh:
             head = fh.read(1 << 20)
     except OSError:
-        return None, False
+        return 0o666 & ~_UMASK, False
     crlf = head.count(b"\r\n")
     return st.st_mode & 0o7777, bool(crlf) and crlf == head.count(b"\n")
 

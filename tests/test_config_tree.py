@@ -831,9 +831,24 @@ def test_a_real_null_in_a_list_is_kept():
     assert got == {"s": {"x": ["a", None, "c"]}}
 
 
-def test_a_huge_list_index_is_refused_not_built():
-    from harness.config_tree import TreeParseError, parse_tree
-    with pytest.raises(TreeParseError, match="larger than"):
-        parse_tree(_form(("s/x/20000000", "str", "a")))
-    with pytest.raises(TreeParseError):
-        parse_tree(_form(containers=["[]:s/x/9999999"]))
+def test_entries_left_after_deleting_others_are_renumbered():
+    from harness.config_tree import parse_tree
+    # ten entries, the first nine were deleted in the browser: entry 9 is
+    # saved (it was refused as "larger than the fields submitted" once)
+    assert parse_tree(_form(("s/jobs/9", "str", "z"))) == {"s": {"jobs": ["z"]}}
+    got = parse_tree(_form(
+        ("s/jobs/7/name", "str", "b"), ("s/jobs/7/tags/4", "str", "x"),
+        ("s/jobs/7/tags/9", "str", "y"), ("s/jobs/3/name", "str", "a"),
+    ))
+    assert got == {"s": {"jobs": [{"name": "a"}, {"name": "b", "tags": ["x", "y"]}]}}
+
+
+def test_a_huge_list_index_costs_nothing():
+    from harness.config_tree import parse_tree
+    assert parse_tree(_form(("s/x/20000000", "str", "a"))) == {"s": {"x": ["a"]}}
+
+
+def test_an_empty_list_inside_a_kept_entry_follows_the_entry():
+    from harness.config_tree import parse_tree
+    got = parse_tree(_form(("s/jobs/5/name", "str", "a"), containers=["[]:s/jobs/5/tags"]))
+    assert got == {"s": {"jobs": [{"name": "a", "tags": []}]}}

@@ -577,6 +577,23 @@ class TestPatcherKeepsFileStyle:
         assert stat.S_IMODE(path.stat().st_mode) == 0o755
         assert path.read_text() == "echo 2\n"
 
+    def test_a_new_file_is_readable_by_other_users(self, tmp_path, monkeypatch):
+        """The temp file is 0600; a new file left that way cannot be read by
+        the non-root user an app's container runs as (lumina 01a27566)."""
+        from harness import patcher
+        from harness.patcher import _awrite
+
+        monkeypatch.setattr(patcher, "_UMASK", 0o022)
+        path = tmp_path / "pkg" / "__init__.py"
+        path.parent.mkdir()
+        asyncio.run(_awrite(str(path), "x = 1\n"))
+        assert stat.S_IMODE(path.stat().st_mode) == 0o644
+        # a stricter umask is honoured, not overridden
+        monkeypatch.setattr(patcher, "_UMASK", 0o077)
+        other = tmp_path / "pkg" / "secret.py"
+        asyncio.run(_awrite(str(other), "y = 2\n"))
+        assert stat.S_IMODE(other.stat().st_mode) == 0o600
+
     def test_crlf_is_kept(self, tmp_path):
         from harness.patcher import _awrite
 

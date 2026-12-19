@@ -972,27 +972,6 @@ def _ensure_container_for(root_kind: str) -> Any:
     return [] if root_kind == "list" else {}
 
 
-class _Hole:
-    """Placeholder for a list index nobody submitted. Removing entry 1 of
-    three leaves indices 0 and 2 in the form; the gap is dropped when the
-    list is rebuilt, not filled with ``None`` / ``{}`` (which saved a
-    ``null`` or an empty record in place of the deleted one)."""
-
-    def __repr__(self) -> str:  # pragma: no cover
-        return "<hole>"
-
-
-_HOLE = _Hole()
-
-
-def _compact_holes(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {k: _compact_holes(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_compact_holes(v) for v in value if v is not _HOLE]
-    return value
-
-
 def _set_at_path(root: Any, segments: list[str], value: Any) -> Any:
     """Walk ``segments`` from ``root``, creating intermediate dicts /
     lists as needed; set the leaf to ``value``. Numeric segments are
@@ -1013,9 +992,8 @@ def _set_at_path(root: Any, segments: list[str], value: Any) -> Any:
         if isinstance(cur, list):
             idx = int(seg)
             while len(cur) <= idx:
-                cur.append(_HOLE)
-            if cur[idx] is _HOLE or cur[idx] is None \
-                    or (isinstance(cur[idx], list) and not next_is_int) \
+                cur.append({} if not next_is_int else [])
+            if cur[idx] is None or (isinstance(cur[idx], list) and not next_is_int) \
                     or (isinstance(cur[idx], dict) and next_is_int):
                 cur[idx] = {} if not next_is_int else []
             cur = cur[idx]
@@ -1030,7 +1008,7 @@ def _set_at_path(root: Any, segments: list[str], value: Any) -> Any:
     if isinstance(cur, list):
         idx = int(last)
         while len(cur) <= idx:
-            cur.append(_HOLE)
+            cur.append(None)
         cur[idx] = value
     else:
         cur[last] = value
@@ -1082,6 +1060,31 @@ def _ensure_empty_at(root: Any, segments: list[str]) -> Any:
     return {}
 
 
+class _Renumbering:
+    """Maps the list indices a form submitted to consecutive ones, per list.
+
+    A list is identified by the path to it (its ancestors' indices already
+    in their submitted form); its entries keep their order."""
+
+    def __init__(self, all_segments: list[list[str]]) -> None:
+        found: dict[tuple[str, ...], set[int]] = {}
+        for segments in all_segments:
+            for k, seg in enumerate(segments):
+                if _INT_SEGMENT.match(seg):
+                    found.setdefault(tuple(segments[:k]), set()).add(int(seg))
+        self._rank = {
+            parent: {old: new for new, old in enumerate(sorted(olds))}
+            for parent, olds in found.items()
+        }
+
+    def apply(self, segments: list[str]) -> list[str]:
+        return [
+            str(self._rank[tuple(segments[:k])][int(seg)])
+            if _INT_SEGMENT.match(seg) else seg
+            for k, seg in enumerate(segments)
+        ]
+
+
 def parse_tree(form_data: dict[str, Any]) -> Any:
     """Reconstruct the nested value from a POSTed tree form.
 
@@ -1112,7 +1115,6 @@ def parse_tree(form_data: dict[str, Any]) -> Any:
         if tag not in _KNOWN_TYPES:
             raise TreeParseError(f"unknown __type {tag!r} for path {path!r}")
         segments = _parse_path(path)
-        _check_indices(segments, len(paths))
         if path in seen_index_by_path and tag == TYPE_BOOL:
             # Two bool entries for the same path — keep the "true" one.
             idx = seen_index_by_path[path]
@@ -1126,6 +1128,18 @@ def parse_tree(form_data: dict[str, Any]) -> Any:
             continue
         seen_index_by_path[path] = len(collapsed)
         collapsed.append((segments, tag, val))
+
+    # Entries removed in the browser leave gaps in a list's indices (0 and
+    # 9 of ten entries). Number what is left 0, 1, 2 …: no ``null`` or empty
+    # record stands in for a deleted entry, and a large index costs nothing.
+    containers = [
+        (cp[len(_LIST_MARKER_PREFIX):] if cp.startswith(_LIST_MARKER_PREFIX) else cp)
+        for cp in _normalize_form_field(form_data.get("__container[]"))
+    ]
+    renumber = _Renumbering(
+        [seg for seg, _t, _v in collapsed] + [_parse_path(c) for c in containers]
+    )
+    collapsed = [(renumber.apply(seg), t, v) for seg, t, v in collapsed]
 
     # Decide root shape — list if every top-level segment is an int.
     if all(seg and _INT_SEGMENT.match(seg[0]) for seg, _t, _v in collapsed) \
@@ -1146,26 +1160,15 @@ def parse_tree(form_data: dict[str, Any]) -> Any:
         is_list = cpath.startswith(_LIST_MARKER_PREFIX)
         if is_list:
             cpath = cpath[len(_LIST_MARKER_PREFIX):]
-        segments = _parse_path(cpath)
+        segments = renumber.apply(_parse_path(cpath))
         if not segments:
             continue
-        _check_indices(segments, len(paths) + 1)
         # Skip if the path already has any leaves under it — those win.
         already_set = _ensure_empty_at(root, segments)
         if isinstance(already_set, (list, dict)) and (already_set or _has_value(root, segments)):
             continue
         root = _set_at_path(root, segments, [] if is_list else {})
-    return _compact_holes(root)
-
-
-def _check_indices(segments: list[str], submitted: int) -> None:
-    """A list index above the number of submitted fields cannot be a real
-    entry; building a list that long (``a/200000``) only costs memory."""
-    for seg in segments:
-        if _INT_SEGMENT.match(seg) and int(seg) > submitted:
-            raise TreeParseError(
-                f"list index {seg} is larger than the {submitted} field(s) submitted"
-            )
+    return root
 
 
 def _has_value(root: Any, segments: list[str]) -> bool:

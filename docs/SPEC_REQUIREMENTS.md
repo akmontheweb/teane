@@ -651,6 +651,9 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a machine on which no test could run (Docker, image gone, browser), it exits `4` and blames nothing on the application.
   - Given two criteria that fail through one server error, one `CR-DEFECT-*.md` names both.
   - Given `teane patch` after a failed `teane test`, the file is ingested as a change request and the failed criteria are tested again in the next batch, where a failure goes to repair.
+  - Given a screen test that failed and has never passed, no change request is written for it and it is listed `UNPROVEN` ("the test may be the wrong one"); given one that passed before and fails now, a change request is written as above.
+  - Given a screen test that fails in a build, it goes to repair only when the reviewer, shown the test and the page, found the test right; given no answer, a refused rewrite, a rewritten test that still fails, or repair rounds used up, it is recorded `deferred:unproven-test` with the locator and the reviewer's reason, and no repair is spent on it.
+  - Given an application whose clock the harness can set, a screen test runs with the browser and the application at `acceptance.screen_pinned_date`, and `at(moment, tz)` pins another moment or zone; given one it cannot set, nothing is pinned and the writer is told so.
 
 ### FR-074: Spec Reconciler (Authoritative Requirement IDs)
 - **Description:** In story mode, `spec_reconciler_node` (`harness/spec_reconciler.py`) MUST treat `SPEC_REQUIREMENTS.md` as the sole authority for feature/story IDs: decomposition output is reconciled against the spec, LLM output is consumed ONLY as `scope_files` enrichment, dropped enabler stories are recovered, and structural parent traceability (`story_satisfies_req`) is repopulated. `traceability_block` escalation cycles MUST be capped.
@@ -1331,5 +1334,6 @@ Unsupported values (e.g. `backend_language: "Go"`, `web_language: ["Vue", ...]`)
   - Given a blocked foundation story, the run stops at the batch's seal, names the story and how many stories were waiting, and exits incomplete.
   - Given a story, its prompts say its layer and list the files already built, and tell it to edit a file rather than write a second copy.
   - Given a foundation criterion, no acceptance scenario is written and it is recorded as covered by unit tests; given a criterion of an interface or foundation story, no screen check is required, and every criterion of an experience story has one when the app has screens.
+  - Given a foundation story whose criteria no acceptance test covers, the traceability report, the build banner, `teane audit`, the dashboard and `teane test` list them under "covered by unit tests only", leave them out of the untested list and of the coverage figure, and `teane test` does not exit partial because of them; given an interface or experience criterion with no test, it is still untested.
   - Given requirements written before layers, a default reuse regenerates them.
   - Given an application with no screen, no experience story is required.

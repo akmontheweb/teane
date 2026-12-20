@@ -291,7 +291,7 @@ def test_a_request_is_kept_while_its_criterion_was_not_checked(app: Path, monkey
     assert code == 4 and list((app / "change_requests").iterdir())
 
 
-def test_a_test_the_build_gave_up_on_is_run_and_reopened(app: Path, monkeypatch) -> None:
+def test_a_test_that_never_passed_is_not_blamed_on_the_application(app: Path, monkeypatch) -> None:
     (key,) = _story(app, "The page shows Hello")
     path = app / files.story_path(_criterion(app, key).story_key)
     path.write_text(ag.quarantine_criterion(path.read_text(), key, "not visible"))
@@ -300,9 +300,14 @@ def test_a_test_the_build_gave_up_on_is_run_and_reopened(app: Path, monkeypatch)
     _deploy(app)
     _Machine(monkeypatch, {key: FAILED})
     code, report = _test(app)
-    assert code == 1 and report["failed"] == [key]
-    assert "xfail" not in path.read_text()
-    assert _deferral(app, key)[0] == ar.STATUS_DEFERRED_SCREEN
+    # It has never passed on a screen, so the test may be the wrong one: no
+    # change request is written, and the record says so.
+    assert code == 1 and report["failed"] == [] and report["unproven"] == [key]
+    assert report["defects"] == []
+    status, detail = _deferral(app, key)
+    assert status == ar.STATUS_DEFERRED_UNPROVEN and "screen test failed" in detail
+    text = target.format_report(report)
+    assert "UNPROVEN" in text and "no change request was written" in text
 
 
 @pytest.mark.parametrize("outcome,why", [
@@ -410,6 +415,32 @@ def test_criteria_of_any_kind_count_unless_not_enforced(app: Path, monkeypatch) 
     assert "nothing has verified" in target.format_report(report)
     code, report = _test(app, {**CONFIG, "traceability": {"enforce_acs": False}})
     assert code == 0 and "not enforced" in target.format_report(report)
+
+
+def test_foundation_criteria_do_not_make_the_run_partial(app: Path, monkeypatch) -> None:
+    """A foundation story has no acceptance test by design (ADR-0019), so its
+    open criteria are listed apart and are not "unverified"."""
+    from harness import layering
+
+    (key,) = _story(app, "The page shows Hello")
+    _pass_in_build(app, key)
+    _deploy(app)
+
+    def _base_story(conn, name):
+        story_state.create_stories(conn, name, [{
+            "title": "Base", "feature": "f", "acceptance_criteria": ["Rows are stored"],
+            "scope_files": ["server/app/models/row.py"]}])
+    _db(app, _base_story)
+    monkeypatch.setattr(
+        layering, "layer_of_story",
+        lambda ws, story: layering.FOUNDATION if story == "STORY-002" else None)
+    _Machine(monkeypatch)
+    code, report = _test(app)
+    assert (code, report["reason"]) == (0, "ok")
+    assert report["unverified"] == {} and report["foundation"] == ["STORY-002.AC-1"]
+    text = target.format_report(report)
+    assert "Foundation criteria covered by unit tests only: 1" in text
+    assert "Every criterion that has an acceptance test is verified." in text
 
 
 def test_a_docker_outage_is_raised_not_blamed(app: Path, monkeypatch) -> None:

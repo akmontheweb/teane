@@ -11,7 +11,10 @@ to stories (``story_satisfies_req``) and tests
      to cover the spec requirement (or rejected it without operator
      consent).
   2. Acceptance criteria with no verifying test — no acceptance or
-     screen test of it has passed, so it ships unverified.
+     screen test of it has passed, so it ships unverified. A foundation
+     story's criteria are the exception (ADR-0019 item 7): they never get an
+     acceptance test, by design, so they are reported on their own as covered
+     by unit tests, not as untested.
 
 The audit returns a :class:`TraceabilityReport` carrying both gap
 sets plus per-bucket coverage percentages. Render via
@@ -77,12 +80,16 @@ class TraceabilityReport:
             satisfies the requirement).
         untraced: List of :class:`UntracedRequirement` records —
             the requirement-side gaps to surface to the operator.
-        total_acs: Count of ``acceptance_criteria`` rows for this
-            workspace.
+        total_acs: Count of the criteria that can have an independent
+            test: the workspace's ``acceptance_criteria`` rows less
+            ``foundation_covered``. Coverage is measured against this.
         verified_acs: Subset whose every needed check has passed
             (``test_verifies_ac`` rows).
         untested_acs: List of :class:`UntestedCriterion` records —
             the AC-side gaps.
+        foundation_covered: Criteria of foundation stories that no acceptance
+            test verifies, by design (ADR-0019 item 7: unit tests only). They
+            are neither verified nor a gap, so they are in no other count.
     """
     spec_path: str
     total_reqs: int
@@ -91,6 +98,7 @@ class TraceabilityReport:
     total_acs: int = 0
     verified_acs: int = 0
     untested_acs: list[UntestedCriterion] = field(default_factory=list)
+    foundation_covered: list[UntestedCriterion] = field(default_factory=list)
 
     @property
     def req_coverage_pct(self) -> float:
@@ -210,16 +218,25 @@ def audit_workspace(
             (app_name,),
         ).fetchone()[0]
         untested_rows = story_state.acs_without_verifying_test(conn, app_name)
-        untested = [
-            UntestedCriterion(
-                ac_key=r["ac_key"],
-                story_key=r["story_key"],
-                text=(r["text"] or "")[:200],
-            )
-            for r in untested_rows
-        ]
     finally:
         conn.close()
+
+    # A foundation story's criteria have no acceptance test by design
+    # (ADR-0019 item 7), so they are not "untested": they are reported on
+    # their own. Decided by the story's layer, never by the deferral text.
+    from harness import layering
+    untested: list[UntestedCriterion] = []
+    foundation: list[UntestedCriterion] = []
+    for r in untested_rows:
+        criterion = UntestedCriterion(
+            ac_key=r["ac_key"],
+            story_key=r["story_key"],
+            text=(r["text"] or "")[:200],
+        )
+        if layering.layer_of_story(workspace_path, r["story_key"]) == layering.FOUNDATION:
+            foundation.append(criterion)
+        else:
+            untested.append(criterion)
 
     total_reqs = len(all_reqs)
     return TraceabilityReport(
@@ -227,9 +244,18 @@ def audit_workspace(
         total_reqs=total_reqs,
         traced_reqs=total_reqs - len(untraced),
         untraced=untraced,
-        total_acs=int(total_acs),
-        verified_acs=int(total_acs) - len(untested),
+        total_acs=int(total_acs) - len(foundation),
+        verified_acs=int(total_acs) - len(foundation) - len(untested),
         untested_acs=untested,
+        foundation_covered=foundation,
+    )
+
+
+def foundation_line(report: TraceabilityReport) -> str:
+    """One line for the criteria no acceptance test covers by design."""
+    return (
+        f"- **Foundation criteria**: {len(report.foundation_covered)} covered "
+        f"by unit tests only (not independently verified, not counted above)."
     )
 
 
@@ -255,8 +281,10 @@ def format_report(report: TraceabilityReport) -> str:
             f"- **Acceptance criteria**: {report.verified_acs}/{report.total_acs} "
             f"with a verifying test ({report.ac_coverage_pct:.0f}% coverage)."
         ),
-        "",
     ]
+    if report.foundation_covered:
+        lines.append(foundation_line(report))
+    lines.append("")
 
     if report.untraced:
         lines.append(
@@ -312,5 +340,25 @@ def format_report(report: TraceabilityReport) -> str:
                 pid = _nfr_policy_id_of(ac.text or "")
                 tag = f" _(NFR policy {pid})_" if pid else ""
                 lines.append(f"- `{ac.ac_key}`{tag} — {snippet}")
+
+    if report.foundation_covered:
+        lines.append("")
+        lines.append(
+            f"### Foundation criteria covered by unit tests only "
+            f"({len(report.foundation_covered)})"
+        )
+        lines.append(
+            "A foundation story has no acceptance test by design "
+            "(ADR-0019): its unit tests are the only check, and they pin what "
+            "the code does, not what the specification says. They are not "
+            "counted above, and nothing independent has verified them."
+        )
+        by_story = {}
+        for ac in report.foundation_covered:
+            by_story.setdefault(ac.story_key, []).append(ac)
+        for story_key in sorted(by_story):
+            lines.append(f"\n#### {story_key}")
+            for ac in by_story[story_key]:
+                lines.append(f"- `{ac.ac_key}` — {ac.text or '(no text)'}")
 
     return "\n".join(lines) + "\n"

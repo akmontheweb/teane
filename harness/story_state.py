@@ -1329,7 +1329,10 @@ def screen_criteria_unverified(
     out: list[dict[str, str]] = []
     for ac_key, story_key, text, checks, status, detail, api_passed, seen in rows:
         if status and status != "deferred:awaiting-screen":
-            reason = f"{status}: {(detail or '')[:160]}".rstrip(": ")
+            # The detail is already capped where it was recorded (a failure's
+            # summary by acceptance.screen_failure_detail_chars), and cutting
+            # it again here lost the locator the report is meant to name.
+            reason = f"{status}: {detail or ''}".rstrip(": ")
         else:
             if seen:
                 reason = "screen check passed; API check not passed"

@@ -66,6 +66,11 @@ STATUS_DEFERRED_QUARANTINED = "deferred:quarantined"
 # No test could be written for the criterion: the generator was asked twice and
 # returned none, or only ones that could not run or proved nothing.
 STATUS_DEFERRED_NO_TEST = "deferred:no-test"
+# A screen test that fails and has never passed, where nothing shows which is
+# wrong, the test or the application: the reviewer gave no answer, or its
+# "application" verdict did not survive the repair that followed. Not verified
+# and blamed on nothing, so no repair or change request is written for it.
+STATUS_DEFERRED_UNPROVEN = "deferred:unproven-test"
 
 # The statuses that mean "not verified, but not this batch's fault" — parked,
 # re-queued, or waiting for a screen check.
@@ -82,7 +87,7 @@ STATUS_DEFERRED_NO_TEST = "deferred:no-test"
 _DEFERRED = frozenset({
     STATUS_DEFERRED_DEP, STATUS_DEFERRED_COLLECTION,
     STATUS_DEFERRED_SCREEN, STATUS_DEFERRED_NOT_RUNTIME, STATUS_TEST_BUG,
-    STATUS_DEFERRED_QUARANTINED, STATUS_DEFERRED_NO_TEST,
+    STATUS_DEFERRED_QUARANTINED, STATUS_DEFERRED_NO_TEST, STATUS_DEFERRED_UNPROVEN,
 })
 
 
@@ -597,6 +602,6 @@ __all__ = [
     "AcceptanceCollectionError",
     "TestOutcome", "ACOutcome", "AcceptanceRunResult", "AcceptanceRunner",
     "classify_acceptance_failure", "select_runnable", "run_acceptance", "summarize",
-    "failed_for_lack_of_route", "unverifiable_outcomes", "STATUS_DEFERRED_QUARANTINED",
+    "failed_for_lack_of_route", "unverifiable_outcomes", "STATUS_DEFERRED_QUARANTINED", "STATUS_DEFERRED_UNPROVEN",
     "parse_pytest_outcomes", "is_collection_error",
 ]

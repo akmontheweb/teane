@@ -538,6 +538,8 @@
         "screen_wait_timeout_seconds": 10,
         "screen_source_max_chars": 60000,
         "screen_suite_timeout_seconds": 3600,
+        "screen_failure_detail_chars": 600,
+        "screen_pinned_date": "2025-01-15",
         "db_path_env": ""
     },
     "infra": {

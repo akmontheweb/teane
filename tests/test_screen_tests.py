@@ -226,8 +226,8 @@ def test_the_writer_keeps_only_acceptable_tests_for_asked_criteria() -> None:
 
 @pytest.mark.parametrize("body,verdict", [
     (GOOD.replace('get_by_test_id("badge")', 'get_by_role("status")'), "test"),
-    (GOOD.replace('to_have_text("1")', 'to_have_text("0")'), "application"),
-    (GOOD + '\npage.evaluate("1")', "application"),
+    (GOOD.replace('to_have_text("1")', 'to_have_text("0")'), "undecided"),
+    (GOOD + '\npage.evaluate("1")', "undecided"),
 ])
 def test_a_rewrite_that_expects_something_else_is_refused(body: str, verdict: str) -> None:
     gateway = _Gateway({"verdict": "test", "reason": "r", "body": body})
@@ -368,10 +368,13 @@ def test_the_api_check_is_still_owed_after_the_screen_passes(app: Path, monkeypa
 def test_a_failing_screen_goes_to_repair_then_is_set_aside(app: Path, monkeypatch) -> None:
     key = _story(app, ["A badge is shown"])
     ac = f"{key}.AC-1"
-    failing = ("failed", "AssertionError: Locator expected to be visible")
-    box = _Sandbox(monkeypatch, failing, failing, failing, failing)
-    # Written once, reviewed once (the application's fault), never rewritten.
-    gateway = _gateway(monkeypatch, _written(ac), {"verdict": "application"})
+    failing = ("failed", "AssertionError: Locator expected to be visible\n"
+               "E   Locator: get_by_text('Imported 2 records')\n"
+               "tests/screen/test_story_001_screen.py:12: AssertionError")
+    box = _Sandbox(monkeypatch, failing, failing, failing)
+    # Written once, then asked about every time it fails: the test is right.
+    gateway = _gateway(monkeypatch, _written(ac), *[
+        {"verdict": "application", "reason": "the badge is missing"}] * 3)
 
     out = _run(_state(app))
 
@@ -384,16 +387,94 @@ def test_a_failing_screen_goes_to_repair_then_is_set_aside(app: Path, monkeypatc
     assert diags[0]["line"] > 0
     status, detail = _deferral(app, ac)
     assert status == ar.STATUS_ATTRIBUTABLE and "screen test failed" in detail
+    # The record names the locator, not just the first line, and the reviewer's reason.
+    assert "get_by_text('Imported 2 records')" in detail
+    assert "reviewer: the badge is missing" in detail
 
     counter = out["loop_counter"]
     counter = _run(_state(app, loop_counter=counter))["loop_counter"]
     assert counter["screen_test_repair"] == 2
+    # The second look is told the application was changed and it still fails.
+    assert "has been changed 1 time(s)" in gateway.prompts[2]
     last = _run(_state(app, loop_counter=counter))
     assert not last["node_state"].get("acceptance_attributable")
+    # Out of repair rounds the claim is withdrawn: cause not established.
+    status, detail = _deferral(app, ac)
+    assert status == ar.STATUS_DEFERRED_UNPROVEN
+    assert "still failing after 2 repair round(s)" in detail
     source = (app / files.story_path(key)).read_text()
     assert "teane-quarantine" in source
-    assert len(gateway.prompts) == 2 and len(box.asked) == 3
+    assert len(gateway.prompts) == 4 and len(box.asked) == 3
     assert _verified(app) == set()
+
+
+def test_a_failure_with_no_verdict_is_blamed_on_nothing(app: Path, monkeypatch) -> None:
+    """No reviewer answer: nothing shows the application is wrong, so there is
+    no repair, and the record says the cause is not established."""
+    key = _story(app, ["A badge is shown"])
+    ac = f"{key}.AC-1"
+    _Sandbox(monkeypatch, ("failed", "AssertionError: Locator expected to be visible"))
+    _gateway(monkeypatch, _written(ac))             # the reviewer call finds no reply
+
+    out = _run(_state(app))
+
+    assert not out["node_state"].get("acceptance_attributable")
+    assert not out.get("compiler_errors")
+    status, detail = _deferral(app, ac)
+    assert status == ar.STATUS_DEFERRED_UNPROVEN
+    assert "screen test failed" in detail and "no answer" in detail
+    assert "teane-quarantine" in (app / files.story_path(key)).read_text()
+    (row,) = screen_criteria.unverified(str(app))
+    assert row["reason"].startswith("deferred:unproven-test: screen test failed")
+
+
+def test_a_test_the_reviewer_rewrote_and_that_still_fails_is_not_blamed(
+    app: Path, monkeypatch,
+) -> None:
+    key = _story(app, ["A badge is shown"])
+    ac = f"{key}.AC-1"
+    fixed = GOOD.replace('get_by_test_id("badge")', 'get_by_role("status")')
+    box = _Sandbox(monkeypatch, ("failed", "strict mode violation"),
+                   ("failed", "AssertionError: Locator expected to be visible"))
+    _gateway(monkeypatch, _written(ac),
+             {"verdict": "test", "reason": "two matches", "body": fixed})
+
+    out = _run(_state(app))
+
+    assert len(box.asked) == 2
+    assert not out["node_state"].get("acceptance_attributable")
+    assert _deferral(app, ac)[0] == ar.STATUS_DEFERRED_UNPROVEN
+
+
+def test_an_app_that_did_not_start_is_the_applications_fault_without_a_review(
+    app: Path, monkeypatch,
+) -> None:
+    key = _story(app, ["A badge is shown"])
+    ac = f"{key}.AC-1"
+    _Sandbox(monkeypatch, ("failed", f"Failed: {st._APP_DID_NOT_START}\nTraceback"))
+    gateway = _gateway(monkeypatch, _written(ac))
+
+    out = _run(_state(app))
+
+    assert out["node_state"]["acceptance_attributable"] is True
+    assert _deferral(app, ac)[0] == ar.STATUS_ATTRIBUTABLE
+    assert len(gateway.prompts) == 1                  # written, never reviewed
+
+
+def test_a_failure_record_keeps_what_the_test_looked_for() -> None:
+    text = ("AssertionError: Locator expected to be visible\n"
+            "Actual value: None\n"
+            "E   Locator: get_by_text('Grace Hopper')\n"
+            "E   Call log:\n"
+            "E     - waiting for get_by_text('Grace Hopper')\n"
+            "tests/screen/test_story_017_screen.py:31: AssertionError\n"
+            "unrelated noise line")
+    got = st.failure_summary(text, 600)
+    assert got.startswith("AssertionError: Locator expected to be visible")
+    assert "get_by_text('Grace Hopper')" in got and "test_story_017_screen.py:31" in got
+    assert "unrelated noise" not in got
+    assert len(st.failure_summary(text, 120)) == 120
+    assert st.failure_summary("", 600) == ""
 
 
 def test_a_test_wrong_at_birth_is_rewritten_and_run_again(app: Path, monkeypatch) -> None:
@@ -526,6 +607,10 @@ def test_settings_come_from_config_and_are_clamped() -> None:
     assert (s.enabled, s.retries, s.test_timeout_seconds, s.wait_seconds,
             s.source_max_chars, s.birth_rounds) == (False, 5, 20, 30, 5000, 0)
     assert st.TestSettings.from_config(None) == st.TestSettings()
+    assert (s.failure_detail_chars, s.pinned_date) == (600, "2025-01-15")
+    t = st.TestSettings.from_config({
+        "screen_failure_detail_chars": 5, "screen_pinned_date": "2024-02-29"})
+    assert (t.failure_detail_chars, t.pinned_date) == (100, "2024-02-29")
 
 
 # --- a screen test ruled impossible -----------------------------------------
@@ -594,10 +679,113 @@ def test_the_screen_conftest_asks_the_clock_in_utc():
     text = screen_test_files.render_conftest(
         db_override=None, secret_env=[], auth=None, wait_seconds=10)
     assert "datetime.now(timezone.utc).date()" in text
-    assert 'timezone_id="UTC"' in text
+    assert 'tz="UTC"' in text and "timezone_id=tz" in text
     assert "date.today()" not in text
     # The test process and the served app (which inherits its environment)
     # run on UTC too, so `date.today()` inside a test agrees with `today`.
     assert 'os.environ["TZ"] = "UTC"' in text and "time.tzset()" in text
     assert text.index('os.environ["TZ"]') < text.index("def server(")
     compile(text.replace("{{", "{").replace("}}", "}"), "conftest.py", "exec")
+
+
+# --- a pinned clock (lumina 01a28cfb: three tests depended on the real date) --
+
+LUMINA_SEAM = {
+    "server/app/services/timezone_service.py": (
+        "from datetime import datetime\n\n"
+        "def today_in_timezone(timezone_name: str) -> datetime:\n"
+        "    return datetime.now()\n"),
+    "server/app/api/birthdays.py": (
+        "from server.app.services.timezone_service import today_in_timezone\n\n"
+        "def upcoming(tz):\n    return today_in_timezone(tz)\n"),
+    ".teane/serve.py": (
+        "from server.app.api import birthdays\n\n"
+        "async def app(scope, receive, send):\n"
+        "    if scope['type'] != 'http':\n        return\n"
+        "    body = str(birthdays.today_in_timezone('UTC').date()).encode()\n"
+        "    await send({'type': 'http.response.start', 'status': 200, 'headers': []})\n"
+        "    await send({'type': 'http.response.body', 'body': body})\n"),
+}
+
+
+def _seam_workspace(tmp_path: Path) -> Path:
+    for rel, src in LUMINA_SEAM.items():
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(src)
+    return tmp_path
+
+
+def test_a_clock_plan_pins_only_what_it_can_and_ignores_a_bad_date(tmp_path: Path) -> None:
+    ws = _seam_workspace(tmp_path)
+    plan = files.clock_plan(str(ws), "2025-01-15")
+    assert plan.can_pin and plan.pinned_now == "2025-01-15T12:00:00+00:00"
+    assert "2025-01-15 (Wednesday)" in plan.note() and "at(moment, tz)" in plan.note()
+    assert files.clock_plan(str(ws), "tomorrow").pinned_now == ""
+    assert files.clock_plan(str(ws), "").pinned_now == ""
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    none = files.clock_plan(str(bare), "2025-01-15")
+    assert not none.can_pin and none.pinned_now == ""
+    assert "cannot be set from a test" in none.note() and "at(" in none.note()
+
+
+def test_the_conftest_carries_the_pinned_moment_and_the_launcher(tmp_path: Path) -> None:
+    plan = files.clock_plan(str(_seam_workspace(tmp_path)), "2025-01-15")
+    text = files.render_conftest(
+        db_override=None, secret_env=[], auth=None, wait_seconds=10, clock=plan)
+    assert "_PINNED_NOW = '2025-01-15T12:00:00+00:00'" in text
+    assert "screen_serve:app" in text and "/__teane/now" in text
+    assert "def at(browser, server, request)" in text
+    compile(text.replace("{{", "{").replace("}}", "}"), "conftest.py", "exec")
+    bare = files.render_conftest(
+        db_override=None, secret_env=[], auth=None, wait_seconds=10)
+    assert "_PINNED_NOW = ''" in bare and "_LAUNCHER = ''" in bare
+
+
+def test_a_test_may_use_at_in_place_of_page() -> None:
+    body = ('p = at(date(2024, 12, 1), tz="America/Los_Angeles")\n'
+            'p.goto("/")\nexpect(p.get_by_text("Sunday")).to_be_visible()')
+    assert files.rejection(body) == ""
+    assert "def t(page, at):" in files._render_test("STORY-001.AC-1", "t", body)
+    assert "never uses the page" in files.rejection('expect(1).to_be_visible()')
+
+
+def test_the_launcher_pins_the_served_clock_at_start_and_on_request(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    ws = _seam_workspace(tmp_path)
+    plan = files.clock_plan(str(ws), "2025-01-15")
+    launcher = tmp_path / "launch"
+    launcher.mkdir()
+    (launcher / "screen_serve.py").write_text(plan.launcher())
+    driver = (
+        "import asyncio, json, os\n"
+        "import screen_serve\n"
+        "async def call(method, path, body=b''):\n"
+        "    sent = []\n"
+        "    async def receive():\n"
+        "        return {'type': 'http.request', 'body': body, 'more_body': False}\n"
+        "    async def send(m):\n"
+        "        sent.append(m)\n"
+        "    await screen_serve.app({'type': 'http', 'method': method, 'path': path}, receive, send)\n"
+        "    return sent[0]['status'], sent[-1]['body'].decode()\n"
+        "async def main():\n"
+        "    out = [await call('GET', '/today')]\n"
+        "    out.append(await call('POST', '/__teane/now', json.dumps({'now': '2024-12-01T20:00:00+00:00'}).encode()))\n"
+        "    out.append(await call('GET', '/today'))\n"
+        "    out.append((await call('POST', '/__teane/now', b'not json'))[0])\n"
+        "    print(json.dumps(out))\n"
+        "asyncio.run(main())\n")
+    env = {**__import__("os").environ, "TEANE_SCREEN_NOW": plan.pinned_now,
+           "PYTHONPATH": f"{ws}:{ws / '.teane'}:{launcher}", "PYTHONDONTWRITEBYTECODE": "1"}
+    done = subprocess.run([sys.executable, "-c", driver], env=env, cwd=str(ws),
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    import json as _json
+    first, pinned, second, bad = _json.loads(done.stdout.strip().splitlines()[-1])
+    assert first == [200, "2025-01-15"]            # pinned from TEANE_SCREEN_NOW at start
+    assert pinned == [204, ""]
+    assert second == [200, "2024-12-01"]           # and again by the request
+    assert bad == 400                              # a bad moment says so

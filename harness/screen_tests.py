@@ -39,6 +39,8 @@ DEFAULT_TEST_TIMEOUT_SECONDS = 90
 DEFAULT_WAIT_SECONDS = 10
 DEFAULT_SOURCE_MAX_CHARS = 60_000
 DEFAULT_SUITE_TIMEOUT_SECONDS = 3600
+DEFAULT_FAILURE_DETAIL_CHARS = 600
+DEFAULT_PINNED_DATE = "2025-01-15"
 
 CODE_SCREEN_GAP = "SCREEN_ACCEPTANCE_GAP"
 _APP_DID_NOT_START = "TEANE_APP_DID_NOT_START"
@@ -62,6 +64,8 @@ class TestSettings:
     wait_seconds: int = DEFAULT_WAIT_SECONDS
     source_max_chars: int = DEFAULT_SOURCE_MAX_CHARS
     suite_timeout_seconds: int = DEFAULT_SUITE_TIMEOUT_SECONDS
+    failure_detail_chars: int = DEFAULT_FAILURE_DETAIL_CHARS
+    pinned_date: str = DEFAULT_PINNED_DATE
     birth_rounds: int = abirth.DEFAULT_BIRTH_ROUNDS
     birth_max_criteria: int = abirth.DEFAULT_BIRTH_MAX_CRITERIA
 
@@ -80,6 +84,10 @@ class TestSettings:
             suite_timeout_seconds=sp._clamp(
                 cfg.get("screen_suite_timeout_seconds"), DEFAULT_SUITE_TIMEOUT_SECONDS,
                 60, 28_800),
+            failure_detail_chars=sp._clamp(
+                cfg.get("screen_failure_detail_chars"), DEFAULT_FAILURE_DETAIL_CHARS,
+                100, 5_000),
+            pinned_date=str(cfg.get("screen_pinned_date", DEFAULT_PINNED_DATE) or ""),
             birth_rounds=abirth.clamp_birth_rounds(
                 cfg.get("birth_check_rounds", abirth.DEFAULT_BIRTH_ROUNDS)),
             birth_max_criteria=abirth.clamp_birth_max_criteria(
@@ -240,21 +248,52 @@ def record_passed(workspace: str, passed: list[tuple[Criterion, str]]) -> None:
     _with_db(workspace, _work)
 
 
-def record_failed(workspace: str, failed: list[tuple[Criterion, str]]) -> None:
+def record_failed(
+    workspace: str, failed: list[tuple[Criterion, str]], *,
+    limit: int = DEFAULT_FAILURE_DETAIL_CHARS, status: str = ar.STATUS_ATTRIBUTABLE, notes: Optional[dict[str, str]] = None,
+) -> None:
+    """A failure and what it said. ``attributable`` only when the reviewer found
+    the test right (the application's fault is then the claim on record); the
+    other statuses blame nothing. ``notes`` is the reviewer's reason per
+    criterion, kept beside the failure."""
     if not failed:
         return
 
     def _work(conn: Any, app: str) -> None:
         for c, detail in failed:
+            note = (notes or {}).get(c.ac_key, "")
             story_state.record_acceptance_deferral(
-                conn, app, c.ac_id, ar.STATUS_ATTRIBUTABLE,
-                f"{_FAILED_PREFIX}{first_line(detail)}")
+                conn, app, c.ac_id, status,
+                f"{_FAILED_PREFIX}{failure_summary(detail, limit)}"
+                + (f" — {note}" if note else ""))
 
     _with_db(workspace, _work)
 
 
 def first_line(text: str) -> str:
     return (text.strip().splitlines() or [""])[0][:300]
+
+
+#: The lines of a failing test's report that say what it was looking for:
+#: the locator, what was expected and found, and the test's own line.
+_EVIDENCE_LINE_RE = re.compile(
+    r"^(?:E\s+)?(?:Locator:|Expected\b|Actual value:|Error:|Timeout\b|Page URL:)"
+    r"|waiting for |test_story_\w+\.py:\d+")
+
+
+def failure_summary(text: str, limit: int) -> str:
+    """What a failure's record keeps: its first line plus the lines that name
+    the locator, the expected and the actual value, and the test's own line,
+    cut to ``limit`` characters. The first line alone ("Locator expected to be
+    visible") never says which locator, so a report could not say what failed."""
+    lines = [ln.strip() for ln in (text or "").strip().splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    kept = [lines[0]]
+    for ln in lines[1:]:
+        if _EVIDENCE_LINE_RE.search(ln) and ln not in kept:
+            kept.append(ln)
+    return " | ".join(kept)[:limit]
 
 
 def _edit_file(workspace: str, story_key: str, edit: Any) -> None:
@@ -274,6 +313,11 @@ def _edit_file(workspace: str, story_key: str, edit: Any) -> None:
 # Writing
 # ---------------------------------------------------------------------------
 
+def clock_note(workspace: str, settings: TestSettings) -> str:
+    """What the writer and the reviewer are told about today and about ``at``."""
+    return files.clock_plan(workspace, settings.pinned_date).note()
+
+
 async def write_missing(
     workspace: str, criteria: list[Criterion], *, outlines: dict[str, str],
     auth: Optional[ag.AuthContract], gateway: Any, budget: float,
@@ -283,6 +327,7 @@ async def write_missing(
     ``(newly written AC keys, AC key → why it has no test, budget)``."""
     records = files.load_records(workspace)
     before = dict(records)
+    plan = files.clock_plan(workspace, settings.pinned_date)
     new: set[str] = set()
     held: dict[str, str] = {}
     suite = os.path.join(workspace, files.SCREEN_DIR)
@@ -292,7 +337,7 @@ async def write_missing(
         need: list[Criterion] = []
         for c in mine:
             record = records.get(c.ac_key) or {}
-            if record.get("digest") == c.digest:
+            if files.is_current(record, c.digest, plan.identity):
                 if record.get("cannot"):
                     held[c.ac_key] = f"cannot be checked on a screen: {record['cannot']}"
                     continue
@@ -317,7 +362,7 @@ async def write_missing(
         for attempt in range(1 + settings.birth_rounds):
             written = await writer.write(
                 ctx, screens=outlines, sources=sources, auth=auth, gateway=gateway,
-                budget_remaining_usd=budget)
+                budget_remaining_usd=budget, clock=plan.note())
             budget = written.budget_remaining_usd
             if not written.rejected or attempt == settings.birth_rounds:
                 break
@@ -329,11 +374,12 @@ async def write_missing(
             workspace, story_key, {c.ac_key: written.tests.get(c.ac_key) for c in need})
         for c in need:
             if c.ac_key in written.tests:
-                records[c.ac_key] = {"digest": c.digest}
+                records[c.ac_key] = {"digest": c.digest, "clock": plan.identity}
                 new.add(c.ac_key)
             elif c.ac_key in written.cannot_express:
                 why = written.cannot_express[c.ac_key]
-                records[c.ac_key] = {"digest": c.digest, "cannot": why}
+                records[c.ac_key] = {
+                    "digest": c.digest, "cannot": why, "clock": plan.identity}
                 held[c.ac_key] = f"cannot be checked on a screen: {why}"
             else:
                 records.pop(c.ac_key, None)
@@ -364,7 +410,8 @@ async def run_tests(
         db_override=ag.discover_db_override(served),
         secret_env=appbuild.secret_env_vars(served, shape),
         auth=ag.discover_auth_contract(served),
-        wait_seconds=settings.wait_seconds))
+        wait_seconds=settings.wait_seconds,
+        clock=files.clock_plan(served, settings.pinned_date)))
     allowed = settings.suite_timeout_seconds if built_app else probe_settings.timeout_seconds
     listed: list[dict[str, str]] = []
     by_test: dict[tuple[str, str], str] = {}
@@ -423,13 +470,18 @@ def evidence_of(outcome: dict[str, Any], limit: int) -> str:
 async def birth_review(
     workspace: str, failing: list[Criterion], outcomes: dict[str, dict[str, Any]],
     *, auth: Optional[ag.AuthContract], gateway: Any, budget: float,
-    settings: TestSettings,
-) -> tuple[list[Criterion], float]:
-    """Tests that failed the first time they ran: is it the test's fault?
-    Rewrites those that are. ``(rewritten, budget)``."""
+    settings: TestSettings, repairs: int = 0,
+) -> tuple[list[Criterion], dict[str, tuple[str, str]], float]:
+    """Is a failing test the test's fault? Asked of every test that fails and
+    has never passed, each time it fails, not only when it is first written: a
+    test the reviewer once found right is asked again after repair has changed
+    the application and it still fails. Rewrites those that are wrong.
+    ``(rewritten, {AC key: (verdict, reason)}, budget)``; a criterion that was
+    not reviewed (no model, reviews off, over the cap) has no verdict."""
     rewritten: list[Criterion] = []
+    verdicts: dict[str, tuple[str, str]] = {}
     if gateway is None or settings.birth_rounds < 1:
-        return rewritten, budget
+        return rewritten, verdicts, budget
     for c in failing[:settings.birth_max_criteria]:
         outcome = outcomes[c.ac_key]
         message = str(outcome.get("message") or "")
@@ -440,18 +492,26 @@ async def birth_review(
             workspace, c.story_key, stack={"backend": "fastapi"})
         if on_disk is None or ctx is None:
             continue
+        failure = message
+        if repairs:
+            failure = (
+                f"(The application has been changed {repairs} time(s) to make "
+                f"this test pass, and it still fails: ask whether the test is "
+                f"the one that is wrong.)\n{message}")
         verdict, body, reason, budget = await writer.review(
-            ctx, c.ac_key, body=files.body_of(on_disk[2]), failure=message,
+            ctx, c.ac_key, body=files.body_of(on_disk[2]), failure=failure,
             evidence=evidence_of(outcome, 4000),
             sources=writer.client_sources(
                 workspace, c.scope_files, settings.source_max_chars),
-            auth=auth, gateway=gateway, budget_remaining_usd=budget)
+            auth=auth, gateway=gateway, budget_remaining_usd=budget,
+            clock=clock_note(workspace, settings))
+        verdicts[c.ac_key] = (verdict, reason)
         if verdict == writer.VERDICT_TEST:
-            logger.warning("[screen-tests] %s: rewritten at birth — %s", c.ac_key, reason)
+            logger.warning("[screen-tests] %s: rewritten — %s", c.ac_key, reason)
             files.write_tests(workspace, c.story_key, {
                 c.ac_key: ag.AcceptanceScenario(c.ac_key, on_disk[0], body)})
             rewritten.append(c)
-    return rewritten, budget
+    return rewritten, verdicts, budget
 
 
 def is_broken_test(outcome: dict[str, Any]) -> bool:
@@ -607,10 +667,17 @@ async def _run(
     }
     outcomes, problem = await run_tests(workspace, ready, **run_args)
 
-    born_failing = [c for c in ready if c.ac_key in new and _is_failure(outcomes.get(c.ac_key))]
-    rewritten, budget = await birth_review(
-        workspace, born_failing, outcomes, auth=auth, gateway=gateway,
-        budget=budget, settings=settings)
+    rounds = (
+        int(loop_counter.get("screen_test_repair", 0))
+        if loop_counter.get("screen_test_repair_batch") == batch_id else 0
+    )
+    # Every test that fails is asked about, each time it fails: none of them has
+    # passed (a passed criterion is not selected again), so a failure says
+    # nothing about the application until the reviewer has found the test right.
+    failing = [c for c in ready if _is_failure(outcomes.get(c.ac_key))]
+    rewritten, verdicts, budget = await birth_review(
+        workspace, failing, outcomes, auth=auth, gateway=gateway,
+        budget=budget, settings=settings, repairs=rounds)
     out["budget_remaining_usd"] = budget
     if rewritten:
         again, again_problem = await run_tests(workspace, rewritten, **run_args)
@@ -620,7 +687,9 @@ async def _run(
         problem = problem or again_problem
 
     passed: list[tuple[Criterion, str]] = []
-    failed: list[tuple[Criterion, dict[str, Any]]] = []
+    failed: list[tuple[Criterion, dict[str, Any]]] = []     # the reviewer found the test right
+    unproven: list[tuple[Criterion, dict[str, Any]]] = []   # nothing shows which is wrong
+    notes: dict[str, str] = {}
     unchecked: dict[str, str] = {}
     flaky: list[str] = []
     for c in ready:
@@ -638,7 +707,20 @@ async def _run(
             if outcome.get("flaky"):
                 flaky.append(c.ac_key)
         elif _is_failure(outcome):
-            failed.append((c, outcome))
+            verdict, reason = verdicts.get(c.ac_key, ("", ""))
+            if (_APP_DID_NOT_START in str(outcome.get("message") or "")
+                    or (verdict == writer.VERDICT_APPLICATION
+                        and c.ac_key not in {r.ac_key for r in rewritten})):
+                # The app did not start, or the reviewer read the test and the
+                # page and found the test right: the application's fault.
+                failed.append((c, outcome))
+                if reason:
+                    notes[c.ac_key] = f"reviewer: {reason}"
+            else:
+                unproven.append((c, outcome))
+                notes[c.ac_key] = (
+                    f"reviewer: {reason}" if reason else
+                    "no reviewer verdict, so nothing shows the test is right")
         elif kind == "xfail":
             continue       # quarantined earlier, and still failing
         else:
@@ -650,38 +732,52 @@ async def _run(
         _edit_file(workspace, c.story_key,
                    lambda src, key=c.ac_key: ag.unquarantine_criterion(src, key))
     record_held(workspace, unchecked, criteria)
-    record_failed(workspace, [(c, str(o.get("message") or "")) for c, o in failed])
+    # Out of repair rounds, a failure the reviewer blamed on the application is
+    # no longer a claim anyone can stand behind: the application was changed
+    # and the test still fails. It joins the unproven.
+    out_of_rounds = rounds >= probe_settings.repair_rounds
+    if out_of_rounds and failed:
+        for c, _o in failed:
+            notes[c.ac_key] = (
+                notes.get(c.ac_key, "") + f"; still failing after {rounds} repair "
+                f"round(s), so the test may be the wrong one").lstrip("; ")
+        unproven.extend(failed)
+        failed = []
+    message_of = lambda o: str(o.get("message") or "")  # noqa: E731
+    record_failed(
+        workspace, [(c, message_of(o)) for c, o in failed],
+        limit=settings.failure_detail_chars, notes=notes)
+    record_failed(
+        workspace, [(c, message_of(o)) for c, o in unproven],
+        limit=settings.failure_detail_chars, status=ar.STATUS_DEFERRED_UNPROVEN, notes=notes)
 
-    rounds = (
-        int(loop_counter.get("screen_test_repair", 0))
-        if loop_counter.get("screen_test_repair_batch") == batch_id else 0
-    )
     _event(
         "screen_tests", batch=batch_id, round=rounds,
         passed=[c.ac_key for c, _ in passed], failed=[c.ac_key for c, _ in failed],
+        unproven=[c.ac_key for c, _ in unproven],
         unchecked=sorted(unchecked), held=sorted(held), written=sorted(new),
         rewritten=[c.ac_key for c in rewritten], flaky=flaky)
     logger.info(
-        "[screen-tests] batch %s: %d passed, %d failed, %d not run, %d waiting.",
-        batch_id, len(passed), len(failed), len(unchecked), len(held))
+        "[screen-tests] batch %s: %d passed, %d failed, %d unproven, %d not run, "
+        "%d waiting.", batch_id, len(passed), len(failed), len(unproven),
+        len(unchecked), len(held))
     if flaky:
         logger.warning("[screen-tests] flaky (passed on retry): %s", ", ".join(flaky))
     if unchecked:
         logger.warning("[screen-tests] not checked: %s", "; ".join(
             f"{k}: {v}" for k, v in sorted(unchecked.items())))
-    if not failed:
-        return out
-
-    if rounds >= probe_settings.repair_rounds:
+    if unproven:
         logger.warning(
-            "[screen-tests] %d criterion/criteria still failing after %d repair "
-            "round(s) — quarantined and recorded: %s", len(failed), rounds,
-            ", ".join(c.ac_key for c, _ in failed))
-        for c, o in failed:
+            "[screen-tests] %d failing test(s) not blamed on the application — "
+            "the reviewer did not find the test right, or repair did not help; "
+            "quarantined and recorded as unproven: %s", len(unproven),
+            "; ".join(f"{c.ac_key}: {notes.get(c.ac_key, '')}" for c, _ in unproven))
+        for c, o in unproven:
             _edit_file(
                 workspace, c.story_key,
-                lambda src, key=c.ac_key, why=first_line(str(o.get("message") or "")):
+                lambda src, key=c.ac_key, why=first_line(message_of(o)):
                     ag.quarantine_criterion(src, key, why))
+    if not failed:
         return out
 
     loop_counter["screen_test_repair"] = rounds + 1

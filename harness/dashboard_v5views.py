@@ -479,9 +479,25 @@ def render_traceability_card(workspace_path: str) -> str:
             f"<ul>{items}</ul></details>"
         )
 
+    foundation_html = ""
+    if report.foundation_covered:
+        items = "".join(
+            f"<li><code>{_esc(u.ac_key)}</code> "
+            f"<span class='muted'>({_esc(u.story_key)})</span>"
+            f": {_esc(u.text)}</li>"
+            for u in report.foundation_covered
+        )
+        foundation_html = (
+            "<details><summary><strong>Foundation criteria covered by unit "
+            f"tests only ({len(report.foundation_covered)})</strong></summary>"
+            "<p class='muted'>No acceptance test by design (ADR-0019); not "
+            "counted in the gauge above and not independently verified.</p>"
+            f"<ul>{items}</ul></details>"
+        )
+
     return (
         "<div class='card'><h2>Traceability</h2>"
-        + gauges + untraced_html + untested_html +
+        + gauges + untraced_html + untested_html + foundation_html +
         "</div>"
     )
 

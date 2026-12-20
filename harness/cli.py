@@ -1143,7 +1143,8 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         "screen_probe_max_pages", "screen_page_timeout_seconds",
         "screen_tests", "screen_test_retries", "screen_test_timeout_seconds",
         "screen_wait_timeout_seconds", "screen_source_max_chars",
-        "screen_suite_timeout_seconds",
+        "screen_suite_timeout_seconds", "screen_failure_detail_chars",
+        "screen_pinned_date",
     }),
     # ADR-0015 — deterministic build and deploy (harness/appbuild.py).
     "build": frozenset({
@@ -1774,6 +1775,8 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "acceptance.screen_wait_timeout_seconds": (int,),
     "acceptance.screen_source_max_chars": (int,),
     "acceptance.screen_suite_timeout_seconds": (int,),
+    "acceptance.screen_failure_detail_chars": (int,),
+    "acceptance.screen_pinned_date": (str,),
     "acceptance.db_path_env": (str,),
     # ADR-0015 deterministic build and deploy.
     "build.python_image": (str,),
@@ -13809,6 +13812,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
             f"({report.req_coverage_pct:.0f}%). "
             f"Acceptance criteria: {report.verified_acs}/{report.total_acs} "
             f"({report.ac_coverage_pct:.0f}%)."
+            + (f" {len(report.foundation_covered)} foundation criteria covered "
+               f"by unit tests only." if report.foundation_covered else "")
         )
         return 0
 

@@ -48,12 +48,16 @@ class SuiteResult:
     #: There is no test to run: AC key → why.
     untested: dict[str, str] = dataclasses.field(default_factory=dict)
     flaky: list[str] = dataclasses.field(default_factory=list)
+    #: Failed, and has never passed on a screen: nothing shows the test is not
+    #: the wrong one, so nothing is blamed on the application and no change
+    #: request is written for it.
+    unproven: list[tuple[st.Criterion, dict[str, Any]]] = dataclasses.field(default_factory=list)
     #: Why nothing at all could be run, or ``""``.
     problem: str = ""
 
     @property
     def ran(self) -> int:
-        return len(self.passed) + len(self.failed)
+        return len(self.passed) + len(self.failed) + len(self.unproven)
 
 
 async def extract_app(image: str, dest: str, *, workspace: str) -> str:
@@ -107,23 +111,40 @@ def _install_step(app_dir: str) -> str:
     return f"{_uv_venv_prefix()} && uv pip install -r {lock} && uv pip install pytest"
 
 
-def _runnable(workspace: str, criteria: list[st.Criterion], result: SuiteResult) -> list[st.Criterion]:
-    """The criteria that have a test for what they say now."""
+def _runnable(
+    workspace: str, criteria: list[st.Criterion], result: SuiteResult, clock: str = "real",
+) -> list[st.Criterion]:
+    """The criteria that have a test for what they say now, and for the clock
+    the screen run uses now."""
     records = files.load_records(workspace)
     on_disk = {k: files.tests_on_disk(workspace, k) for k in {c.story_key for c in criteria}}
     ready: list[st.Criterion] = []
     for c in criteria:
         record = records.get(c.ac_key) or {}
-        current = record.get("digest") == c.digest
+        current = files.is_current(record, c.digest, clock)
         if current and record.get("cannot"):
             result.untested[c.ac_key] = f"cannot be checked on a screen: {record['cannot']}"
         elif c.ac_key not in on_disk[c.story_key]:
             result.untested[c.ac_key] = "no screen test has been written for it"
-        elif not current:
-            result.untested[c.ac_key] = "its screen test was written for an earlier wording"
-        else:
+        elif current:
             ready.append(c)
+        elif record.get("digest") == c.digest:
+            result.untested[c.ac_key] = (
+                "its screen test was written for another clock (a different pinned "
+                "date, or before dates were pinned); a build or patch writes it again")
+        else:
+            result.untested[c.ac_key] = "its screen test was written for an earlier wording"
     return ready
+
+
+def _proven(conn: Any, app: str) -> set[str]:
+    """Criteria whose test has passed on a screen: the application's fault when
+    it fails now. A failure unlinks the pass, so a criterion this command
+    already recorded as failing counts too (its record says it was proven)."""
+    failed_before = {
+        key for key, (_status, detail) in st._deferrals(conn, app).items()
+        if detail.startswith(_FAILED_DETAIL)}
+    return story_state.acs_verified_with_provenance(conn, app, "screen") | failed_before
 
 
 async def run(
@@ -136,9 +157,13 @@ async def run(
     browser fault and a run cut short are ``unchecked``."""
     result = SuiteResult(image=image)
     screen_criteria.sync_checks(workspace)
-    ready = _runnable(workspace, st.every_criterion(workspace), result)
+    ready = _runnable(
+        workspace, st.every_criterion(workspace), result,
+        files.clock_plan(
+            workspace, st.TestSettings.from_config(acceptance_config).pinned_date).identity)
     if not ready:
         return result
+    proven = st._with_db(workspace, _proven)
     app = os.path.join(workspace, APP_DIR)
     try:
         result.problem = await extract_app(image, app, workspace=workspace)
@@ -170,7 +195,10 @@ async def run(
             if outcome.get("flaky"):
                 result.flaky.append(c.ac_key)
         elif kind in ("failed", "error") and not st.is_broken_test(outcome):
-            result.failed.append((c, outcome))
+            if c.ac_key in proven or st._APP_DID_NOT_START in message:
+                result.failed.append((c, outcome))
+            else:
+                result.unproven.append((c, outcome))
         elif kind in ("failed", "error"):
             result.unchecked[c.ac_key] = f"its test is broken: {st.first_line(message)}"
         else:
@@ -181,12 +209,16 @@ async def run(
     return result
 
 
-def record(workspace: str, result: SuiteResult, *, reopen: bool) -> None:
+def record(
+    workspace: str, result: SuiteResult, *, reopen: bool,
+    limit: int = st.DEFAULT_FAILURE_DETAIL_CHARS,
+) -> None:
     """Store what was found. A criterion that fails is no longer verified and
     waits for the next build or patch to try it again.
 
     ``reopen`` does the same for one whose test the build had already given up
-    repairing; without it that one is left as the build recorded it."""
+    repairing; without it that one is left as the build recorded it. ``limit``
+    caps the failure text kept (``acceptance.screen_failure_detail_chars``)."""
     st.record_passed(workspace, result.passed)
     for c, _function in result.passed:
         _release(workspace, c)
@@ -203,13 +235,26 @@ def record(workspace: str, result: SuiteResult, *, reopen: bool) -> None:
             if given_up or status in ("", ar.STATUS_DEFERRED_SCREEN):
                 story_state.record_acceptance_deferral(
                     conn, app, c.ac_id, ar.STATUS_DEFERRED_SCREEN,
-                    _FAILED_DETAIL + st.first_line(str(outcome.get("message") or "")))
+                    _FAILED_DETAIL + st.failure_summary(
+                        str(outcome.get("message") or ""), limit))
             released.append(c)
         return released
 
     if result.failed:
         for c in st._with_db(workspace, _work):
             _release(workspace, c)
+
+    # Never passed on a screen: recorded with what it said, blamed on nothing.
+    # A record the build already made for it stands, unless this run reopens it.
+    recorded = st._with_db(workspace, st._deferrals)
+    fresh = [
+        (c, o) for c, o in result.unproven
+        if reopen or not recorded.get(c.ac_key, ("", ""))[1].startswith(st._FAILED_PREFIX)]
+    st.record_failed(
+        workspace, [(c, str(o.get("message") or "")) for c, o in fresh],
+        limit=limit, status=ar.STATUS_DEFERRED_UNPROVEN,
+        notes={c.ac_key: "its test has never passed, so the test may be the wrong one"
+               for c, _ in fresh})
 
 
 def _release(workspace: str, c: st.Criterion) -> None:
@@ -222,6 +267,7 @@ def as_event(result: SuiteResult) -> dict[str, Any]:
         "image": result.image, "problem": result.problem,
         "passed": [c.ac_key for c, _ in result.passed],
         "failed": [c.ac_key for c, _ in result.failed],
+        "unproven": [c.ac_key for c, _ in result.unproven],
         "unchecked": result.unchecked, "untested": result.untested,
         "flaky": result.flaky,
     }
@@ -239,7 +285,8 @@ async def run_at_end_of_build(state: dict, workspace: str, image: str) -> None:
     try:
         result = await run(workspace, image, acceptance_config=cfg,
                            sandbox_config=state.get("sandbox_config"))
-        record(workspace, result, reopen=False)
+        record(workspace, result, reopen=False,
+               limit=st.TestSettings.from_config(cfg).failure_detail_chars)
     except Exception as exc:  # noqa: BLE001 — a harness bug must never fail a finished build
         logger.warning("[screen-suite] final run skipped: %s", exc, exc_info=True)
         return

@@ -447,3 +447,88 @@ def test_embedded_nfr_ac_counted_and_policy_annotated(workspace: str, app: str):
     # The report attributes the embedded constraint to its shared policy.
     out = format_report(report)
     assert "(NFR policy NFR-002)" in out
+
+
+# ---------------------------------------------------------------------------
+# Foundation criteria (ADR-0019 item 7): no acceptance test by design
+# ---------------------------------------------------------------------------
+
+def _two_stories_first_is_foundation(workspace: str, app: str, monkeypatch):
+    """STORY-001 is a foundation story, STORY-002 an interface story."""
+    from harness import layering
+
+    s1 = _seed_story_with_ac(app, title="Base", ac=["a", "b"])
+    s2 = _seed_story_with_ac(app, title="Api", ac=["c", "d"])
+    monkeypatch.setattr(
+        layering, "layer_of_story",
+        lambda ws, key: layering.FOUNDATION if key == "STORY-001" else layering.INTERFACE)
+    return s1, s2
+
+
+def test_foundation_criteria_are_not_untested(workspace: str, app: str, monkeypatch):
+    _two_stories_first_is_foundation(workspace, app, monkeypatch)
+
+    report = audit_workspace(workspace)
+
+    assert [u.ac_key for u in report.foundation_covered] == [
+        "STORY-001.AC-1", "STORY-001.AC-2"]
+    assert [u.ac_key for u in report.untested_acs] == [
+        "STORY-002.AC-1", "STORY-002.AC-2"]
+    # Coverage is measured over the criteria that can have an acceptance test.
+    assert report.total_acs == 2
+    assert report.verified_acs == 0
+
+
+def test_a_verified_interface_criterion_still_counts(workspace: str, app: str, monkeypatch):
+    _s1, s2 = _two_stories_first_is_foundation(workspace, app, monkeypatch)
+    conn = story_state.open_story_db()
+    try:
+        acs = story_state.list_acceptance_criteria(conn, app, s2)
+        story_state.link_test_to_ac(conn, app, "tests/test_api.py", acs[0]["id"])
+    finally:
+        conn.close()
+
+    report = audit_workspace(workspace)
+
+    assert (report.verified_acs, report.total_acs) == (1, 2)
+    assert report.ac_coverage_pct == 50.0
+    assert [u.ac_key for u in report.untested_acs] == ["STORY-002.AC-2"]
+
+
+def test_only_foundation_criteria_open_means_no_failure(workspace: str, app: str, monkeypatch):
+    from harness import layering
+
+    _seed_story_with_ac(app, title="Base", ac=["a", "b"])
+    monkeypatch.setattr(layering, "layer_of_story", lambda ws, key: layering.FOUNDATION)
+
+    report = audit_workspace(workspace)
+
+    assert report.has_failures() is False
+    assert report.has_ac_gap() is False
+    assert report.total_acs == 0
+    assert report.ac_coverage_pct == 100.0
+    assert len(report.foundation_covered) == 2
+
+
+def test_report_lists_foundation_criteria_apart(workspace: str, app: str, monkeypatch):
+    _two_stories_first_is_foundation(workspace, app, monkeypatch)
+
+    text = format_report(audit_workspace(workspace))
+
+    assert "Foundation criteria**: 2 covered by unit tests only" in text
+    assert "### Foundation criteria covered by unit tests only (2)" in text
+    untested_part = text.split("### Untested acceptance criteria")[1].split("### Foundation")[0]
+    assert "STORY-002.AC-1" in untested_part
+    assert "STORY-001" not in untested_part
+    assert "nothing independent has verified them" in text
+
+
+def test_a_workspace_without_layers_is_unchanged(workspace: str, app: str):
+    """No requirements document, so no layer: every criterion counts as before."""
+    _seed_story_with_ac(app, title="S", ac=["a", "b"])
+
+    report = audit_workspace(workspace)
+
+    assert report.foundation_covered == []
+    assert report.total_acs == 2
+    assert len(report.untested_acs) == 2

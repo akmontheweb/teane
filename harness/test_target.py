@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from harness import flow_state, screen_suite, test_defects
+from harness import flow_state, screen_suite, screen_tests, test_defects
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +49,10 @@ async def run(workspace: str, config: dict[str, Any]) -> tuple[int, dict[str, An
     result = await screen_suite.run(
         workspace, image, acceptance_config=config.get("acceptance") or {},
         sandbox_config=sandbox)
-    screen_suite.record(workspace, result, reopen=True)
+    screen_suite.record(
+        workspace, result, reopen=True,
+        limit=screen_tests.TestSettings.from_config(
+            config.get("acceptance") or {}).failure_detail_chars)
     checked = {c.ac_key for c, _ in (*result.passed, *result.failed)}
     defects = test_defects.write(
         workspace, result.failed, checked=checked, image=image,
@@ -57,13 +60,14 @@ async def run(workspace: str, config: dict[str, Any]) -> tuple[int, dict[str, An
 
     gap = _unverified(workspace, config)
     report: dict[str, Any] = {**screen_suite.as_event(result), "defects": defects,
-                              "unverified": gap["open"], "criteria": gap["total"]}
+                              "unverified": gap["open"], "criteria": gap["total"],
+                              "foundation": gap["foundation"]}
     if result.problem:
         return EXIT_INFRASTRUCTURE_FAILURE, {
             **report, "reason": REASON_NOT_RUN, "detail": result.problem}
     if result.failed:
         return EXIT_PARTIAL_SUCCESS, {**report, "reason": REASON_DEFECTS}
-    if result.unchecked or (gap["open"] and gap["enforced"]):
+    if result.unchecked or result.unproven or (gap["open"] and gap["enforced"]):
         return EXIT_PARTIAL_SUCCESS, {**report, "reason": REASON_UNVERIFIED}
     return EXIT_CLEAN, {**report, "reason": REASON_OK}
 
@@ -78,8 +82,9 @@ def _unverified(workspace: str, config: dict[str, Any]) -> dict[str, Any]:
     if audit is None:
         # No story database to ask: nothing here shows the criteria are met.
         return {"open": {"(all)": "this workspace has no record of its criteria"},
-                "total": 0, "enforced": enforced}
+                "foundation": [], "total": 0, "enforced": enforced}
     return {"open": {u.ac_key: u.text for u in audit.untested_acs},
+            "foundation": sorted(u.ac_key for u in audit.foundation_covered),
             "total": audit.total_acs, "enforced": enforced}
 
 
@@ -92,11 +97,16 @@ def format_report(report: dict[str, Any]) -> str:
         lines.append(f"NOTHING WAS TESTED: {report['detail']}")
     lines.append(
         f"Screen tests: {len(report['passed'])} passed, {len(report['failed'])} failed, "
+        f"{len(report.get('unproven', []))} unproven, "
         f"{len(report['unchecked'])} not run, {len(report['untested'])} without a test.")
     if report["flaky"]:
         lines.append(f"Passed only on a retry: {', '.join(report['flaky'])}")
     for key in report["failed"]:
         lines.append(f"  FAILED   {key}")
+    for key in report.get("unproven", []):
+        lines.append(
+            f"  UNPROVEN {key}: failed, and its test has never passed — the test "
+            f"may be the wrong one, so no change request was written")
     for key, why in sorted(report["unchecked"].items()):
         lines.append(f"  NOT RUN  {key}: {why}")
     for key, why in sorted(report["untested"].items()):
@@ -111,11 +121,18 @@ def format_report(report: dict[str, Any]) -> str:
         lines += [f"  {k}: {str(report['unverified'][k])[:100]}" for k in other[:20]]
         if len(other) > 20:
             lines.append(f"  … and {len(other) - 20} more")
+    if report.get("foundation"):
+        lines.append(
+            f"Foundation criteria covered by unit tests only: "
+            f"{len(report['foundation'])} (no acceptance test by design; not "
+            f"independently verified, and not counted as unverified).")
     if report["defects"]:
         lines.append("Change requests written; `teane patch` will fix them:")
         lines += [f"  {p}" for p in report["defects"]]
     if reason == REASON_OK:
-        lines.append("Every acceptance criterion is verified."
+        lines.append(("Every criterion that has an acceptance test is verified."
+                      if report.get("foundation")
+                      else "Every acceptance criterion is verified.")
                      if not report["unverified"] else
                      "Nothing failed. Unverified criteria are not enforced "
                      "(traceability.enforce_acs=false).")

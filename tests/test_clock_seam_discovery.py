@@ -558,3 +558,17 @@ class TestAnAmbiguousFreezeIsRejected:
         assert self._reason(
             "client.freeze_today(datetime.date(2026, 1, 1))\n"
             "assert client.get('/x').status_code == 200\n") is None
+
+
+def test_a_clock_helper_in_a_skipped_directory_is_not_the_seam(tmp_path):
+    """The scan skips tests/ and hidden directories. It used to walk them
+    anyway (the walk was sorted before it was pruned), so the harness's own
+    ``tests/screen/conftest.py`` ``today`` fixture became the application's seam."""
+    files = dict(LUMINA)
+    files["tests/screen/conftest.py"] = (
+        "from datetime import date\n\ndef today() -> date:\n    return date.today()\n")
+    files[".teane/helper.py"] = (
+        "from datetime import date\n\ndef today_in_zone() -> date:\n    return date.today()\n")
+    out = ag.discover_clock_override(_app(tmp_path, files))
+    assert out["symbol"] == "today_in_timezone"
+    assert {s["module"] for s in out["seams"]} == {"server.app.services.timezone_service"}

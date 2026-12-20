@@ -1470,6 +1470,7 @@ def traceability_node(state: dict[str, Any]) -> dict[str, Any]:
             "total_acs": report.total_acs,
             "verified_acs": report.verified_acs,
             "untested_count": len(report.untested_acs),
+            "foundation_covered_count": len(report.foundation_covered),
             "screen_unverified_count": len(screen_pending),
         }
         if report.has_failures():

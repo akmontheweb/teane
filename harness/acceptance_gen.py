@@ -3275,8 +3275,10 @@ def _discover_module_clock(
     _skip = {"node_modules", ".venv", ".git", "__pycache__", "tests", "test"}
     found: list[dict[str, Any]] = []
     scanned = 0
-    for root, dirs, files in sorted(os.walk(workspace_path)):
-        dirs[:] = [d for d in dirs if d not in _skip and not d.startswith(".")]
+    # Not `sorted(os.walk(...))`: that walks everything before the first
+    # directory is skipped, so the skip list below would do nothing.
+    for root, dirs, files in os.walk(workspace_path):
+        dirs[:] = sorted(d for d in dirs if d not in _skip and not d.startswith("."))
         for name in sorted(files):
             if not name.endswith(".py") or scanned >= max_files:
                 continue

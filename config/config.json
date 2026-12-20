@@ -358,6 +358,8 @@
         "repair_emission_rounds": 1,
         "read_file_rounds": 6,
         "prompt_cache_enabled": true,
+        "stream_responses": true,
+        "stream_idle_timeout_seconds": 180.0,
         "max_retries": 5,
         "retry_base_delay_seconds": 1.0,
         "retry_max_delay_seconds": 60.0,

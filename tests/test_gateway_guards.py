@@ -507,6 +507,7 @@ def test_request_timeout_for_resolves_per_role():
         planning_primary="stub:fast", patching_primary="stub:fast",
         request_timeout_seconds=600.0, connect_timeout_seconds=10.0,
         request_timeout_per_role={"patching": 900.0},
+        stream_responses=False,   # streaming caps the read at the idle timeout
     )
     gateway = Gateway(cfg)
     patch_t = gateway._request_timeout_for(NodeRole.PATCHING)

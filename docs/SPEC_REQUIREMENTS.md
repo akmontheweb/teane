@@ -43,6 +43,8 @@ Teane is a production-grade, model-agnostic autonomous coding agent built on Lan
   - Given a DeepSeek API key in config, calls to `/chat/completions` succeed.
   - Given an Anthropic API key, calls to `/messages` succeed with system prompt extraction.
   - Given no API keys, Ollama is auto-detected as a zero-cost local fallback.
+  - Given any provider, a reply is received as a stream (`llm_dispatch.stream_responses`, default on) and returned as the same reply a non-streamed call gives; given a stream that ends before the reply is complete, the call is retried as a dropped connection and the partial text is never returned as an answer.
+  - Given a streamed reply that stays silent longer than `llm_dispatch.stream_idle_timeout_seconds`, the call fails as a read timeout, whatever the per-role read timeout is.
 
 ### FR-004: Single Canonical Configuration, Strictly Validated
 - **Description:** *(Rewritten 2026-11-29 to match the code; this requirement used to describe a three-layer merge that no longer exists.)* Exactly one configuration file MUST be read: `config/config.json` in the Teane repo (`cli.discover_config`). There is no per-workspace override, no home-directory layer and no deep merge; a workspace `.harness_config.json` MUST be ignored with a single INFO line. The loader MUST strip `_*` comment keys, expand `${TEANE_*}` / `${HARNESS_*}` placeholders (`${VAR:-default}`), then run `validate_config_strict`, which MUST report every unknown key (with did-you-mean suggestions), wrong type, missing required field and missing provider API-key variable in one `ConfigError`. On any error the CLI MUST exit with code 2 before taking the workspace lock or making any LLM call.

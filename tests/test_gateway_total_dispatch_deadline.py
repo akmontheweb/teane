@@ -84,6 +84,7 @@ class TestTheResolver:
         gw = _gw(
             request_timeout_seconds=600.0,
             total_request_timeout_seconds=90.0,
+            stream_responses=False,
         )
         assert gw._total_timeout_for(NodeRole.REPAIR) == 90.0
         assert gw._request_timeout_for(NodeRole.REPAIR).read == 600.0

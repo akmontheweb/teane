@@ -1300,6 +1300,9 @@ _KNOWN_NESTED_KEYS: dict[str, frozenset[str]] = {
         # silences the prefix-stability drift events. Single-flag
         # rollback if a provider rejects the cache_control directives.
         "prompt_cache_enabled",
+        # Streamed replies for every provider; the idle timeout is the longest
+        # a streamed reply may stay silent.
+        "stream_responses", "stream_idle_timeout_seconds",
         # Provider retry / backoff resilience promoted from hardcoded
         # constants (2026-08-17). max_retries = provider retries per dispatch
         # (attempts = N+1); retry_base/max_delay_seconds bound the backoff;
@@ -1863,6 +1866,8 @@ _TYPE_SCHEMA: dict[str, tuple[type, ...]] = {
     "llm_dispatch.repair_emission_rounds": (int,),
     "llm_dispatch.read_file_rounds": (int,),
     "llm_dispatch.prompt_cache_enabled": (bool,),
+    "llm_dispatch.stream_responses": (bool,),
+    "llm_dispatch.stream_idle_timeout_seconds": (int, float),
     "llm_dispatch.max_retries": (int,),
     "llm_dispatch.retry_base_delay_seconds": (int, float),
     "llm_dispatch.retry_max_delay_seconds": (int, float),

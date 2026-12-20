@@ -777,6 +777,12 @@ class BaseLLM(ABC):
         - compute_cost(usage) → float
     """
 
+    #: Receive replies as a stream (``llm_dispatch.stream_responses``; the
+    #: gateway stamps it on each provider, as it does ``prompt_cache_enabled``).
+    #: Off for a provider used directly, so a test double that answers
+    #: ``post`` keeps working.
+    stream_responses: bool = False
+
     def __init__(
         self,
         spec: ModelSpec,
@@ -818,6 +824,75 @@ class BaseLLM(ABC):
         timeout')."""
         rt = kwargs.get("request_timeout")
         return rt if rt is not None else httpx.USE_CLIENT_DEFAULT
+
+    async def _send(
+        self, path: str, payload: dict[str, Any], kwargs: dict[str, Any], *,
+        wire: str,
+    ) -> dict[str, Any]:
+        """POST ``payload`` and return the reply as the dict a non-streamed
+        call returns. ``wire`` is ``"openai"`` (chat completions chunks) or
+        ``"anthropic"`` (messages events). Streams when
+        :attr:`stream_responses` is on, else one request and one body.
+
+        A stream that ends before the reply is complete raises
+        ``httpx.RemoteProtocolError``, which the retry path already treats as
+        a dropped connection: a partial reply is never returned as an answer.
+        """
+        client = await self._get_client()
+        timeout = self._post_timeout(kwargs)
+        if not self.stream_responses:
+            response = await client.post(
+                path, json={**payload, "stream": False}, timeout=timeout)
+            response.raise_for_status()
+            data: dict[str, Any] = _parse_json_response(response)
+            _check_provider_embedded_error(data)  # audit §4.7
+            return data
+
+        body = {**payload, "stream": True}
+        if wire == "openai":
+            # Without this the final chunk carries no usage and the call
+            # would be priced at zero.
+            body["stream_options"] = {"include_usage": True}
+        acc: Any = _AnthropicStream() if wire == "anthropic" else _OpenAIStream()
+        async with client.stream("POST", path, json=body, timeout=timeout) as response:
+            if response.status_code >= 400:
+                await response.aread()  # the error handlers read the body
+            response.raise_for_status()
+            if "json" in response.headers.get("content-type", "") and \
+                    "event-stream" not in response.headers.get("content-type", ""):
+                # A proxy that ignored ``stream`` and sent the whole reply.
+                await response.aread()
+                data = _parse_json_response(response)
+                _check_provider_embedded_error(data)
+                return data
+            async for text in _sse_events(response):
+                if text == "[DONE]":
+                    break
+                try:
+                    event = json.loads(text)
+                except json.JSONDecodeError:
+                    continue  # a half line is not an event; the end check below catches a short stream
+                if isinstance(event, dict):
+                    acc.feed(event)
+        if not acc.done:
+            raise httpx.RemoteProtocolError(
+                "the reply stream ended before the reply was complete "
+                "(no finish reason)", request=response.request)
+        data = acc.result()
+        if wire == "openai" and "usage" not in data:
+            # A server that ignored stream_options. Priced at zero the call
+            # would slip past the budget, so estimate it and say so.
+            choice = (data.get("choices") or [{}])[0].get("message") or {}
+            data["usage"] = {
+                "prompt_tokens": estimate_token_count(payload.get("messages") or []),
+                "completion_tokens": count_text_tokens(
+                    (choice.get("content") or "") + _extract_openai_compat_reasoning(choice)),
+            }
+            logger.warning(
+                "[%s] the stream carried no token usage; estimated %s. Set "
+                "llm_dispatch.stream_responses=false if this provider never sends it.",
+                self.spec.provider, data["usage"])
+        return data
 
     def _build_headers(self) -> dict[str, str]:
         """Construct provider-specific HTTP headers."""
@@ -1348,6 +1423,161 @@ def _parse_openai_tool_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# 2b. Streamed replies (every provider, one switch: llm_dispatch.stream_responses)
+# ---------------------------------------------------------------------------
+#
+# A non-streamed call holds one connection silent until the whole reply is
+# written, which for a long thinking call is minutes. Intermediaries cut such
+# a connection ("peer closed connection without sending complete message
+# body", lumina 01a28cfb: 67 cuts, each resent from scratch) and a hang is
+# only seen when the read timeout fires. A streamed call receives the reply as
+# it is written: bytes keep flowing, so it is not cut, and a stall is a real
+# gap between chunks. Anthropic also requires streaming for large max_tokens.
+#
+# Each wire format has an accumulator that rebuilds the SAME dict the
+# non-streamed call returns, so everything downstream (usage, cost, tool
+# calls, reasoning, raw_response dumps) is unchanged.
+
+
+async def _sse_events(response: Any) -> Any:
+    """The ``data:`` payload of each server-sent event, as text. Comment lines
+    (``: keep-alive``), ``event:`` names and blank lines are skipped."""
+    async for line in response.aiter_lines():
+        if not line or line.startswith(":") or not line.startswith("data:"):
+            continue
+        yield line[5:].strip()
+
+
+class _OpenAIStream:
+    """Rebuilds an OpenAI-compatible chat completion from its chunks."""
+
+    def __init__(self) -> None:
+        self.meta: dict[str, Any] = {}
+        self.parts: dict[str, list[str]] = {}
+        self.calls: dict[int, dict[str, Any]] = {}
+        self.finish_reason: Optional[str] = None
+        self.usage: Optional[dict[str, Any]] = None
+
+    def feed(self, chunk: dict[str, Any]) -> None:
+        _check_provider_embedded_error(chunk)
+        for key in ("id", "model", "created", "system_fingerprint"):
+            if chunk.get(key) is not None:
+                self.meta[key] = chunk[key]
+        if isinstance(chunk.get("usage"), dict):
+            self.usage = chunk["usage"]
+        for choice in chunk.get("choices") or []:
+            if not isinstance(choice, dict) or choice.get("index", 0) not in (0, None):
+                continue
+            if isinstance(choice.get("usage"), dict):  # Moonshot puts it here
+                self.usage = choice["usage"]
+            if choice.get("finish_reason"):
+                self.finish_reason = choice["finish_reason"]
+            delta = choice.get("delta") or {}
+            for key in ("content", "reasoning_content", "thinking", "reasoning"):
+                if isinstance(delta.get(key), str):
+                    self.parts.setdefault(key, []).append(delta[key])
+            for call in delta.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                mine = self.calls.setdefault(int(call.get("index") or 0), {
+                    "id": "", "type": "function",
+                    "function": {"name": "", "arguments": ""}})
+                if call.get("id"):
+                    mine["id"] = call["id"]
+                fn = call.get("function") or {}
+                if fn.get("name"):
+                    mine["function"]["name"] += fn["name"]
+                if isinstance(fn.get("arguments"), str):
+                    mine["function"]["arguments"] += fn["arguments"]
+
+    @property
+    def done(self) -> bool:
+        return self.finish_reason is not None
+
+    def result(self) -> dict[str, Any]:
+        message: dict[str, Any] = {"role": "assistant"}
+        for key, parts in self.parts.items():
+            message[key] = "".join(parts)
+        message.setdefault("content", "")
+        if self.calls:
+            message["tool_calls"] = [self.calls[i] for i in sorted(self.calls)]
+        data: dict[str, Any] = {
+            **self.meta, "object": "chat.completion",
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": self.finish_reason or "stop"}]}
+        if self.usage is not None:
+            data["usage"] = self.usage
+        return data
+
+
+class _AnthropicStream:
+    """Rebuilds an Anthropic message from its stream events."""
+
+    def __init__(self) -> None:
+        self.message: dict[str, Any] = {}
+        self.blocks: dict[int, dict[str, Any]] = {}
+        self.json_parts: dict[int, list[str]] = {}
+        self.usage: dict[str, Any] = {}
+        self.stop_reason: Optional[str] = None
+        self.stopped = False
+
+    def feed(self, event: dict[str, Any]) -> None:
+        kind = event.get("type")
+        if kind == "error":
+            raise ProviderEmbeddedError(
+                str((event.get("error") or {}).get("message") or "stream error"),
+                payload=event.get("error") or {})
+        if kind == "message_start":
+            self.message = dict(event.get("message") or {})
+            self.usage.update(self.message.get("usage") or {})
+        elif kind == "content_block_start":
+            self.blocks[int(event.get("index", 0))] = dict(event.get("content_block") or {})
+        elif kind == "content_block_delta":
+            i = int(event.get("index", 0))
+            block = self.blocks.setdefault(i, {})
+            delta = event.get("delta") or {}
+            dtype = delta.get("type")
+            if dtype == "text_delta":
+                block["text"] = block.get("text", "") + delta.get("text", "")
+            elif dtype == "thinking_delta":
+                block["thinking"] = block.get("thinking", "") + delta.get("thinking", "")
+            elif dtype == "signature_delta":
+                block["signature"] = delta.get("signature", "")
+            elif dtype == "input_json_delta":
+                self.json_parts.setdefault(i, []).append(delta.get("partial_json", ""))
+        elif kind == "message_delta":
+            delta = event.get("delta") or {}
+            if delta.get("stop_reason"):
+                self.stop_reason = delta["stop_reason"]
+            self.usage.update(event.get("usage") or {})
+        elif kind == "message_stop":
+            self.stopped = True
+
+    @property
+    def done(self) -> bool:
+        return self.stopped
+
+    def result(self) -> dict[str, Any]:
+        content: list[dict[str, Any]] = []
+        for i in sorted(self.blocks):
+            block = dict(self.blocks[i])
+            if block.get("type") == "tool_use":
+                raw = "".join(self.json_parts.get(i, []))
+                try:
+                    block["input"] = json.loads(raw) if raw.strip() else (block.get("input") or {})
+                except json.JSONDecodeError:
+                    logger.warning(
+                        "[anthropic] tool_use '%s' streamed malformed JSON input: %r",
+                        block.get("name"), raw[:200])
+                    block["input"] = {}
+            content.append(block)
+        return {**self.message, "type": "message", "role": "assistant",
+                "content": content,
+                "stop_reason": self.stop_reason or self.message.get("stop_reason") or "end_turn",
+                "usage": self.usage}
+
+
+# ---------------------------------------------------------------------------
 # 3. DeepSeek Provider Implementation
 # ---------------------------------------------------------------------------
 
@@ -1365,7 +1595,6 @@ class DeepSeekProvider(BaseLLM):
         tool_choice: Optional[str] = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        client = await self._get_client()
         if tools:
             messages = _normalize_messages_for_openai_tools(messages)
         else:
@@ -1378,7 +1607,6 @@ class DeepSeekProvider(BaseLLM):
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "stream": False,
         }
         if thinking and self.spec.supports_thinking:
             payload["thinking"] = {"type": "enabled"}
@@ -1418,10 +1646,7 @@ class DeepSeekProvider(BaseLLM):
         # it returned: a planning call can run for minutes and must not be
         # repriced because it happened to cross a rate boundary mid-flight.
         _sent_at = _dt.datetime.now(_dt.UTC)
-        response = await client.post("/chat/completions", json=payload, timeout=self._post_timeout(kwargs))
-        response.raise_for_status()
-        data: dict[str, Any] = _parse_json_response(response)
-        _check_provider_embedded_error(data)  # audit §4.7
+        data = await self._send("/chat/completions", payload, kwargs, wire="openai")
 
         usage = self.extract_usage(data)
         usage.cost_usd = self.compute_cost(usage, at=_sent_at)
@@ -1515,7 +1740,6 @@ class AnthropicProvider(BaseLLM):
         tool_choice: Optional[str] = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        client = await self._get_client()
 
         # Tool-less dispatch with inherited tool-loop history: Anthropic
         # rejects tool_use/tool_result blocks when no ``tools`` param is
@@ -1697,10 +1921,7 @@ class AnthropicProvider(BaseLLM):
 
         # See DeepSeekProvider: priced at request time, not response time.
         _sent_at = _dt.datetime.now(_dt.UTC)
-        response = await client.post("/messages", json=payload, timeout=self._post_timeout(kwargs))
-        response.raise_for_status()
-        data: dict[str, Any] = _parse_json_response(response)
-        _check_provider_embedded_error(data)  # audit §4.7
+        data = await self._send("/messages", payload, kwargs, wire="anthropic")
 
         usage = self.extract_usage(data)
         usage.cost_usd = self.compute_cost(usage, at=_sent_at)
@@ -1795,7 +2016,6 @@ class OpenAIProvider(BaseLLM):
         tool_choice: Optional[str] = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        client = await self._get_client()
         if tools:
             messages = _normalize_messages_for_openai_tools(messages)
         else:
@@ -1819,7 +2039,6 @@ class OpenAIProvider(BaseLLM):
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "stream": False,
         }
         if tools:
             from harness.tool_schemas import (
@@ -1850,10 +2069,7 @@ class OpenAIProvider(BaseLLM):
         # it returned: a planning call can run for minutes and must not be
         # repriced because it happened to cross a rate boundary mid-flight.
         _sent_at = _dt.datetime.now(_dt.UTC)
-        response = await client.post("/chat/completions", json=payload, timeout=self._post_timeout(kwargs))
-        response.raise_for_status()
-        data: dict[str, Any] = _parse_json_response(response)
-        _check_provider_embedded_error(data)  # audit §4.7
+        data = await self._send("/chat/completions", payload, kwargs, wire="openai")
 
         usage = self.extract_usage(data)
         usage.cost_usd = self.compute_cost(usage, at=_sent_at)
@@ -1987,7 +2203,6 @@ class OllamaProvider(BaseLLM):
         tool_choice: Optional[str] = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        client = await self._get_client()
         if tools:
             messages = _normalize_messages_for_openai_tools(messages)
         else:
@@ -1999,7 +2214,6 @@ class OllamaProvider(BaseLLM):
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "stream": False,
         }
         if tools:
             from harness.tool_schemas import (
@@ -2028,10 +2242,7 @@ class OllamaProvider(BaseLLM):
 
         # No send-time stamp here: local inference is free, so there is no
         # rate to resolve against the clock.
-        response = await client.post("/chat/completions", json=payload, timeout=self._post_timeout(kwargs))
-        response.raise_for_status()
-        data: dict[str, Any] = _parse_json_response(response)
-        _check_provider_embedded_error(data)  # audit §4.7
+        data = await self._send("/chat/completions", payload, kwargs, wire="openai")
 
         usage = self.extract_usage(data)
         usage.cost_usd = 0.0  # Local inference is free
@@ -2913,6 +3124,13 @@ DEFAULT_TOTAL_REQUEST_TIMEOUT_SECONDS = 1200.0
 # the await without saying what the await WAS. 300s sits just above the longest
 # legitimate dispatch observed in lumina 01a16872 (252s), so a breach means
 # something abnormal rather than something slow. See harness/stall_watchdog.py
+# Longest a STREAMED reply may stay silent before the call is treated as dead.
+# Chunks arrive as the model writes (probe 2026-12-20: longest gap 1.4 s over
+# 4 thinking calls of 2-3 minutes), so this is generous; it only has to cover
+# the wait for the first chunk of a large prompt (a local model reading a long
+# context can need minutes).
+DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS = 180.0
+
 # for why asyncio.timeout cannot do this job.
 DEFAULT_STALL_WATCHDOG_SECONDS = 300.0
 DEFAULT_STALL_WATCHDOG_REPEAT_SECONDS = 300.0
@@ -3148,6 +3366,11 @@ class GatewayConfig:
     request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS
     connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS
     request_timeout_per_role: dict[str, float] = field(default_factory=dict)
+    # Receive replies as a stream, for every provider (see "2b. Streamed
+    # replies"). While streaming, the read timeout above is the longest the
+    # reply may stay silent, so it is capped at stream_idle_timeout_seconds.
+    stream_responses: bool = True
+    stream_idle_timeout_seconds: float = DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS
     # Total wall-clock ceiling per dispatch ATTEMPT (see
     # DEFAULT_TOTAL_REQUEST_TIMEOUT_SECONDS). request_timeout_seconds cannot
     # serve this role: it is a between-bytes timeout, not a deadline.
@@ -3586,6 +3809,7 @@ class Gateway:
             # keep the provider signatures stable for the existing test
             # doubles (`_StubProvider` etc).
             provider.prompt_cache_enabled = bool(self.config.prompt_cache_enabled)  # type: ignore[attr-defined]
+            provider.stream_responses = bool(self.config.stream_responses)
             self._providers[model_key] = provider
         return self._providers[model_key]
 
@@ -3981,6 +4205,10 @@ class Gateway:
         per_role = self.config.request_timeout_per_role or {}
         role_key = role.value if hasattr(role, "value") else str(role)
         read = float(per_role.get(role_key, self.config.request_timeout_seconds))
+        if self.config.stream_responses:
+            # A stream is not silent while it works, so the read timeout is
+            # the longest it may go quiet, not the longest the reply may take.
+            read = min(read, float(self.config.stream_idle_timeout_seconds))
         return httpx.Timeout(read, connect=float(self.config.connect_timeout_seconds))
 
     def _total_timeout_for(self, role: NodeRole) -> float:
@@ -6343,6 +6571,13 @@ def create_gateway_from_config(config_dict: dict[str, Any]) -> Gateway:
             for k, v in (llm_dispatch.get("request_timeout_per_role") or {}).items()
             if isinstance(v, (int, float)) and float(v) > 0
         },
+        stream_responses=bool(llm_dispatch.get("stream_responses", True)),
+        stream_idle_timeout_seconds=_clamp_positive_float(
+            llm_dispatch.get(
+                "stream_idle_timeout_seconds", DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS),
+            name="llm_dispatch.stream_idle_timeout_seconds",
+            default=DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS, floor=1.0, ceiling=86400.0,
+        ),
         total_request_timeout_seconds=_clamp_positive_float(
             llm_dispatch.get(
                 "total_request_timeout_seconds",
